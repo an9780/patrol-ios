@@ -113,6 +113,8 @@ struct ChangePasswordScreen: View {
 struct AboutScreen: View {
     @Environment(\.presentationMode) private var presentation
     private let revision = Bundle.main.object(forInfoDictionaryKey: "PatrolBuildRevision") as? String
+    private let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "运营管理"
+    private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
 
     var body: some View {
         NavigationView {
@@ -120,11 +122,11 @@ struct AboutScreen: View {
                 Section {
                     HStack {
                         Text("名称"); Spacer()
-                        Text("巡检打卡（iOS）").foregroundColor(C.sub)
+                        Text(displayName).foregroundColor(C.sub)
                     }
                     HStack {
                         Text("版本"); Spacer()
-                        Text("1.0").foregroundColor(C.sub)
+                        Text(version).foregroundColor(C.sub)
                     }
                     if let revision = revision {
                         HStack {

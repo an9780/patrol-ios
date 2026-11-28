@@ -1,6 +1,6 @@
 import SwiftUI
 
-// MARK: - 主页（严格照 res/layout/fragment_main.xml 还原）
+// MARK: - 主页
 
 @MainActor
 final class HomeStore: ObservableObject {
@@ -72,11 +72,12 @@ struct HomeScreen: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                // ── 顶部 160dp 背景 ──
                 ZStack(alignment: .top) {
                     Image("moudle_main_title_bg")
                         .resizable().scaledToFill()
-                        .frame(height: 160).clipped()
+                        .frame(height: 152)
+                        .clipped()
+                        .clipShape(RoundCorners(corners: [.bottomLeft, .bottomRight], radius: 16))
 
                     VStack(spacing: 0) {
                         // 当前厂区 30dp
@@ -109,52 +110,20 @@ struct HomeScreen: View {
 
                         // 三个计数 75dp
                         HStack(spacing: 0) {
-                            Spacer().frame(width: 20)
                             stat("今日任务", "moudle_all_count", store.total)
-                            Spacer().frame(width: 15)
                             stat("未提交", "moudle_uncom_count", store.unsubmitted)
-                            Spacer().frame(width: 10)
                             stat("已提交", "moudle_com_count", store.submitted)
-                            Spacer().frame(width: 10)
                         }
-                        .frame(height: 75)
-                        .padding(.top, 10)
+                        .padding(.horizontal, 12)
+                        .frame(height: 70)
+                        .padding(.top, 6)
                     }
                 }
 
-                if let error = store.loadError {
-                    Button("任务加载失败：\(error) · 重试") {
-                        Task { await store.load(unit: app.unit, date: app.date) }
-                    }.font(.footnote)
-                }
-                // ── 当前任务卡 ──
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 0) {
-                        Text("当前任务: ")
-                            .font(.system(size: 13)).foregroundColor(.black)
-                        Text(store.duration.isEmpty ? "暂无" : store.duration)
-                            .font(.system(size: 12)).foregroundColor(Color(hex: 0x808388))
-                        Spacer()
-                    }
-                    .frame(height: 28)
-
-                    HStack(spacing: 0) {
-                        Text("任务")
-                            .font(.system(size: 12)).foregroundColor(.black)
-                        Text(store.currentTask.isEmpty ? "暂无任务" : store.currentTask)
-                            .font(.system(size: 12)).foregroundColor(Color(hex: 0x808388))
-                            .padding(.leading, 4)
-                        Spacer()
-                    }
-                    .frame(height: 28)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity)
-                .background(Color.white)
-                .cornerRadius(4)
-                .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
-                .padding(.horizontal, 10)
-                .padding(.top, 10).padding(.bottom, 5)
+                currentTaskCard
+                    .padding(.horizontal, 14)
+                    .padding(.top, -20)
+                    .padding(.bottom, 5)
 
                 VStack(spacing: 10) {
                     HStack(spacing: 0) {
@@ -184,7 +153,7 @@ struct HomeScreen: View {
             Color.clear.frame(height: 1)
                 .background(C.bar, ignoresSafeAreaEdges: .top)
         }
-        .background(C.bg, ignoresSafeAreaEdges: [])
+        .background(Color.white, ignoresSafeAreaEdges: [])
         .navigationBarHidden(true)
         .fullScreenCover(isPresented: $showPatrol) { PatrolScreen().environmentObject(app) }
         .fullScreenCover(isPresented: $showReport) { FaultReportScreen().environmentObject(app) }
@@ -253,6 +222,35 @@ struct HomeScreen: View {
             .modifier(PlantSheetHeight())
         }
         .task(id: app.unit) { await store.load(unit: app.unit, date: app.date) }
+    }
+
+    private var currentTaskCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            taskLine("当前任务", value: store.duration.isEmpty ? "暂无" : store.duration)
+            taskLine("任务", value: store.currentTask.isEmpty ? "暂无任务" : store.currentTask)
+            if let error = store.loadError {
+                Button {
+                    Task { await store.load(unit: app.unit, date: app.date) }
+                } label: {
+                    Label("任务读取失败，点击重试", systemImage: "arrow.clockwise")
+                        .font(.footnote)
+                }
+                .accessibilityHint(error)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white))
+        .shadow(color: .black.opacity(0.10), radius: 3, y: 1)
+    }
+
+    private func taskLine(_ label: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(label + "：").foregroundColor(C.text)
+            Text(value).foregroundColor(C.sub)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.subheadline)
     }
 
     private func stat(_ title: String, _ icon: String, _ value: Int) -> some View {

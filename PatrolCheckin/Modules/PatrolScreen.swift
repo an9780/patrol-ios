@@ -33,6 +33,7 @@ struct Point: Identifiable, Codable {
     var kind: String? = nil
 
     var isDone: Bool { status == "3" }
+    var supportsTapCheckIn: Bool { kind == "point" && !recordId.isEmpty }
     var timeText: String {
         finish.count >= 16 ? String(finish.dropFirst(11).prefix(5)) : ""
     }
@@ -51,6 +52,7 @@ final class PatrolStore: ObservableObject {
     @Published var shifts: [Shift] = []
     @Published var loading = false
     @Published var error: String?
+    @Published private(set) var checkingInRecordId: String?
 
     let demonstration: Bool
     init(demonstration: Bool) {
@@ -96,15 +98,19 @@ final class PatrolStore: ObservableObject {
         let raw = try await Net.shared.post(
             "SIPAIIS_Patrol/timeEfficiency/patrolPoint/getPatrolPointForRecord4APP.do",
             ["patrolRecordId": recordId, "type": "P"])
-        guard Net.dict(raw)["result"] != nil else { throw APIError.message("服务未返回点位列表") }
-        return Net.array(raw, key: "result").map { d in
-            Point(id: Net.str(d, "id"),
-                  recordId: Net.str(d, "recordId"),
-                  name: Net.str(d, "name"),
-                  area: Net.str(Net.dict(d["processSection"]), "name"),
-                  status: Net.str(d, "status"),
-                  worker: Net.str(d, "workerId"),
-                  finish: Net.str(d, "finishDt"), kind: Net.str(d, "type"))
+        guard let records = Net.objectRows(Net.dict(raw)["result"]) else {
+            throw APIError.message("服务未返回点位列表")
+        }
+        return records.map { d in
+            let section = Net.str(d, "processSectionName")
+            let record = Net.str(d, "recordId").trimmingCharacters(in: .whitespacesAndNewlines)
+            return Point(id: Net.str(d, "id"),
+                         recordId: ["null", "<null>"].contains(record.lowercased()) ? "" : record,
+                         name: Net.str(d, "name"),
+                         area: section.isEmpty ? Net.str(Net.dict(d["processSection"]), "name") : section,
+                         status: Net.str(d, "status"),
+                         worker: Net.str(d, "workerId"),
+                         finish: Net.str(d, "finishDt"), kind: Net.str(d, "type"))
         }
     }
 
@@ -113,6 +119,48 @@ final class PatrolStore: ObservableObject {
         let points = try await loadPoints(recordId: id)
         if let index = shifts.firstIndex(where: { $0.id == id }) {
             shifts[index].points = points
+        }
+    }
+
+    func checkIn(_ point: Point, shiftID: String) async throws {
+        guard !demonstration, !Net.shared.token.isEmpty else {
+            throw APIError.message("请先登录正式巡检账号")
+        }
+        guard checkingInRecordId == nil else { throw APIError.message("正在提交其他点位") }
+        guard let shift = shifts.first(where: { $0.id == shiftID }),
+              var current = shift.points.first(where: { $0.recordId == point.recordId && $0.id == point.id }),
+              current.supportsTapCheckIn else {
+            throw APIError.message("此点位无法直接打卡")
+        }
+        guard !current.isDone else { throw APIError.message("此点位已打卡") }
+        guard shift.serverStatus != "3" else { throw APIError.message("任务已完成") }
+        let clock = DateFormatter()
+        clock.locale = Locale(identifier: "en_US_POSIX")
+        clock.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        clock.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let start = shift.start.replacingOccurrences(of: "T", with: " ")
+        if let begins = clock.date(from: String(start.prefix(19))), begins > Date() {
+            throw APIError.message("任务尚未开始")
+        }
+
+        checkingInRecordId = current.recordId
+        defer { checkingInRecordId = nil }
+        let raw = try await Net.shared.post(
+            "SIPAIIS_Patrol/timeEfficiency/patrolRecord/updatePatrolPointByAPP.do",
+            ["id": current.recordId])
+        guard Net.str(Net.dict(raw), "code") == "1" else {
+            let message = Net.str(Net.dict(raw), "msg")
+            throw APIError.message(message.isEmpty ? "后台未确认打卡" : message)
+        }
+
+        current.status = "3"
+        if let updated = try? await loadPoints(recordId: shiftID),
+           let confirmed = updated.first(where: { $0.recordId == current.recordId && $0.isDone }) {
+            current = confirmed
+        }
+        if let i = shifts.firstIndex(where: { $0.id == shiftID }),
+           let j = shifts[i].points.firstIndex(where: { $0.recordId == current.recordId }) {
+            shifts[i].points[j] = current
         }
     }
 
@@ -333,7 +381,6 @@ struct PatrolDetailScreen: View {
     @State private var showReport = false
     @State private var detailsError: String?
     @State private var loadingDetails = true
-    @State private var pointInfo: Point?
     @State private var showRemarks = false
     @State private var showImages = false
 
@@ -448,12 +495,6 @@ struct PatrolDetailScreen: View {
         }
         .navigationBarHidden(true)
         .task { await loadDetails() }
-        .sheet(item: $pointInfo) { p in
-            NavigationView {
-                PatrolPointDataScreen(point: p, shiftID: shiftId, unit: app.unit)
-                .toolbar { Button("关闭") { pointInfo = nil } }
-            }
-        }
         .fullScreenCover(isPresented: $showReport) {
             FaultReportScreen(patrolRecordID: shiftId).environmentObject(app)
         }
@@ -481,11 +522,21 @@ struct PatrolDetailScreen: View {
 
     /// 照 item_pro_point.xml
     private func pointCard(_ p: Point) -> some View {
-        Button {
+        let canCheckIn = store.demonstration || p.supportsTapCheckIn
+        let submitting = store.checkingInRecordId == p.recordId
+        let pointStatus = p.isDone ? "已完成" : canCheckIn ? "待巡检" : "不可直接打卡"
+        return Button {
             if store.demonstration {
                 store.markSample(p, shiftID: shiftId)
             } else {
-                pointInfo = p
+                Task {
+                    do {
+                        try await store.checkIn(p, shiftID: shiftId)
+                        app.show("打卡成功")
+                    } catch {
+                        app.show("打卡失败：\(error.localizedDescription)")
+                    }
+                }
             }
         } label: {
             VStack(spacing: 0) {
@@ -505,7 +556,7 @@ struct PatrolDetailScreen: View {
                         .frame(maxWidth: .infinity).frame(height: 20)
                 }
 
-                Text(p.dateLine)
+                Text(submitting ? "正在打卡…" : (p.isDone || canCheckIn ? p.dateLine : pointStatus))
                     .font(.system(size: 12)).foregroundColor(C.pointArea)
                     .frame(maxWidth: .infinity).frame(height: 25)
             }
@@ -515,8 +566,9 @@ struct PatrolDetailScreen: View {
             .shadow(color: .black.opacity(0.12), radius: 2, y: 2)
         }
         .buttonStyle(.plain)
+        .disabled(p.isDone || !canCheckIn || store.checkingInRecordId != nil)
         .accessibilityIdentifier("point-" + p.id)
-        .accessibilityValue(p.isDone ? "已完成" : "待巡检")
+        .accessibilityValue(submitting ? "正在打卡" : pointStatus)
     }
 
     private func bottomItem(_ title: String, _ image: String) -> some View {

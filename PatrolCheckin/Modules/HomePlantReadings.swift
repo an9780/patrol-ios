@@ -33,6 +33,7 @@ struct HomePlantReadings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             MonitoringTabs(titles: Category.allCases.map(\.title), selection: $selection)
+                .padding(.horizontal, 18)
             if loading {
                 ProgressView("读取厂区指标").padding(16)
             } else if let error = error {
@@ -47,11 +48,18 @@ struct HomePlantReadings: View {
                         Button { history = row } label: {
                             HStack(spacing: 9) {
                                 PlantReadingIcon(name: row.name)
-                                Text(row.name).foregroundColor(C.text)
+                                Text(row.name)
+                                    .foregroundColor(C.text)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 Spacer(minLength: 12)
-                                PlantReadingValue(name: row.name, value: row.value, digital: row.digital)
+                                PlantReadingValue(name: row.name, value: row.value, digital: row.digital,
+                                                  valueColor: C.text)
+                                    .multilineTextAlignment(.trailing)
+                                    .frame(minWidth: 68, alignment: .trailing)
                             }
+                            .font(.subheadline)
                             .frame(minHeight: 48)
+                            .padding(.vertical, 2)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -147,6 +155,7 @@ struct PlantReadingValue: View {
     let name: String
     let value: String
     let digital: Bool
+    var valueColor: Color = .secondary
 
     static func clean(_ value: String) -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -167,7 +176,7 @@ struct PlantReadingValue: View {
             Circle().fill(lamp).frame(width: 22, height: 22)
                 .accessibilityLabel(Text(value.isEmpty ? "无状态" : "状态 " + value))
         } else {
-            Text(value.isEmpty ? "—" : value).monospacedDigit().foregroundColor(.secondary)
+            Text(value.isEmpty ? "—" : value).monospacedDigit().foregroundColor(valueColor)
         }
     }
 }

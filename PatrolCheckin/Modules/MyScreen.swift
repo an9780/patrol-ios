@@ -15,24 +15,25 @@ struct MyScreen: View {
     var body: some View {
         ZStack(alignment: .top) {
             Color(hex: 0xF5F7FA).ignoresSafeArea()
+            Color.clear
+                .frame(height: 1)
+                .background(C.bar, ignoresSafeAreaEdges: .top)
 
             ScrollView {
                 VStack(spacing: 0) {
-                    ZStack(alignment: .top) {
+                    ZStack(alignment: .topLeading) {
                         Image("moudle_fifth_fg_bg")
                             .resizable().scaledToFill()
-                            .frame(height: 165).clipped()
+                            .frame(height: 112).clipped()
 
-                        HStack(spacing: 12) {
-                            Image("moudle_ic_default_man")
-                                .resizable().scaledToFill()
-                                .frame(width: 55, height: 55)
-                                .clipShape(Circle())
-                            Spacer()
-                        }
-                        .padding(.leading, 20)
-                        .padding(.top, 90)
+                        Image("moudle_ic_default_man")
+                            .resizable().scaledToFill()
+                            .frame(width: 55, height: 55)
+                            .clipShape(Circle())
+                            .padding(.leading, 20)
+                            .padding(.top, 31)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     VStack(alignment: .leading, spacing: 9) {
                         Text(app.caption.isEmpty ? app.user : app.caption)
@@ -48,7 +49,7 @@ struct MyScreen: View {
                     .frame(maxWidth: .infinity, minHeight: 132, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 3).fill(Color.white))
                     .padding(.horizontal, 10)
-                    .padding(.top, -20)
+                    .padding(.top, -12)
 
                     VStack(spacing: 0) {
                         menuRow("关于软件", "moudle_about", showArrow: true) { showAbout = true }

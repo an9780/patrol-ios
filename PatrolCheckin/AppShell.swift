@@ -455,10 +455,11 @@ struct MainTabView: View {
                         .padding(2)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(app.tab == i ? .isSelected : [])
                 }
             }
             .frame(height: 50)
-            .background(Color.white)
+            .background(Color.white, ignoresSafeAreaEdges: .bottom)
         }
     }
 }
