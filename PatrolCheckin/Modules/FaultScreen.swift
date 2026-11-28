@@ -25,11 +25,10 @@ enum FaultTab: String, CaseIterable, Identifiable {
     func params(unit: String, search: String) -> [String: String] {
         switch self {
         case .abnormity:
-            return ["unitId": unit, "page": "1", "rows": "20", "status": "2",
-                    "pSectionId": "", "search_name": search, "sort": "insdt", "order": "desc"]
+            return ["unitId": unit, "page": "1", "rows": "20"]
         case .repairTask:
             return ["page": "1", "rows": "20", "searchName": search,
-                    "sort": "insdt", "order": "desc", "searchType": "0"]
+                    "sort": "insdt", "order": "desc", "searchType": "1"]
         case .maintainTask:
             return ["page": "1", "rows": "20", "searchName": search,
                     "sort": "insdt", "order": "desc", "searchType": "2"]
@@ -48,26 +47,23 @@ final class FaultStore: ObservableObject {
     @Published var rows: [GenericRow] = []
     @Published var loading = false
     @Published var error: String?
-    private var requestNumber = 0
+    @Published var loaded = false
 
     func load(tab: FaultTab, unit: String, search: String) async {
-        requestNumber += 1
-        let request = requestNumber
         loading = true
         error = nil
-        rows = []
-        defer { if requestNumber == request { loading = false } }
         do {
             let raw = try await Net.shared.post(tab.path, tab.params(unit: unit, search: search))
-            try Task.checkCancellation()
-            guard requestNumber == request else { return }
-            rows = FaultStore.rows(from: raw, tab: tab)
+            rows = FaultStore.rows(from: raw)
         } catch {
-            if requestNumber == request && !Task.isCancelled { self.error = error.localizedDescription }
+            self.error = error.localizedDescription
+            rows = []
         }
+        loading = false
+        loaded = true
     }
 
-    static func rows(from raw: Any, tab: FaultTab) -> [GenericRow] {
+    static func rows(from raw: Any) -> [GenericRow] {
         var arr: [[String: Any]] = []
         if let a = raw as? [[String: Any]] {
             arr = a
@@ -78,22 +74,7 @@ final class FaultStore: ObservableObject {
                    let a = sub["rows"] as? [[String: Any]] { arr = a; break }
             }
         }
-        return arr.compactMap { row in
-            if tab == .abnormity {
-                let id = Net.str(row, "id")
-                guard !id.isEmpty else { return nil }
-                return GenericRow(id: id, title: Net.str(row, "abnormityDescription"),
-                                  subtitle: Net.str(row, "insdt"), status: "", raw: row)
-            }
-            let task = Net.dict(row["task"])
-            let taskId = Net.str(task, "id")
-            let entity = Net.dict(row["businessEntity"])
-            guard !taskId.isEmpty else { return nil }
-            let problem = Net.str(entity, "problemcontent")
-            let title = problem.isEmpty ? Net.str(entity, "contents") : problem
-            return GenericRow(id: taskId, title: title,
-                              subtitle: Net.str(task, "createTime"), status: Net.str(task, "name"), raw: row)
-        }
+        return arr.enumerated().map { GenericRow.from($0.element, index: $0.offset) }
     }
 }
 
@@ -125,7 +106,6 @@ struct FaultScreen: View {
                     }
                 }
                 .frame(height: 50)
-                .background(C.bar, ignoresSafeAreaEdges: .top)
 
                 // ── 搜索行：padding 16 ──
                 HStack(spacing: 0) {
@@ -180,14 +160,19 @@ struct FaultScreen: View {
 
                 // ── 列表区：左右 9，上 8 ──
                 if tab == .dispatch {
-                    DispatchScreen(keyword: search).environmentObject(app)
+                    DispatchScreen().environmentObject(app)
                 } else if store.loading && store.rows.isEmpty {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(C.bg)
                 } else if store.rows.isEmpty {
-                    EmptyHint(text: store.error ?? "暂无工单")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(C.bg)
+                    VStack(spacing: 8) {
+                        Image(systemName: "tray").font(.largeTitle)
+                            .foregroundColor(C.grayText.opacity(0.6))
+                        Text(store.error ?? "暂无工单")
+                            .font(.system(size: 14)).foregroundColor(C.grayText)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(C.bg)
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 8) {
@@ -208,12 +193,23 @@ struct FaultScreen: View {
                 }
             }
             .navigationBarHidden(true)
-            .fullScreenCover(isPresented: $showReport) {
-                FaultReportScreen().environmentObject(app)
+            .sheet(isPresented: $showReport) {
+                NavigationView { FaultReportScreen().environmentObject(app) }
             }
-            .fullScreenCover(isPresented: $showHistory) {
+            .sheet(isPresented: $showHistory) {
                 NavigationView {
-                    HistoryListScreen(abnormal: tab == .abnormity).environmentObject(app)
+                    GenericListScreen(
+                        title: "历史记录",
+                        path: "SIPAIIS_Equipment/maintenance/getMDetailList.do",
+                        buildParams: { ["unitId": app.unit, "page": "1", "rows": "50", "type": "3"] }
+                    )
+                    .environmentObject(app)
+                    .navigationTitle("历史记录")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { showHistory = false }
+                        }
+                    }
                 }
             }
             .task { await reload() }
@@ -259,16 +255,13 @@ struct FaultScreen: View {
         case .abnormity:
             FaultDetailScreen(abnormalId: r.id)
         case .dispose, .repairTask, .maintainTask:
-            let process = Net.dict(r.raw["processInstance"])
-            FaultAuditScreen(taskId: r.id, processInstanceId: Net.str(process, "id"),
-                             title: tab.rawValue)
+            FaultAuditScreen(taskId: r.id, businessId: r.id)
         default:
             FaultDetailScreen(abnormalId: r.id)
         }
     }
 
     private func reload() async {
-        guard tab != .dispatch else { return }
         await store.load(tab: tab, unit: app.unit, search: search)
     }
 }

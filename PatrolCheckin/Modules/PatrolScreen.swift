@@ -2,35 +2,30 @@ import SwiftUI
 
 // MARK: - 巡检任务列表（照 activity_pro_patrol_task_list.xml + item_pro_patrol_task_list.xml）
 
-struct Shift: Identifiable, Codable {
+struct Shift: Identifiable {
     let id: String
     let name: String
     let start: String
     let end: String
     let resultId: String
-    var serverStatus = ""
-    var isTemporary = false
-    var content = ""
     var points: [Point] = []
 
     var rangeText: String {
-        let s = start.count >= 16 ? String(start.dropFirst(5).prefix(11)) : start
-        let e = end.count >= 16 ? String(end.dropFirst(5).prefix(11)) : end
+        let s = start.count >= 16 ? String(start.dropFirst(11).prefix(5)) : start
+        let e = end.count >= 16 ? String(end.dropFirst(11).prefix(5)) : end
         return "\(s) — \(e)"
     }
-    var allPointsDone: Bool { serverStatus == "3" || (!points.isEmpty && doneCount == points.count) }
     var doneCount: Int { points.filter(\.isDone).count }
 }
 
-struct Point: Identifiable, Codable {
+struct Point: Identifiable {
     let id: String
     let recordId: String
     let name: String
     let area: String
-    var status: String
-    var worker: String
-    var finish: String
-    var kind: String? = nil
+    let status: String
+    let worker: String
+    let finish: String
 
     var isDone: Bool { status == "3" }
     var timeText: String {
@@ -52,17 +47,7 @@ final class PatrolStore: ObservableObject {
     @Published var loading = false
     @Published var error: String?
 
-    let demonstration: Bool
-    init(demonstration: Bool) {
-        self.demonstration = demonstration
-    }
-
     func load(unit: String, date: String) async {
-        if demonstration {
-            if shifts.isEmpty { shifts = Self.sampleShifts(date: date) }
-            return
-        }
-        guard !loading else { return }
         loading = true
         error = nil
         do {
@@ -70,7 +55,6 @@ final class PatrolStore: ObservableObject {
                 "SIPAIIS_Patrol/timeEfficiency/patrolRecord/getPatrolRecord4APP.do",
                 ["unitId": unit, "userid": Net.shared.userid, "type": "P",
                  "patrolDate": date, "page": "1", "rows": "100"])
-            guard Net.dict(raw)["content1"] != nil else { throw APIError.message("服务未返回任务列表") }
             var out: [Shift] = []
             for t in Net.array(raw, key: "content1") {
                 let rid = Net.str(t, "id")
@@ -80,10 +64,8 @@ final class PatrolStore: ObservableObject {
                               start: Net.str(t, "startTime"),
                               end: Net.str(t, "endTime"),
                               resultId: Net.str(t, "resultId"))
-                s.serverStatus = Net.str(t, "status")
-                s.isTemporary = Net.str(t, "patrolModelId") == "temp"
-                s.content = Net.str(t, "content")
-                out.append(s)
+                s.points = try await loadPoints(recordId: rid)
+                if !s.points.isEmpty { out.append(s) }
             }
             shifts = out
         } catch {
@@ -96,7 +78,6 @@ final class PatrolStore: ObservableObject {
         let raw = try await Net.shared.post(
             "SIPAIIS_Patrol/timeEfficiency/patrolPoint/getPatrolPointForRecord4APP.do",
             ["patrolRecordId": recordId, "type": "P"])
-        guard Net.dict(raw)["result"] != nil else { throw APIError.message("服务未返回点位列表") }
         return Net.array(raw, key: "result").map { d in
             Point(id: Net.str(d, "id"),
                   recordId: Net.str(d, "recordId"),
@@ -104,56 +85,43 @@ final class PatrolStore: ObservableObject {
                   area: Net.str(Net.dict(d["processSection"]), "name"),
                   status: Net.str(d, "status"),
                   worker: Net.str(d, "workerId"),
-                  finish: Net.str(d, "finishDt"), kind: Net.str(d, "type"))
+                  finish: Net.str(d, "finishDt"))
         }
     }
 
-    func loadDetail(_ id: String) async throws {
-        guard !demonstration else { return }
-        let points = try await loadPoints(recordId: id)
-        if let index = shifts.firstIndex(where: { $0.id == id }) {
-            shifts[index].points = points
-        }
+    func complete(_ p: Point) async -> Bool {
+        guard !p.recordId.isEmpty else { return false }
+        do {
+            let raw = try await Net.shared.post(
+                "SIPAIIS_Patrol/timeEfficiency/patrolRecord/updatePatrolPointByAPP.do",
+                ["id": p.recordId])
+            return Net.isOK(raw)
+        } catch { return false }
     }
 
-    func markSample(_ point: Point, shiftID: String) {
-        guard demonstration, let i = shifts.firstIndex(where: { $0.id == shiftID }),
-              let j = shifts[i].points.firstIndex(where: { $0.id == point.id }),
-              !shifts[i].points[j].isDone else { return }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        shifts[i].points[j].status = "3"
-        shifts[i].points[j].worker = "演示员"
-        shifts[i].points[j].finish = formatter.string(from: Date())
+    func completeAll(_ s: Shift) async -> Int {
+        var n = 0
+        for p in s.points {
+            if await complete(p) { n += 1 }
+        }
+        return n
     }
 
-    private static func sampleShifts(date: String) -> [Shift] {
-        func make(_ id: String, _ name: String, _ temporary: Bool, _ names: [String]) -> Shift {
-            var shift = Shift(id: id, name: name, start: date + " 08:00",
-                              end: date + " 17:00", resultId: "")
-            shift.isTemporary = temporary
-            shift.content = "巡检流程演示"
-            shift.points = names.enumerated().map { index, name in
-                Point(id: "\(id)-\(index)", recordId: id, name: name,
-                      area: "示例区域", status: "1", worker: "", finish: "")
-            }
-            return shift
-        }
-        return [make("daily", "日常巡检（演示）", false, ["进水泵房", "配电间"]),
-                make("temp", "临时巡检（演示）", true, ["仪表间"])]
+    /// 任务级「完成」：updatePatrolRecordByAPP
+    func finishTask(_ s: Shift) async -> Bool {
+        guard !s.id.isEmpty else { return false }
+        do {
+            let raw = try await Net.shared.post(
+                "SIPAIIS_Patrol/timeEfficiency/patrolRecord/updatePatrolRecordByAPP.do",
+                ["id": s.id, "status": "3"])
+            return Net.isOK(raw)
+        } catch { return false }
     }
 }
 
 struct PatrolScreen: View {
     @EnvironmentObject var app: AppState
-    @Environment(\.dismiss) private var dismiss
-    @StateObject private var store: PatrolStore
-    init(demonstration: Bool = false) {
-        _store = StateObject(wrappedValue: PatrolStore(demonstration: demonstration))
-    }
-    private var visibleShifts: [Shift] {
-        store.shifts.filter { $0.isTemporary == (tabIndex == 1) }
-    }
+    @StateObject private var store = PatrolStore()
     @State private var tabIndex = 0        // 0=日常 1=临时
 
     var body: some View {
@@ -168,23 +136,13 @@ struct PatrolScreen: View {
     private var content: some View {
         VStack(spacing: 0) {
             // 标题栏
-            BlueHeader(title: store.demonstration ? "本地演示 · 今日巡检任务" : "今日巡检任务",
+            BlueHeader(title: "今日巡检任务",
                        trailing: AnyView(Button {
                            Task { await store.load(unit: app.unit, date: app.date) }
                        } label: {
                            Image(systemName: "arrow.clockwise")
                                .font(.system(size: 15)).foregroundColor(.white)
                        }))
-                .overlay(alignment: .leading) {
-                    if !store.demonstration {
-                        Button { dismiss() } label: {
-                            Image(systemName: "arrow.left")
-                                .foregroundColor(.white)
-                                .frame(width: 44, height: 44)
-                        }
-                        .accessibilityLabel("返回主页")
-                    }
-                }
 
             // 日常 / 临时 页签 + 3dp 指示条
             VStack(spacing: 0) {
@@ -193,20 +151,22 @@ struct PatrolScreen: View {
                         Text("日   常").font(.system(size: 15))
                             .foregroundColor(tabIndex == 0 ? C.tabSel : C.tabUnsel)
                             .frame(maxWidth: .infinity).frame(height: 35)
-                    }.buttonStyle(.plain).accessibilityIdentifier("dailyTab")
+                    }.buttonStyle(.plain)
                     Button { tabIndex = 1 } label: {
                         Text("临   时").font(.system(size: 15))
                             .foregroundColor(tabIndex == 1 ? C.tabSel : C.tabUnsel)
                             .frame(maxWidth: .infinity).frame(height: 35)
-                    }.buttonStyle(.plain).accessibilityIdentifier("temporaryTab")
+                    }.buttonStyle(.plain)
                 }
                 .padding(.leading, 50).padding(.trailing, 50)
 
                 HStack(spacing: 0) {
-                    ForEach(0..<2) { index in
-                        Capsule().fill(tabIndex == index ? C.tabSel : Color.clear)
-                            .frame(height: 3)
-                    }
+                    Rectangle().fill(C.tabSel)
+                        .frame(height: 3).cornerRadius(1.5)
+                        .padding(.leading, tabIndex == 0 ? 83 : 0)
+                    Rectangle().fill(tabIndex == 1 ? C.tabSel : Color.clear)
+                        .frame(height: 3).cornerRadius(1.5)
+                        .padding(.trailing, tabIndex == 1 ? 83 : 0)
                 }
                 .padding(.horizontal, 83)
             }
@@ -215,20 +175,19 @@ struct PatrolScreen: View {
             // 列表
             if store.loading && store.shifts.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if visibleShifts.isEmpty {
+            } else if store.shifts.isEmpty {
                 EmptyHint(text: store.error ?? "暂无任务")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(visibleShifts) { s in
+                        ForEach(store.shifts) { s in
                             NavigationLink {
                                 PatrolDetailScreen(store: store, shiftId: s.id)
                             } label: {
                                 shiftCard(s)
                             }
                             .buttonStyle(.plain)
-                            .accessibilityIdentifier("shift-" + s.id)
                         }
                     }
                     .padding(.horizontal, 8)
@@ -244,9 +203,9 @@ struct PatrolScreen: View {
         VStack(spacing: 0) {
             // 顶部 10dp 色带
             HStack(spacing: 0) {
-                Rectangle().fill(statusBand(s, trailing: false))
+                Rectangle().fill(s.doneCount == s.points.count ? Color(hex: 0x6FDD7F) : C.bar)
                     .frame(height: 10)
-                Rectangle().fill(statusBand(s, trailing: true))
+                Rectangle().fill(s.doneCount == s.points.count ? Color(hex: 0x6FDD7F) : C.bar)
                     .frame(height: 10)
             }
 
@@ -293,33 +252,20 @@ struct PatrolScreen: View {
         .padding(.bottom, 10)
     }
 
-    private func statusText(_ shift: Shift) -> String {
-        if shift.allPointsDone { return "已完成" }
-        switch shift.serverStatus {
-        case "4": return "部分巡检"
-        case "5": return "无法巡检"
-        case "2": return "执行中"
-        default: return shift.doneCount > 0 ? "执行中" : "任务未开始"
-        }
+    private func statusText(_ s: Shift) -> String {
+        if s.doneCount == s.points.count { return "已完成" }
+        if s.doneCount > 0 { return "进行中" }
+        return "任务未开始"
     }
-
-    private func statusBand(_ shift: Shift, trailing: Bool) -> Color {
-        if shift.allPointsDone { return Color(hex: 0x70D9EF) }
-        if shift.serverStatus == "4" { return trailing ? Color(hex: 0xFF666B) : C.bar }
-        if shift.serverStatus == "2" || shift.doneCount > 0 { return C.bar }
-        return Color(hex: 0xBDBDBD)
+    private func statusColor(_ s: Shift) -> Color {
+        if s.doneCount == s.points.count { return Color(hex: 0x1890FF) }
+        if s.doneCount > 0 { return C.bar }
+        return C.grayText
     }
-
-    private func statusColor(_ shift: Shift) -> Color {
-        if shift.allPointsDone { return Color(hex: 0x338DA0) }
-        if shift.serverStatus == "4" { return Color(hex: 0x9A4B09) }
-        return shift.serverStatus == "2" ? C.bar : C.grayText
-    }
-
-    private func statusBg(_ shift: Shift) -> Color {
-        if shift.allPointsDone { return Color(hex: 0xDDF9FB) }
-        if shift.serverStatus == "4" { return Color(hex: 0xF8DF8B) }
-        return shift.serverStatus == "2" ? C.doingBg : Color(hex: 0xF0F0F0)
+    private func statusBg(_ s: Shift) -> Color {
+        if s.doneCount == s.points.count { return Color(hex: 0xE5F0FF) }
+        if s.doneCount > 0 { return C.doingBg }
+        return Color(hex: 0xF0F0F0)
     }
 }
 
@@ -329,13 +275,9 @@ struct PatrolDetailScreen: View {
     @EnvironmentObject var app: AppState
     @ObservedObject var store: PatrolStore
     let shiftId: String
-    @Environment(\.dismiss) private var dismiss
-    @State private var showReport = false
-    @State private var detailsError: String?
-    @State private var loadingDetails = true
-    @State private var pointInfo: Point?
     @State private var showRemarks = false
     @State private var showImages = false
+    @State private var pendingCheckIns: Set<String> = []
 
     private var shift: Shift? { store.shifts.first { $0.id == shiftId } }
     private let cols = [GridItem(.flexible(), spacing: 0), GridItem(.flexible(), spacing: 0)]
@@ -346,12 +288,12 @@ struct PatrolDetailScreen: View {
             // 蓝色渐变头部
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 0) {
-                    Button { dismiss() } label: {
+                    Button { } label: {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 18, weight: .medium))
                             .foregroundColor(.white)
                             .frame(width: 30, height: 30)
-                    }.accessibilityLabel("返回任务列表")
+                    }
                     Spacer()
                     Text("任务详情")
                         .font(.system(size: 15)).foregroundColor(.white)
@@ -375,7 +317,7 @@ struct PatrolDetailScreen: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.top, 8)
 
-                Text("内容：" + (s?.content ?? ""))
+                Text("内容：生产巡检")
                     .font(.system(size: 14))
                     .foregroundColor(.white)
                     .padding(.horizontal, 30)
@@ -389,13 +331,6 @@ struct PatrolDetailScreen: View {
 
             // 白色点位区（顶部圆角 10）
             ScrollView {
-                if loadingDetails {
-                    ProgressView().padding()
-                } else if let error = detailsError {
-                    Button("点位加载失败：\(error) · 重试") { Task { await loadDetails() } }.padding()
-                } else if s?.points.isEmpty != false {
-                    EmptyHint(text: "暂无巡检点")
-                }
                 LazyVGrid(columns: cols, spacing: 0) {
                     ForEach(s?.points ?? []) { p in
                         pointCard(p)
@@ -414,25 +349,23 @@ struct PatrolDetailScreen: View {
 
             // 底部操作栏（62dp）
             HStack(spacing: 0) {
-                Button { showReport = true } label: {
-                    bottomItem("异常上报", "moudle_patrol_task_sub_fault")
-                }.disabled(store.demonstration)
+                bottomItem("异常上报", "moudle_patrol_task_sub_fault")
                 Button { showImages = true } label: {
                     bottomItem("图片补充", "add_iv")
                 }
                 .buttonStyle(.plain)
-                .disabled(store.demonstration)
                 Button { showRemarks = true } label: {
                     bottomItem("填写备注", "moudle_patrol_task_remark")
                 }
                 .buttonStyle(.plain)
-                .disabled(store.demonstration)
                 Spacer()
                 Button {
-                    if store.demonstration {
-                        app.show(s?.allPointsDone == true ? "本地演示已完成" : "请先点选所有示例点位")
-                    } else {
-                        app.show("请在支持现场核验的客户端完成巡检")
+                    guard let s = s else { return }
+                    Task {
+                        let n = await store.completeAll(s)
+                        _ = await store.finishTask(s)
+                        app.show("已提交 \(n)/\(s.points.count)")
+                        await store.load(unit: app.unit, date: app.date)
                     }
                 } label: {
                     Text("完  成")
@@ -447,46 +380,24 @@ struct PatrolDetailScreen: View {
             .background(Color.white)
         }
         .navigationBarHidden(true)
-        .task { await loadDetails() }
-        .sheet(item: $pointInfo) { p in
+        .sheet(isPresented: $showImages) {
             NavigationView {
-                PatrolPointDataScreen(point: p, shiftID: shiftId, unit: app.unit)
-                .toolbar { Button("关闭") { pointInfo = nil } }
-            }
-        }
-        .fullScreenCover(isPresented: $showReport) {
-            FaultReportScreen(patrolRecordID: shiftId).environmentObject(app)
-        }
-        .fullScreenCover(isPresented: $showImages) {
-            NavigationView {
-                RemarkImageScreen(recordId: shiftId)
+                RemarkImageScreen(recordId: s?.id ?? "", pointId: "")
                     .environmentObject(app)
             }
         }
-        .fullScreenCover(isPresented: $showRemarks) {
+        .sheet(isPresented: $showRemarks) {
             NavigationView {
-                TaskRemarksScreen(recordId: shiftId)
+                TaskRemarksScreen(recordId: s?.id ?? "", pointId: "")
                     .environmentObject(app)
             }
         }
-    }
-
-    private func loadDetails() async {
-        loadingDetails = true
-        detailsError = nil
-        do { try await store.loadDetail(shiftId) }
-        catch { detailsError = error.localizedDescription }
-        loadingDetails = false
     }
 
     /// 照 item_pro_point.xml
     private func pointCard(_ p: Point) -> some View {
         Button {
-            if store.demonstration {
-                store.markSample(p, shiftID: shiftId)
-            } else {
-                pointInfo = p
-            }
+            checkIn(p)
         } label: {
             VStack(spacing: 0) {
                 Text(p.name)
@@ -513,10 +424,20 @@ struct PatrolDetailScreen: View {
             .background(p.isDone ? C.pointCom : C.pointUncom)
             .cornerRadius(5)
             .shadow(color: .black.opacity(0.12), radius: 2, y: 2)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityIdentifier("point-" + p.id)
-        .accessibilityValue(p.isDone ? "已完成" : "待巡检")
+        .accessibilityElement(children: .combine)
+    }
+
+    private func checkIn(_ point: Point) {
+        guard pendingCheckIns.insert(point.recordId).inserted else { return }
+        Task {
+            defer { pendingCheckIns.remove(point.recordId) }
+            let ok = await store.complete(point)
+            app.show(ok ? "打卡成功 ✓" : "打卡失败")
+            await store.load(unit: app.unit, date: app.date)
+        }
     }
 
     private func bottomItem(_ title: String, _ image: String) -> some View {

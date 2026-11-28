@@ -116,8 +116,7 @@ final class DetailStore: ObservableObject {
             let any = try await Net.shared.post(path, params)
             var d = Net.dict(any)
             // 常见包裹：result / data
-            if let row = Net.array(d, key: "result").first { d = row }
-            else if let r = d["result"] as? [String: Any] { d = r }
+            if let r = d["result"] as? [String: Any] { d = r }
             else if let r = d["data"] as? [String: Any] { d = r }
             raw = d
             fields = makeDetailFields(d, order: labelOrder)
@@ -448,71 +447,142 @@ struct FaultDetailScreen: View {
 }
 
 struct FaultAuditScreen: View {
-    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject var app: AppState
     let taskId: String
-    let processInstanceId: String
-    let title: String
+    let businessId: String
 
-    @State private var fields: [(String, String)] = []
-    @State private var error: String?
-    @State private var loading = true
+    @StateObject private var store = DetailStore()
+    @State private var opinion = ""
+    @State private var busy = false
+    @State private var msg: String?
+    @Environment(\.presentationMode) private var presentation
+
+    private let gray04 = Color(hex: 0x757778)
+    private let gray01 = Color(hex: 0xDADDE2)
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: title, back: { dismiss() })
+            ZStack {
+                LinearGradient(colors: [C.gradStart, C.gradEnd],
+                               startPoint: .leading, endPoint: .trailing)
+                Text("故障审核").font(.system(size: 15)).foregroundColor(.white)
+            }
+            .frame(height: 50)
+
             ScrollView {
-                VStack(spacing: 12) {
-                    if loading {
-                        ProgressView().padding(32)
-                    } else if let error = error {
-                        EmptyHint(text: error)
-                        Button("重试") { Task { await load() } }
-                    } else {
-                        ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
-                            HStack(alignment: .top) {
-                                Text(field.0).foregroundColor(C.sub).frame(width: 90, alignment: .leading)
-                                Text(field.1).frame(maxWidth: .infinity, alignment: .leading)
+                VStack(spacing: 0) {
+                    // 顶部按钮行：签名 / 提交
+                    HStack(spacing: 0) {
+                        Button("签名") { }
+                            .font(.system(size: 14)).foregroundColor(.white)
+                            .frame(width: 80, height: 35)
+                            .background(C.blue).cornerRadius(3)
+                        Spacer()
+                        Button { Task { await submit() } } label: {
+                            HStack(spacing: 6) {
+                                if busy { ProgressView().tint(.white).scaleEffect(0.7) }
+                                Text(busy ? "提交中…" : "提交")
+                                    .font(.system(size: 14)).foregroundColor(.white)
                             }
-                            .padding(10)
-                            .background(Color.white)
+                            .frame(width: 80, height: 35)
+                            .background(C.blue).cornerRadius(3)
                         }
                     }
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+
+                    // 蓝框卡片
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("*审核意见，请填写")
+                            .font(.system(size: 14))
+                            .foregroundColor(Color(hex: 0xA3A1A1))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.leading, 10).padding(.top, 8)
+
+                        VStack(spacing: 0) {
+                            ForEach(Array(store.fields.prefix(8).enumerated()), id: \.offset) { _, f in
+                                HStack(spacing: 0) {
+                                    Text(f.label)
+                                        .font(.system(size: 14)).foregroundColor(gray04)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .layoutPriority(1)
+                                    VStack(spacing: 0) {
+                                        Text(f.value)
+                                            .font(.system(size: 14)).foregroundColor(.black)
+                                            .frame(height: 34.5, alignment: .center)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        Rectangle().fill(gray01).frame(height: 0.3)
+                                    }
+                                    .layoutPriority(3)
+                                }
+                            }
+
+                            // 审核意见输入
+                            VStack(alignment: .leading, spacing: 0) {
+                                ZStack(alignment: .topLeading) {
+                                    if opinion.isEmpty {
+                                        Text("请填写审核意见")
+                                            .font(.system(size: 14))
+                                            .foregroundColor(Color(hex: 0xC7C7CD))
+                                            .padding(6)
+                                    }
+                                    TextEditor(text: $opinion)
+                                        .font(.system(size: 14))
+                                        .padding(2)
+                                        .frame(height: 90)
+                                }
+                                .overlay(Rectangle().stroke(Color(hex: 0xE9E9E9), lineWidth: 1))
+                                .padding(.horizontal, 8).padding(.vertical, 6)
+                            }
+                        }
+                        .padding(5)
+                        .padding(8)
+                    }
+                    .padding(.horizontal, 10)
+                    .overlay(Rectangle().stroke(Color(hex: 0x43B3FF), lineWidth: 1))
+                    .padding(.horizontal, 10)
+
+                    if let m = msg {
+                        Text(m).font(.system(size: 12)).foregroundColor(.red)
+                            .padding(.top, 8)
+                    }
+
+                    Spacer(minLength: 20)
                 }
-                .padding(12)
             }
+            .background(C.bg)
         }
-        .background(C.bg)
         .navigationBarHidden(true)
-        .task { await load() }
+        .task {
+            await store.load(
+                path: "SIPAIIS_Equipment/maintenance/showMaintenanceDetailView.do",
+                params: ["id": businessId, "unitId": app.unit,
+                         "taskId": taskId, "processInstanceId": ""])
+        }
     }
 
-    private func load() async {
-        loading = true
-        error = nil
-        defer { loading = false }
+    private func submit() async {
+        busy = true
         do {
-            let raw = try await Net.shared.post(
-                "SIPAIIS_Equipment/maintenance/showHandleDetail.do",
-                ["taskId": taskId, "processInstanceId": processInstanceId])
-            let root = Net.dict(raw)
-            let result = Net.dict(root["result"])
-            let detail = result.isEmpty ? root : result
-            let maintenance = Net.dict(detail["maintenanceDetail"])
-            guard !maintenance.isEmpty else { throw APIError.message(Net.message(raw)) }
-            fields = [
-                ("当前节点", Net.str(detail, "taskName")),
-                ("所属工艺段", Net.str(Net.dict(maintenance["processSection"]), "name")),
-                ("设备名称", Net.str(maintenance, "equipmentNames")),
-                ("问题描述", Net.str(maintenance, "problemcontent")),
-                ("发起时间", Net.str(maintenance, "insdt")),
-                ("计划完成时间", Net.str(maintenance, "plannedenddt")),
-                ("处理人", Net.str(detail, "targetUsersName"))
-            ].filter { !$0.1.isEmpty }
+            let raw = try await Net.shared.postJSON(
+                "SIPAIIS_DataCenter/work/processAdjustment/doAuditDetail.do",
+                ["taskid": taskId,
+                 "businessid": businessId,
+                 "passstatus": "true",
+                 "auditopinion": opinion])
+            if Net.isOK(raw) {
+                app.show("审核已提交 ✓")
+                presentation.wrappedValue.dismiss()
+            } else {
+                msg = Net.message(raw)
+            }
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            msg = error.localizedDescription
         }
+        busy = false
     }
 }
+
+
 
 // MARK: - 维保详情
 
@@ -522,8 +592,6 @@ struct MaintainDetailScreen: View {
 
     @StateObject private var store = DetailStore()
     @State private var showFill = false
-    @State private var maintenanceRows: [GenericRow] = []
-    @State private var entriesError: String?
 
     private let gray08 = Color(hex: 0x646363)
     private let grayT = Color(hex: 0xE5E5E5)
@@ -613,20 +681,6 @@ struct MaintainDetailScreen: View {
                     }
                     .padding(.horizontal, 10).padding(.vertical, 14)
 
-                    if let entriesError = entriesError {
-                        Text(entriesError).foregroundColor(.red).padding()
-                    }
-                    ForEach(maintenanceRows) { row in
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(Net.str(row.raw, "equipmentNames")).font(.headline)
-                            Text(row.title)
-                            Text(Net.str(row.raw, "problemresult")).foregroundColor(C.sub)
-                            Text(Net.str(row.raw, "solvetime")).font(.caption)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .background(Color.white)
-                    }
                     Spacer(minLength: 0)
                 }
             }
@@ -639,28 +693,10 @@ struct MaintainDetailScreen: View {
             }
         }
         .task {
-            await loadEntries()
             await store.load(
                 path: "SIPAIIS_Equipment/maintenance/showMaintenanceDetailView.do",
                 params: ["id": maintenanceId, "unitId": app.unit,
                          "taskId": maintenanceId, "processInstanceId": ""])
-        }
-    }
-    private func loadEntries() async {
-        do {
-            let raw = try await Net.shared.post(
-                "SIPAIIS_Equipment/maintenance/getListMaintenanceDetail.do",
-                ["maintenanceId": maintenanceId, "page": "1", "rows": "50",
-                 "sort": "insdt", "order": "desc"])
-            let payload = Net.dict(raw)
-            let envelope = Net.dict(payload["result"])
-            guard payload["rows"] != nil || envelope["rows"] != nil else {
-                throw APIError.message("服务未返回维保明细")
-            }
-            let rows = Net.array(payload["rows"] ?? envelope["rows"])
-            maintenanceRows = rows.enumerated().map { GenericRow.from($0.element, index: $0.offset) }
-        } catch {
-            entriesError = error.localizedDescription
         }
     }
 }
@@ -669,11 +705,84 @@ struct MaintainDetailScreen: View {
 
 // MARK: - 排班详情 / 审核
 
+struct ScheduleDetailScreen: View {
+    @EnvironmentObject var app: AppState
+    let scheduleId: String
+
+    @StateObject private var store = DetailStore()
+    @State private var opinion = ""
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                if store.loading {
+                    ProgressView().padding(.top, 60)
+                } else if !store.fields.isEmpty {
+                    DetailFieldList(fields: store.fields)
+                } else {
+                    EmptyHint(text: store.error ?? "没有详情数据")
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("审核意见").font(.system(size: 12)).foregroundColor(C.sub)
+                    TextField("可留空", text: $opinion)
+                        .font(.system(size: 15)).padding(10)
+                        .background(Color(red: 0.97, green: 0.98, blue: 0.99))
+                        .overlay(RoundedRectangle(cornerRadius: 7)
+                            .stroke(Color(red: 0.89, green: 0.91, blue: 0.94)))
+                        .cornerRadius(7)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            Task { await submit(pass: false) }
+                        } label: {
+                            Text("驳回").frame(maxWidth: .infinity).padding(.vertical, 13)
+                                .background(Color.white).foregroundColor(.red)
+                                .overlay(RoundedRectangle(cornerRadius: 9)
+                                    .stroke(Color.red.opacity(0.5))).cornerRadius(9)
+                        }
+                        Button {
+                            Task { await submit(pass: true) }
+                        } label: {
+                            Text("通过").frame(maxWidth: .infinity).padding(.vertical, 13)
+                                .background(C.blue).foregroundColor(.white).cornerRadius(9)
+                        }
+                    }
+                    .disabled(store.acting)
+
+                    if let m = store.actMessage {
+                        Text(m).font(.caption).foregroundColor(.red)
+                    }
+                }
+                .padding(14).background(Color.white).cornerRadius(10)
+            }
+            .padding(12)
+        }
+        .background(C.bg)
+        .navigationTitle("排班详情")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await store.load(
+                path: "SIPAIIS_DataCenter/work/processAdjustment/showView.do",
+                params: ["id": scheduleId])
+        }
+    }
+
+    private func submit(pass: Bool) async {
+        let ok = await store.act(
+            path: "SIPAIIS_DataCenter/work/processAdjustment/doAuditDetail.do",
+            params: ["id": scheduleId,
+                     "businessid": scheduleId,
+                     "passstatus": pass ? "true" : "false",
+                     "auditopinion": opinion])
+        if ok { app.show(pass ? "已通过 ✓" : "已驳回") }
+    }
+}
+
 // MARK: - 历史任务详情
 
 struct HistoryDetailScreen: View {
     let recordId: String
-    var abnormal = false
     @StateObject private var store = DetailStore()
 
     var body: some View {
@@ -694,9 +803,8 @@ struct HistoryDetailScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .task {
             await store.load(
-                path: abnormal ? "SIPAIIS_Equipment/maintenance/getMaintenanceDetailsByAbnormal.do"
-                    : "SIPAIIS_Equipment/maintenance/showMaintenanceDetailView.do",
-                params: [abnormal ? "abnormalId" : "id": recordId])
+                path: "SIPAIIS_Equipment/maintenance/getMaintenanceDetailList.do",
+                params: ["id": recordId, "page": "1", "rows": "10"])
         }
     }
 }

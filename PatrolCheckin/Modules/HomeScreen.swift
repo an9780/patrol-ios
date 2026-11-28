@@ -4,7 +4,6 @@ import SwiftUI
 
 @MainActor
 final class HomeStore: ObservableObject {
-    @Published var loadError: String?
     @Published var total = 0
     @Published var unsubmitted = 0
     @Published var submitted = 0
@@ -17,33 +16,16 @@ final class HomeStore: ObservableObject {
                 "SIPAIIS_Patrol/timeEfficiency/patrolRecord/getPatrolRecord4APP.do",
                 ["unitId": unit, "userid": Net.shared.userid, "type": "P",
                  "patrolDate": date, "page": "1", "rows": "100"])
-            try Task.checkCancellation()
-            guard let tasks = Net.dict(raw)["content1"], !(tasks is NSNull) else {
-                throw APIError.message("服务未返回今日任务")
-            }
-            let arr = Net.array(tasks)
+            let arr = Net.array(raw, key: "content1")
             total = arr.count
             var done = 0
             for t in arr {
                 let st = Net.str(t, "status")
-                if st == "3" || st == "4" { done += 1 }
+                if st == "4" { done += 1 }
             }
             submitted = done
             unsubmitted = max(0, total - done)
-            loadError = nil
-            currentTask = ""
-            duration = ""
-            let clock = DateFormatter()
-            clock.locale = Locale(identifier: "en_US_POSIX")
-            clock.timeZone = TimeZone(identifier: "Asia/Shanghai")
-            clock.dateFormat = "yyyy-MM-dd HH:mm"
-            let now = clock.string(from: Date())
-            if let cur = arr.first(where: {
-                let start = Net.str($0, "startTime").replacingOccurrences(of: "T", with: " ")
-                let end = Net.str($0, "endTime").replacingOccurrences(of: "T", with: " ")
-                return start.count >= 16 && end.count >= 16
-                    && String(start.prefix(16)) <= now && now < String(end.prefix(16))
-            }) {
+            if let cur = arr.first {
                 currentTask = Net.str(cur, "name")
                 let s = Net.str(cur, "startTime")
                 let e = Net.str(cur, "endTime")
@@ -51,23 +33,15 @@ final class HomeStore: ObservableObject {
                     duration = String(s.dropFirst(11).prefix(5)) + " — " + String(e.dropFirst(11).prefix(5))
                 }
             }
-        } catch { if !Task.isCancelled { loadError = error.localizedDescription } }
+        } catch { }
     }
 }
 
 struct HomeScreen: View {
     @EnvironmentObject var app: AppState
     @StateObject private var store = HomeStore()
-    @State private var showPatrol = false
-    @State private var showAlarm = false
-    @State private var showMaintain = false
-    @State private var showReport = false
     @State private var showEquSearch = false
-    @State private var showDispatch = false
-    @State private var showPipeline = false
-    @State private var showVideo = false
-    @State private var showPlants = false
-    @State private var selectedPlant = ""
+    @State private var showSectionTree = false
 
     var body: some View {
         ScrollView {
@@ -80,31 +54,24 @@ struct HomeScreen: View {
 
                     VStack(spacing: 0) {
                         // 当前厂区 30dp
-                        Button {
-                            selectedPlant = app.unit
-                            showPlants = true
-                        } label: {
-                            HStack(spacing: 0) {
-                                Text("当前厂区")
-                                    .font(.system(size: 14))
-                                    .foregroundColor(Color.white.opacity(0.5))
-                                    .frame(width: 72, height: 30)
-                                Rectangle().fill(Color.white).frame(width: 1, height: 30)
-                                Text(app.unitName)
-                                    .font(.system(size: 16))
-                                    .foregroundColor(.white)
-                                    .padding(.leading, 5)
-                                    .lineLimit(1)
-                                Spacer()
-                                Image("moudle_location")
-                                    .resizable().scaledToFit()
-                                    .padding(4).frame(width: 30, height: 30)
-                                    .padding(.trailing, 8)
-                            }
-                            .frame(height: 36)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 0) {
+                            Text("当前厂区")
+                                .font(.system(size: 14))
+                                .foregroundColor(Color.white.opacity(0.5))
+                                .frame(width: 72, height: 30)
+                            Rectangle().fill(Color.white).frame(width: 1, height: 30)
+                            Text(app.unit)
+                                .font(.system(size: 16))
+                                .foregroundColor(.white)
+                                .padding(.leading, 5)
+                                .lineLimit(1)
+                            Spacer()
+                            Image("moudle_location")
+                                .resizable().scaledToFit()
+                                .padding(4).frame(width: 30, height: 30)
+                                .padding(.trailing, 8)
                         }
-                        .buttonStyle(.plain)
+                        .frame(height: 30)
                         .padding(.top, 10)
 
                         // 三个计数 75dp
@@ -122,17 +89,12 @@ struct HomeScreen: View {
                     }
                 }
 
-                if let error = store.loadError {
-                    Button("任务加载失败：\(error) · 重试") {
-                        Task { await store.load(unit: app.unit, date: app.date) }
-                    }.font(.footnote)
-                }
                 // ── 当前任务卡 ──
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 0) {
                         Text("当前任务: ")
                             .font(.system(size: 13)).foregroundColor(.black)
-                        Text(store.duration.isEmpty ? "暂无" : store.duration)
+                        Text(store.duration)
                             .font(.system(size: 12)).foregroundColor(Color(hex: 0x808388))
                         Spacer()
                     }
@@ -141,7 +103,7 @@ struct HomeScreen: View {
                     HStack(spacing: 0) {
                         Text("任务")
                             .font(.system(size: 12)).foregroundColor(.black)
-                        Text(store.currentTask.isEmpty ? "暂无任务" : store.currentTask)
+                        Text(store.currentTask)
                             .font(.system(size: 12)).foregroundColor(Color(hex: 0x808388))
                             .padding(.leading, 4)
                         Spacer()
@@ -156,103 +118,38 @@ struct HomeScreen: View {
                 .padding(.horizontal, 10)
                 .padding(.top, 10).padding(.bottom, 5)
 
-                VStack(spacing: 10) {
-                    HStack(spacing: 0) {
-                        module("巡检任务", "moudle_fg_main_patrol") { showPatrol = true }
-                        module("异常上报", "moudle_fg_main_fault") { showReport = true }
-                        module("调度申请", "moudle_fg_main_data") { showDispatch = true }
-                        module("设备查询", "moudle_fg_main_equ") { showEquSearch = true }
-                    }
-                    .frame(height: 60)
-
-                    HStack(spacing: 0) {
-                        module("历史报警", "moudle_fg_main_alarm") { showAlarm = true }
-                        module("保养工单", "moudle_fg_main_com_adj") { showMaintain = true }
-                        module("管网巡检", "moudle_fg_main_file") { showPipeline = true }
-                        module("视频监控", "moudle_fg_main_video") { showVideo = true }
-                    }
-                    .frame(height: 60)
+                // ── 第一行模块（60dp，4 个）──
+                HStack(spacing: 0) {
+                    module("巡检任务", "moudle_fg_main_patrol") { app.tab = 2 }
+                    module("异常上报", "moudle_fg_main_fault") { app.tab = 1 }
+                    module("生产数据", "moudle_fg_main_data") { showSectionTree = true }
+                    module("设备查询", "moudle_fg_main_equ") { showEquSearch = true }
                 }
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity)
-                .background(Color.white)
+                .frame(height: 60)
+                .padding(.top, 10).padding(.bottom, 10)
 
-                HomePlantReadings(unit: app.unit)
+                // ── 第二行模块（60dp，4 个可见）──
+                HStack(spacing: 0) {
+                    module("历史任务", "moudle_fg_main_alarm") { app.tab = 3 }
+                    module("设备维保", "moudle_fg_main_com_adj") { app.tab = 3 }
+                    module("离线巡检", "moudle_fg_main_file") { app.tab = 2 }
+                    module("视频监控", "moudle_fg_main_video") { }
+                }
+                .frame(height: 60)
+                .padding(.bottom, 10)
+
+                Spacer(minLength: 0)
             }
         }
-        .background(alignment: .top) {
-            Color.clear.frame(height: 1)
-                .background(C.bar, ignoresSafeAreaEdges: .top)
-        }
-        .background(C.bg, ignoresSafeAreaEdges: [])
+        .background(C.bg)
         .navigationBarHidden(true)
-        .fullScreenCover(isPresented: $showPatrol) { PatrolScreen().environmentObject(app) }
-        .fullScreenCover(isPresented: $showReport) { FaultReportScreen().environmentObject(app) }
-        .fullScreenCover(isPresented: $showAlarm) { AlarmScreen().environmentObject(app) }
-        .fullScreenCover(isPresented: $showMaintain) { MaintainScreen().environmentObject(app) }
-        .fullScreenCover(isPresented: $showEquSearch) {
+        .sheet(isPresented: $showEquSearch) {
             NavigationView { EquipmentSearchScreen().environmentObject(app) }
         }
-        .fullScreenCover(isPresented: $showDispatch) {
-            NavigationView { ScheduleListScreen().environmentObject(app) }
+        .sheet(isPresented: $showSectionTree) {
+            NavigationView { SectionTreeScreen().environmentObject(app) }
         }
-        .fullScreenCover(isPresented: $showPipeline) {
-            VStack(spacing: 0) {
-                BlueHeader(title: "管网巡检", back: { showPipeline = false })
-                EmptyHint(text: "管网地图暂未接入")
-                Spacer()
-            }
-            .background(C.bg)
-        }
-        .fullScreenCover(isPresented: $showVideo) {
-            NavigationView {
-                VideoCatalogScreen()
-                    .environmentObject(app)
-                    .toolbar {
-                        ToolbarItem(placement: .navigationBarLeading) {
-                            Button("返回") { showVideo = false }
-                        }
-                    }
-            }
-            .navigationViewStyle(.stack)
-        }
-        .sheet(isPresented: $showPlants) {
-            VStack(spacing: 12) {
-                HStack {
-                    Button("取消") { showPlants = false }.foregroundColor(C.sub)
-                    Spacer()
-                    Button("完成") {
-                        if !selectedPlant.isEmpty { app.unit = selectedPlant }
-                        showPlants = false
-                    }.disabled(selectedPlant.isEmpty)
-                }
-                .padding(16)
-                if app.loadingPlants {
-                    ProgressView()
-                } else if let error = app.plantError, app.plants.isEmpty {
-                    Text(error).foregroundColor(C.sub)
-                    Button("重试") { Task { await app.loadPlants() } }
-                } else {
-                    ForEach(app.plants) { plant in
-                        Button {
-                            selectedPlant = plant.id
-                        } label: {
-                            HStack {
-                                Text(plant.name)
-                                Spacer()
-                                if selectedPlant == plant.id { Image(systemName: "checkmark") }
-                            }
-                            .padding(.horizontal, 18)
-                            .frame(minHeight: 44)
-                        }
-                        Divider()
-                    }
-                }
-                Spacer()
-            }
-            .modifier(PlantSheetHeight())
-        }
-        .task(id: app.unit) { await store.load(unit: app.unit, date: app.date) }
+        .task { await store.load(unit: app.unit, date: app.date) }
     }
 
     private func stat(_ title: String, _ icon: String, _ value: Int) -> some View {
@@ -266,7 +163,7 @@ struct HomeScreen: View {
                     .frame(height: 15)
             }
             .frame(maxWidth: .infinity)
-            Text(store.loadError == nil ? String(value) : "—")
+            Text("\(value)")
                 .font(.system(size: 26)).foregroundColor(.white)
                 .padding(.leading, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -288,17 +185,5 @@ struct HomeScreen: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .buttonStyle(.plain)
-    }
-}
-
-
-private struct PlantSheetHeight: ViewModifier {
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 16.0, *) {
-            content.presentationDetents([.medium, .large])
-        } else {
-            content
-        }
     }
 }

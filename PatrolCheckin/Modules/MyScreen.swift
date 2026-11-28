@@ -1,13 +1,15 @@
 import SwiftUI
 
 // MARK: - 我的（照 res/layout/fragment_fifth.xml 还原）
+// 原版菜单仅 4 项：关于软件 / 知识库 / 语音播报 / 切换登录
+// 其余功能统一收进「更多功能」，保证原页 1:1
 
 struct MyScreen: View {
     @EnvironmentObject var app: AppState
-    @AppStorage("alarmSoundEnabled") private var voiceOn = true
+    @State private var voiceOn = true
     @State private var showAbout = false
     @State private var showKnowledge = false
-    @State private var confirmExit = false
+    @State private var showMore = false
 
     private let titleColor = Color(hex: 0x373A3D)
     private let lineColor = Color(hex: 0xE5E5E5)
@@ -34,18 +36,21 @@ struct MyScreen: View {
                         .padding(.top, 90)
                     }
 
-                    VStack(alignment: .leading, spacing: 9) {
+                    VStack(spacing: 0) {
+                        Spacer()
                         Text(app.caption.isEmpty ? app.user : app.caption)
-                            .font(.headline).foregroundColor(C.text)
-                            .padding(.bottom, 6)
-                        Text("登录时长：  " + (app.totalLoginHours.isEmpty ? "—" : app.totalLoginHours + " 小时"))
-                        Text("上次登录：  " + (app.lastLogin.isEmpty ? "—" : app.lastLogin))
+                            .font(.system(size: 14)).foregroundColor(.black)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("累计登录时长 0 分钟")
+                            .font(.system(size: 12)).foregroundColor(.black)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("最近登录 " + app.date)
+                            .font(.system(size: 12)).foregroundColor(.black)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Spacer()
                     }
-                    .font(.subheadline)
-                    .foregroundColor(C.sub)
-                    .padding(.vertical, 19)
                     .padding(.horizontal, 20)
-                    .frame(maxWidth: .infinity, minHeight: 132, alignment: .leading)
+                    .frame(height: 132)
                     .background(RoundedRectangle(cornerRadius: 3).fill(Color.white))
                     .padding(.horizontal, 10)
                     .padding(.top, -20)
@@ -60,7 +65,7 @@ struct MyScreen: View {
                             Image("moudle_ic_voice")
                                 .resizable().scaledToFit()
                                 .padding(13).frame(width: 44, height: 44)
-                            Text("报警声音")
+                            Text("语音播报")
                                 .font(.system(size: 14)).foregroundColor(titleColor)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Toggle("", isOn: $voiceOn)
@@ -73,7 +78,8 @@ struct MyScreen: View {
                         menuRow("切换登录", "moudle_switch", showArrow: true) { app.logout() }
                         divider
 
-                        menuRow("退出", "moudle_exit", showArrow: true) { confirmExit = true }
+                        // 附加入口（原版无此项，集中收纳其他功能）
+                        menuRow("更多功能", "moudle_doc", showArrow: true) { showMore = true }
                     }
                     .background(Color.white)
                     .padding(.horizontal, 10)
@@ -84,24 +90,14 @@ struct MyScreen: View {
             }
         }
         .navigationBarHidden(true)
-        .confirmationDialog("是否确认退出？", isPresented: $confirmExit, titleVisibility: .visible) {
-            Button("退出", role: .destructive) { app.logout() }
-            Button("取消", role: .cancel) {}
+        .sheet(isPresented: $showAbout) {
+            NavigationView { AboutScreen() }
         }
-        .fullScreenCover(isPresented: $showAbout) {
-            AboutScreen()
+        .sheet(isPresented: $showKnowledge) {
+            NavigationView { KnowledgeTreeScreen().environmentObject(app) }
         }
-        .fullScreenCover(isPresented: $showKnowledge) {
-            NavigationView {
-                KnowledgeTreeScreen()
-                    .environmentObject(app)
-                    .toolbar {
-                        ToolbarItem(placement: .navigationBarLeading) {
-                            Button("返回") { showKnowledge = false }
-                        }
-                    }
-            }
-            .navigationViewStyle(.stack)
+        .sheet(isPresented: $showMore) {
+            NavigationView { MoreFeaturesScreen().environmentObject(app) }
         }
     }
 
@@ -131,3 +127,65 @@ struct MyScreen: View {
     }
 }
 
+// MARK: - 更多功能（收纳非原版主菜单的业务入口）
+
+struct MoreFeaturesScreen: View {
+    @EnvironmentObject var app: AppState
+    @Environment(\.presentationMode) private var presentation
+
+    @State private var showSchedules = false
+    @State private var showScheduleCreate = false
+    @State private var showSpare = false
+    @State private var showSettings = false
+    @State private var showChangePwd = false
+    @State private var showEndpoints = false
+
+    private let titleColor = Color(hex: 0x373A3D)
+
+    var body: some View {
+        List {
+            row("排班管理") { showSchedules = true }
+            row("新建调度") { showScheduleCreate = true }
+            row("备件") { showSpare = true }
+            row("设置") { showSettings = true }
+            row("修改密码") { showChangePwd = true }
+            row("接口总览") { showEndpoints = true }
+        }
+        .listStyle(.plain)
+        .navigationTitle("更多功能")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("关闭") { presentation.wrappedValue.dismiss() }
+            }
+        }
+        .sheet(isPresented: $showSchedules) {
+            NavigationView { ScheduleListScreen().environmentObject(app) }
+        }
+        .sheet(isPresented: $showScheduleCreate) {
+            NavigationView { ScheduleCreateScreen().environmentObject(app) }
+        }
+        .sheet(isPresented: $showSpare) {
+            NavigationView { SparePartScreen().environmentObject(app) }
+        }
+        .sheet(isPresented: $showSettings) {
+            NavigationView { SettingsScreen().environmentObject(app) }
+        }
+        .sheet(isPresented: $showChangePwd) {
+            NavigationView { ChangePasswordScreen().environmentObject(app) }
+        }
+        .sheet(isPresented: $showEndpoints) {
+            NavigationView { EndpointListScreen().environmentObject(app) }
+        }
+    }
+
+    private func row(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(title).font(.system(size: 15)).foregroundColor(titleColor)
+                Spacer()
+                Image(systemName: "chevron.right").font(.system(size: 12)).foregroundColor(C.sub)
+            }
+        }
+    }
+}

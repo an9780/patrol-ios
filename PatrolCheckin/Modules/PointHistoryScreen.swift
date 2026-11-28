@@ -1,315 +1,161 @@
 import SwiftUI
 
+// MARK: - 测点历史（照 res/layout/activity_pointhistory.xml 还原）
+
 struct PointHistoryScreen: View {
-    @EnvironmentObject private var app: AppState
-    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject var app: AppState
     let pointId: String
     let pointName: String
 
-    @State private var interval: DateInterval
-    @State private var query: DateInterval
-    @State private var reloadCount = 0
-    @State private var samples: [HistorySample] = []
-    @State private var loading = true
+    @State private var start = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
+    @State private var end = Date()
+    @State private var values: [(String, Double)] = []
+    @State private var loading = false
     @State private var error: String?
-    @State private var editingDate: DateBoundary?
-    @State private var draftDate = Date()
+    @State private var offset = 0
 
-    private enum DateBoundary: String, Identifiable {
-        case start = "开始时间"
-        case end = "结束时间"
-        var id: Self { self }
-    }
-
-    private static let zone = TimeZone(identifier: "Asia/Shanghai") ?? .current
-    private static let timestamp = formatter("yyyy-MM-dd HH:mm:ss")
-
-    init(pointId: String, pointName: String) {
-        self.pointId = pointId
-        self.pointName = pointName
-        let now = Date()
-        let window = DateInterval(start: now.addingTimeInterval(-86_400), end: now)
-        _interval = State(initialValue: window)
-        _query = State(initialValue: window)
-    }
+    private let dateFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
 
     var body: some View {
-        VStack(spacing: 8) {
-            BlueHeader(title: "历史曲线", back: { dismiss() })
-            Text(pointName).font(.system(size: 16)).foregroundColor(C.sub)
-            HStack(spacing: 4) {
-                dateControl(.start, date: interval.start)
-                Text("至").font(.footnote).foregroundColor(C.sub)
-                dateControl(.end, date: interval.end)
+        VStack(spacing: 0) {
+            ZStack {
+                LinearGradient(colors: [C.gradStart, C.gradEnd],
+                               startPoint: .leading, endPoint: .trailing)
+                Text("测点历史").font(.system(size: 15)).foregroundColor(.white)
             }
-            .padding(.horizontal, 8)
-            HStack(spacing: 8) {
-                action("上一天") { shift(-1) }
-                action("查询") { runQuery() }
-                action("下一天") { shift(1) }
-            }
-            .padding(.horizontal, 8)
-            Group {
-                if loading {
-                    ProgressView()
-                } else if samples.isEmpty {
-                    EmptyHint(text: error ?? "该时段暂无历史数据")
-                } else {
-                    HistoryChart(samples: samples, pointName: pointName)
+            .frame(height: 50)
+
+            VStack(spacing: 0) {
+                // 测点名：16sp，白底，padding 8，居中
+                Text(pointName.isEmpty ? "测点名称" : pointName)
+                    .font(.system(size: 16)).foregroundColor(.black)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .background(RoundedRectangle(cornerRadius: 3).fill(Color.white))
+
+                // 日期行 40dp
+                HStack(spacing: 0) {
+                    Text(dateFmt.string(from: start))
+                        .font(.system(size: 14))
+                        .frame(maxWidth: .infinity).frame(height: 34)
+                        .background(RoundedRectangle(cornerRadius: 3)
+                            .stroke(Color(hex: 0xDADDE2), lineWidth: 1))
+                        .padding(5)
+                    Text("至").font(.system(size: 14))
+                        .frame(width: 30, height: 40)
+                    Text(dateFmt.string(from: end))
+                        .font(.system(size: 14))
+                        .frame(maxWidth: .infinity).frame(height: 34)
+                        .background(RoundedRectangle(cornerRadius: 3)
+                            .stroke(Color(hex: 0xDADDE2), lineWidth: 1))
+                        .padding(5)
                 }
+                .frame(height: 40)
+
+                // 按钮行 40dp
+                HStack(spacing: 0) {
+                    Button("上一天") { shift(-1) }
+                        .font(.system(size: 14)).foregroundColor(.white)
+                        .frame(maxWidth: .infinity).frame(height: 34)
+                        .background(C.blue).cornerRadius(3)
+                        .padding(3)
+                    Button("查询") { Task { await load() } }
+                        .font(.system(size: 14)).foregroundColor(.white)
+                        .frame(maxWidth: .infinity).frame(height: 34)
+                        .background(C.blue).cornerRadius(3)
+                        .padding(3)
+                    Button("下一天") { shift(1) }
+                        .font(.system(size: 14)).foregroundColor(.white)
+                        .frame(maxWidth: .infinity).frame(height: 34)
+                        .background(C.blue).cornerRadius(3)
+                        .padding(3)
+                }
+                .frame(height: 40)
+
+                // 折线图区
+                ZStack {
+                    if loading {
+                        ProgressView()
+                    } else if values.isEmpty {
+                        EmptyHint(text: error ?? "暂无数据")
+                    } else {
+                        LineChartView(points: values.map { $0.1 })
+                            .padding(8)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(8)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.white)
-            .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.gray.opacity(0.24), lineWidth: 0.5))
-            .padding(.horizontal, 8)
-            .padding(.bottom, 8)
+            .padding(.horizontal, 0)
+
+            Spacer(minLength: 0)
         }
-        .environment(\.timeZone, Self.zone)
-        .background(C.bg)
+        .background(Color(hex: 0xF9F9F9))
         .navigationBarHidden(true)
-        .task(id: reloadCount) { await load(window: query) }
-        .sheet(item: $editingDate) { boundary in
-            VStack(spacing: 16) {
-                BlueHeader(title: "选择" + boundary.rawValue, back: { editingDate = nil })
-                DatePicker(boundary.rawValue, selection: $draftDate, displayedComponents: [.date, .hourAndMinute])
-                    .labelsHidden()
-                    .datePickerStyle(.wheel)
-                action("确定") {
-                    updateDate(draftDate, start: boundary == .start)
-                    editingDate = nil
-                }
-                .padding(.horizontal, 16)
-                Spacer()
-            }
-            .environment(\.timeZone, Self.zone)
-        }
+        .task { await load() }
     }
 
-    private func dateControl(_ boundary: DateBoundary, date: Date) -> some View {
-        let label = Self.timestamp.string(from: date)
-        return Button {
-            draftDate = date
-            editingDate = boundary
-        } label: {
-            Text(label)
-                .font(.system(size: 12)).monospacedDigit()
-                .lineLimit(1).minimumScaleFactor(0.7)
-                .frame(maxWidth: .infinity, minHeight: 34)
-                .padding(.horizontal, 5)
-                .overlay(Capsule().stroke(Color.gray.opacity(0.22), lineWidth: 0.6))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(boundary.rawValue)
-        .accessibilityValue(label)
+    private func shift(_ d: Int) {
+        start = Calendar.current.date(byAdding: .day, value: d, to: start) ?? start
+        end = Calendar.current.date(byAdding: .day, value: d, to: end) ?? end
+        Task { await load() }
     }
 
-    private func updateDate(_ date: Date, start: Bool) {
-        interval = start ? DateInterval(start: date, end: max(date, interval.end))
-                         : DateInterval(start: min(date, interval.start), end: date)
-    }
-
-    private func action(_ title: String, perform: @escaping () -> Void) -> some View {
-        Button(action: perform) {
-            Text(title).font(.system(size: 14)).foregroundColor(.white)
-                .frame(maxWidth: .infinity, minHeight: 34)
-                .background(C.blue).cornerRadius(3)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func shift(_ days: Int) {
-        let seconds = TimeInterval(days) * 86_400
-        interval = DateInterval(start: interval.start.addingTimeInterval(seconds), duration: interval.duration)
-        runQuery()
-    }
-
-    private func runQuery() {
-        query = interval
-        reloadCount += 1
-    }
-
-    private func load(window: DateInterval) async {
+    private func load() async {
         loading = true
         error = nil
-        samples = []
-        defer { if !Task.isCancelled { loading = false } }
-        guard !PlantReadingValue.clean(pointId).isEmpty else {
-            error = "后台未提供此测点的历史编号"
-            return
-        }
-        guard window.duration > 0 else {
-            error = "结束时间需晚于开始时间"
-            return
-        }
         do {
             let raw = try await Net.shared.post(
-                "SIPAIIS_DataCenter/work/mpoint/getHistory.do",
-                ["bizId": app.unit, "ids": pointId, "sort": "insdt", "order": "desc",
-                 "sdt": Self.timestamp.string(from: window.start), "edt": Self.timestamp.string(from: window.end)])
-            try Task.checkCancellation()
-            let root = Net.dict(raw)
-            let payload = root["result"] ?? root["rows"] ?? raw
-            let result = Net.dict(payload)
-            guard let records = (payload as? [[[String: Any]]])?.first
-                    ?? Net.objectRows(result["rows"] ?? result["list"] ?? payload) else {
-                throw APIError.message("服务未返回历史数据列表")
+                "SIPAIIS_DataCenter/work/processSection/getMPointHistoryData.do",
+                ["mPointId": pointId,
+                 "startTime": dateFmt.string(from: start),
+                 "endTime": dateFmt.string(from: end)])
+            var arr: [[String: Any]] = []
+            if let a = raw as? [[String: Any]] { arr = a }
+            else if let d = raw as? [String: Any] {
+                if let a = d["rows"] as? [[String: Any]] { arr = a }
+                else if let r = d["result"] as? [String: Any],
+                        let a = r["rows"] as? [[String: Any]] { arr = a }
             }
-            samples = records.compactMap { record in
-                let time = Net.str(record, "measuredt").replacingOccurrences(of: "T", with: " ")
-                guard let date = Self.timestamp.date(from: String(time.prefix(19))),
-                      let value = Double(Net.str(record, "parmvalue")), value.isFinite else { return nil }
-                return HistorySample(time: date, value: value)
-            }.sorted { $0.time < $1.time }
-            if !records.isEmpty && samples.isEmpty {
-                error = "后台返回的历史数据无法读取"
+            values = arr.compactMap { d in
+                let t = Net.str(d, "insdt")
+                let v = Double(Net.str(d, "value")) ?? Double(Net.str(d, "mvalue")) ?? 0
+                return (t, v)
             }
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            self.error = error.localizedDescription
         }
-    }
-
-    fileprivate static func formatter(_ pattern: String) -> DateFormatter {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = zone
-        formatter.dateFormat = pattern
-        return formatter
+        loading = false
     }
 }
 
-private struct HistorySample {
-    let time: Date
-    let value: Double
-}
-
-private struct HistoryChart: View {
-    let samples: [HistorySample]
-    let pointName: String
-    @State private var selected: Int?
-    private static let axisDate = PointHistoryScreen.formatter("MM-dd HH:mm")
-    private static let readingDate = PointHistoryScreen.formatter("yyyy-MM-dd HH:mm:ss")
-
-    private func plotRect(_ size: CGSize) -> CGRect {
-        CGRect(x: 38, y: 25, width: max(1, size.width - 51), height: max(1, size.height - 54))
-    }
-
-    private func selectReading(at location: CGPoint, in size: CGSize) {
-        guard let first = samples.first, let last = samples.last else { return }
-        let plot = plotRect(size)
-        let fraction = min(1, max(0, (location.x - plot.minX) / plot.width))
-        let time = first.time.addingTimeInterval(last.time.timeIntervalSince(first.time) * fraction)
-        selected = samples.indices.min {
-            abs(samples[$0].time.timeIntervalSince(time)) < abs(samples[$1].time.timeIntervalSince(time))
-        }
-    }
+/// 简易折线图（iOS 15 兼容）
+struct LineChartView: View {
+    let points: [Double]
 
     var body: some View {
-        Canvas { context, size in
-            let plot = plotRect(size)
-            let values = samples.map(\.value)
-            let low = min(0, values.min() ?? 0)
-            let high = max(values.max() ?? 1, low + 0.0001)
-            let magnitude = pow(10, floor(log10((high - low) / 5)))
-            let step = ceil((high - low) / (5 * magnitude)) * magnitude
-            let usesPHScale = pointName.lowercased().contains("ph") && low >= 0 && high <= 14
-            let bottom = usesPHScale ? 0 : floor(low / step) * step
-            let top = usesPHScale ? 14 : max(ceil(high / step) * step, bottom + step)
-            let gridSteps = usesPHScale ? 7 : 5
-            let first = samples.first?.time ?? Date()
-            let last = samples.last?.time ?? first
-            let duration = last.timeIntervalSince(first)
-
-            for index in 0...gridSteps {
-                let fraction = Double(index) / Double(gridSteps)
-                let y = plot.maxY - plot.height * fraction
-                var grid = Path()
-                grid.move(to: CGPoint(x: plot.minX, y: y))
-                grid.addLine(to: CGPoint(x: plot.maxX, y: y))
-                context.stroke(grid, with: .color(.gray.opacity(0.28)), style: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
-                let value = bottom + (top - bottom) * fraction
-                context.draw(Text(String(format: "%.4g", value)).font(.system(size: 9)).foregroundColor(C.sub),
-                             at: CGPoint(x: plot.minX - 5, y: y), anchor: .trailing)
-            }
-            var axes = Path()
-            axes.move(to: CGPoint(x: plot.minX, y: plot.minY))
-            axes.addLine(to: CGPoint(x: plot.minX, y: plot.maxY))
-            axes.addLine(to: CGPoint(x: plot.maxX, y: plot.maxY))
-            context.stroke(axes, with: .color(.gray.opacity(0.5)), lineWidth: 0.5)
-            let labelCount = max(1, min(4, Int(plot.width / 75)))
-            for index in 0...labelCount {
-                if duration == 0 && index != 0 { continue }
-                let fraction = Double(index) / Double(labelCount)
-                let time = first.addingTimeInterval(duration * fraction)
-                let x = plot.minX + plot.width * fraction
-                let anchor: UnitPoint = index == 0 ? .topLeading : index == labelCount ? .topTrailing : .top
-                context.draw(Text(Self.axisDate.string(from: time)).font(.system(size: 8)).foregroundColor(C.sub),
-                             at: CGPoint(x: x, y: plot.maxY + 4), anchor: anchor)
-            }
-            context.draw(Text("■ 值").font(.system(size: 10)).foregroundColor(.green),
-                         at: CGPoint(x: plot.maxX, y: 11), anchor: .trailing)
-
-            var line = Path()
-            for (index, sample) in samples.enumerated() {
-                let fraction = duration > 0 ? sample.time.timeIntervalSince(first) / duration : 0.5
-                let x = plot.minX + plot.width * fraction
-                let y = plot.maxY - plot.height * ((sample.value - bottom) / (top - bottom))
-                if index == 0 { line.move(to: CGPoint(x: x, y: y)) }
-                else { line.addLine(to: CGPoint(x: x, y: y)) }
-                if samples.count == 1 {
-                    context.fill(Path(ellipseIn: CGRect(x: x - 2, y: y - 2, width: 4, height: 4)), with: .color(.green))
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let maxV = points.max() ?? 1
+            let minV = points.min() ?? 0
+            let span = max(maxV - minV, 0.0001)
+            Path { p in
+                for (i, v) in points.enumerated() {
+                    let x = points.count <= 1 ? w / 2 : w * CGFloat(i) / CGFloat(points.count - 1)
+                    let y = h - h * CGFloat((v - minV) / span)
+                    if i == 0 { p.move(to: CGPoint(x: x, y: y)) }
+                    else { p.addLine(to: CGPoint(x: x, y: y)) }
                 }
             }
-            context.stroke(line, with: .color(.green), lineWidth: 1)
-            if let selected = selected, samples.indices.contains(selected) {
-                let sample = samples[selected]
-                let fraction = duration > 0 ? sample.time.timeIntervalSince(first) / duration : 0.5
-                let x = plot.minX + plot.width * fraction
-                let y = plot.maxY - plot.height * ((sample.value - bottom) / (top - bottom))
-                var guide = Path()
-                guide.move(to: CGPoint(x: x, y: plot.minY))
-                guide.addLine(to: CGPoint(x: x, y: plot.maxY))
-                context.stroke(guide, with: .color(.orange.opacity(0.65)), lineWidth: 1)
-                context.fill(Path(ellipseIn: CGRect(x: x - 4, y: y - 4, width: 8, height: 8)), with: .color(C.blue))
-
-                let width: CGFloat = 148
-                let height: CGFloat = 44
-                let offset = min(max(x - width / 2, 4), max(4, size.width - width - 4))
-                let top = min(max(y - height - 8, plot.minY), max(plot.minY, plot.maxY - height))
-                let box = CGRect(x: offset, y: top, width: width, height: height)
-                context.fill(Path(roundedRect: box, cornerRadius: 6), with: .color(.black.opacity(0.75)))
-                context.draw(Text(String(format: "%.10g", sample.value)).font(.system(size: 14)).foregroundColor(.white),
-                             at: CGPoint(x: box.midX, y: box.minY + 12))
-                context.draw(Text(Self.readingDate.string(from: sample.time)).font(.system(size: 11)).foregroundColor(.white),
-                             at: CGPoint(x: box.midX, y: box.minY + 31))
-            }
+            .stroke(C.blue, lineWidth: 1.5)
         }
-        .overlay {
-            GeometryReader { proxy in
-                Color.clear
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
-                        .onChanged { selectReading(at: $0.location, in: proxy.size) })
-            }
-            .accessibilityHidden(true)
-        }
-        .accessibilityLabel("历史曲线")
-        .accessibilityValue(readingSummary)
-        .accessibilityHint("调整以查看前后测量值")
-        .accessibilityAdjustableAction { direction in
-            guard !samples.isEmpty else { return }
-            switch direction {
-            case .increment: selected = min((selected ?? -1) + 1, samples.count - 1)
-            case .decrement: selected = max((selected ?? samples.count) - 1, 0)
-            @unknown default: break
-            }
-        }
-    }
-
-    private var readingSummary: String {
-        guard let selected = selected, samples.indices.contains(selected) else {
-            return "\(samples.count) 条历史读数"
-        }
-        let sample = samples[selected]
-        return String(format: "%.10g", sample.value) + "，" + Self.readingDate.string(from: sample.time)
+        .background(Color.white)
+        .overlay(RoundedRectangle(cornerRadius: 3)
+            .stroke(Color(hex: 0xDADDE2), lineWidth: 0.5))
     }
 }

@@ -19,7 +19,6 @@ final class Net {
     private(set) var userid = ""
     private(set) var caption = ""
     private(set) var bizid = ""
-    private(set) var roleIDs: [String] = []
 
     private static let session: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -36,7 +35,6 @@ final class Net {
     }
 
     func clear() {
-        roleIDs = []
         token = ""; userid = ""; caption = ""; bizid = ""
     }
 
@@ -49,8 +47,7 @@ final class Net {
         let data: Data
     }
 
-    func upload(_ path: String, fields: [String: String], files: [UploadFile],
-                acceptsPlainSuccess: Bool = false) async throws -> Any {
+    func upload(_ path: String, fields: [String: String], files: [UploadFile]) async throws -> Any {
         let boundary = "----PatrolFormBoundary\(UUID().uuidString)"
         var body = Data()
 
@@ -77,7 +74,7 @@ final class Net {
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         if !token.isEmpty { req.setValue(token, forHTTPHeaderField: "token") }
         req.httpBody = body
-        return try await send(req, acceptsPlainSuccess: acceptsPlainSuccess)
+        return try await send(req)
     }
 
     private func encode(_ form: [String: String]) -> Data {
@@ -102,69 +99,16 @@ final class Net {
     }
 
     /// JSON 提交（仅登录等少数接口）
-    func postJSON(_ path: String, _ json: [String: Any], acceptsPlainSuccess: Bool = false) async throws -> Any {
+    func postJSON(_ path: String, _ json: [String: String]) async throws -> Any {
         var req = URLRequest(url: URL(string: base + "/" + path)!)
         req.httpMethod = "POST"
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         if !token.isEmpty { req.setValue(token, forHTTPHeaderField: "token") }
         req.httpBody = try JSONSerialization.data(withJSONObject: json)
-        return try await send(req, acceptsPlainSuccess: acceptsPlainSuccess)
+        return try await send(req)
     }
 
-    private func getRequest(_ path: String, _ fields: [String: String]) throws -> URLRequest {
-        guard var components = URLComponents(string: base + "/" + path) else {
-            throw APIError.message("服务地址无效")
-        }
-        components.queryItems = fields.map { URLQueryItem(name: $0.key, value: $0.value) }
-        guard let url = components.url else { throw APIError.message("请求参数无效") }
-        var request = URLRequest(url: url)
-        if !token.isEmpty { request.setValue(token, forHTTPHeaderField: "token") }
-        return request
-    }
-
-    func get(_ path: String, _ fields: [String: String]) async throws -> Any {
-        try await send(try getRequest(path, fields))
-    }
-
-    func downloadKnowledgeFile(path: String, displayName: String) async throws -> URL {
-        let request = try getRequest("SIPAIIS_Base/base/download.do",
-            ["fileName": path, "nameSpace": "knowledgefile"])
-        return try await downloadAttachment(request, displayName: displayName)
-    }
-
-    func downloadTaskAttachment(path: String, displayName: String) async throws -> URL {
-        let decoded = path.removingPercentEncoding ?? path
-        let segments = decoded.split(separator: "/")
-        guard !segments.isEmpty, !decoded.contains("\\"), !decoded.contains(":"),
-              !decoded.contains("%"), !segments.contains("."), !segments.contains(".."),
-              var address = URLComponents(string: base) else {
-            throw APIError.message("附件地址无效")
-        }
-        address.path = "/SIPAIIS_Base/base/taskmaterial/" + segments.joined(separator: "/")
-        address.queryItems = [URLQueryItem(name: "ng", value: nil)]
-        guard let url = address.url else { throw APIError.message("附件地址无效") }
-        var request = URLRequest(url: url)
-        if !token.isEmpty { request.setValue(token, forHTTPHeaderField: "token") }
-        let filename = displayName.isEmpty ? String(segments.last ?? "附件") : displayName
-        return try await downloadAttachment(request, displayName: filename)
-    }
-
-    private func downloadAttachment(_ request: URLRequest, displayName: String) async throws -> URL {
-        let (temporary, response) = try await Self.session.download(for: request, delegate: AttachmentDownloadDelegate())
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              http.mimeType != "application/json", http.mimeType != "text/html" else {
-            throw APIError.message("服务器未返回可下载的附件")
-        }
-        let name = displayName.split(whereSeparator: { $0 == "/" || $0.asciiValue == 92 }).last.map(String.init)
-        let safeName = name.flatMap { $0.isEmpty || $0 == "." || $0 == ".." ? nil : $0 } ?? "附件"
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let url = folder.appendingPathComponent(safeName)
-        try FileManager.default.moveItem(at: temporary, to: url)
-        return url
-    }
-
-    private func send(_ req: URLRequest, acceptsPlainSuccess: Bool = false) async throws -> Any {
+    private func send(_ req: URLRequest) async throws -> Any {
         let (data, resp) = try await Net.session.data(for: req)
         guard let http = resp as? HTTPURLResponse else {
             throw APIError.message("无响应")
@@ -183,7 +127,6 @@ final class Net {
         if let obj = try? JSONSerialization.jsonObject(with: Data(s.utf8)) {
             return obj
         }
-        if acceptsPlainSuccess && s.trimmingCharacters(in: .whitespacesAndNewlines) == "suc" { return "suc" }
         throw APIError.message(String(s.prefix(120)))
     }
 
@@ -194,25 +137,12 @@ final class Net {
     }
 
     static func array(_ any: Any?, key: String? = nil) -> [[String: Any]] {
-        let value: Any?
-        if let key = key {
-            value = (any as? [String: Any])?[key]
-        } else {
-            value = any
+        if let k = key, let d = any as? [String: Any] {
+            return (d[k] as? [[String: Any]]) ?? []
         }
-        return objectRows(value) ?? []
-    }
-
-    static func objectRows(_ value: Any?) -> [[String: Any]]? {
-        if let rows = value as? [[String: Any]] { return rows }
-        if let string = value as? String,
-           let decoded = try? JSONSerialization.jsonObject(with: Data(string.utf8)) {
-            return decoded as? [[String: Any]]
-        }
-        return nil
+        return (any as? [[String: Any]]) ?? []
     }
     static func str(_ d: [String: Any], _ k: String) -> String {
-        if d[k] is NSNull { return "" }
         if let v = d[k] as? String { return v }
         if let v = d[k] { return String(describing: v) }
         return ""
@@ -251,8 +181,6 @@ struct LoginResp {
     let caption: String
     let bizid: String
     let roles: [String]
-    let totalLoginHours: String
-    let lastLogin: String
 }
 
 extension Net {
@@ -267,31 +195,13 @@ extension Net {
         }
         let res = Net.dict(d["res"])
         let rolesArr = Net.array(res["roles"])
-        roleIDs = rolesArr.map { Net.str($0, "id") }.filter { !$0.isEmpty }
         let roles = rolesArr.compactMap { $0["name"] as? String }
-        let biz = rolesArr.map { Net.str($0, "bizid") }.first { !$0.isEmpty } ?? Net.str(res, "bizid")
+        let biz = rolesArr.first?["bizid"] as? String ?? ""
         setSession(token: t,
                    userid: Net.str(res, "id"),
                    caption: Net.str(res, "caption"),
                    bizid: biz)
-        let hours = Double(Net.str(res, "totaltime")).flatMap { value in
-            value.isFinite && value >= 0 ? String(format: "%.0f", value.rounded()) : nil
-        } ?? ""
         return LoginResp(token: t, userid: Net.str(res, "id"),
-                         caption: Net.str(res, "caption"), bizid: biz, roles: roles,
-                         totalLoginHours: hours, lastLogin: Net.str(res, "lastlogintime"))
-    }
-}
-
-
-private final class AttachmentDownloadDelegate: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest,
-                    completionHandler: @escaping (URLRequest?) -> Void) {
-        let original = task.originalRequest?.url
-        let target = request.url
-        completionHandler(target?.scheme == "https" && target?.host == original?.host
-                          && target?.port == original?.port ? request : nil)
+                         caption: Net.str(res, "caption"), bizid: biz, roles: roles)
     }
 }

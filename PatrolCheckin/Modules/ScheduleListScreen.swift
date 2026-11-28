@@ -7,55 +7,26 @@ final class ScheduleListStore: ObservableObject {
     @Published var rows: [[String: Any]] = []
     @Published var loading = false
     @Published var error: String?
-    @Published private(set) var hasMore = false
-    private var page = 0
-    private var filters: [String: String] = [:]
-    private let pageSize = 50
 
     func load(unit: String, keyword: String) async {
-        guard !loading else { return }
-        filters = ["targetCompanyId": unit, "rows": String(pageSize), "sort": "insdt", "order": "desc",
-                   "searchName": keyword.trimmingCharacters(in: .whitespacesAndNewlines)]
-        page = 0
-        await loadPage()
-    }
-
-    func loadMore() async {
-        guard page > 0, hasMore else { return }
-        await loadPage()
-    }
-
-    private func loadPage() async {
-        guard !loading else { return }
         loading = true
         error = nil
-        defer { loading = false }
-        let requestedPage = page + 1
-        var parameters = filters
-        parameters["page"] = String(requestedPage)
         do {
             let raw = try await Net.shared.post(
-                "SIPAIIS_DataCenter/work/processAdjustment/getlist.do", parameters)
-            try Task.checkCancellation()
-            let root = Net.dict(raw)
-            let result = Net.dict(root["result"])
-            let payload: Any = root["rows"] ?? result["rows"] ?? result["list"] ?? raw
-            guard let incoming = Net.objectRows(payload) else {
-                throw APIError.message("后台未返回调度单列表")
-            }
-            var existing = requestedPage == 1 ? [] : rows
-            var seen = Set(existing.map { Net.str($0, "id") })
-            existing.append(contentsOf: incoming.filter {
-                let id = Net.str($0, "id")
-                return !id.isEmpty && seen.insert(id).inserted
-            })
-            rows = existing
-            page = requestedPage
-            let total = max(Net.int(root, "total"), Net.int(result, "total"))
-            hasMore = !incoming.isEmpty && (total > 0 ? page * pageSize < total : incoming.count == pageSize)
+                "SIPAIIS_DataCenter/work/processAdjustment/getlist.do",
+                ["unitId": unit, "page": "1", "rows": "50",
+                 "sort": "insdt", "order": "desc", "searchName": keyword])
+            var arr: [[String: Any]] = []
+            if let d = raw as? [String: Any] {
+                if let a = d["rows"] as? [[String: Any]] { arr = a }
+                else if let r = d["result"] as? [String: Any],
+                        let a = r["rows"] as? [[String: Any]] { arr = a }
+            } else if let a = raw as? [[String: Any]] { arr = a }
+            rows = arr
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            self.error = error.localizedDescription
         }
+        loading = false
     }
 }
 
@@ -63,14 +34,17 @@ struct ScheduleListScreen: View {
     @EnvironmentObject var app: AppState
     @StateObject private var store = ScheduleListStore()
     @State private var keyword = ""
-    @Environment(\.dismiss) private var dismiss
-    @State private var creating = false
+    @State private var showAudit = false
+    @State private var auditId = ""
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "调度单", trailing: AnyView(
-                Button("新增") { creating = true }.foregroundColor(.white)
-            ), back: { dismiss() })
+            ZStack {
+                LinearGradient(colors: [C.gradStart, C.gradEnd],
+                               startPoint: .leading, endPoint: .trailing)
+                Text("排班管理").font(.system(size: 15)).foregroundColor(.white)
+            }
+            .frame(height: 50)
 
             // 搜索框 36dp（bg_white_all 圆角 6）
             ZStack(alignment: .leading) {
@@ -79,15 +53,10 @@ struct ScheduleListScreen: View {
                     Image("moudle_search")
                         .resizable().scaledToFit()
                         .padding(8).frame(width: 36, height: 36)
-                    TextField("搜索调度单", text: $keyword)
+                    TextField("", text: $keyword)
                         .font(.system(size: 14))
                         .padding(.leading, 9).padding(.trailing, 8)
-                        .submitLabel(.search)
                         .onSubmit { Task { await store.load(unit: app.unit, keyword: keyword) } }
-                    Button("搜索") { Task { await store.load(unit: app.unit, keyword: keyword) } }
-                        .font(.subheadline)
-                        .padding(.trailing, 12)
-                        .disabled(store.loading)
                 }
             }
             .frame(height: 36)
@@ -97,93 +66,73 @@ struct ScheduleListScreen: View {
             if store.loading && store.rows.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if store.rows.isEmpty {
-                VStack {
-                    EmptyHint(text: store.error ?? "暂无调度单")
-                    if store.error != nil {
-                        Button("重试") { Task { await store.load(unit: app.unit, keyword: keyword) } }
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                EmptyHint(text: store.error ?? "暂无排班")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(Array(store.rows.enumerated()), id: \.offset) { _, d in
                             NavigationLink {
-                                DispatchDetailScreen(
-                                    orderId: Net.str(d, "id"),
-                                    previewContents: Net.str(d, "contents"),
-                                    previewOrder: d,
-                                    previewStatus: status(for: d)
-                                )
+                                ScheduleDetailScreen(scheduleId: Net.str(d, "id"))
                                     .environmentObject(app)
                             } label: {
                                 card(d)
                             }
                             .buttonStyle(.plain)
-                        }
-                        if store.loading {
-                            ProgressView().padding()
-                        } else if let error = store.error {
-                            Text(error).font(.footnote).foregroundColor(.red).padding(6)
-                            Button("重试") { Task { await store.load(unit: app.unit, keyword: keyword) } }.padding(8)
-                        } else if store.hasMore {
-                            Button("加载更多") { Task { await store.loadMore() } }.padding()
+                            .contextMenu {
+                                Button("审核") {
+                                    auditId = Net.str(d, "id")
+                                    showAudit = true
+                                }
+                                Button("查看详情") {
+                                    auditId = Net.str(d, "id")
+                                    showAudit = true
+                                }
+                            }
                         }
                     }
                 }
                 .background(C.bg)
-                .refreshable { await store.load(unit: app.unit, keyword: keyword) }
             }
         }
         .navigationBarHidden(true)
-        .fullScreenCover(isPresented: $creating, onDismiss: {
-            Task { await store.load(unit: app.unit, keyword: keyword) }
-        }) {
-            ScheduleCreateScreen().environmentObject(app)
+        .sheet(isPresented: $showAudit) {
+            NavigationView {
+                ScheduleAuditScreen(taskId: auditId, businessId: auditId)
+                    .environmentObject(app)
+            }
         }
-        .task { await store.load(unit: app.unit, keyword: keyword) }
+        .task { await store.load(unit: app.unit, keyword: "") }
     }
 
     /// item_schedule_sheet.xml
     private func card(_ d: [String: Any]) -> some View {
-        let task = Net.array(d, key: "tasks").first ?? [:]
-        let status = status(for: d)
-        let candidates = Net.array(task, key: "candidates").map { Net.str($0, "caption") }
-            .filter { !$0.isEmpty }.joined(separator: "|")
-        let company = Net.dict(d["targetCompany"])
-        let companyName = Net.str(company, "name")
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
                 Image("moudle_flow")
                     .resizable().scaledToFit()
                     .padding(.leading, 10).padding(.vertical, 6)
                     .frame(width: 28, height: 28)
-                Text([Net.str(d, "typeName"), Net.str(d, "adjustmentLevel").isEmpty ? "" : Net.str(d, "adjustmentLevel") + "级"].filter { !$0.isEmpty }.joined(separator: " | "))
+                Text(Net.str(d, "typeName").isEmpty ? "排班" : Net.str(d, "typeName"))
                     .font(.system(size: 14)).foregroundColor(.black)
                     .padding(.leading, 8).padding(.trailing, 8)
                     .padding(.vertical, 5)
                     .frame(height: 30, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if !status.isEmpty {
-                    StatusPill(text: status, color: status == "已完成" ? .green : C.bar)
-                        .padding(.leading, 10).padding(.trailing, 8).padding(.vertical, 5)
-                }
+                Text(Net.str(d, "status"))
+                    .font(.system(size: 14)).foregroundColor(.black)
+                    .padding(.leading, 10).padding(.trailing, 8).padding(.vertical, 5)
             }
-            Text("调度厂区： " + (companyName.isEmpty ? Net.str(company, "sname") : companyName))
+            Text(Net.str(Net.dict(d["targetCompany"]), "sname"))
                 .font(.system(size: 14)).foregroundColor(.black)
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Text("工单内容： " + Net.str(d, "contents"))
+            Text(Net.str(d, "contents"))
                 .font(.system(size: 16)).foregroundColor(.black)
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
-            if !candidates.isEmpty {
-                Text(candidates)
-                    .font(.system(size: 14)).foregroundColor(C.sub)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-            }
-            Text("发起时间： " + String(Net.str(d, "stdt").prefix(10)))
+            Text(Net.str(d, "insdt"))
                 .font(.system(size: 14)).foregroundColor(.black)
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -192,12 +141,5 @@ struct ScheduleListScreen: View {
         .background(RoundedRectangle(cornerRadius: 5).fill(Color.white))
         .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(hex: 0x2E59F7), lineWidth: 0.5))
         .padding(.horizontal, 5).padding(.vertical, 3)
-    }
-
-    private func status(for order: [String: Any]) -> String {
-        guard let tasks = Net.objectRows(order["tasks"]) else { return "" }
-        guard let task = tasks.first else { return "已完成" }
-        let name = Net.str(task, "name")
-        return name.isEmpty ? "处理中" : name
     }
 }

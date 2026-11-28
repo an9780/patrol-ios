@@ -7,134 +7,56 @@ final class AlarmStore: ObservableObject {
     @Published var rows: [[String: Any]] = []
     @Published var loading = false
     @Published var error: String?
-    @Published private(set) var hasMore = false
-    private var page = 0
-    private var filters: [String: String] = [:]
-    private let pageSize = 50
 
-    func load(unit: String, start: Date, end: Date, query: String, level: String) async {
-        guard !loading else { return }
-        guard start <= end else {
-            error = "开始时间应早于结束时间"
-            return
-        }
-        let format = DateFormatter()
-        format.locale = Locale(identifier: "en_US_POSIX")
-        format.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        format.dateFormat = "yyyy-MM-dd HH:mm"
-        filters = ["unitId": unit, "rows": String(pageSize), "sort": "insdt", "order": "desc",
-                   "stdt": format.string(from: start) + ":00", "eddt": format.string(from: end) + ":59",
-                   "alarmLevel": level, "alarmType": "", "subscription": "",
-                   "describe": query.trimmingCharacters(in: .whitespacesAndNewlines)]
-        page = 0
-        rows = []
-        hasMore = false
-        await loadPage()
-    }
-
-    func loadMore() async {
-        guard hasMore else { return }
-        await loadPage()
-    }
-
-    private func loadPage() async {
-        guard !loading else { return }
-        let nextPage = page + 1
-        var parameters = filters
-        parameters["page"] = String(nextPage)
+    func load(unit: String) async {
         loading = true
         error = nil
-        defer { loading = false }
         do {
             let raw = try await Net.shared.post(
-                "SIPAIIS_DataCenter/work/scadaAlarm/getAlarmListByCache.do", parameters)
-            try Task.checkCancellation()
-            let root = Net.dict(raw)
-            let result = Net.dict(root["result"])
-            let payload: Any = result["list"] ?? result["rows"] ?? root["rows"] ?? root["list"] ?? raw
-            guard let received = Net.objectRows(payload) else {
-                throw APIError.message("后台未返回报警记录列表")
+                "SIPAIIS_DataCenter/work/scadaAlarm/getAlarmListByCache.do",
+                ["unitId": unit, "page": "1", "rows": "50",
+                 "sort": "insdt", "order": "desc",
+                 "stdt": "", "eddt": "", "alarmLevel": "",
+                 "alarmType": "", "subscription": "", "describe": ""])
+            if let d = raw as? [String: Any] {
+                if let a = d["rows"] as? [[String: Any]] { rows = a }
+                else if let r = d["result"] as? [String: Any],
+                        let a = r["rows"] as? [[String: Any]] { rows = a }
+                else { rows = [] }
+            } else if let a = raw as? [[String: Any]] {
+                rows = a
+            } else {
+                rows = []
             }
-            rows.append(contentsOf: received)
-            page = nextPage
-            let total = result["total"] ?? root["total"]
-            let count = total.flatMap { Int(String(describing: $0)) }
-            hasMore = !received.isEmpty && (count.map { nextPage * pageSize < $0 } ?? (received.count == pageSize))
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            self.error = error.localizedDescription
         }
+        loading = false
     }
 }
 
 struct AlarmScreen: View {
     @EnvironmentObject var app: AppState
     @StateObject private var store = AlarmStore()
-    @Environment(\.dismiss) private var dismiss
-    @State private var query = ""
-    @State private var level = ""
-    @State private var start = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
-    @State private var end = Date()
-
-    private func reload() async {
-        await store.load(unit: app.unit, start: start, end: end, query: query, level: level)
-    }
 
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
-                HStack {
-                    Button { dismiss() } label: {
-                        Image(systemName: "arrow.left").foregroundColor(.white)
-                    }
-                    .accessibilityLabel("返回")
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundColor(C.sub)
-                            .accessibilityHidden(true)
-                        TextField("按测点或报警内容搜索", text: $query)
-                            .font(.subheadline)
-                            .submitLabel(.search)
-                            .onSubmit { Task { await reload() } }
-                    }
-                        .padding(7)
-                        .background(Color.white)
-                        .clipShape(Capsule())
-                    Button("搜索") { Task { await reload() } }.foregroundColor(.white).disabled(store.loading)
+                ZStack {
+                    LinearGradient(colors: [C.gradStart, C.gradEnd],
+                                   startPoint: .leading, endPoint: .trailing)
+                    Text("实时报警").font(.system(size: 15)).foregroundColor(.white)
                 }
-                .padding(.horizontal, 14)
                 .frame(height: 50)
-                .background(C.bar, ignoresSafeAreaEdges: .top)
-                HStack {
-                    DatePicker("开始时间", selection: $start).labelsHidden().accessibilityLabel("开始时间")
-                    Text("至").foregroundColor(.secondary)
-                    DatePicker("结束时间", selection: $end).labelsHidden().accessibilityLabel("结束时间")
-                }
-                .padding(.vertical, 8)
-                .environment(\.timeZone, TimeZone(identifier: "Asia/Shanghai") ?? .current)
-                Picker("报警级别", selection: $level) {
-                    Text("全部").tag("")
-                    ForEach(1...4, id: \.self) { index in
-                        Text(levelName(String(index))).tag(String(index))
-                    }
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .onChange(of: level) { _ in Task { await reload() } }
-                .disabled(store.loading)
-                if let error = store.error, !store.rows.isEmpty {
-                    Text(error).font(.footnote).foregroundColor(.red)
-                }
+
                 if store.loading && store.rows.isEmpty {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if store.rows.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "bell.slash").font(.largeTitle)
                             .foregroundColor(C.grayText.opacity(0.6))
-                        Text(store.error ?? "暂无报警记录").font(.system(size: 14))
+                        Text(store.error ?? "暂无报警").font(.system(size: 14))
                             .foregroundColor(C.grayText)
-                        if store.error != nil {
-                            Button("重试") { Task { await reload() } }
-                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -143,26 +65,20 @@ struct AlarmScreen: View {
                             ForEach(Array(store.rows.enumerated()), id: \.offset) { _, d in
                                 alarmRow(d)
                             }
-                            if store.loading {
-                                ProgressView().padding()
-                            } else if store.hasMore {
-                                Button("加载更多") { Task { await store.loadMore() } }.padding()
-                            }
                         }
                     }
-                    .refreshable { await reload() }
                 }
             }
             .background(C.bg)
             .navigationBarHidden(true)
-            .task { await reload() }
+            .task { await store.load(unit: app.unit) }
         }
         .navigationViewStyle(.stack)
     }
 
     /// 严格照 item_alarm.xml：白底圆角 3、外边距 8/3/8/2、图标 50dp
     private func alarmRow(_ d: [String: Any]) -> some View {
-        HStack(alignment: .center, spacing: 0) {
+        HStack(alignment: .top, spacing: 0) {
             Image("moudle_alarm_logo")
                 .resizable().scaledToFit()
                 .padding(8)
@@ -171,29 +87,28 @@ struct AlarmScreen: View {
             VStack(alignment: .leading, spacing: 0) {
                 // 时间 + 状态
                 HStack(spacing: 0) {
-                    Text(String(Net.str(d, "insdt").replacingOccurrences(of: "T", with: " ").prefix(16)))
+                    Text(Net.str(d, "insdt"))
                         .font(.system(size: 13))
                         .foregroundColor(C.grayText)
                         .padding(.leading, 8).padding(.trailing, 8)
                         .padding(.top, 8).padding(.bottom, 3)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    let state = Net.str(d, "status")
-                    Text(["0": "报警", "1": "确认", "2": "恢复"][state] ?? state)
+                    Text(Net.str(d, "status"))
                         .font(.system(size: 13))
-                        .foregroundColor(state == "0" ? Color(hex: 0xE0796C) : C.blue)
+                        .foregroundColor(C.grayText)
                         .padding(.leading, 8).padding(.trailing, 8)
                         .padding(.top, 8).padding(.bottom, 3)
                 }
 
                 // 级别 + 类型
                 HStack(spacing: 0) {
-                    Text(levelName(Net.str(d, "alarmLevel")))
+                    Text(Net.str(d, "alarmLevel"))
                         .font(.system(size: 13))
                         .foregroundColor(Color(hex: 0xE0796C))
                         .padding(.leading, 8).padding(.trailing, 8)
                         .padding(.top, 3).padding(.bottom, 3)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(Net.str(d, "alarmTypeLv1").isEmpty ? Net.str(d, "alarmType") : Net.str(d, "alarmTypeLv1"))
+                    Text(Net.str(d, "alarmType"))
                         .font(.system(size: 13))
                         .foregroundColor(Color(hex: 0x67686C))
                         .padding(.leading, 8).padding(.trailing, 8)
@@ -214,8 +129,5 @@ struct AlarmScreen: View {
         )
         .padding(.leading, 8).padding(.trailing, 8)
         .padding(.top, 3).padding(.bottom, 2)
-    }
-    private func levelName(_ value: String) -> String {
-        ["1": "一级报警", "2": "二级报警", "3": "三级报警", "4": "四级报警"][value] ?? value
     }
 }
