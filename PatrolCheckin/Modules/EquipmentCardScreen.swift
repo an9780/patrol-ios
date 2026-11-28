@@ -112,7 +112,10 @@ struct EquipmentCardScreen: View {
     }
 
     private var pointTab: some View {
-        let points = equipmentRows("mPoint4APP").filter { !value($0, "parmname").isEmpty }
+        let points = equipmentRows("mPoint4APP").filter {
+            let name = value($0, "parmname")
+            return !name.isEmpty && FormOption.showsProcessItem(name)
+        }
         return Group {
             if points.isEmpty {
                 listStatus(loading: loadingDetail, error: detailError, empty: "暂无测量点")

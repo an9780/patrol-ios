@@ -115,7 +115,8 @@ struct HomePlantReadings: View {
                     let other = readings.filter { !$0.name.hasPrefix("出水") && !$0.name.hasPrefix("进水") }
                     rows = outflow + inflow + other
                 }
-                next[category] = rows.filter { !$0.value.isEmpty } + rows.filter { $0.value.isEmpty }
+                let visible = rows.filter { FormOption.showsProcessItem($0.name) }
+                next[category] = visible.filter { !$0.value.isEmpty } + visible.filter { $0.value.isEmpty }
             }
             readings = next
         } catch {

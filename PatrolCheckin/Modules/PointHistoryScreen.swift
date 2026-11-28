@@ -55,7 +55,7 @@ struct PointHistoryScreen: View {
                 } else if samples.isEmpty {
                     EmptyHint(text: error ?? "该时段暂无历史数据")
                 } else {
-                    HistoryChart(samples: samples)
+                    HistoryChart(samples: samples, pointName: pointName)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -184,24 +184,43 @@ private struct HistorySample {
 
 private struct HistoryChart: View {
     let samples: [HistorySample]
+    let pointName: String
+    @State private var selected: Int?
     private static let axisDate = PointHistoryScreen.formatter("MM-dd HH:mm")
+    private static let readingDate = PointHistoryScreen.formatter("yyyy-MM-dd HH:mm:ss")
+
+    private func plotRect(_ size: CGSize) -> CGRect {
+        CGRect(x: 38, y: 25, width: max(1, size.width - 51), height: max(1, size.height - 54))
+    }
+
+    private func selectReading(at location: CGPoint, in size: CGSize) {
+        guard let first = samples.first, let last = samples.last else { return }
+        let plot = plotRect(size)
+        let fraction = min(1, max(0, (location.x - plot.minX) / plot.width))
+        let time = first.time.addingTimeInterval(last.time.timeIntervalSince(first.time) * fraction)
+        selected = samples.indices.min {
+            abs(samples[$0].time.timeIntervalSince(time)) < abs(samples[$1].time.timeIntervalSince(time))
+        }
+    }
 
     var body: some View {
         Canvas { context, size in
-            let plot = CGRect(x: 38, y: 25, width: max(1, size.width - 51), height: max(1, size.height - 54))
+            let plot = plotRect(size)
             let values = samples.map(\.value)
             let low = min(0, values.min() ?? 0)
             let high = max(values.max() ?? 1, low + 0.0001)
             let magnitude = pow(10, floor(log10((high - low) / 5)))
             let step = ceil((high - low) / (5 * magnitude)) * magnitude
-            let bottom = floor(low / step) * step
-            let top = max(ceil(high / step) * step, bottom + step)
+            let usesPHScale = pointName.lowercased().contains("ph") && low >= 0 && high <= 14
+            let bottom = usesPHScale ? 0 : floor(low / step) * step
+            let top = usesPHScale ? 14 : max(ceil(high / step) * step, bottom + step)
+            let gridSteps = usesPHScale ? 7 : 5
             let first = samples.first?.time ?? Date()
             let last = samples.last?.time ?? first
             let duration = last.timeIntervalSince(first)
 
-            for index in 0...5 {
-                let fraction = Double(index) / 5
+            for index in 0...gridSteps {
+                let fraction = Double(index) / Double(gridSteps)
                 let y = plot.maxY - plot.height * fraction
                 var grid = Path()
                 grid.move(to: CGPoint(x: plot.minX, y: y))
@@ -241,8 +260,56 @@ private struct HistoryChart: View {
                 }
             }
             context.stroke(line, with: .color(.green), lineWidth: 1)
+            if let selected = selected, samples.indices.contains(selected) {
+                let sample = samples[selected]
+                let fraction = duration > 0 ? sample.time.timeIntervalSince(first) / duration : 0.5
+                let x = plot.minX + plot.width * fraction
+                let y = plot.maxY - plot.height * ((sample.value - bottom) / (top - bottom))
+                var guide = Path()
+                guide.move(to: CGPoint(x: x, y: plot.minY))
+                guide.addLine(to: CGPoint(x: x, y: plot.maxY))
+                context.stroke(guide, with: .color(.orange.opacity(0.65)), lineWidth: 1)
+                context.fill(Path(ellipseIn: CGRect(x: x - 4, y: y - 4, width: 8, height: 8)), with: .color(C.blue))
+
+                let width: CGFloat = 148
+                let height: CGFloat = 44
+                let offset = min(max(x - width / 2, 4), max(4, size.width - width - 4))
+                let top = min(max(y - height - 8, plot.minY), max(plot.minY, plot.maxY - height))
+                let box = CGRect(x: offset, y: top, width: width, height: height)
+                context.fill(Path(roundedRect: box, cornerRadius: 6), with: .color(.black.opacity(0.75)))
+                context.draw(Text(String(format: "%.10g", sample.value)).font(.system(size: 14)).foregroundColor(.white),
+                             at: CGPoint(x: box.midX, y: box.minY + 12))
+                context.draw(Text(Self.readingDate.string(from: sample.time)).font(.system(size: 11)).foregroundColor(.white),
+                             at: CGPoint(x: box.midX, y: box.minY + 31))
+            }
+        }
+        .overlay {
+            GeometryReader { proxy in
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                        .onChanged { selectReading(at: $0.location, in: proxy.size) })
+            }
+            .accessibilityHidden(true)
         }
         .accessibilityLabel("历史曲线")
-        .accessibilityValue("\(samples.count) 条历史读数")
+        .accessibilityValue(readingSummary)
+        .accessibilityHint("调整以查看前后测量值")
+        .accessibilityAdjustableAction { direction in
+            guard !samples.isEmpty else { return }
+            switch direction {
+            case .increment: selected = min((selected ?? -1) + 1, samples.count - 1)
+            case .decrement: selected = max((selected ?? samples.count) - 1, 0)
+            @unknown default: break
+            }
+        }
+    }
+
+    private var readingSummary: String {
+        guard let selected = selected, samples.indices.contains(selected) else {
+            return "\(samples.count) 条历史读数"
+        }
+        let sample = samples[selected]
+        return String(format: "%.10g", sample.value) + "，" + Self.readingDate.string(from: sample.time)
     }
 }

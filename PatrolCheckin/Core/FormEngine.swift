@@ -23,6 +23,9 @@ struct FormField: Identifiable {
 }
 
 struct FormOption: Identifiable, Hashable {
+    static func showsProcessItem(_ name: String) -> Bool {
+        !name.contains("变压器") && !name.contains("變壓器")
+    }
     let id: String
     let name: String
 

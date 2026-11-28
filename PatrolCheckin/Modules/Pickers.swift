@@ -242,7 +242,7 @@ struct SectionTreeScreen: View {
             sections = arr.compactMap {
                 let id = Net.str($0, "id")
                 let name = Net.str($0, "name")
-                guard !id.isEmpty else { return nil }
+                guard !id.isEmpty, FormOption.showsProcessItem(name) else { return nil }
                 return FormOption(id: id, name: name.isEmpty ? id : name)
             }
         } catch {

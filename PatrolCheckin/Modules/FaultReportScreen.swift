@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-// MARK: - 故障上报（严格照 res/layout/activity_new_fault.xml 还原）
+// MARK: - 故障上报
 
 struct FaultReportScreen: View {
     var patrolRecordID = ""
@@ -9,17 +9,17 @@ struct FaultReportScreen: View {
     @Environment(\.presentationMode) private var presentation
 
     @State private var sections: [FormOption] = []
-    @State private var equipments: [FormOption] = []
     @State private var sectionId = ""
     @State private var equipmentId = ""
-    @State private var equipmentCodes: [String: String] = [:]
+    @State private var equipmentName = ""
+    @State private var equipmentCode = ""
     @State private var reportId = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(16))
     @State private var saved = false
     @State private var preview: UIImage?
     @State private var showPreview = false
     @State private var showPhotoLibrary = false
     @State private var sectionsError: String?
-    @State private var equipmentError: String?
+    @State private var loadingSections = true
     @State private var description = ""
     @State private var photos: [UIImage] = []
     @State private var busy = false
@@ -39,37 +39,13 @@ struct FaultReportScreen: View {
                 VStack(spacing: 0) {
                     // 表单卡
                     VStack(alignment: .leading, spacing: 0) {
-                        // * 所属厂区
-                        HStack(spacing: 0) {
-                            Text("* 所属厂区")
-                                .font(.system(size: 16))
-                                .padding(.leading, 10).padding(.trailing, 3)
-                                .frame(height: 35, alignment: .center)
-                            Text(app.unitName)
-                                .font(.system(size: 16))
-                                .padding(.leading, 10)
-                                .frame(height: 35, alignment: .center)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-
+                        formField("* 所属厂区", value: app.unitName)
                         divider
-
-                        // * 上报人
-                        HStack(spacing: 0) {
-                            Text("* 上报人")
-                                .frame(width: 100, alignment: .leading)
-                            Text(app.caption)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .font(.system(size: 16))
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 35)
-
+                        formField("* 上报人", value: app.caption)
                         divider
 
                         // *工艺段：
                         Button {
-                            if sections.isEmpty { Task { await loadSections() } }
                             showSectionPicker = true
                         } label: {
                             HStack(spacing: 0) {
@@ -89,8 +65,18 @@ struct FaultReportScreen: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .disabled(loadingSections || sections.isEmpty)
 
                         divider
+                        if loadingSections {
+                            ProgressView("正在读取工艺段").padding(10)
+                        } else if let error = sectionsError {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(error).font(.footnote).foregroundColor(.red)
+                                Button("重试") { Task { await loadSections() } }.font(.subheadline)
+                            }
+                            .padding(10)
+                        }
 
                         // 异常描述（高 135，输入框 100）
                         VStack(alignment: .leading, spacing: 0) {
@@ -127,6 +113,17 @@ struct FaultReportScreen: View {
 
                         // 附件区（高 105）
                         HStack(alignment: .center, spacing: 0) {
+                            Button { showPhotoLibrary = true } label: {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 25, weight: .light))
+                                    .foregroundColor(C.bar)
+                                    .frame(width: 55, height: 55)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(C.doingBg))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("从相册选择附件")
+                            .padding(.leading, 10)
+
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
                                     ForEach(Array(photos.enumerated()), id: \.offset) { idx, img in
@@ -159,15 +156,6 @@ struct FaultReportScreen: View {
                                 .padding(.leading, 5)
                             }
                             .frame(height: 100)
-
-                            Button { showPhotoLibrary = true } label: {
-                                Image("moudle_add")
-                                    .resizable().scaledToFit()
-                                    .padding(15)
-                                    .frame(width: 60, height: 100)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("从相册选择附件")
                         }
                         .frame(height: 105)
 
@@ -187,47 +175,33 @@ struct FaultReportScreen: View {
 
                         divider
 
-                        // 故障设备
                         Button {
                             showEquPicker = true
-                            if equipments.isEmpty { Task { await loadEquipments(section: sectionId) } }
                         } label: {
-                            Text("故障设备(点击选择)")
-                                .font(.system(size: 16)).foregroundColor(blue)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .frame(height: 35)
+                            HStack {
+                                Label(equipmentId.isEmpty ? "选择故障设备" : "更换故障设备",
+                                      systemImage: "wrench.and.screwdriver")
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption)
+                            }
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(C.bar)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .disabled(sectionId.isEmpty)
 
-                        HStack(spacing: 0) {
-                            Text("设备名称：")
-                                .padding(.leading, 10)
-                                .frame(height: 40, alignment: .center)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Text(equipments.first { $0.id == equipmentId }?.name ?? "")
-                                .padding(.leading, 10)
-                                .frame(height: 40, alignment: .center)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .layoutPriority(3)
-                        }
-
-                        HStack(spacing: 0) {
-                            Text("设备编号：")
-                                .padding(.leading, 10)
-                                .frame(height: 40, alignment: .center)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Text(equipmentCodes[equipmentId] ?? "")
-                                .padding(.leading, 10)
-                                .frame(height: 40, alignment: .center)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .layoutPriority(3)
-                        }
+                        formField("设备名称", value: equipmentName)
+                        formField("设备编号", value: equipmentCode)
                     }
                     .disabled(busy || saved)
-                    .padding(5)
-                    .background(Color.white)
-                    .overlay(Rectangle().stroke(Color(hex: 0xE5E5E5), lineWidth: 1))
-                    .padding(5)
+                    .padding(6)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(C.line, lineWidth: 1))
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
 
                     // 提交 19sp 高 40
                     Button {
@@ -255,18 +229,23 @@ struct FaultReportScreen: View {
         .navigationBarHidden(true)
         .interactiveDismissDisabled(busy)
         .fullScreenCover(isPresented: $showSectionPicker) {
-            OptionPicker(title: "选择工艺段", options: sections, emptyMessage: sectionsError) { o in
+            OptionPicker(title: "选择工艺段", options: sections, selectedID: sectionId) { o in
                 guard sectionId != o.id else { return }
                 sectionId = o.id
-                equipmentId = ""
-                equipments = []
-                equipmentCodes = [:]
+                clearEquipment()
             }
         }
         .fullScreenCover(isPresented: $showEquPicker) {
-            OptionPicker(title: "选择设备", options: equipments, emptyMessage: equipmentError) { o in
-                equipmentId = o.id
-            }
+            EquipmentSearchScreen(
+                sectionId: sectionId,
+                sectionName: sections.first { $0.id == sectionId }?.name ?? "",
+                onSelect: { row in
+                    equipmentId = Net.str(row, "id")
+                    equipmentName = Net.str(row, "equipmentname")
+                    equipmentCode = Net.str(row, "equipmentcardid")
+                }
+            )
+            .environmentObject(app)
         }
         .sheet(isPresented: $showPickerCamera) {
             CameraPicker(images: $photos, useCamera: true)
@@ -297,46 +276,50 @@ struct FaultReportScreen: View {
     // MARK: 数据
 
     private func loadSections() async {
+        loadingSections = true
         sectionsError = nil
+        defer { loadingSections = false }
         do {
             let raw = try await Net.shared.post(
                 "SIPAIIS_DataCenter/work/processSection/getlist.do",
                 ["unitId": app.unit, "page": "1", "rows": "1000"])
+            try Task.checkCancellation()
             let root = Net.dict(raw)
-            let entries = root["rows"] ?? Net.dict(root["result"])["rows"] ?? raw
-            sections = Net.array(entries).compactMap {
+            let result = Net.dict(root["result"])
+            let entries: Any = root["rows"] ?? result["rows"] ?? result["list"] ?? raw
+            guard let records = Net.objectRows(entries) else {
+                throw APIError.message("后台未返回工艺段列表")
+            }
+            sections = records.compactMap {
                 let id = Net.str($0, "id"), name = Net.str($0, "name")
-                guard !id.isEmpty, !name.isEmpty else { return nil }
+                guard !id.isEmpty, !name.isEmpty, FormOption.showsProcessItem(name) else { return nil }
                 return FormOption(id: id, name: name)
             }
-            if sectionId.isEmpty { sectionId = sections.first?.id ?? "" }
+            if !sections.contains(where: { $0.id == sectionId }) {
+                sectionId = sections.first?.id ?? ""
+                clearEquipment()
+            }
+            if sections.isEmpty { sectionsError = "当前厂区暂无可选工艺段" }
         } catch {
-            sectionsError = error.localizedDescription
+            if !Task.isCancelled { sectionsError = error.localizedDescription }
         }
     }
 
-    private func loadEquipments(section: String) async {
-        equipmentError = nil
-        do {
-            let raw = try await Net.shared.post(
-                "SIPAIIS_Equipment/equipment/getList.do",
-                ["unitId": app.unit, "pSectionId": section, "page": "1", "rows": "200",
-                 "search_name": "", "equipmentCardClass": "", "sort": "insdt", "order": "desc"])
-            guard sectionId == section else { return }
-            let root = Net.dict(raw)
-            let entries = root["rows"] ?? Net.dict(root["result"])["rows"] ?? raw
-            var codes: [String: String] = [:]
-            equipments = Net.array(entries).compactMap {
-                let id = Net.str($0, "id")
-                let name = Net.str($0, "equipmentname")
-                guard !id.isEmpty, !name.isEmpty, codes[id] == nil else { return nil }
-                codes[id] = Net.str($0, "equipmentcardid")
-                return FormOption(id: id, name: name)
-            }
-            equipmentCodes = codes
-        } catch {
-            if sectionId == section { equipmentError = error.localizedDescription }
+    private func clearEquipment() {
+        equipmentId = ""
+        equipmentName = ""
+        equipmentCode = ""
+    }
+
+    private func formField(_ label: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label).foregroundColor(C.sub).frame(width: 80, alignment: .leading)
+            Text(value.isEmpty ? "—" : value)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .font(.subheadline)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 38)
     }
 
     private func submit() async {
@@ -388,41 +371,37 @@ struct FaultReportScreen: View {
     }
 }
 
-// MARK: - 通用单选弹窗
-
-struct OptionPicker: View {
+private struct OptionPicker: View {
     let title: String
     let options: [FormOption]
-    var emptyMessage: String? = nil
-    var onPick: (FormOption) -> Void
-    @Environment(\.presentationMode) private var presentation
+    let selectedID: String
+    let onPick: (FormOption) -> Void
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationView {
+        VStack(spacing: 0) {
+            BlueHeader(title: title, back: { dismiss() })
             List {
-                if options.isEmpty { Text(emptyMessage ?? "暂无可选项").foregroundColor(C.sub) }
                 ForEach(options) { option in
                     Button {
                         onPick(option)
-                        presentation.wrappedValue.dismiss()
+                        dismiss()
                     } label: {
                         HStack {
-                            Text(option.name).foregroundColor(.black)
+                            Text(option.name).foregroundColor(C.text)
                             Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12)).foregroundColor(C.sub)
+                            if option.id == selectedID {
+                                Image(systemName: "checkmark").foregroundColor(C.bar)
+                            }
                         }
+                        .frame(minHeight: 38)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(option.id == selectedID ? .isSelected : [])
                 }
             }
             .listStyle(.plain)
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { presentation.wrappedValue.dismiss() }
-                }
-            }
         }
     }
 }

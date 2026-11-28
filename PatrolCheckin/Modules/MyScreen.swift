@@ -34,21 +34,18 @@ struct MyScreen: View {
                         .padding(.top, 90)
                     }
 
-                    VStack(spacing: 0) {
-                        Spacer()
+                    VStack(alignment: .leading, spacing: 9) {
                         Text(app.caption.isEmpty ? app.user : app.caption)
-                            .font(.system(size: 14)).foregroundColor(.black)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .font(.headline).foregroundColor(C.text)
+                            .padding(.bottom, 6)
                         Text("登录时长：  " + (app.totalLoginHours.isEmpty ? "—" : app.totalLoginHours + " 小时"))
-                            .font(.system(size: 12)).foregroundColor(.black)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Text("上次登录：  " + app.lastLogin)
-                            .font(.system(size: 12)).foregroundColor(.black)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Spacer()
+                        Text("上次登录：  " + (app.lastLogin.isEmpty ? "—" : app.lastLogin))
                     }
+                    .font(.subheadline)
+                    .foregroundColor(C.sub)
+                    .padding(.vertical, 19)
                     .padding(.horizontal, 20)
-                    .frame(height: 132)
+                    .frame(maxWidth: .infinity, minHeight: 132, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 3).fill(Color.white))
                     .padding(.horizontal, 10)
                     .padding(.top, -20)

@@ -129,7 +129,28 @@ final class Net {
     func downloadKnowledgeFile(path: String, displayName: String) async throws -> URL {
         let request = try getRequest("SIPAIIS_Base/base/download.do",
             ["fileName": path, "nameSpace": "knowledgefile"])
-        let (temporary, response) = try await Self.session.download(for: request, delegate: KnowledgeDownloadDelegate())
+        return try await downloadAttachment(request, displayName: displayName)
+    }
+
+    func downloadTaskAttachment(path: String, displayName: String) async throws -> URL {
+        let decoded = path.removingPercentEncoding ?? path
+        let segments = decoded.split(separator: "/")
+        guard !segments.isEmpty, !decoded.contains("\\"), !decoded.contains(":"),
+              !decoded.contains("%"), !segments.contains("."), !segments.contains(".."),
+              var address = URLComponents(string: base) else {
+            throw APIError.message("附件地址无效")
+        }
+        address.path = "/SIPAIIS_Base/base/taskmaterial/" + segments.joined(separator: "/")
+        address.queryItems = [URLQueryItem(name: "ng", value: nil)]
+        guard let url = address.url else { throw APIError.message("附件地址无效") }
+        var request = URLRequest(url: url)
+        if !token.isEmpty { request.setValue(token, forHTTPHeaderField: "token") }
+        let filename = displayName.isEmpty ? String(segments.last ?? "附件") : displayName
+        return try await downloadAttachment(request, displayName: filename)
+    }
+
+    private func downloadAttachment(_ request: URLRequest, displayName: String) async throws -> URL {
+        let (temporary, response) = try await Self.session.download(for: request, delegate: AttachmentDownloadDelegate())
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               http.mimeType != "application/json", http.mimeType != "text/html" else {
             throw APIError.message("服务器未返回可下载的附件")
@@ -263,7 +284,7 @@ extension Net {
 }
 
 
-private final class KnowledgeDownloadDelegate: NSObject, URLSessionTaskDelegate {
+private final class AttachmentDownloadDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,

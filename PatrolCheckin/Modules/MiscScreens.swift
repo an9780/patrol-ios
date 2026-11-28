@@ -332,6 +332,9 @@ struct KnowledgeDocScreen: View {
 struct EquipmentSearchScreen: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
+    var sectionId = ""
+    var sectionName = ""
+    var onSelect: (([String: Any]) -> Void)? = nil
     @State private var keyword = ""
     @State private var equipmentClass = ""
     @State private var classes: [FormOption] = []
@@ -363,7 +366,13 @@ struct EquipmentSearchScreen: View {
             }
             .padding(.horizontal, 14)
             .frame(height: 50)
-            .background(C.bar)
+            .background(C.bar, ignoresSafeAreaEdges: .top)
+            if !sectionName.isEmpty {
+                Label(sectionName, systemImage: "mappin")
+                    .font(.subheadline).foregroundColor(C.sub)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14).padding(.top, 10)
+            }
             Menu {
                 Button("全部") { selectClass("") }
                 ForEach(classes) { item in
@@ -387,19 +396,31 @@ struct EquipmentSearchScreen: View {
                 LazyVStack(spacing: 8) {
                     ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                         let name = Net.str(row, "equipmentname")
-                        NavigationLink {
-                            EquipmentCardScreen(equipment: row)
-                        } label: {
-                            equipmentRow(row, name: name)
+                        if let onSelect = onSelect {
+                            Button {
+                                onSelect(row)
+                                dismiss()
+                            } label: {
+                                equipmentRow(row, name: name)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            NavigationLink {
+                                EquipmentCardScreen(equipment: row)
+                            } label: {
+                                equipmentRow(row, name: name)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                     if loading { ProgressView().padding() }
                     if let error = error {
                         Text(error).foregroundColor(C.sub).padding(8)
                         Button("重试") { Task { await search() } }
                     } else if rows.isEmpty && !loading {
-                        EmptyHint(text: "暂无设备")
+                        EmptyHint(text: onSelect != nil && !sectionId.isEmpty && activeKeyword.isEmpty
+                                  ? "该工艺段暂无可选设备" : "未找到设备")
                     }
                     if hasMore && !loading {
                         Button("加载更多") { Task { await search(nextPage: true) } }
@@ -481,7 +502,7 @@ struct EquipmentSearchScreen: View {
         do {
             let data = try await Net.shared.get(
                 "SIPAIIS_Equipment/equipment/equipmentClass/getEquipmentClassTree.do", [:])
-            classes = FormOption.treeOptions(from: data, users: false)
+            classes = FormOption.treeOptions(from: data, users: false).filter { FormOption.showsProcessItem($0.name) }
         } catch {
             classes = []
         }
@@ -498,20 +519,23 @@ struct EquipmentSearchScreen: View {
             let raw = try await Net.shared.post(
                 "SIPAIIS_Equipment/equipment/getList.do",
                 ["unitId": app.unit, "search_name": query, "page": String(requestedPage),
-                 "rows": String(pageSize), "pSectionId": "", "equipmentCardClass": equipmentClass,
+                 "rows": String(pageSize), "pSectionId": sectionId, "equipmentCardClass": equipmentClass,
                  "sort": "insdt", "order": "desc"])
             try Task.checkCancellation()
             let root = Net.dict(raw)
             let result = Net.dict(root["result"])
-            guard let records = root["rows"] ?? result["rows"], !(records is NSNull) else {
-                throw APIError.message(Net.message(raw))
+            let records: Any = result["rows"] ?? root["rows"] ?? result["list"] ?? raw
+            guard let received = Net.objectRows(records) else {
+                throw APIError.message("后台未返回设备列表")
             }
-            let received = Net.array(records)
             var current = nextPage ? rows : []
             var ids = Set(current.map { Net.str($0, "id") })
             current.append(contentsOf: received.filter {
                 let id = Net.str($0, "id")
-                return !id.isEmpty && ids.insert(id).inserted
+                let name = Net.str($0, "equipmentname")
+                let section = Net.str(Net.dict($0["processSection"]), "name")
+                return !id.isEmpty && FormOption.showsProcessItem(name) && FormOption.showsProcessItem(section)
+                    && ids.insert(id).inserted
             })
             rows = current
             page = requestedPage

@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import QuickLook
 
 // MARK: - 调度单（上方下发 → 拍照 → 上传 → 完成）
 //
@@ -101,41 +102,38 @@ final class DispatchStore: ObservableObject {
         loading = false
     }
 
+    nonisolated static func fields(for order: [String: Any]) -> [(String, String)] {
+        let company = Net.dict(order["targetCompany"])
+        let companyName = Net.str(company, "name")
+        let dates = [Net.str(order, "stdt"), Net.str(order, "eddt")]
+            .map { String($0.prefix(10)) }.filter { !$0.isEmpty }
+        let range = dates.first == dates.last ? dates.first ?? "" : dates.joined(separator: " 至 ")
+        let level = Net.str(order, "adjustmentLevel")
+        return [
+            ("调度厂区", companyName.isEmpty ? Net.str(company, "sname") : companyName),
+            ("调度类型", Net.str(order, "typeName")),
+            ("调度等级", ["1": "一级", "2": "二级", "3": "三级"][level] ?? level),
+            ("调度日期", range)
+        ]
+    }
+
     // MARK: 详情
     func loadDetail(_ id: String) async {
+        guard !loading else { return }
         loading = true
         detailError = nil
+        defer { loading = false }
         do {
             let raw = try await Net.shared.get(
                 "SIPAIIS_DataCenter/work/processAdjustment/showView.do", ["id": id])
+            try Task.checkCancellation()
             let res = Net.dict(Net.dict(raw)["result"])
             let be = Net.dict(res["businessEntity"])
             guard !be.isEmpty else { throw APIError.message(Net.message(raw)) }
             contents = Net.str(be, "contents")
             status = Net.str(be, "status")
 
-            let comp = Net.dict(be["targetCompany"])
-            let lvl: String = {
-                switch Net.str(be, "adjustmentLevel") {
-                case "1": return "一级"
-                case "2": return "二级"
-                case "3": return "三级"
-                default:  return Net.str(be, "adjustmentLevel")
-                }
-            }()
-            let s0 = Net.str(be, "stdt"), e0 = Net.str(be, "eddt")
-            let d0: String = {
-                let a = s0.count >= 10 ? String(s0.prefix(10)) : s0
-                let b = e0.count >= 10 ? String(e0.prefix(10)) : e0
-                if a.isEmpty && b.isEmpty { return "" }
-                return a == b ? a : "\(a) 至 \(b)"
-            }()
-            detailRows = [
-                ("调度厂区：", Net.str(comp, "name").isEmpty ? Net.str(comp, "sname") : Net.str(comp, "name")),
-                ("调度类型：", Net.str(be, "typeName")),
-                ("调度等级：", lvl),
-                ("调度日期：", d0),
-            ]
+            detailRows = Self.fields(for: be)
 
             var out: [FlowStep] = []
             for r in Net.array(res["businessUnitRecords"]) {
@@ -150,20 +148,17 @@ final class DispatchStore: ObservableObject {
                     taskid: Net.str(r, "taskid"),
                     taskdefinitionkey: Net.str(r, "taskdefinitionkey"),
                     type: Net.str(r, "type"))
-                if let fs = r["files"] as? [[String: Any]] {
-                    s.files = fs.map {
-                        FlowFileItem(id: Net.str($0, "id"),
-                                     filename: Net.str($0, "filename"),
-                                     filepath: Net.str($0, "filepath"))
-                    }
+                s.files = Net.array(r, key: "files").map {
+                    FlowFileItem(id: Net.str($0, "id"),
+                                 filename: Net.str($0, "filename"),
+                                 filepath: Net.str($0, "filepath"))
                 }
                 out.append(s)
             }
             steps = out
         } catch {
-            detailError = error.localizedDescription
+            if !Task.isCancelled { detailError = error.localizedDescription }
         }
-        loading = false
     }
 
 }
@@ -194,7 +189,8 @@ struct DispatchScreen: View {
                     ForEach(visibleOrders) { order in
                         NavigationLink {
                             if order.taskId.isEmpty {
-                                DispatchDetailScreen(orderId: order.businessId, previewContents: order.contents)
+                                DispatchDetailScreen(orderId: order.businessId, previewContents: order.contents,
+                                                     previewStatus: order.statusText)
                             } else {
                                 ScheduleAuditScreen(taskId: order.taskId, businessId: order.businessId,
                                                     previewContents: order.contents, onSubmitted: {
@@ -239,134 +235,206 @@ struct DispatchScreen: View {
 }
 
 struct DispatchDetailScreen: View {
+    @Environment(\.dismiss) private var dismiss
     let orderId: String
-    var previewContents: String = ""
+    var previewContents = ""
+    var previewOrder: [String: Any] = [:]
+    var previewStatus = ""
     @StateObject private var store = DispatchStore()
+    @State private var attachmentRequest: AttachmentRequest?
+    @State private var attachmentFailure: AttachmentFailure?
+    @State private var attachmentPreview: URL?
+
+    private struct AttachmentRequest: Identifiable {
+        let id = UUID()
+        let file: FlowFileItem
+    }
+
+    private struct AttachmentFailure: Identifiable {
+        let id = UUID()
+        let file: FlowFileItem
+        let message: String
+        var canRetry = true
+    }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 12) {
-                // ── 详情卡：严格照 activity_schedule_sheet_detail.xml ──
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("*详情")
-                        .font(.system(size: 14))
-                        .foregroundColor(Color(hex: 0xA3A1A1))
-                        .padding(.leading, 10)
-                        .padding(.top, 10)
-
-                    VStack(spacing: 0) {
-                        // 四行：label 14sp #757778（宽 1.3 : 3），value 14sp 黑，下划 0.3 #DADDE2
-                        ForEach(Array(store.detailRows.enumerated()), id: \.offset) { _, row in
-                            HStack(spacing: 0) {
-                                Text(row.0)
-                                    .font(.system(size: 14))
-                                    .foregroundColor(Color(hex: 0x757778))
-                                    .padding(.leading, 10)
-                                    .frame(height: 40, alignment: .leading)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .layoutPriority(1.3)
-                                VStack(spacing: 0) {
-                                    Text(row.1)
-                                        .font(.system(size: 14))
-                                        .foregroundColor(.black)
-                                        .padding(.leading, 8)
-                                        .frame(height: 34.5, alignment: .leading)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    Rectangle().fill(Color(hex: 0xDADDE2)).frame(height: 0.3)
-                                }
-                                .padding(.trailing, 10)
-                                .layoutPriority(3)
-                            }
+        VStack(spacing: 0) {
+            BlueHeader(title: "调度单详情", back: { dismiss() })
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    orderCard
+                    if store.loading && store.steps.isEmpty {
+                        ProgressView("正在读取流程记录")
+                            .frame(maxWidth: .infinity)
+                            .padding()
+                    } else if let error = store.detailError {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(error).font(.footnote).foregroundColor(.red)
+                            Button("重新加载") { Task { await store.loadDetail(orderId) } }
                         }
-
-                        // 调度内容
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text("调度内容:")
-                                .font(.system(size: 14))
-                                .foregroundColor(Color(hex: 0x757778))
-                                .padding(.leading, 10)
-                                .frame(height: 35, alignment: .leading)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Text(store.contents.isEmpty ? previewContents : store.contents)
-                                .font(.system(size: 14))
-                                .foregroundColor(.black)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(6)
-                                .overlay(Rectangle().stroke(Color(hex: 0xE9E9E9), lineWidth: 1))
-                                .padding(.horizontal, 8)
-                        }
-
-                        // 审核人
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text("审核人:")
-                                .font(.system(size: 14))
-                                .foregroundColor(Color(hex: 0x757778))
-                                .padding(.leading, 10)
-                                .frame(height: 35, alignment: .leading)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Text(store.steps.last?.userName ?? "")
-                                .font(.system(size: 14))
-                                .foregroundColor(.black)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(6)
-                                .overlay(Rectangle().stroke(Color(hex: 0xE9E9E9), lineWidth: 1))
-                                .padding(.horizontal, 8)
-                        }
-                        .padding(.bottom, 4)
+                        .padding(14)
+                    } else {
+                        timeline
                     }
-                    .padding(5)
-                    .padding(8)
                 }
-                .padding(.horizontal, 8)
-                .overlay(
-                    Rectangle().stroke(Color(hex: 0x43B3FF), lineWidth: 1)
-                )
-                .padding(8)
+                .padding(14)
+            }
+            .refreshable { await store.loadDetail(orderId) }
+        }
+        .background(C.bg)
+        .navigationBarHidden(true)
+        .task(id: orderId) { await store.loadDetail(orderId) }
+        .task(id: attachmentRequest?.id) {
+            if let request = attachmentRequest { await openAttachment(request.file) }
+        }
+        .quickLookPreview($attachmentPreview)
+        .alert(item: $attachmentFailure) { failure in
+            if failure.canRetry {
+                return Alert(title: Text("附件无法打开"), message: Text(failure.message),
+                             primaryButton: .default(Text("重试")) {
+                                 attachmentRequest = AttachmentRequest(file: failure.file)
+                             }, secondaryButton: .cancel())
+            }
+            return Alert(title: Text("附件无法打开"), message: Text(failure.message),
+                         dismissButton: .default(Text("关闭")))
+        }
+    }
 
-                if let error = store.detailError {
-                    Text(error).font(.caption).foregroundColor(.red)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+    private var orderCard: some View {
+        let fallback = DispatchStore.fields(for: previewOrder)
+        let fields = fallback.map { label, value in
+            let loaded = store.detailRows.first { $0.0 == label }?.1 ?? ""
+            return (label, loaded.isEmpty ? value : loaded)
+        }
+        let details = store.contents.isEmpty ? previewContents : store.contents
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("调度信息", systemImage: "doc.text")
+                    .font(.headline).foregroundColor(C.text)
+                Spacer()
+                if !previewStatus.isEmpty {
+                    StatusPill(text: previewStatus, color: previewStatus == "已完成" ? .green : C.bar)
                 }
+            }
 
-                // 流程记录
-                if !store.steps.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("流程记录").font(.caption).foregroundColor(C.sub)
-                        ForEach(store.steps) { s in
-                            HStack(alignment: .top, spacing: 9) {
-                                Circle().fill(C.blue.opacity(0.7))
-                                    .frame(width: 7, height: 7).padding(.top, 5)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(s.taskName)
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundColor(C.text)
-                                    Text(s.record)
-                                        .font(.system(size: 12)).foregroundColor(C.sub)
-                                    Text("\(s.userName)  \(s.time)")
-                                        .font(.system(size: 10)).foregroundColor(C.sub.opacity(0.75))
-                                    ForEach(s.files) { f in
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "photo")
-                                                .font(.system(size: 10))
-                                            Text(f.filename).font(.system(size: 10))
-                                        }
-                                        .foregroundColor(C.blue)
-                                    }
-                                }
-                                Spacer()
-                            }
+            VStack(spacing: 0) {
+                ForEach(fields.indices, id: \.self) { index in
+                    let (label, value) = fields[index]
+                    if !value.isEmpty {
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            Text(label)
+                                .foregroundColor(C.sub)
+                                .frame(width: 74, alignment: .leading)
+                            Text(value)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .font(.subheadline)
+                        .padding(.vertical, 9)
+                        Divider()
+                    }
+                }
+            }
+
+            if !details.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("调度内容").font(.footnote).foregroundColor(C.sub)
+                    Text(details).font(.body).textSelection(.enabled)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 8).fill(C.doingBg))
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white))
+    }
+
+    private var timeline: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("流程记录", systemImage: "clock.arrow.circlepath")
+                .font(.headline).foregroundColor(C.text)
+
+            if store.steps.isEmpty {
+                Text("暂无流程记录").font(.subheadline).foregroundColor(C.sub)
+            }
+            ForEach(Array(store.steps.enumerated()), id: \.offset) { index, step in
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: index == store.steps.count - 1 ? "circle.inset.filled" : "circle.fill")
+                        .font(.system(size: 10)).foregroundColor(C.blue)
+                        .padding(.top, 5).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(step.taskName.isEmpty ? "流程节点" : step.taskName)
+                            .font(.subheadline.weight(.semibold))
+                        if !step.record.isEmpty {
+                            Text(step.record).font(.subheadline).foregroundColor(C.sub)
+                        }
+                        let time = step.time.replacingOccurrences(of: "T", with: " ")
+                        let metadata = [step.userName, time].filter { !$0.isEmpty }.joined(separator: "  ")
+                        if !metadata.isEmpty {
+                            Text(metadata).font(.caption).foregroundColor(C.sub)
+                        }
+                        ForEach(Array(step.files.enumerated()), id: \.offset) { fileIndex, file in
+                            attachmentRow(file, number: fileIndex + 1)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14).background(Color.white).cornerRadius(10)
+                }
+                if index < store.steps.count - 1 { Divider().padding(.leading, 20) }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white))
+    }
+
+    private func attachmentRow(_ file: FlowFileItem, number: Int) -> some View {
+        let hasPath = !file.filepath.isEmpty
+        let downloading = attachmentRequest?.file.filepath == file.filepath
+        let title = file.filename.isEmpty ? "附件 \(number)" : file.filename
+        return Button {
+            attachmentRequest = AttachmentRequest(file: file)
+        } label: {
+            HStack(spacing: 8) {
+                Label(title, systemImage: "paperclip")
+                Spacer(minLength: 8)
+                if downloading {
+                    ProgressView().accessibilityLabel("正在下载")
+                } else if hasPath {
+                    Image(systemName: "chevron.right").accessibilityHidden(true)
+                } else {
+                    Text("缺少文件地址")
                 }
             }
-            .padding(12)
+            .font(.footnote)
+            .foregroundColor(hasPath ? C.bar : C.sub)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 44)
+            .background(RoundedRectangle(cornerRadius: 6).fill(C.bg))
+            .contentShape(Rectangle())
         }
-        .background(C.bg)
-        .navigationTitle("调度单")
-        .navigationBarTitleDisplayMode(.inline)
-        .task { await store.loadDetail(orderId) }
+        .buttonStyle(.plain)
+        .disabled(!hasPath || attachmentRequest != nil)
+    }
+
+    private func openAttachment(_ file: FlowFileItem) async {
+        defer { attachmentRequest = nil }
+        do {
+            let url = try await Net.shared.downloadTaskAttachment(path: file.filepath, displayName: file.filename)
+            if Task.isCancelled {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                return
+            }
+            guard QLPreviewController.canPreview(url as NSURL) else {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                attachmentFailure = AttachmentFailure(file: file, message: "iPhone 无法预览此文件格式", canRetry: false)
+                return
+            }
+            attachmentPreview = url
+        } catch {
+            if !Task.isCancelled {
+                attachmentFailure = AttachmentFailure(file: file, message: error.localizedDescription)
+            }
+        }
     }
 }
 

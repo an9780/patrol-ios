@@ -152,7 +152,7 @@ struct ProductionMonitoringScreen: View {
             groups = Net.array(response).compactMap { item in
                 let id = Net.str(item, "id")
                 let name = Net.str(item, "text")
-                guard !id.isEmpty, !name.isEmpty else { return nil }
+                guard !id.isEmpty, !name.isEmpty, FormOption.showsProcessItem(name) else { return nil }
                 return FormOption(id: id, name: name)
             }
             let newGroup = groups.contains { $0.id == group } ? group : groups.first?.id ?? ""
@@ -191,6 +191,7 @@ struct ProductionMonitoringScreen: View {
         let id = Net.str(row, "id")
         guard !id.isEmpty else { return nil }
         let name = Net.str(row, "parmname").replacingOccurrences(of: "入水", with: "进水")
+        guard FormOption.showsProcessItem(name) else { return nil }
         let location = sectionName.replacingOccurrences(of: "入水", with: "进水")
         let direction = ["进水", "出水"].filter { location.contains($0) }
         let label = direction.count == 1 && !name.contains("进水") && !name.contains("出水") && !name.isEmpty
@@ -259,7 +260,7 @@ struct ProductionMonitoringScreen: View {
             sections = rows.compactMap { row in
                 let code = Net.str(row, "code")
                 let name = Net.str(row, "name")
-                guard !code.isEmpty, !name.isEmpty else { return nil }
+                guard !code.isEmpty, !name.isEmpty, FormOption.showsProcessItem(name) else { return nil }
                 return FormOption(id: code, name: name)
             }
             if !sections.contains(where: { $0.id == sectionCode }) {

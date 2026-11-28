@@ -14,6 +14,9 @@ struct ScheduleAuditScreen: View {
     @State private var task: [String: Any] = [:]
     @State private var workTasks: [[String: Any]] = []
     @State private var users: [FormOption] = []
+    @State private var userQuery = ""
+    @State private var loadingUsers = false
+    @State private var usersError: String?
     @State private var recipients: Set<String> = []
     @State private var copies: Set<String> = []
     @State private var pass = true
@@ -218,6 +221,7 @@ struct ScheduleAuditScreen: View {
         return HStack {
             Text(title + "：").frame(width: 85, alignment: .leading)
             Button(names.isEmpty ? "点击选择" + selection.rawValue : names.joined(separator: "、")) {
+                userQuery = ""
                 selecting = selection
             }
             Spacer(minLength: 0)
@@ -226,14 +230,29 @@ struct ScheduleAuditScreen: View {
     }
 
     private func userPicker(_ selection: UserSelection, selected: Binding<Set<String>>) -> some View {
-        VStack(spacing: 0) {
+        let query = userQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = query.isEmpty ? users : users.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        return VStack(spacing: 0) {
             BlueHeader(title: "选择" + selection.rawValue, back: { selecting = nil })
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundColor(C.sub).accessibilityHidden(true)
+                TextField("搜索姓名", text: $userQuery)
+                    .accessibilityLabel("搜索姓名")
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 8).fill(C.bg))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
             List {
-                if users.isEmpty {
-                    Button("加载人员") { Task { await loadUsers() } }
-                    if let error = submitError { Text(error) }
+                if loadingUsers {
+                    ProgressView("正在读取人员")
+                } else if let error = usersError {
+                    Text(error).foregroundColor(C.sub)
+                    Button("重试") { Task { await loadUsers() } }
+                } else if visible.isEmpty {
+                    Text(query.isEmpty ? "暂无可选人员" : "未找到匹配姓名").foregroundColor(C.sub)
                 }
-                ForEach(users) { user in
+                ForEach(visible) { user in
                     Button {
                         if selected.wrappedValue.contains(user.id) { selected.wrappedValue.remove(user.id) }
                         else { selected.wrappedValue.insert(user.id) }
@@ -244,9 +263,11 @@ struct ScheduleAuditScreen: View {
                             if selected.wrappedValue.contains(user.id) { Image(systemName: "checkmark") }
                         }
                     }
+                    .accessibilityAddTraits(selected.wrappedValue.contains(user.id) ? .isSelected : [])
                 }
             }
-            Button("完成") { selecting = nil }.padding()
+            .listStyle(.plain)
+            Button("完成（\(selected.wrappedValue.count)）") { selecting = nil }.padding()
         }
         .task { if users.isEmpty { await loadUsers() } }
     }
@@ -282,12 +303,17 @@ struct ScheduleAuditScreen: View {
     }
 
     private func loadUsers() async {
+        guard !loadingUsers else { return }
+        loadingUsers = true
+        usersError = nil
+        defer { loadingUsers = false }
         do {
-            submitError = nil
             let raw = try await Net.shared.post("SIPAIIS_Base/user/getUnitForTree_User.do")
+            try Task.checkCancellation()
             users = FormOption.treeOptions(from: raw, users: true)
-            if users.isEmpty { submitError = "后台未返回可选人员。" }
-        } catch { submitError = error.localizedDescription }
+        } catch {
+            if !Task.isCancelled { usersError = error.localizedDescription }
+        }
     }
 
     private func submit() async {
