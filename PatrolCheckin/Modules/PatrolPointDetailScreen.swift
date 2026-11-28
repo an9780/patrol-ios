@@ -61,7 +61,7 @@ final class PointDetailStore: ObservableObject {
                 ["id": recordId])
             return Net.isOK(raw)
         } catch {
-            error = error?.isEmpty == false ? error : error?.description
+            self.error = error.localizedDescription
             return false
         }
     }
