@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct PointHistoryScreen: View {
+    @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     let pointId: String
     let pointName: String
@@ -70,7 +71,7 @@ struct PointHistoryScreen: View {
         .environment(\.timeZone, Self.zone)
         .background(C.bg)
         .navigationBarHidden(true)
-        .task(id: reloadCount) { await load(window: query) }
+        .task(id: [reloadCount, app.foregroundRefresh]) { await load(window: query) }
         .sheet(item: $editingDate) { boundary in
             VStack(spacing: 16) {
                 BlueHeader(title: "选择" + boundary.rawValue, back: { editingDate = nil })
@@ -151,7 +152,7 @@ struct PointHistoryScreen: View {
             return
         }
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/mpoint/getHistory.do",
                 ["bizId": bizID, "ids": id, "sort": "insdt", "order": "desc",
                  "sdt": Self.timestamp.string(from: window.start), "edt": Self.timestamp.string(from: window.end)])

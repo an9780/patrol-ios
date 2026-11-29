@@ -58,7 +58,7 @@ final class FaultStore: ObservableObject {
         rows = []
         defer { if requestNumber == request { loading = false } }
         do {
-            let raw = try await Net.shared.post(tab.path, tab.params(unit: unit, search: search))
+            let raw = try await Net.shared.query(tab.path, tab.params(unit: unit, search: search))
             try Task.checkCancellation()
             guard requestNumber == request else { return }
             rows = FaultStore.rows(from: raw, tab: tab)
@@ -216,7 +216,7 @@ struct FaultScreen: View {
                     HistoryListScreen(abnormal: tab == .abnormity).environmentObject(app)
                 }
             }
-            .task { await reload() }
+            .task(id: app.foregroundRefresh) { await reload() }
         }
         .navigationViewStyle(.stack)
     }

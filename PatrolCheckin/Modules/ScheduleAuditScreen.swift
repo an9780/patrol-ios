@@ -277,7 +277,7 @@ struct ScheduleAuditScreen: View {
         loadError = nil
         defer { loading = false }
         do {
-            let raw = try await Net.shared.get(
+            let raw = try await Net.shared.getQuery(
                 "SIPAIIS_DataCenter/work/processAdjustment/showActCommDetail.do", ["taskId": taskId])
             let envelope = Net.dict(raw)
             var result = Net.dict(envelope["result"])

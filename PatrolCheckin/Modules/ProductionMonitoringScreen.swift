@@ -24,10 +24,11 @@ struct ProductionMonitoringScreen: View {
         let unit: String
         let section: String
         let signal: String
+        let refresh: Int
     }
 
     private var filter: PointFilter {
-        PointFilter(unit: app.unit, section: sectionCode, signal: signal)
+        PointFilter(unit: app.unit, section: sectionCode, signal: signal, refresh: app.foregroundRefresh)
     }
 
     private struct Reading: Identifiable {
@@ -99,6 +100,13 @@ struct ProductionMonitoringScreen: View {
                 async let centralOptions: Void = loadGroups()
                 _ = await (allPointOptions, centralOptions)
             }
+            .onChange(of: app.foregroundRefresh) { _ in
+                if tab == 0 && groups.isEmpty {
+                    Task { await loadGroups() }
+                } else if tab == 1 && !sectionsLoaded {
+                    Task { await loadSections() }
+                }
+            }
             .navigationBarHidden(true)
         }
         .navigationViewStyle(.stack)
@@ -125,7 +133,7 @@ struct ProductionMonitoringScreen: View {
             .listStyle(.plain)
             .refreshable { await loadGroupPoints() }
         }
-        .task(id: group) { await loadGroupPoints() }
+        .task(id: [group, String(app.foregroundRefresh)]) { await loadGroupPoints() }
     }
 
     private func readingLink(_ point: Reading) -> some View {
@@ -145,11 +153,14 @@ struct ProductionMonitoringScreen: View {
     private func loadGroups() async {
         centralError = nil
         do {
-            let response = try await Net.shared.post(
+            let response = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/scadaPic/getlist4Combo.do",
                 ["companyId": app.unit, "type": "1"])
             try Task.checkCancellation()
-            groups = Net.array(response).compactMap { item in
+            guard let rows = Net.objectRows(response) else {
+                throw APIError.message(Net.message(response, fallback: "监视范围加载失败"))
+            }
+            groups = rows.compactMap { item in
                 let id = Net.str(item, "id")
                 let name = Net.str(item, "text")
                 guard !id.isEmpty, !name.isEmpty, FormOption.showsProcessItem(name) else { return nil }
@@ -174,12 +185,15 @@ struct ProductionMonitoringScreen: View {
         centralError = nil
         defer { if requestedGroup == group { centralLoading = false } }
         do {
-            let response = try await Net.shared.post(
+            let response = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/scadaPic/getMPointList.do",
                 ["companyId": app.unit, "pid": requestedGroup])
             try Task.checkCancellation()
             guard requestedGroup == group else { return }
-            centralPoints = Net.array(response).compactMap { item in
+            guard let rows = Net.objectRows(response) else {
+                throw APIError.message(Net.message(response, fallback: "测点加载失败"))
+            }
+            centralPoints = rows.compactMap { item in
                 makeReading(Net.dict(item["mPoint"]))
             }
         } catch {
@@ -219,7 +233,7 @@ struct ProductionMonitoringScreen: View {
         defer { if requestNumber == request { loading = false } }
         error = nil
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/processSection/getMPointByProcessSection4APP.do",
                 ["bizid": current.unit, "processSectionCode": current.section,
                  "page": String(requestedPage), "rows": "20", "sort": "ParmName", "signaltype": current.signal])
@@ -249,7 +263,7 @@ struct ProductionMonitoringScreen: View {
         sectionError = nil
         sectionsLoaded = false
         do {
-            let raw = try await Net.shared.post("SIPAIIS_DataCenter/work/processSection/getlist.do",
+            let raw = try await Net.shared.query("SIPAIIS_DataCenter/work/processSection/getlist.do",
                 ["unitId": app.unit, "page": "1", "rows": "1000"])
             try Task.checkCancellation()
             let root = Net.dict(raw)

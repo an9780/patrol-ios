@@ -4,40 +4,73 @@ import Foundation
 
 enum APIError: LocalizedError {
     case message(String)
+    case authenticationRequired
     var errorDescription: String? {
-        switch self { case .message(let m): return m }
+        switch self {
+        case .message(let message): return message
+        case .authenticationRequired: return "登录会话已失效，请重新登录"
+        }
     }
 }
 
 /// 绝大多数接口都是 POST + form-urlencoded + header token，
 /// 返回 JSON。这里统一封装，各模块只描述路径和参数。
+@MainActor
 final class Net {
     static let shared = Net()
-    let base = "https://omp.gdgyep.com"
+    nonisolated static let server = "https://omp.gdgyep.com"
+    let base: String
+    private let session: URLSession
 
     private(set) var token = ""
     private(set) var userid = ""
     private(set) var caption = ""
     private(set) var bizid = ""
     private(set) var roleIDs: [String] = []
+    private var account: String?
+    private var sessionPassword: String?
+    private var sessionID = UUID()
+    private var tokenRevision = 0
+    private var refreshTask: Task<Void, Error>?
+    private var lastRefreshAttempt: TimeInterval?
 
-    private static let session: URLSession = {
+    init(session: URLSession? = nil, base: String = Net.server) {
+        self.base = base
+        if let session {
+            self.session = session
+            return
+        }
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 25
         cfg.timeoutIntervalForResource = 40
-        return URLSession(configuration: cfg)
-    }()
+        self.session = URLSession(configuration: cfg)
+    }
 
-    func setSession(token: String, userid: String, caption: String, bizid: String) {
-        self.token = token
-        self.userid = userid
-        self.caption = caption
-        self.bizid = bizid
+    private func apply(_ session: LoginResp) {
+        token = session.token
+        userid = session.userid
+        caption = session.caption
+        bizid = session.bizid
+        roleIDs = session.roleIDs
+        tokenRevision += 1
     }
 
     func clear() {
+        sessionID = UUID()
+        refreshTask?.cancel()
+        refreshTask = nil
+        lastRefreshAttempt = nil
+        account = nil
+        sessionPassword = nil
         roleIDs = []
         token = ""; userid = ""; caption = ""; bizid = ""
+    }
+
+    func updateSessionPassword(_ password: String, for user: String) {
+        guard account == user else { return }
+        refreshTask?.cancel()
+        sessionPassword = password
+        lastRefreshAttempt = nil
     }
 
     // MARK: 文件上传（multipart，对应 base/updateFile.do）
@@ -91,24 +124,40 @@ final class Net {
         .data(using: .utf8) ?? Data()
     }
 
-    /// form 提交（绝大多数接口）
-    func post(_ path: String, _ form: [String: String] = [:]) async throws -> Any {
+    private func formRequest(_ path: String, _ form: [String: String]) -> URLRequest {
         var req = URLRequest(url: URL(string: base + "/" + path)!)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         if !token.isEmpty { req.setValue(token, forHTTPHeaderField: "token") }
         req.httpBody = encode(form)
-        return try await send(req)
+        return req
+    }
+
+    func post(_ path: String, _ form: [String: String] = [:]) async throws -> Any {
+        try await send(formRequest(path, form))
+    }
+
+    // 只有调用方明确标记为查询的请求可以在会话恢复后重试。
+    func query(_ path: String, _ form: [String: String] = [:]) async throws -> Any {
+        try await sendQuery(formRequest(path, form))
+    }
+
+    private func jsonRequest(_ path: String, _ json: Any, includeToken: Bool) throws -> URLRequest {
+        var req = URLRequest(url: URL(string: base + "/" + path)!)
+        req.httpMethod = "POST"
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        if includeToken && !token.isEmpty { req.setValue(token, forHTTPHeaderField: "token") }
+        req.httpBody = try JSONSerialization.data(withJSONObject: json)
+        return req
     }
 
     /// JSON 提交（仅登录等少数接口）
     func postJSON(_ path: String, _ json: [String: Any], acceptsPlainSuccess: Bool = false) async throws -> Any {
-        var req = URLRequest(url: URL(string: base + "/" + path)!)
-        req.httpMethod = "POST"
-        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        if !token.isEmpty { req.setValue(token, forHTTPHeaderField: "token") }
-        req.httpBody = try JSONSerialization.data(withJSONObject: json)
-        return try await send(req, acceptsPlainSuccess: acceptsPlainSuccess)
+        try await send(jsonRequest(path, json, includeToken: true), acceptsPlainSuccess: acceptsPlainSuccess)
+    }
+
+    func postJSONArray(_ path: String, _ rows: [[String: String]]) async throws -> Any {
+        try await send(jsonRequest(path, rows, includeToken: true))
     }
 
     private func getRequest(_ path: String, _ fields: [String: String]) throws -> URLRequest {
@@ -124,6 +173,10 @@ final class Net {
 
     func get(_ path: String, _ fields: [String: String]) async throws -> Any {
         try await send(try getRequest(path, fields))
+    }
+
+    func getQuery(_ path: String, _ fields: [String: String]) async throws -> Any {
+        try await sendQuery(try getRequest(path, fields))
     }
 
     func downloadKnowledgeFile(path: String, displayName: String) async throws -> URL {
@@ -150,7 +203,7 @@ final class Net {
     }
 
     private func downloadAttachment(_ request: URLRequest, displayName: String) async throws -> URL {
-        let (temporary, response) = try await Self.session.download(for: request, delegate: AttachmentDownloadDelegate())
+        let (temporary, response) = try await session.download(for: request, delegate: AttachmentDownloadDelegate())
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               http.mimeType != "application/json", http.mimeType != "text/html" else {
             throw APIError.message("服务器未返回可下载的附件")
@@ -165,10 +218,11 @@ final class Net {
     }
 
     private func send(_ req: URLRequest, acceptsPlainSuccess: Bool = false) async throws -> Any {
-        let (data, resp) = try await Net.session.data(for: req)
+        let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse else {
             throw APIError.message("无响应")
         }
+        if http.statusCode == 401 { throw APIError.authenticationRequired }
         guard http.statusCode == 200 else {
             throw APIError.message("HTTP \(http.statusCode)")
         }
@@ -187,13 +241,90 @@ final class Net {
         throw APIError.message(String(s.prefix(120)))
     }
 
+    private func sendQuery(_ request: URLRequest) async throws -> Any {
+        let identity = sessionID
+        let revision = tokenRevision
+        var originalResponse: Any?
+        do {
+            let response = try await send(request)
+            try Task.checkCancellation()
+            guard identity == sessionID else { throw CancellationError() }
+            if !Self.explicitlyExpired(response) {
+                let body = Self.dict(response)
+                // 仅有 10001 的回包未说明原因，允许一次会话恢复尝试。
+                guard body.count == 1, Self.int(body, "code") == 10001 else { return response }
+                originalResponse = response
+            }
+        } catch APIError.authenticationRequired {
+            // HTTP 401 同样进入会话恢复。
+        }
+
+        try Task.checkCancellation()
+        let recovered = (try? await restoreSession(identity: identity, revision: revision)) ?? false
+        try Task.checkCancellation()
+        guard identity == sessionID else { throw CancellationError() }
+        guard recovered else {
+            if let originalResponse {
+                throw APIError.message(Self.message(originalResponse, fallback: "数据加载失败"))
+            }
+            throw APIError.authenticationRequired
+        }
+
+        var retry = request
+        retry.setValue(token, forHTTPHeaderField: "token")
+        let response = try await send(retry)
+        try Task.checkCancellation()
+        guard identity == sessionID else { throw CancellationError() }
+        if Self.explicitlyExpired(response) { throw APIError.authenticationRequired }
+        let body = Self.dict(response)
+        if body.count == 1, Self.int(body, "code") == 10001 {
+            throw APIError.message(Self.message(response, fallback: "数据加载失败"))
+        }
+        return response
+    }
+
+    private static func explicitlyExpired(_ response: Any) -> Bool {
+        let body = dict(response)
+        guard !isOK(response) else { return false }
+        let expires = ["登录过期", "登录已过期", "登录失效", "会话已过期", "请重新登录",
+                       "token过期", "token已过期", "token失效", "token expired", "invalid token"]
+        return ["msg", "message", "error"].contains { key in
+            let description = str(body, key).lowercased()
+            return expires.contains { description.contains($0) }
+        }
+    }
+
+    private func restoreSession(identity: UUID, revision: Int) async throws -> Bool {
+        guard sessionID == identity else { throw CancellationError() }
+        guard let account, let sessionPassword else { return false }
+        if tokenRevision != revision { return true }
+        if let refreshTask {
+            try await refreshTask.value
+            return true
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        if let lastRefreshAttempt, now - lastRefreshAttempt < 30 { return false }
+        lastRefreshAttempt = now
+        let task = Task {
+            defer { if sessionID == identity { refreshTask = nil } }
+            let session = try await authenticate(user: account, password: sessionPassword)
+            try Task.checkCancellation()
+            guard sessionID == identity, session.userid == userid else { throw CancellationError() }
+            apply(session)
+        }
+        refreshTask = task
+        try await task.value
+        return true
+    }
+
     // MARK: 便捷取值
 
-    static func dict(_ any: Any?) -> [String: Any] {
+    nonisolated static func dict(_ any: Any?) -> [String: Any] {
         (any as? [String: Any]) ?? [:]
     }
 
-    static func array(_ any: Any?, key: String? = nil) -> [[String: Any]] {
+    nonisolated static func array(_ any: Any?, key: String? = nil) -> [[String: Any]] {
         let value: Any?
         if let key = key {
             value = (any as? [String: Any])?[key]
@@ -203,7 +334,7 @@ final class Net {
         return objectRows(value) ?? []
     }
 
-    static func objectRows(_ value: Any?) -> [[String: Any]]? {
+    nonisolated static func objectRows(_ value: Any?) -> [[String: Any]]? {
         if let rows = value as? [[String: Any]] { return rows }
         if let string = value as? String,
            let decoded = try? JSONSerialization.jsonObject(with: Data(string.utf8)) {
@@ -211,20 +342,20 @@ final class Net {
         }
         return nil
     }
-    static func str(_ d: [String: Any], _ k: String) -> String {
+    nonisolated static func str(_ d: [String: Any], _ k: String) -> String {
         if d[k] is NSNull { return "" }
         if let v = d[k] as? String { return v }
         if let v = d[k] { return String(describing: v) }
         return ""
     }
-    static func int(_ d: [String: Any], _ k: String) -> Int {
+    nonisolated static func int(_ d: [String: Any], _ k: String) -> Int {
         if let v = d[k] as? Int { return v }
         if let s = d[k] as? String, let v = Int(s) { return v }
         return 0
     }
 
     /// 统一成功判定：服务端不同接口返回 {"code":1} / {"status":true} / {"suc":true} / {"success":true}
-    static func isOK(_ any: Any) -> Bool {
+    nonisolated static func isOK(_ any: Any) -> Bool {
         let d = dict(any)
         if int(d, "code") == 1 { return true }
         for k in ["status", "suc", "success", "result"] {
@@ -233,7 +364,7 @@ final class Net {
         return false
     }
 
-    static func message(_ any: Any, fallback: String? = nil) -> String {
+    nonisolated static func message(_ any: Any, fallback: String? = nil) -> String {
         let d = dict(any)
         for k in ["msg", "message", "error"] {
             let s = fallback == nil ? str(d, k) : (d[k] as? String ?? "")
@@ -254,35 +385,47 @@ struct LoginResp {
     let userid: String
     let caption: String
     let bizid: String
-    let roles: [String]
+    let roleIDs: [String]
     let totalLoginHours: String
     let lastLogin: String
 }
 
 extension Net {
     func login(user: String, password: String) async throws -> LoginResp {
-        let any = try await postJSON(
-            "SIPAIIS_Base/j_spring_security_check",
-            ["j_username": user, "j_password": password, "verCode": "64368180"]
-        )
+        let loginAttempt = sessionID
+        let session = try await authenticate(user: user, password: password)
+        try Task.checkCancellation()
+        guard sessionID == loginAttempt else { throw CancellationError() }
+        clear()
+        account = user
+        sessionPassword = password
+        apply(session)
+        return session
+    }
+
+    private func authenticate(user: String, password: String) async throws -> LoginResp {
+        let request = try jsonRequest("SIPAIIS_Base/j_spring_security_check", [
+            "j_username": user, "j_password": password, "verCode": "64368180"
+        ], includeToken: false)
+        let any: Any
+        do {
+            any = try await send(request)
+        } catch APIError.authenticationRequired {
+            throw APIError.message("账号验证失败，请检查账号或密码")
+        }
         let d = Net.dict(any)
         guard let t = d["Access_Token"] as? String, !t.isEmpty else {
             throw APIError.message("账号或密码不对")
         }
         let res = Net.dict(d["res"])
         let rolesArr = Net.array(res["roles"])
-        roleIDs = rolesArr.map { Net.str($0, "id") }.filter { !$0.isEmpty }
-        let roles = rolesArr.compactMap { $0["name"] as? String }
+        let roleIDs = rolesArr.map { Net.str($0, "id") }.filter { !$0.isEmpty }
         let biz = rolesArr.map { Net.str($0, "bizid") }.first { !$0.isEmpty } ?? Net.str(res, "bizid")
-        setSession(token: t,
-                   userid: Net.str(res, "id"),
-                   caption: Net.str(res, "caption"),
-                   bizid: biz)
         let hours = Double(Net.str(res, "totaltime")).flatMap { value in
             value.isFinite && value >= 0 ? String(format: "%.0f", value.rounded()) : nil
         } ?? ""
         return LoginResp(token: t, userid: Net.str(res, "id"),
-                         caption: Net.str(res, "caption"), bizid: biz, roles: roles,
+                         caption: Net.str(res, "caption"), bizid: biz, roleIDs: roleIDs,
                          totalLoginHours: hours, lastLogin: Net.str(res, "lastlogintime"))
     }
 }

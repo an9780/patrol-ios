@@ -11,7 +11,7 @@ enum RememberedLogin {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "com.patrol.checkin.login",
-            kSecAttrAccount as String: Net.shared.base
+            kSecAttrAccount as String: Net.server
         ]
     }
 

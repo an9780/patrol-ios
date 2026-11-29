@@ -201,7 +201,7 @@ struct EquipmentCardScreen: View {
         detailError = nil
         defer { loadingDetail = false }
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_Equipment/equipment/doview4Id.do", ["id": equipmentId])
             try Task.checkCancellation()
             let root = Net.dict(raw)
@@ -228,7 +228,7 @@ struct EquipmentCardScreen: View {
         defer { loadingRecords = false }
         do {
             let unitId = value(Net.dict(equipment["unit"]), "id")
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_Equipment/maintenance/getMaintenanceDetailList.do",
                 ["page": "1", "rows": "50", "sort": "id", "type": "2", "order": "desc",
                  "unitId": unitId.isEmpty ? app.unit : unitId, "equipmentId": equipmentId])

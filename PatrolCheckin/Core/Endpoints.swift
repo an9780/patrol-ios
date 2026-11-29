@@ -57,7 +57,7 @@ enum Endpoints {
         .init(path: "SIPAIIS_Patrol/timeEfficiency/patrolRecord/updatePatrolPointByAPP.do",
               module: "巡检", params: ["id"], verified: true),
         .init(path: "SIPAIIS_Patrol/timeEfficiency/patrolRecord/updatePatrolRecordByAPP.do",
-              module: "巡检", params: ["id", "status"]),
+              module: "巡检", params: ["id", "workResult", "workerId"]),
         .init(path: "SIPAIIS_Patrol/timeEfficiency/patrolContentsRecord/getPatrolContents4APP.do",
               module: "巡检", params: ["patrolRecordId", "patrolPointId", "unitId", "type", "equipmentId"]),
         .init(path: "SIPAIIS_Patrol/timeEfficiency/patrolContentsRecord/updatePatrolContents.do",
@@ -79,7 +79,7 @@ enum Endpoints {
         .init(path: "SIPAIIS_Patrol/timeEfficiency/patrolRecord/subEquipment4APP.do",
               module: "巡检", params: ["id"]),
         .init(path: "SIPAIIS_Patrol/timeEfficiency/workerPosition/saveBatch.do",
-              module: "定位", params: ["list"]),
+              module: "定位", params: ["latitude", "longitude", "insdt", "insuser", "time", "patrolRecordId"]),
 
         // ---------- 故障 / 缺陷 ----------
         .init(path: "SIPAIIS_DataCenter/maintenance/abnormity/getList.do", module: "故障",

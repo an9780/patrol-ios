@@ -58,6 +58,7 @@ final class AppState: ObservableObject {
     @Published var tab = 0
     @Published private(set) var rememberPassword: Bool
     @Published private(set) var autoLogin: Bool
+    @Published private(set) var foregroundRefresh = 0
     private var attemptedAutoLogin = false
 
     init() {
@@ -100,6 +101,22 @@ final class AppState: ObservableObject {
     func savedPassword() -> String {
         guard rememberPassword else { return "" }
         return RememberedLogin.password(for: user) ?? ""
+    }
+
+    func refreshAfterReturningToForeground() {
+        guard loggedIn else { return }
+        let today = Self.today()
+        if date != today { date = today }
+        foregroundRefresh += 1
+    }
+
+    func passwordDidChange(_ password: String) {
+        Net.shared.updateSessionPassword(password, for: user)
+        if rememberPassword && !RememberedLogin.save(user: user, password: password) {
+            RememberedLogin.clear()
+            setAutoLogin(false)
+            show("新密码未能保存到钥匙串。")
+        }
     }
 
     func loginOnLaunch(password: String) async {
@@ -147,7 +164,7 @@ final class AppState: ObservableObject {
         plantError = nil
         defer { loadingPlants = false }
         do {
-            let data = try await Net.shared.get("SIPAIIS_Base/user/getUnitForTree_Workshop.do", [:])
+            let data = try await Net.shared.getQuery("SIPAIIS_Base/user/getUnitForTree_Workshop.do", [:])
             plants = FormOption.treeOptions(from: data, users: false)
             if plants.isEmpty { plantError = "暂无可选厂区" }
         } catch {
@@ -177,7 +194,9 @@ struct PatrolCheckinApp: App {
 }
 
 struct RootView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var app = AppState()
+    @State private var wasInBackground = false
 
     var body: some View {
         Group {
@@ -193,6 +212,14 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.18), value: app.toast)
+        .onChange(of: scenePhase) { phase in
+            if phase == .background {
+                wasInBackground = true
+            } else if phase == .active && wasInBackground {
+                wasInBackground = false
+                app.refreshAfterReturningToForeground()
+            }
+        }
     }
 }
 

@@ -45,7 +45,7 @@ struct KnowledgeAttachmentScreen: View {
         error = nil
         defer { loading = false }
         do {
-            let raw = try await Net.shared.get("SIPAIIS_LIBRARY/knowledge/browse", ["id": documentID])
+            let raw = try await Net.shared.getQuery("SIPAIIS_LIBRARY/knowledge/browse", ["id": documentID])
             let root = Net.dict(raw)
             guard Net.isOK(raw), let result = root["result"] else {
                 throw APIError.message("读取文档附件失败")

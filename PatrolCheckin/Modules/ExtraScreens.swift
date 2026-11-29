@@ -460,7 +460,7 @@ struct ScheduleCreateScreen: View {
         loadingOptions = true
         defer { loadingOptions = false }
         do {
-            async let plantData = Net.shared.get("SIPAIIS_Base/user/getUnitForTree_Workshop.do", [:])
+            async let plantData = Net.shared.getQuery("SIPAIIS_Base/user/getUnitForTree_Workshop.do", [:])
             async let reviewerData = Net.shared.post("SIPAIIS_Base/user/getUnitForTree_User.do", [:])
             async let typeData = Net.shared.post("SIPAIIS_Base/base/dict/data.do",
                                                 ["dictType": "Business_ProcessAdjustment", "unitId": app.unit])

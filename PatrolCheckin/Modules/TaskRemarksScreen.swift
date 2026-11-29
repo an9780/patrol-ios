@@ -6,7 +6,15 @@ struct TaskRemarksScreen: View {
     @EnvironmentObject var app: AppState
     let recordId: String
     private var key: String {
-        let identity = [Net.shared.userid, app.unit, recordId]
+        Self.key(userID: Net.shared.userid, unit: app.unit, recordID: recordId)
+    }
+
+    static func draft(userID: String, unit: String, recordID: String) -> String {
+        UserDefaults.standard.string(forKey: key(userID: userID, unit: unit, recordID: recordID)) ?? ""
+    }
+
+    private static func key(userID: String, unit: String, recordID: String) -> String {
+        let identity = [userID, unit, recordID]
         let data = (try? JSONEncoder().encode(identity)) ?? Data()
         return "taskRemark." + data.base64EncodedString()
     }

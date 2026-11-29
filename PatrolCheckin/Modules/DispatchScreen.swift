@@ -92,7 +92,7 @@ final class DispatchStore: ObservableObject {
         listError = nil
         defer { loading = false }
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/processAdjustment/getTaskList.do",
                 ["page": String(page), "rows": String(pageSize), "sort": "insdt",
                  "order": "desc", "taskIds": ""])
@@ -139,7 +139,7 @@ final class DispatchStore: ObservableObject {
         detailError = nil
         defer { loading = false }
         do {
-            let raw = try await Net.shared.get(
+            let raw = try await Net.shared.getQuery(
                 "SIPAIIS_DataCenter/work/processAdjustment/showView.do", ["id": id])
             try Task.checkCancellation()
             let res = Net.dict(Net.dict(raw)["result"])
@@ -239,6 +239,9 @@ struct DispatchScreen: View {
         }
         .background(C.bg)
         .task(id: app.unit) { await store.loadList() }
+        .onChange(of: app.foregroundRefresh) { _ in
+            Task { await store.loadList() }
+        }
         .refreshable { await store.loadList() }
     }
 

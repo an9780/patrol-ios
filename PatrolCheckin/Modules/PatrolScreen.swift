@@ -18,7 +18,8 @@ struct Shift: Identifiable, Codable {
         let e = end.count >= 16 ? String(end.dropFirst(5).prefix(11)) : end
         return "\(s) — \(e)"
     }
-    var allPointsDone: Bool { serverStatus == "3" || (!points.isEmpty && doneCount == points.count) }
+    var isSubmitted: Bool { serverStatus == "3" || serverStatus == "4" }
+    var allPointsDone: Bool { !points.isEmpty && doneCount == points.count }
     var doneCount: Int { points.filter(\.isDone).count }
 
     enum Phase: String {
@@ -40,20 +41,34 @@ struct Shift: Identifiable, Codable {
     }()
 
     private static func parseTime(_ value: String) -> Date? {
-        let time = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains("T"), let instant = ISO8601DateFormatter().date(from: trimmed) {
+            return instant
+        }
+        let time = trimmed
             .replacingOccurrences(of: "T", with: " ")
+            .replacingOccurrences(of: "/", with: "-")
         return clock.date(from: time.count == 16 ? time + ":00" : String(time.prefix(19)))
     }
 
     var startDate: Date? { Self.parseTime(start) }
 
     func phase(at now: Date) -> Phase {
-        if allPointsDone { return .done }
+        if serverStatus == "3" { return .done }
         if serverStatus == "4" { return .partial }
         if serverStatus == "5" { return .unavailable }
         if let ending = Self.parseTime(end), now >= ending { return .expired }
         if let startDate { return now < startDate ? .upcoming : .active }
         return serverStatus == "2" || doneCount > 0 ? .active : .unknown
+    }
+
+    func checkInRestriction(at now: Date) -> String? {
+        let phase = phase(at: now)
+        switch phase {
+        case .active: return nil
+        case .done, .partial: return "任务已提交"
+        default: return phase.rawValue
+        }
     }
 }
 
@@ -68,7 +83,9 @@ struct Point: Identifiable, Codable {
     var kind: String? = nil
 
     var isDone: Bool { status == "3" }
-    var supportsTapCheckIn: Bool { kind == "point" && !recordId.isEmpty }
+    var supportsTapCheckIn: Bool {
+        kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "point" && !recordId.isEmpty
+    }
     var timeText: String {
         finish.count >= 16 ? String(finish.dropFirst(11).prefix(5)) : ""
     }
@@ -87,7 +104,8 @@ final class PatrolStore: ObservableObject {
     @Published var shifts: [Shift] = []
     @Published var loading = false
     @Published var error: String?
-    @Published private(set) var checkingInRecordId: String?
+    @Published private(set) var checkingInRecords = Set<String>()
+    @Published private(set) var submittingShiftID: String?
 
     let demonstration: Bool
     init(demonstration: Bool) {
@@ -103,10 +121,11 @@ final class PatrolStore: ObservableObject {
         loading = true
         error = nil
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_Patrol/timeEfficiency/patrolRecord/getPatrolRecord4APP.do",
                 ["unitId": unit, "userid": Net.shared.userid, "type": "P",
                  "patrolDate": date, "page": "1", "rows": "100"])
+            try Task.checkCancellation()
             guard Net.dict(raw)["content1"] != nil else { throw APIError.message("服务未返回任务列表") }
             var out: [Shift] = []
             for t in Net.array(raw, key: "content1") {
@@ -120,17 +139,18 @@ final class PatrolStore: ObservableObject {
                 s.serverStatus = Net.str(t, "status")
                 s.isTemporary = Net.str(t, "patrolModelId") == "temp"
                 s.content = Net.str(t, "content")
+                s.points = shifts.first { $0.id == rid }?.points ?? []
                 out.append(s)
             }
             shifts = out
         } catch {
-            self.error = error.localizedDescription
+            if !Task.isCancelled { self.error = error.localizedDescription }
         }
         loading = false
     }
 
     func loadPoints(recordId: String) async throws -> [Point] {
-        let raw = try await Net.shared.post(
+        let raw = try await Net.shared.query(
             "SIPAIIS_Patrol/timeEfficiency/patrolPoint/getPatrolPointForRecord4APP.do",
             ["patrolRecordId": recordId, "type": "P"])
         guard let records = Net.objectRows(Net.dict(raw)["result"]) else {
@@ -161,41 +181,80 @@ final class PatrolStore: ObservableObject {
         guard !demonstration, !Net.shared.token.isEmpty else {
             throw APIError.message("请先登录正式巡检账号")
         }
-        guard checkingInRecordId == nil else { throw APIError.message("正在提交其他点位") }
+        guard submittingShiftID == nil else { throw APIError.message("任务正在提交") }
         guard let shift = shifts.first(where: { $0.id == shiftID }),
-              var current = shift.points.first(where: { $0.recordId == point.recordId && $0.id == point.id }),
-              current.supportsTapCheckIn else {
-            throw APIError.message("此点位无法直接打卡")
+              var current = shift.points.first(where: { $0.recordId == point.recordId && $0.id == point.id }) else {
+            throw APIError.message("未找到该点位，请刷新后重试")
         }
+        if let restriction = shift.checkInRestriction(at: Date()) { throw APIError.message(restriction) }
+        guard current.supportsTapCheckIn else { throw APIError.message("此点位无法直接打卡，请按点位要求核验") }
         guard !current.isDone else { throw APIError.message("此点位已打卡") }
-        guard shift.serverStatus != "3" else { throw APIError.message("任务已完成") }
-        if let begins = shift.startDate, begins > Date() {
-            throw APIError.message("任务尚未开始")
-        }
+        guard checkingInRecords.insert(current.recordId).inserted else { throw APIError.message("该点位正在打卡") }
+        defer { checkingInRecords.remove(current.recordId) }
 
-        checkingInRecordId = current.recordId
-        defer { checkingInRecordId = nil }
-        let raw = try await Net.shared.post(
-            "SIPAIIS_Patrol/timeEfficiency/patrolRecord/updatePatrolPointByAPP.do",
-            ["id": current.recordId])
-        guard Net.str(Net.dict(raw), "code") == "1" else {
-            let message = Net.str(Net.dict(raw), "msg")
-            throw APIError.message(message.isEmpty ? "后台未确认打卡" : message)
+        do {
+            let raw = try await Net.shared.post(
+                "SIPAIIS_Patrol/timeEfficiency/patrolRecord/updatePatrolPointByAPP.do",
+                ["id": current.recordId])
+            guard Net.str(Net.dict(raw), "code") == "1" else {
+                throw APIError.message(Net.message(raw, fallback: "后台未确认打卡"))
+            }
+            current.status = "3"
+        } catch is URLError {
+            // 连接中断时只查询服务端记录，避免自动重复提交。
+            guard let points = try? await loadPoints(recordId: shiftID),
+                  let confirmed = points.first(where: { $0.id == point.id && $0.recordId == point.recordId && $0.isDone })
+            else { throw APIError.message("打卡结果未确认，请刷新点位后再试") }
+            current = confirmed
         }
-
-        current.status = "3"
         if let i = shifts.firstIndex(where: { $0.id == shiftID }),
            let j = shifts[i].points.firstIndex(where: { $0.recordId == current.recordId && $0.id == point.id }) {
             shifts[i].points[j] = current
         }
     }
 
-    func refreshCheckedInPoint(_ point: Point, shiftID: String) async {
-        guard let updated = try? await loadPoints(recordId: shiftID),
-              let confirmed = updated.first(where: { $0.recordId == point.recordId && $0.id == point.id && $0.isDone }),
-              let i = shifts.firstIndex(where: { $0.id == shiftID }),
-              let j = shifts[i].points.firstIndex(where: { $0.recordId == point.recordId && $0.id == point.id }) else { return }
-        shifts[i].points[j] = confirmed
+    func submit(shiftID: String, remarks: String, location: PatrolSubmissionLocation) async throws {
+        guard !demonstration, !Net.shared.token.isEmpty, !Net.shared.userid.isEmpty else {
+            throw APIError.authenticationRequired
+        }
+        guard submittingShiftID == nil, checkingInRecords.isEmpty else {
+            throw APIError.message("请等当前打卡结束后再提交")
+        }
+        guard let shift = shifts.first(where: { $0.id == shiftID }), !shift.points.isEmpty else {
+            throw APIError.message("点位未加载，请先刷新")
+        }
+        if let restriction = shift.checkInRestriction(at: Date()) { throw APIError.message(restriction) }
+        guard shift.allPointsDone || !remarks.isEmpty else {
+            throw APIError.message("请填写未巡检点位的原因")
+        }
+
+        submittingShiftID = shiftID
+        defer { submittingShiftID = nil }
+        let workerID = Net.shared.userid
+        let fix = try await location.read()
+        guard Net.shared.userid == workerID else { throw APIError.authenticationRequired }
+        if let restriction = shift.checkInRestriction(at: Date()) { throw APIError.message(restriction) }
+        let result = try await Net.shared.postJSONArray(
+            "SIPAIIS_Patrol/timeEfficiency/workerPosition/saveBatch.do",
+            [fix.payload(for: shiftID, workerID: workerID)])
+        guard Net.str(Net.dict(result), "code") == "1" else {
+            throw APIError.message(Net.message(result, fallback: "现场位置上传失败"))
+        }
+        guard Net.shared.userid == workerID else { throw APIError.authenticationRequired }
+        let response: Any
+        do {
+            response = try await Net.shared.post(
+                "SIPAIIS_Patrol/timeEfficiency/patrolRecord/updatePatrolRecordByAPP.do",
+                ["id": shiftID, "workResult": remarks, "workerId": workerID])
+        } catch is URLError {
+            throw APIError.message("提交结果未确认，请返回任务列表刷新查看")
+        }
+        guard Net.str(Net.dict(response), "code") == "1" else {
+            throw APIError.message(Net.message(response, fallback: "后台未确认任务提交"))
+        }
+        if let index = shifts.firstIndex(where: { $0.id == shiftID }) {
+            shifts[index].serverStatus = shift.allPointsDone ? "3" : "4"
+        }
     }
 
     func markSample(_ point: Point, shiftID: String) {
@@ -237,14 +296,21 @@ struct PatrolScreen: View {
         store.shifts.filter { $0.isTemporary == (tabIndex == 1) }
     }
     @State private var tabIndex = 0        // 0=日常 1=临时
+    @State private var listVisible = false
 
     var body: some View {
         NavigationView {
             content
                 .navigationBarHidden(true)
+                .onAppear { listVisible = true }
+                .onDisappear { listVisible = false }
         }
         .navigationViewStyle(.stack)
         .task { await store.load(unit: app.unit, date: app.date) }
+        .onChange(of: app.foregroundRefresh) { _ in
+            guard listVisible else { return }
+            Task { await store.load(unit: app.unit, date: app.date) }
+        }
     }
 
     private var content: some View {
@@ -383,7 +449,7 @@ struct PatrolScreen: View {
         case .done: return Color(hex: 0x70D9EF)
         case .partial: return trailing ? Color(hex: 0xFF666B) : C.bar
         case .active: return C.bar
-        case .expired: return Color(hex: 0xC78751)
+        case .expired: return Color(hex: 0xE95660)
         default: return Color(hex: 0xBDBDBD)
         }
     }
@@ -391,7 +457,8 @@ struct PatrolScreen: View {
     private func statusColor(_ phase: Shift.Phase) -> Color {
         switch phase {
         case .done: return Color(hex: 0x338DA0)
-        case .partial, .expired: return Color(hex: 0x9A4B09)
+        case .partial: return Color(hex: 0x9A4B09)
+        case .expired: return Color(hex: 0xBB3947)
         case .active: return C.bar
         default: return C.sub
         }
@@ -410,8 +477,13 @@ struct PatrolDetailScreen: View {
     @State private var loadingDetails = true
     @State private var showRemarks = false
     @State private var showImages = false
+    @State private var confirmSubmission = false
+    @State private var pendingRemarks = ""
+    @State private var submissionMessage: String?
+    @State private var pointErrors: [String: String] = [:]
 
     private var shift: Shift? { store.shifts.first { $0.id == shiftId } }
+    private var submittingShift: Bool { store.submittingShiftID == shiftId }
     private let cols = [GridItem(.flexible(), spacing: 0), GridItem(.flexible(), spacing: 0)]
 
     var body: some View {
@@ -425,7 +497,9 @@ struct PatrolDetailScreen: View {
                             .font(.system(size: 18, weight: .medium))
                             .foregroundColor(.white)
                             .frame(width: 30, height: 30)
-                    }.accessibilityLabel("返回任务列表")
+                    }
+                    .accessibilityLabel("返回任务列表")
+                    .disabled(submittingShift)
                     Spacer()
                     Text("任务详情")
                         .font(.system(size: 15)).foregroundColor(.white)
@@ -486,6 +560,16 @@ struct PatrolDetailScreen: View {
             )
             .padding(.top, -15)
 
+            if let submissionMessage {
+                Text(submissionMessage)
+                    .font(.footnote)
+                    .foregroundColor(s?.isSubmitted == true ? C.text : Color(hex: 0xA82D3A))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 15)
+                    .padding(.vertical, 8)
+                    .background(Color.white)
+            }
+
             // 底部操作栏（62dp）
             HStack(spacing: 0) {
                 Button { showReport = true } label: {
@@ -502,19 +586,20 @@ struct PatrolDetailScreen: View {
                 .buttonStyle(.plain)
                 .disabled(store.demonstration)
                 Spacer()
-                Button {
-                    if store.demonstration {
-                        app.show(s?.allPointsDone == true ? "本地演示已完成" : "请先点选所有示例点位")
-                    } else {
-                        app.show("请在支持现场核验的客户端完成巡检")
+                Button { prepareSubmission() } label: {
+                    HStack(spacing: 6) {
+                        if submittingShift { ProgressView().tint(.white) }
+                        Text(submittingShift ? "提交中…" : s?.isSubmitted == true ? "已提交" : "完成")
+                            .font(.system(size: 15))
                     }
-                } label: {
-                    Text("完  成")
-                        .font(.system(size: 15)).foregroundColor(.white)
-                        .frame(width: 100, height: 33)
-                        .background(C.blue)
-                        .cornerRadius(5)
+                    .foregroundColor(.white)
+                    .frame(width: 108, height: 44)
+                    .background(s?.isSubmitted == true ? C.sub : C.blue)
+                    .cornerRadius(5)
                 }
+                .buttonStyle(.plain)
+                .disabled(submittingShift || s?.isSubmitted == true)
+                .accessibilityIdentifier("submit-patrol")
                 .padding(.trailing, 15)
             }
             .frame(height: 62)
@@ -522,6 +607,14 @@ struct PatrolDetailScreen: View {
         }
         .navigationBarHidden(true)
         .task { await loadDetails() }
+        .alert("确认提交巡检任务", isPresented: $confirmSubmission) {
+            Button("取消", role: .cancel) { }
+            Button("提交") { Task { await submit() } }
+        } message: {
+            Text(shift?.allPointsDone == true
+                 ? "提交时将上传本次现场定位。"
+                 : "还有点位未检查。提交时会一并上传备注和本次现场定位。")
+        }
         .fullScreenCover(isPresented: $showReport) {
             FaultReportScreen(patrolRecordID: shiftId).environmentObject(app)
         }
@@ -547,22 +640,62 @@ struct PatrolDetailScreen: View {
         loadingDetails = false
     }
 
+    private func prepareSubmission() {
+        submissionMessage = nil
+        guard let shift else {
+            submissionMessage = "任务未加载，请返回任务列表刷新"
+            return
+        }
+        if store.demonstration {
+            app.show(shift.allPointsDone ? "本地演示已完成" : "请先点选所有示例点位")
+            return
+        }
+        if let restriction = shift.checkInRestriction(at: Date()) {
+            submissionMessage = restriction
+            return
+        }
+        guard !loadingDetails, detailsError == nil, !shift.points.isEmpty else {
+            submissionMessage = "点位未加载完成，请稍后重试"
+            return
+        }
+        guard store.checkingInRecords.isEmpty else {
+            submissionMessage = "请等当前点位打卡结束后再提交"
+            return
+        }
+        pendingRemarks = TaskRemarksScreen.draft(userID: Net.shared.userid, unit: app.unit, recordID: shiftId)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard shift.allPointsDone || !pendingRemarks.isEmpty else {
+            submissionMessage = "还有 \(shift.points.count - shift.doneCount) 个未巡检点位。请完成打卡，或填写备注说明原因后提交。"
+            return
+        }
+        confirmSubmission = true
+    }
+
+    private func submit() async {
+        submissionMessage = nil
+        do {
+            try await store.submit(shiftID: shiftId, remarks: pendingRemarks, location: PatrolSubmissionLocation())
+            submissionMessage = "巡检任务提交成功"
+        } catch {
+            submissionMessage = error.localizedDescription
+        }
+    }
+
     /// 照 item_pro_point.xml
     private func pointCard(_ p: Point) -> some View {
         let canCheckIn = store.demonstration || p.supportsTapCheckIn
-        let submitting = store.checkingInRecordId == p.recordId
+        let submitting = store.checkingInRecords.contains(p.recordId)
         let pointStatus = p.isDone ? "已完成" : canCheckIn ? "待巡检" : "不可直接打卡"
         return Button {
             if store.demonstration {
                 store.markSample(p, shiftID: shiftId)
             } else {
+                pointErrors[p.id] = nil
                 Task {
                     do {
                         try await store.checkIn(p, shiftID: shiftId)
-                        app.show("打卡成功")
-                        await store.refreshCheckedInPoint(p, shiftID: shiftId)
                     } catch {
-                        app.show("打卡失败：\(error.localizedDescription)")
+                        pointErrors[p.id] = error.localizedDescription
                     }
                 }
             }
@@ -584,17 +717,29 @@ struct PatrolDetailScreen: View {
                         .frame(maxWidth: .infinity).frame(height: 20)
                 }
 
-                Text(submitting ? "正在打卡…" : (p.isDone || canCheckIn ? p.dateLine : pointStatus))
-                    .font(.system(size: 12)).foregroundColor(C.pointArea)
-                    .frame(maxWidth: .infinity).frame(height: 25)
+                HStack(spacing: 5) {
+                    if submitting { ProgressView().scaleEffect(0.65) }
+                    Text(submitting ? "正在打卡…" : (p.isDone || canCheckIn ? p.dateLine : pointStatus))
+                        .font(.system(size: 12))
+                        .foregroundColor(C.pointArea)
+                }
+                .frame(maxWidth: .infinity, minHeight: 25)
+                if let reason = pointErrors[p.id] {
+                    Text(reason)
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(hex: 0xA82D3A))
+                        .multilineTextAlignment(.center)
+                        .padding(.bottom, 4)
+                }
             }
             .padding(5)
-            .background(p.isDone ? C.pointCom : C.pointUncom)
+            .background(p.isDone ? C.pointCom : submitting ? C.doingBg : C.pointUncom)
             .cornerRadius(5)
             .shadow(color: .black.opacity(0.12), radius: 2, y: 2)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(loadingDetails || p.isDone || !canCheckIn || store.checkingInRecordId != nil)
+        .disabled(loadingDetails || p.isDone || submitting || submittingShift)
         .accessibilityIdentifier("point-" + p.id)
         .accessibilityValue(submitting ? "正在打卡" : pointStatus)
     }

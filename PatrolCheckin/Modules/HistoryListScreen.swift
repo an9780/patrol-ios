@@ -58,7 +58,7 @@ final class HistoryStore: ObservableObject {
             parameters["status"] = "1"
         }
         do {
-            let raw = try await Net.shared.post(path, parameters)
+            let raw = try await Net.shared.query(path, parameters)
             try Task.checkCancellation()
             guard request == requestNumber else { return }
             let root = Net.dict(raw)

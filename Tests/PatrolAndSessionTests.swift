@@ -1,0 +1,134 @@
+import Foundation
+import XCTest
+@testable import PatrolCheckin
+
+final class PatrolAndSessionTests: XCTestCase {
+    func testMorningShiftsAreExpiredAt1307() {
+        let clock = DateFormatter()
+        clock.locale = Locale(identifier: "en_US_POSIX")
+        clock.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        clock.dateFormat = "yyyy-MM-dd HH:mm"
+        let now = clock.date(from: "2026-11-29 13:07")!
+        let slots = [("08:00", "10:00"), ("10:00", "12:00"), ("14:00", "16:00"), ("16:00", "18:00")]
+        let phases = slots.map { start, end -> Shift.Phase in
+            var shift = Shift(id: start, name: "巡检", start: "2026-11-29 " + start,
+                              end: "2026-11-29 " + end, resultId: "")
+            shift.serverStatus = "1"
+            return shift.phase(at: now)
+        }
+        XCTAssertEqual(phases, [.expired, .expired, .upcoming, .upcoming])
+    }
+
+    func testCheckedPointsDoNotMarkAnUnsubmittedShiftComplete() {
+        let now = Date(timeIntervalSince1970: 1_767_249_000)
+        var shift = Shift(id: "shift", name: "巡检", start: "", end: "", resultId: "")
+        shift.serverStatus = "2"
+        shift.points = [Point(id: "point", recordId: "record", name: "点位", area: "",
+                              status: "3", worker: "", finish: "")]
+        XCTAssertTrue(shift.allPointsDone)
+        XCTAssertEqual(shift.phase(at: now), .active)
+        shift.serverStatus = "3"
+        XCTAssertEqual(shift.phase(at: now), .done)
+    }
+
+    @MainActor
+    func testOldSessionIsReplacedAndReadIsRetried() async throws {
+        let (net, session) = makeNetwork()
+        defer { session.invalidateAndCancel() }
+        _ = try await net.login(user: "test-user", password: "test-password")
+        let result = try await net.query("reads/once")
+        XCTAssertTrue(Net.isOK(result))
+        XCTAssertEqual(net.token, "new-session")
+        XCTAssertEqual(SessionStub.fixture.counts, [2, 2, 0])
+    }
+
+    @MainActor
+    func testWriteIsNeverRetriedAutomatically() async throws {
+        let (net, session) = makeNetwork()
+        defer { session.invalidateAndCancel() }
+        _ = try await net.login(user: "test-user", password: "test-password")
+        do {
+            _ = try await net.post("writes/patrol")
+            XCTFail("Expired write should throw")
+        } catch APIError.authenticationRequired {
+            XCTAssertEqual(SessionStub.fixture.counts, [1, 0, 1])
+        }
+    }
+
+    @MainActor
+    func testUnexplained10001IsReportedAfterOneRecovery() async throws {
+        let (net, session) = makeNetwork()
+        defer { session.invalidateAndCancel() }
+        _ = try await net.login(user: "test-user", password: "test-password")
+        for _ in 0..<2 {
+            do {
+                _ = try await net.query("reads/persistent")
+                XCTFail("Persistent failure should remain visible")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("10001"))
+            }
+        }
+        XCTAssertEqual(SessionStub.fixture.counts, [2, 3, 0])
+    }
+
+    @MainActor
+    private func makeNetwork() -> (Net, URLSession) {
+        SessionStub.fixture = SessionFixture()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SessionStub.self]
+        let session = URLSession(configuration: configuration)
+        return (Net(session: session, base: "https://patrol-test.invalid"), session)
+    }
+}
+
+private final class SessionFixture {
+    private let lock = NSLock()
+    private var requests = [0, 0, 0]
+
+    var counts: [Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return requests
+    }
+
+    func reply(to request: URLRequest) -> (Int, String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let path = request.url?.path ?? ""
+        if path.hasSuffix("/j_spring_security_check") {
+            requests[0] += 1
+            let token = requests[0] == 1 ? "old-session" : "new-session"
+            return (200, "{\"Access_Token\":\"\(token)\",\"res\":{\"id\":\"worker\",\"bizid\":\"plant\"}}")
+        }
+        if path.hasPrefix("/writes/") {
+            requests[2] += 1
+            return (401, "{}")
+        }
+        requests[1] += 1
+        if path.hasSuffix("/persistent") { return (200, "{\"code\":10001}") }
+        return request.value(forHTTPHeaderField: "token") == "new-session"
+            ? (200, "{\"code\":1,\"rows\":[]}")
+            : (401, "{}")
+    }
+}
+
+private final class SessionStub: URLProtocol {
+    static var fixture = SessionFixture()
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "patrol-test.invalid"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let (status, body) = Self.fixture.reply(to: request)
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}

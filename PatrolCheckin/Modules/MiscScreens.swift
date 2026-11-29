@@ -91,15 +91,17 @@ struct ChangePasswordScreen: View {
 
     private func submit() async {
         guard newPwd == confirmPwd else { message = "两次密码不一致"; return }
+        let replacement = newPwd
         busy = true
         message = nil
         do {
             let raw = try await Net.shared.post(
                 "SIPAIIS_Base/user/saveChangePassword.do",
-                ["oldPassword": oldPwd, "newPassword": newPwd, "userid": Net.shared.userid])
+                ["oldPassword": oldPwd, "newPassword": replacement, "userid": Net.shared.userid])
             let d = Net.dict(raw)
             let success = Net.isOK(raw)
             ok = success
+            if success { app.passwordDidChange(replacement) }
             message = success ? "密码已修改" : (Net.str(d, "msg").isEmpty
                                               ? String(describing: raw).prefix(120).description
                                               : Net.str(d, "msg"))
@@ -502,7 +504,7 @@ struct EquipmentSearchScreen: View {
 
     private func loadClasses() async {
         do {
-            let data = try await Net.shared.get(
+            let data = try await Net.shared.getQuery(
                 "SIPAIIS_Equipment/equipment/equipmentClass/getEquipmentClassTree.do", [:])
             classes = FormOption.treeOptions(from: data, users: false).filter { FormOption.showsProcessItem($0.name) }
         } catch {

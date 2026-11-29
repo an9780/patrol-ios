@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct HomePlantReadings: View {
+    @EnvironmentObject private var app: AppState
     let unit: String
 
     private struct Reading: Identifiable {
@@ -72,7 +73,7 @@ struct HomePlantReadings: View {
             }
         }
         .background(Color.white)
-        .task(id: unit) { await load() }
+        .task(id: [unit, String(app.foregroundRefresh)]) { await load() }
         .fullScreenCover(item: $history) { row in
             PointHistoryScreen(pointId: row.pointId, pointName: row.name)
         }
@@ -84,7 +85,7 @@ struct HomePlantReadings: View {
         error = nil
         defer { if !Task.isCancelled { loading = false } }
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/zone/getBizWaterDataByFile4GY.do",
                 ["unitId": unit, "ng": ""])
             try Task.checkCancellation()

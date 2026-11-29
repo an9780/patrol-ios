@@ -34,7 +34,7 @@ final class ScheduleListStore: ObservableObject {
         var parameters = filters
         parameters["page"] = String(requestedPage)
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/processAdjustment/getlist.do", parameters)
             try Task.checkCancellation()
             let root = Net.dict(raw)

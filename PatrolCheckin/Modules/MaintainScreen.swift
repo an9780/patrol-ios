@@ -29,7 +29,7 @@ final class MaintainStore: ObservableObject {
                           "companyid": unit, "begin_time": format.string(from: start),
                           "end_time": format.string(from: end)]
             if !status.isEmpty { fields["status"] = status }
-            let raw = try await Net.shared.get("SIPAIIS_Equipment/maintenance/getListMaintenance.do", fields)
+            let raw = try await Net.shared.getQuery("SIPAIIS_Equipment/maintenance/getListMaintenance.do", fields)
             try Task.checkCancellation()
             guard requestNumber == request else { return }
             let root = Net.dict(raw)

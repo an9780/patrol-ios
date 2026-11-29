@@ -46,7 +46,7 @@ final class AlarmStore: ObservableObject {
         error = nil
         defer { loading = false }
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/scadaAlarm/getAlarmListByCache.do", parameters)
             try Task.checkCancellation()
             let root = Net.dict(raw)

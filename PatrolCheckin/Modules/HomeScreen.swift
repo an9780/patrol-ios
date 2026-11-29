@@ -13,7 +13,7 @@ final class HomeStore: ObservableObject {
 
     func load(unit: String, date: String) async {
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_Patrol/timeEfficiency/patrolRecord/getPatrolRecord4APP.do",
                 ["unitId": unit, "userid": Net.shared.userid, "type": "P",
                  "patrolDate": date, "page": "1", "rows": "100"])
@@ -221,7 +221,9 @@ struct HomeScreen: View {
             }
             .modifier(PlantSheetHeight())
         }
-        .task(id: app.unit) { await store.load(unit: app.unit, date: app.date) }
+        .task(id: [app.unit, String(app.foregroundRefresh)]) {
+            await store.load(unit: app.unit, date: app.date)
+        }
     }
 
     private var currentTaskCard: some View {
