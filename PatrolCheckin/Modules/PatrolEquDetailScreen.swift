@@ -1,128 +1,202 @@
 import SwiftUI
 
-// MARK: - 设备巡检卡（照 activity_patrol_equ_detail.xml 三段落还原）
-// 段落：手工抄录项 / 巡检内容 / 抄表
-
-@MainActor
-final class PatrolEquStore: ObservableObject {
-    @Published var handItems: [[String: Any]] = []
-    @Published var contentItems: [[String: Any]] = []
-    @Published var meterItems: [[String: Any]] = []
-    @Published var loading = false
-    @Published var error: String?
-
-    func load(equipmentId: String) async {
-        loading = true
-        error = nil
-        do {
-            let raw = try await Net.shared.post(
-                "SIPAIIS_DataCenter/work/processSection/getEquPointByEquId.do",
-                ["equipmentId": equipmentId])
-            var arr: [[String: Any]] = []
-            if let a = raw as? [[String: Any]] { arr = a }
-            else if let d = raw as? [String: Any] {
-                if let a = d["rows"] as? [[String: Any]] { arr = a }
-                else if let r = d["result"] as? [String: Any],
-                        let a = r["rows"] as? [[String: Any]] { arr = a }
-            }
-            // 按 type 分流：1 手工抄录 / 2 巡检内容 / 3 抄表（无 type 默认归巡检内容）
-            handItems = []
-            meterItems = []
-            contentItems = []
-            for d in arr {
-                switch Net.str(d, "type") {
-                case "1": handItems.append(d)
-                case "3": meterItems.append(d)
-                default:  contentItems.append(d)
-                }
-            }
-        } catch { self.error = error.localizedDescription }
-        loading = false
-    }
-}
-
 struct PatrolEquDetailScreen: View {
-    @EnvironmentObject var app: AppState
-    let equipmentId: String
-    let equipmentName: String
+    @Environment(\.dismiss) private var dismiss
+    let point: Point
+    let shift: Shift
+    let unit: String
+    let refreshPoint: () async -> Void
 
-    @StateObject private var store = PatrolEquStore()
+    @State private var inspections: [Inspection] = []
+    @State private var readings: [Reading] = []
+    @State private var loading = false
+    @State private var loaded = false
+    @State private var submitting = false
+    @State private var submitted = false
+    @State private var error: String?
+
+    private struct Inspection: Identifiable {
+        let id: String
+        let title: String
+        let detail: String
+        var checked: Bool
+
+        var payload: [String: String] {
+            ["id": id, "contents": title, "contentsDetail": detail, "status": checked ? "3" : "1"]
+        }
+    }
+
+    private struct Reading: Identifiable {
+        let id: String
+        var data: [String: String]
+        var value: String {
+            get { data["parmvalue"] ?? "" }
+            set { data["parmvalue"] = newValue }
+        }
+    }
+
+    // 安卓的设备类型点位从任务卡片进入时，所属设备由巡检点编号定位。
+    private var identity: [String: String] {
+        ["equipmentId": "", "patrolPointId": point.id, "patrolRecordId": shift.id]
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            ZStack {
-                LinearGradient(colors: [C.gradStart, C.gradEnd],
-                               startPoint: .leading, endPoint: .trailing)
-                Text(equipmentName.isEmpty ? "设备巡检卡" : equipmentName)
-                    .font(.system(size: 15)).foregroundColor(.white)
-                    .lineLimit(1)
-            }
-            .frame(height: 50)
-
-            ScrollView {
-                VStack(spacing: 0) {
-                    if store.loading && store.contentItems.isEmpty && store.handItems.isEmpty && store.meterItems.isEmpty {
-                        ProgressView().padding(.vertical, 40)
-                    } else if store.contentItems.isEmpty && store.handItems.isEmpty && store.meterItems.isEmpty {
-                        Text(store.error ?? "暂无巡检项")
-                            .font(.system(size: 14)).foregroundColor(C.grayText)
-                            .frame(maxWidth: .infinity).padding(.vertical, 40)
-                    } else {
-                        // 段落一：手工抄录项
-                        if !store.handItems.isEmpty {
-                            section("手工抄录项", store.handItems)
-                        }
-                        // 段落二：巡检内容
-                        if !store.contentItems.isEmpty {
-                            section("巡检内容", store.contentItems)
-                        }
-                        // 段落三：抄表
-                        if !store.meterItems.isEmpty {
-                            section("抄表", store.meterItems)
+            BlueHeader(title: point.name, back: { if !submitting { dismiss() } })
+            List {
+                if loading {
+                    ProgressView("读取设备检查项")
+                }
+                if let error {
+                    Text(error).foregroundColor(.red)
+                    if !loaded && !loading { Button("重新加载") { Task { await load() } } }
+                }
+                if loaded && inspections.isEmpty && readings.isEmpty {
+                    Text("此点位没有配置检查项或抄录项")
+                        .foregroundColor(.secondary)
+                }
+                if !inspections.isEmpty {
+                    Section("巡检内容") {
+                        ForEach($inspections) { $item in
+                            Toggle(isOn: $item.checked) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.title)
+                                    if !item.detail.isEmpty {
+                                        Text(item.detail).font(.footnote).foregroundColor(.secondary)
+                                    }
+                                }
+                            }
                         }
                     }
-                    Spacer(minLength: 20)
                 }
-                .padding(.top, 6)
+                if !readings.isEmpty {
+                    Section("测点抄录") {
+                        ForEach($readings) { $item in
+                            TextField(item.data["parmname"] ?? "测点", text: $item.value)
+                                .accessibilityLabel(item.data["parmname"] ?? "测点")
+                        }
+                    }
+                }
+                if submitted { Label("设备巡检已提交", systemImage: "checkmark.circle.fill").foregroundColor(.green) }
             }
-            .background(Color(hex: 0xF9F9F9))
+            .listStyle(.insetGrouped)
+            .disabled(submitting || submitted || point.isDone)
+            Button {
+                Task { await submit() }
+            } label: {
+                HStack {
+                    if submitting { ProgressView().tint(.white) }
+                    Text(submitted || point.isDone ? "已完成" : submitting ? "正在提交…" : "完成设备巡检")
+                }
+                .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!loaded || submitting || submitted || point.isDone)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
         }
         .navigationBarHidden(true)
-        .task { await store.load(equipmentId: equipmentId) }
+        .interactiveDismissDisabled(submitting)
+        .task { await load() }
     }
 
-    /// 段落标题 15sp 黑、高 40；内容白卡
-    private func section(_ title: String, _ items: [[String: Any]]) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                Text(title)
-                    .font(.system(size: 15)).foregroundColor(.black)
-                    .frame(height: 40, alignment: .center)
-                Spacer()
+    private func load() async {
+        guard !loading else { return }
+        loading = true
+        error = nil
+        defer { loading = false }
+        do {
+            var fields = identity
+            fields["type"] = shift.patrolType
+            let rawContents = try await Net.shared.query(
+                "SIPAIIS_Patrol/timeEfficiency/patrolContentsRecord/getPatrolContents4APP.do", fields)
+            fields["unitId"] = unit
+            let rawReadings = try await Net.shared.query(
+                "SIPAIIS_Patrol/timeEfficiency/patrolMeasurePointRecord/getPatrolMeasurePoint4APP.do", fields)
+            let contents = try records(rawContents)
+            let meters = try records(rawReadings)
+            inspections = try contents.map { row in
+                let id = Net.str(row, "id")
+                guard !id.isEmpty else { throw APIError.message("后台未返回检查项编号") }
+                return Inspection(id: id, title: Net.str(row, "contents"), detail: Net.str(row, "contentsDetail"),
+                                  checked: Net.str(row, "status") == "3")
             }
-            .padding(.horizontal, 10)
-
-            VStack(spacing: 0) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, d in
-                    VStack(spacing: 0) {
-                        HStack(spacing: 0) {
-                            Text(Net.str(d, "pointName").isEmpty
-                                 ? Net.str(d, "name") : Net.str(d, "pointName"))
-                                .font(.system(size: 15)).foregroundColor(.black)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Text(Net.str(d, "value").isEmpty
-                                 ? Net.str(d, "status") : Net.str(d, "value"))
-                                .font(.system(size: 13)).foregroundColor(C.grayText)
-                        }
-                        .padding(.horizontal, 10).padding(.vertical, 10)
-                        Rectangle().fill(Color(hex: 0x9FA2A3)).frame(height: 0.3)
-                    }
+            readings = try meters.map { row in
+                let id = Net.str(row, "id")
+                let node = row["mPoint"]
+                let meta = Net.dict(node is String
+                    ? (try? JSONSerialization.jsonObject(with: Data(Net.str(row, "mPoint").utf8))) : node)
+                guard !id.isEmpty, !meta.isEmpty else { throw APIError.message("后台未返回抄录项编号或测点资料") }
+                var values = ["id": id, "pid": id, "parmvalue": Net.str(row, "mpvalue")]
+                for key in ["alarmmax", "alarmmin", "biztype", "measuredt", "mpointcode", "parmname",
+                            "unit", "sql", "where", "valuemeaning"] {
+                    values[key] = Net.str(meta, key)
                 }
+                values["signalType"] = Net.str(meta, "signaltype")
+                return Reading(id: id, data: values)
             }
-            .background(Color.white)
-            .cornerRadius(3)
-            .padding(.horizontal, 10)
-            .padding(.bottom, 8)
+            loaded = true
+        } catch {
+            if !Task.isCancelled { self.error = error.localizedDescription }
+        }
+    }
+
+    private func records(_ raw: Any) throws -> [[String: Any]] {
+        guard let records = Net.objectRows(Net.dict(raw)["result"]) else {
+            throw APIError.message(Net.message(raw, fallback: "后台未返回设备巡检清单"))
+        }
+        return records
+    }
+
+    private func submit() async {
+        guard loaded, !submitting, !submitted else { return }
+        if let restriction = shift.checkInRestriction(at: Date()) { error = restriction; return }
+        guard inspections.allSatisfy(\.checked) else {
+            error = "请检查并勾选所有检查项后再提交"
+            return
+        }
+        guard readings.allSatisfy({ !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            error = "请填写测点的实测值"
+            return
+        }
+        submitting = true
+        error = nil
+        defer { submitting = false }
+        do {
+            if !readings.isEmpty {
+                let rows = readings.map { $0.data }
+                let payload: [[String: Any]] = rows.map { row in
+                    var result: [String: Any] = row
+                    result["sel"] = 0
+                    return result
+                }
+                try await saveItems(payload, path: "patrolMeasurePointRecord/updatePatrolMeasurePoint.do")
+            }
+            if !inspections.isEmpty {
+                try await saveItems(inspections.map { $0.payload },
+                                    path: "patrolContentsRecord/updatePatrolContents.do")
+            }
+            let response = try await Net.shared.post(
+                "SIPAIIS_Patrol/timeEfficiency/patrolRecord/subEquipment4APP.do", identity)
+            try verify(response, fallback: "后台未确认设备巡检提交")
+            submitted = true
+            await refreshPoint()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func saveItems(_ rows: [[String: Any]], path: String) async throws {
+        let serialized = try JSONSerialization.data(withJSONObject: ["re1": rows])
+        let response = try await Net.shared.post("SIPAIIS_Patrol/timeEfficiency/" + path,
+            ["patrolPointId": point.id, "patrolRecordId": shift.id,
+             "json": String(decoding: serialized, as: UTF8.self)])
+        try verify(response, fallback: "后台未确认检查项保存")
+    }
+
+    private func verify(_ response: Any, fallback: String) throws {
+        guard Net.str(Net.dict(response), "code") == "1" else {
+            throw APIError.message(Net.message(response, fallback: fallback))
         }
     }
 }

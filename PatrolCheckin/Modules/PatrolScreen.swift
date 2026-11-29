@@ -11,6 +11,8 @@ struct Shift: Identifiable, Codable {
     var serverStatus = ""
     var isTemporary = false
     var content = ""
+    var patrolType = "P"
+    var workResult = ""
     var points: [Point] = []
 
     var rangeText: String {
@@ -86,6 +88,9 @@ struct Point: Identifiable, Codable {
     var supportsTapCheckIn: Bool {
         kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "point" && !recordId.isEmpty
     }
+    var isEquipmentPoint: Bool {
+        kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "equipment"
+    }
     var timeText: String {
         finish.count >= 16 ? String(finish.dropFirst(11).prefix(5)) : ""
     }
@@ -104,8 +109,11 @@ final class PatrolStore: ObservableObject {
     @Published var shifts: [Shift] = []
     @Published var loading = false
     @Published var error: String?
+    @Published private(set) var updatedAt: Date?
     @Published private(set) var checkingInRecords = Set<String>()
     @Published private(set) var submittingShiftID: String?
+    @Published private(set) var locatingForSubmission = false
+    private var pointRefreshes: [String: Task<Void, Never>] = [:]
 
     let demonstration: Bool
     init(demonstration: Bool) {
@@ -115,6 +123,7 @@ final class PatrolStore: ObservableObject {
     func load(unit: String, date: String) async {
         if demonstration {
             if shifts.isEmpty { shifts = Self.sampleShifts(date: date) }
+            updatedAt = Date()
             return
         }
         guard !loading else { return }
@@ -139,10 +148,15 @@ final class PatrolStore: ObservableObject {
                 s.serverStatus = Net.str(t, "status")
                 s.isTemporary = Net.str(t, "patrolModelId") == "temp"
                 s.content = Net.str(t, "content")
+                let type = Net.str(t, "type")
+                if !type.isEmpty { s.patrolType = type }
+                let result = Net.str(t, "workResult").trimmingCharacters(in: .whitespacesAndNewlines)
+                s.workResult = result.lowercased() == "null" ? "" : result
                 s.points = shifts.first { $0.id == rid }?.points ?? []
                 out.append(s)
             }
             shifts = out
+            updatedAt = Date()
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
         }
@@ -211,6 +225,52 @@ final class PatrolStore: ObservableObject {
            let j = shifts[i].points.firstIndex(where: { $0.recordId == current.recordId && $0.id == point.id }) {
             shifts[i].points[j] = current
         }
+        if current.finish.isEmpty || current.worker.isEmpty {
+            refreshPointDetails(afterCheckInFor: shiftID)
+        }
+    }
+
+    private func refreshPointDetails(afterCheckInFor shiftID: String) {
+        pointRefreshes[shiftID]?.cancel()
+        pointRefreshes[shiftID] = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 350_000_000)
+                guard let self else { return }
+                let records = try await self.loadPoints(recordId: shiftID)
+                try Task.checkCancellation()
+                self.mergeConfirmedPointDetails(records, shiftID: shiftID)
+            } catch { }
+            if !Task.isCancelled { self?.pointRefreshes[shiftID] = nil }
+        }
+    }
+
+    private func mergeConfirmedPointDetails(_ records: [Point], shiftID: String) {
+        guard let index = shifts.firstIndex(where: { $0.id == shiftID }) else { return }
+        var points = shifts[index].points
+        for position in points.indices where points[position].isDone {
+            let point = points[position]
+            guard let record = records.first(where: { $0.isDone && $0.id == point.id && $0.recordId == point.recordId })
+            else { continue }
+            if !record.worker.isEmpty { points[position].worker = record.worker }
+            if !record.finish.isEmpty { points[position].finish = record.finish }
+        }
+        shifts[index].points = points
+    }
+
+    func refreshEquipmentPoint(_ point: Point, shiftID: String) async {
+        for delay in [0, 400_000_000, 800_000_000] {
+            if delay > 0 {
+                do { try await Task.sleep(nanoseconds: UInt64(delay)) }
+                catch { return }
+            }
+            guard let records = try? await loadPoints(recordId: shiftID),
+                  let confirmed = records.first(where: { $0.id == point.id && $0.isDone }),
+                  let i = shifts.firstIndex(where: { $0.id == shiftID }),
+                  let j = shifts[i].points.firstIndex(where: { $0.id == point.id && $0.isEquipmentPoint })
+            else { continue }
+            shifts[i].points[j] = confirmed
+            return
+        }
     }
 
     func submit(shiftID: String, remarks: String, location: PatrolSubmissionLocation) async throws {
@@ -229,9 +289,14 @@ final class PatrolStore: ObservableObject {
         }
 
         submittingShiftID = shiftID
-        defer { submittingShiftID = nil }
+        locatingForSubmission = true
+        defer {
+            locatingForSubmission = false
+            submittingShiftID = nil
+        }
         let workerID = Net.shared.userid
         let fix = try await location.read()
+        locatingForSubmission = false
         guard Net.shared.userid == workerID else { throw APIError.authenticationRequired }
         if let restriction = shift.checkInRestriction(at: Date()) { throw APIError.message(restriction) }
         let result = try await Net.shared.postJSONArray(
@@ -254,6 +319,7 @@ final class PatrolStore: ObservableObject {
         }
         if let index = shifts.firstIndex(where: { $0.id == shiftID }) {
             shifts[index].serverStatus = shift.allPointsDone ? "3" : "4"
+            shifts[index].workResult = remarks
         }
     }
 
@@ -297,6 +363,7 @@ struct PatrolScreen: View {
     }
     @State private var tabIndex = 0        // 0=日常 1=临时
     @State private var listVisible = false
+    @State private var didPullToRefresh = false
 
     var body: some View {
         NavigationView {
@@ -361,15 +428,22 @@ struct PatrolScreen: View {
             .background(Color.white)
 
             // 列表
-            if store.loading && store.shifts.isEmpty {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if visibleShifts.isEmpty {
-                EmptyHint(text: store.error ?? "暂无任务")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                TimelineView(.everyMinute) { clock in
-                    ScrollView {
+            TimelineView(.everyMinute) { clock in
+                PullRefreshScrollView(updatedAt: store.updatedAt, centerShortContent: visibleShifts.isEmpty,
+                                      refresh: { await refreshTasks() }) {
+                    if store.loading && store.shifts.isEmpty {
+                        ProgressView()
+                    } else if visibleShifts.isEmpty {
+                        EmptyHint(text: store.error ?? "暂无任务")
+                    } else {
                         LazyVStack(spacing: 0) {
+                            if let error = store.error {
+                                Text(error).font(.footnote).foregroundColor(C.sub).padding(8)
+                            } else if didPullToRefresh, let updatedAt = store.updatedAt {
+                                Text("上次更新 " + updatedAt.formatted(.dateTime.hour().minute()))
+                                    .font(.footnote).foregroundColor(C.sub).padding(8)
+                                    .accessibilityIdentifier("patrol-last-refresh")
+                            }
                             ForEach(visibleShifts) { s in
                                 NavigationLink {
                                     PatrolDetailScreen(store: store, shiftId: s.id)
@@ -383,10 +457,16 @@ struct PatrolScreen: View {
                         .padding(.horizontal, 8)
                         .padding(.top, 2)
                     }
-                    .background(Color(hex: 0xFEFEFE))
                 }
+                .background(Color(hex: 0xFEFEFE))
             }
         }
+    }
+
+    private func refreshTasks() async {
+        let previous = store.updatedAt
+        await store.load(unit: app.unit, date: app.date)
+        if store.updatedAt != previous { didPullToRefresh = true }
     }
 
     /// 照 item_pro_patrol_task_list.xml
@@ -481,6 +561,7 @@ struct PatrolDetailScreen: View {
     @State private var pendingRemarks = ""
     @State private var submissionMessage: String?
     @State private var pointErrors: [String: String] = [:]
+    @State private var equipmentPoint: Point?
 
     private var shift: Shift? { store.shifts.first { $0.id == shiftId } }
     private var submittingShift: Bool { store.submittingShiftID == shiftId }
@@ -527,8 +608,32 @@ struct PatrolDetailScreen: View {
                     .font(.system(size: 14))
                     .foregroundColor(.white)
                     .padding(.horizontal, 30)
-                    .padding(.bottom, 20)
+                    .padding(.bottom, s == nil ? 20 : 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let s {
+                    TimelineView(.everyMinute) { clock in
+                        HStack {
+                            Text(s.phase(at: clock.date).rawValue)
+                                .fontWeight(.semibold)
+                            Spacer()
+                            if !s.points.isEmpty {
+                                Text("已打卡 \(s.doneCount)/\(s.points.count)")
+                                    .monospacedDigit()
+                            }
+                        }
+                        .font(.footnote)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 30)
+                        .padding(.bottom, 6)
+                    }
+                    Text("巡检结果：" + (s.workResult.isEmpty ? "未填写" : s.workResult))
+                        .font(.footnote)
+                        .foregroundColor(.white)
+                        .lineLimit(2)
+                        .padding(.horizontal, 30)
+                        .padding(.bottom, 22)
+                }
             }
             .background(
                 LinearGradient(colors: [C.gradStart, C.gradEnd],
@@ -589,7 +694,8 @@ struct PatrolDetailScreen: View {
                 Button { prepareSubmission() } label: {
                     HStack(spacing: 6) {
                         if submittingShift { ProgressView().tint(.white) }
-                        Text(submittingShift ? "提交中…" : s?.isSubmitted == true ? "已提交" : "完成")
+                        Text(submittingShift ? (store.locatingForSubmission ? "定位中…" : "提交中…")
+                             : s?.isSubmitted == true ? "已提交" : "完成")
                             .font(.system(size: 15))
                     }
                     .foregroundColor(.white)
@@ -628,6 +734,13 @@ struct PatrolDetailScreen: View {
             NavigationView {
                 TaskRemarksScreen(recordId: shiftId)
                     .environmentObject(app)
+            }
+        }
+        .fullScreenCover(item: $equipmentPoint) { point in
+            if let shift {
+                PatrolEquDetailScreen(point: point, shift: shift, unit: app.unit) {
+                    await store.refreshEquipmentPoint(point, shiftID: shiftId)
+                }
             }
         }
     }
@@ -685,10 +798,13 @@ struct PatrolDetailScreen: View {
     private func pointCard(_ p: Point) -> some View {
         let canCheckIn = store.demonstration || p.supportsTapCheckIn
         let submitting = store.checkingInRecords.contains(p.recordId)
-        let pointStatus = p.isDone ? "已完成" : canCheckIn ? "待巡检" : "不可直接打卡"
+        let pointStatus = p.isDone ? "已完成" : canCheckIn ? "待巡检" : p.isEquipmentPoint ? "设备检查" : "不可直接打卡"
         return Button {
             if store.demonstration {
                 store.markSample(p, shiftID: shiftId)
+            } else if p.isEquipmentPoint {
+                if let restriction = shift?.checkInRestriction(at: Date()) { pointErrors[p.id] = restriction }
+                else { pointErrors[p.id] = nil; equipmentPoint = p }
             } else {
                 pointErrors[p.id] = nil
                 Task {

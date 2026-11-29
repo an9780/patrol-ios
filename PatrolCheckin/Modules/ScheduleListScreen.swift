@@ -94,18 +94,18 @@ struct ScheduleListScreen: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
 
-            if store.loading && store.rows.isEmpty {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if store.rows.isEmpty {
-                VStack {
-                    EmptyHint(text: store.error ?? "暂无调度单")
-                    if store.error != nil {
-                        Button("重试") { Task { await store.load(unit: app.unit, keyword: keyword) } }
+            PullRefreshScrollView(centerShortContent: store.rows.isEmpty,
+                                  refresh: { await store.load(unit: app.unit, keyword: keyword) }) {
+                if store.loading && store.rows.isEmpty {
+                    ProgressView()
+                } else if store.rows.isEmpty {
+                    VStack {
+                        EmptyHint(text: store.error ?? "暂无调度单")
+                        if store.error != nil {
+                            Button("重试") { Task { await store.load(unit: app.unit, keyword: keyword) } }
+                        }
                     }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
+                } else {
                     LazyVStack(spacing: 0) {
                         ForEach(Array(store.rows.enumerated()), id: \.offset) { _, d in
                             NavigationLink {
@@ -131,9 +131,8 @@ struct ScheduleListScreen: View {
                         }
                     }
                 }
-                .background(C.bg)
-                .refreshable { await store.load(unit: app.unit, keyword: keyword) }
             }
+            .background(C.bg)
         }
         .navigationBarHidden(true)
         .fullScreenCover(isPresented: $creating, onDismiss: {

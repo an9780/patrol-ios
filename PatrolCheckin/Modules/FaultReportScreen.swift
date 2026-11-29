@@ -345,14 +345,10 @@ struct FaultReportScreen: View {
                 saved = true
             }
             if !photos.isEmpty {
-                var files: [Net.UploadFile] = []
-                for (index, photo) in photos.enumerated() {
-                    guard let data = photo.jpegData(compressionQuality: 0.72) else {
-                        throw APIError.message("第 \(index + 1) 张照片无法读取")
-                    }
-                    files.append(Net.UploadFile(field: "filelist",
-                                                filename: "\(reportId)_\(index + 1).jpg",
-                                                mime: "image/jpeg", data: data))
+                let images = try await UIImage.uploadJPEGs(photos, quality: 0.72)
+                let files = images.enumerated().map { index, data in
+                    Net.UploadFile(field: "filelist", filename: "\(reportId)_\(index + 1).jpg",
+                                   mime: "image/jpeg", data: data)
                 }
                 let response = try await Net.shared.upload(
                     "SIPAIIS_DataCenter/base/updateFile.do",

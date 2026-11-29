@@ -73,6 +73,7 @@ final class DispatchStore: ObservableObject {
     @Published var loading = false
     @Published var listError: String?
     @Published private(set) var hasMore = false
+    @Published private(set) var updatedAt: Date?
     private var listPage = 0
     private let pageSize = 20
 
@@ -112,6 +113,7 @@ final class DispatchStore: ObservableObject {
             listPage = page
             let total = Net.str(result, "total").isEmpty ? Net.str(root, "total") : Net.str(result, "total")
             hasMore = !newOrders.isEmpty && (Int(total).map { page * pageSize < $0 } ?? (records.count == pageSize))
+            if !nextPage { updatedAt = Date() }
         } catch {
             if !Task.isCancelled { listError = error.localizedDescription }
         }
@@ -193,9 +195,10 @@ struct DispatchScreen: View {
     }
 
     var body: some View {
-        ScrollView {
+        PullRefreshScrollView(updatedAt: store.updatedAt, centerShortContent: store.orders.isEmpty,
+                              refresh: { await store.loadList() }) {
             if store.loading && store.orders.isEmpty {
-                ProgressView().frame(maxWidth: .infinity).padding(.top, 50)
+                ProgressView()
             } else if let error = store.listError, store.orders.isEmpty {
                 VStack(spacing: 0) {
                     EmptyHint(text: error)
@@ -242,7 +245,6 @@ struct DispatchScreen: View {
         .onChange(of: app.foregroundRefresh) { _ in
             Task { await store.loadList() }
         }
-        .refreshable { await store.loadList() }
     }
 
     private var retryButton: some View {
@@ -522,16 +524,33 @@ struct CameraPicker: UIViewControllerRepresentable {
 }
 
 extension UIImage {
+    nonisolated static func uploadJPEGs(_ images: [UIImage], quality: CGFloat) async throws -> [Data] {
+        let encoding = Task.detached(priority: .userInitiated) {
+            try images.enumerated().map { index, image in
+                try Task.checkCancellation()
+                guard let data = image.resized(maxSide: 1600).jpegData(compressionQuality: quality) else {
+                    throw APIError.message("第 \(index + 1) 张照片无法读取")
+                }
+                return data
+            }
+        }
+        return try await withTaskCancellationHandler {
+            try await encoding.value
+        } onCancel: {
+            encoding.cancel()
+        }
+    }
+
     func resized(maxSide: CGFloat) -> UIImage {
         let w = size.width, h = size.height
         let m = max(w, h)
         guard m > maxSide else { return self }
         let scale = maxSide / m
         let newSize = CGSize(width: w * scale, height: h * scale)
-        UIGraphicsBeginImageContextWithOptions(newSize, false, 1)
-        draw(in: CGRect(origin: .zero, size: newSize))
-        let out = UIGraphicsGetImageFromCurrentImageContext() ?? self
-        UIGraphicsEndImageContext()
-        return out
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: newSize, format: format).image { _ in
+            draw(in: CGRect(origin: .zero, size: newSize))
+        }
     }
 }

@@ -12,7 +12,7 @@ final class MaintainStore: ObservableObject {
     func load(unit: String, start: Date, end: Date, status: String) async {
         requestNumber += 1
         let request = requestNumber
-        guard start <= end else {
+        guard DateRangeBar.calendar.compare(start, to: end, toGranularity: .day) != .orderedDescending else {
             error = "开始日期应早于结束日期"
             loading = false
             return
@@ -46,7 +46,7 @@ struct MaintainScreen: View {
     @StateObject private var store = MaintainStore()
     @Environment(\.dismiss) private var dismiss
     @State private var status = ""
-    @State private var start = Calendar.current.dateInterval(of: .month, for: Date())?.start ?? Date()
+    @State private var start = DateRangeBar.calendar.dateInterval(of: .month, for: Date())?.start ?? Date()
     @State private var end = Date()
 
     private func reload() async {
@@ -67,11 +67,7 @@ struct MaintainScreen: View {
                         Image(systemName: "arrow.left").foregroundColor(.white).padding(.horizontal)
                     }.accessibilityLabel("返回")
                 }
-                HStack {
-                    DatePicker("开始日期", selection: $start, displayedComponents: .date).labelsHidden()
-                    Text("至").foregroundColor(.secondary)
-                    DatePicker("结束日期", selection: $end, displayedComponents: .date).labelsHidden()
-                }.padding(.vertical, 8)
+                DateRangeBar(start: $start, end: $end)
                 Picker("工单状态", selection: $status) {
                     Text("全部").tag("")
                     ForEach(["1", "2", "3"], id: \.self) { value in
@@ -82,13 +78,13 @@ struct MaintainScreen: View {
                     Text(error).font(.footnote).foregroundColor(.red)
                 }
 
-                if store.loading && store.rows.isEmpty {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if store.rows.isEmpty {
-                    EmptyHint(text: store.error ?? "暂无维保工单")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
+                PullRefreshScrollView(centerShortContent: store.rows.isEmpty,
+                                      refresh: { await reload() }) {
+                    if store.loading && store.rows.isEmpty {
+                        ProgressView()
+                    } else if store.rows.isEmpty {
+                        EmptyHint(text: store.error ?? "暂无维保工单")
+                    } else {
                         LazyVStack(spacing: 0) {
                             ForEach(store.rows) { r in
                                 NavigationLink {
@@ -100,7 +96,6 @@ struct MaintainScreen: View {
                             }
                         }
                     }
-                    .refreshable { await reload() }
                 }
             }
             .background(C.bg)

@@ -30,12 +30,21 @@ final class HistoryStore: ObservableObject {
     private var page = 0
     private var requestNumber = 0
     private let pageSize = 20
+    private var filter: Filter?
+
+    private struct Filter: Equatable {
+        let unit: String
+        let abnormal: Bool
+        let status: String
+    }
 
     func load(unit: String, abnormal: Bool, status: String, nextPage: Bool = false) async {
         guard !nextPage || !loading else { return }
         requestNumber += 1
         let request = requestNumber
-        if !nextPage {
+        let nextFilter = Filter(unit: unit, abnormal: abnormal, status: status)
+        if filter != nextFilter {
+            filter = nextFilter
             rows = []
             page = 0
             hasMore = false
@@ -139,20 +148,19 @@ struct HistoryListScreen: View {
         .task(id: status) { await reload() }
     }
 
-    @ViewBuilder
     private var records: some View {
-        if store.loading && store.rows.isEmpty {
-            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if store.rows.isEmpty {
-            VStack {
-                EmptyHint(text: store.error ?? "暂无历史记录")
-                if store.error != nil {
-                    Button("重试") { Task { await reload() } }
+        PullRefreshScrollView(centerShortContent: store.rows.isEmpty,
+                              refresh: { await reload() }) {
+            if store.loading && store.rows.isEmpty {
+                ProgressView()
+            } else if store.rows.isEmpty {
+                VStack {
+                    EmptyHint(text: store.error ?? "暂无历史记录")
+                    if store.error != nil {
+                        Button("重试") { Task { await reload() } }
+                    }
                 }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            ScrollView {
+            } else {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(store.rows.enumerated()), id: \.offset) { _, d in
                         NavigationLink {
@@ -179,9 +187,8 @@ struct HistoryListScreen: View {
                 }
                 .padding(.vertical, 4)
             }
-            .background(C.bg)
-            .refreshable { await reload() }
         }
+        .background(C.bg)
     }
 
     private func reload(nextPage: Bool = false) async {

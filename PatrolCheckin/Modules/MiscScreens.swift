@@ -37,7 +37,7 @@ struct SettingsScreen: View {
         .sheet(isPresented: $showChangePwd) {
             ChangePasswordScreen().environmentObject(app)
         }
-        .sheet(isPresented: $showAbout) {
+        .fullScreenCover(isPresented: $showAbout) {
             AboutScreen()
         }
     }
@@ -113,49 +113,124 @@ struct ChangePasswordScreen: View {
 }
 
 struct AboutScreen: View {
-    @Environment(\.presentationMode) private var presentation
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     private let revision = Bundle.main.object(forInfoDictionaryKey: "PatrolBuildRevision") as? String
     private let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "运营管理"
     private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+    private let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
+
+    private var buildLabel: String {
+        guard let revision, !revision.isEmpty else { return build }
+        return "\(build) · \(revision.prefix(7))"
+    }
 
     var body: some View {
-        NavigationView {
-            List {
-                Section {
-                    HStack {
-                        Text("名称"); Spacer()
-                        Text(displayName).foregroundColor(C.sub)
+        VStack(spacing: 0) {
+            Text("关于软件")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+                .padding(.horizontal, 64)
+                .frame(maxWidth: .infinity, minHeight: 54)
+                .overlay(alignment: .leading) {
+                    closeButton.padding(.leading, 16)
+                }
+            ScrollView {
+                VStack(spacing: 20) {
+                    VStack(spacing: 10) {
+                        Image("moudle_ipatrol_logo")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 76, height: 76)
+                            .padding(12)
+                            .background(.background, in: RoundedRectangle(cornerRadius: 24))
+                            .accessibilityHidden(true)
+                        Text(displayName)
+                            .font(.title2.weight(.semibold))
+                            .accessibilityAddTraits(.isHeader)
+                        Text("版本 \(version)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
-                    HStack {
-                        Text("版本"); Spacer()
-                        Text(version).foregroundColor(C.sub)
-                    }
-                    if let revision = revision {
-                        HStack {
-                            Text("构建版本")
-                            Spacer()
-                            Text(String(revision.prefix(7))).monospacedDigit().foregroundColor(C.sub)
-                        }
-                    }
-                    HStack {
-                        Text("服务端"); Spacer()
-                        Text("omp.gdgyep.com").foregroundColor(C.sub)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, verticalSizeClass == .compact ? 12 : 28)
+                    .background {
+                        RoundedRectangle(cornerRadius: 22)
+                            .fill(LinearGradient(
+                                colors: [C.bar.opacity(0.13), C.bar.opacity(0.03)],
+                                startPoint: .topLeading, endPoint: .bottomTrailing
+                            ))
                     }
 
+                    VStack(spacing: 0) {
+                        DisclosureGroup {
+                            Text("查看每日巡检任务、完成点位打卡，查询设备、历史报警和监测曲线，以及上报异常、处理工单。")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 4)
+                                .padding(.bottom, 12)
+                        } label: {
+                            Label("功能介绍", systemImage: "list.bullet.rectangle")
+                                .frame(minHeight: 48)
+                                .foregroundStyle(.primary)
+                        }
+                        Divider()
+                        DisclosureGroup {
+                            VStack(alignment: .leading, spacing: 10) {
+                                info("构建版本", value: buildLabel)
+                                info("服务端", value: "omp.gdgyep.com")
+                            }
+                            .padding(.top, 4)
+                            .padding(.bottom, 12)
+                        } label: {
+                            Label("版本信息", systemImage: "info.circle")
+                                .frame(minHeight: 48)
+                                .foregroundStyle(.primary)
+                        }
+                        Divider()
+                    }
+                    .padding(.horizontal, 4)
                 }
-                Section(header: Text("说明")) {
-                    Text("按原安卓版功能重写，不含大华视频、ArcGIS 地图、NFC 刷卡模块。")
-                        .font(.footnote).foregroundColor(C.sub)
-                }
-            }
-            .navigationTitle("关于")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { presentation.wrappedValue.dismiss() }
-                }
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
+                .frame(maxWidth: 540)
+                .frame(maxWidth: .infinity)
             }
         }
+        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+    }
+
+    private func info(_ title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.footnote).foregroundStyle(.secondary)
+            Text(value).font(.subheadline.monospacedDigit()).textSelection(.enabled)
+        }
+    }
+
+    @ViewBuilder private var closeButton: some View {
+        if #available(iOS 26.0, *) {
+            Button { dismiss() } label: { closeGlyph }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .accessibilityLabel("返回")
+        } else {
+            Button { dismiss() } label: {
+                closeGlyph.background(.thinMaterial, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("返回")
+        }
+    }
+
+    private var closeGlyph: some View {
+        Image(systemName: "chevron.left")
+            .font(.body.weight(.semibold))
+            .foregroundStyle(.primary)
+            .frame(width: 44, height: 44)
+            .contentShape(Circle())
     }
 }
 
@@ -396,7 +471,7 @@ struct EquipmentSearchScreen: View {
             .disabled(loading)
             .padding(8)
 
-            ScrollView {
+            PullRefreshScrollView(refresh: { await search() }) {
                 LazyVStack(spacing: 8) {
                     ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                         let name = Net.str(row, "equipmentname")
@@ -433,7 +508,6 @@ struct EquipmentSearchScreen: View {
                 }
                 .padding(.horizontal, 7)
             }
-            .refreshable { await search() }
         }
         .background(C.bg)
         .navigationBarHidden(true)

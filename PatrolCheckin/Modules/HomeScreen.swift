@@ -57,6 +57,7 @@ final class HomeStore: ObservableObject {
 
 struct HomeScreen: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @StateObject private var store = HomeStore()
     @State private var showPatrol = false
     @State private var showAlarm = false
@@ -125,22 +126,18 @@ struct HomeScreen: View {
                     .padding(.top, -20)
                     .padding(.bottom, 5)
 
-                VStack(spacing: 10) {
-                    HStack(spacing: 0) {
-                        module("巡检任务", "moudle_fg_main_patrol") { showPatrol = true }
-                        module("异常上报", "moudle_fg_main_fault") { showReport = true }
-                        module("调度申请", "moudle_fg_main_data") { showDispatch = true }
-                        module("设备查询", "moudle_fg_main_equ") { showEquSearch = true }
-                    }
-                    .frame(height: 60)
-
-                    HStack(spacing: 0) {
-                        module("历史报警", "moudle_fg_main_alarm") { showAlarm = true }
-                        module("保养工单", "moudle_fg_main_com_adj") { showMaintain = true }
-                        module("管网巡检", "moudle_fg_main_file") { showPipeline = true }
-                        module("视频监控", "moudle_fg_main_video") { showVideo = true }
-                    }
-                    .frame(height: 60)
+                LazyVGrid(columns: Array(
+                    repeating: GridItem(.flexible(), spacing: 6),
+                    count: dynamicTypeSize.isAccessibilitySize ? 2 : 4
+                ), spacing: 10) {
+                    module("巡检任务", "moudle_fg_main_patrol") { showPatrol = true }
+                    module("异常上报", "moudle_fg_main_fault") { showReport = true }
+                    module("调度申请", "moudle_fg_main_data") { showDispatch = true }
+                    module("设备查询", "moudle_fg_main_equ") { showEquSearch = true }
+                    module("历史报警", "moudle_fg_main_alarm") { showAlarm = true }
+                    module("保养工单", "moudle_fg_main_com_adj") { showMaintain = true }
+                    module("管网巡检", "moudle_fg_main_file") { showPipeline = true }
+                    module("视频监控", "moudle_fg_main_video") { showVideo = true }
                 }
                 .padding(.vertical, 10)
                 .frame(maxWidth: .infinity)
@@ -155,7 +152,11 @@ struct HomeScreen: View {
         }
         .background(Color.white, ignoresSafeAreaEdges: [])
         .navigationBarHidden(true)
-        .fullScreenCover(isPresented: $showPatrol) { PatrolScreen().environmentObject(app) }
+        .fullScreenCover(isPresented: $showPatrol, onDismiss: {
+            Task { await store.load(unit: app.unit, date: app.date) }
+        }) {
+            PatrolScreen().environmentObject(app)
+        }
         .fullScreenCover(isPresented: $showReport) { FaultReportScreen().environmentObject(app) }
         .fullScreenCover(isPresented: $showAlarm) { AlarmScreen().environmentObject(app) }
         .fullScreenCover(isPresented: $showMaintain) { MaintainScreen().environmentObject(app) }
@@ -277,15 +278,18 @@ struct HomeScreen: View {
 
     private func module(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 0) {
+            VStack(spacing: 4) {
                 Image(icon).resizable().scaledToFit()
-                    .padding(2)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(width: 38, height: 38)
+                    .accessibilityHidden(true)
                 Text(title)
-                    .font(.system(size: 12)).foregroundColor(.black)
-                    .frame(height: 18)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 60)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

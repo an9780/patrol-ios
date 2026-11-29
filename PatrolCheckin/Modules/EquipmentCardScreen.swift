@@ -23,7 +23,7 @@ struct EquipmentCardScreen: View {
             BlueHeader(title: "设备详情", back: { dismiss() })
             MonitoringTabs(titles: ["设备详情", "维修记录", "测量点"], selection: $tab)
 
-            ScrollView {
+            PullRefreshScrollView(refresh: { await reload() }) {
                 LazyVStack(spacing: 0) {
                     switch tab {
                     case 0: detailTab
@@ -33,7 +33,6 @@ struct EquipmentCardScreen: View {
                 }
                 .padding(.bottom, 20)
             }
-            .refreshable { await reload() }
             .background(C.bg)
         }
         .navigationBarHidden(true)

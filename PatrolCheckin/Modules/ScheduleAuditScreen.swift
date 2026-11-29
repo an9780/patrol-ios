@@ -14,6 +14,28 @@ struct ScheduleAuditScreen: View {
     @State private var task: [String: Any] = [:]
     @State private var workTasks: [[String: Any]] = []
     @State private var users: [FormOption] = []
+    @State private var organization: [OrganizationNode] = []
+
+    private struct OrganizationNode: Identifiable {
+        let id: String
+        let name: String
+        let user: FormOption?
+        let children: [OrganizationNode]?
+
+        static func decode(_ rows: [[String: Any]], parent: String = "") -> [Self] {
+            rows.enumerated().compactMap { index, row in
+                let path = "\(parent)/\(index)"
+                let id = Net.str(row, "id")
+                let label = Net.str(row, "label")
+                let name = label.isEmpty ? Net.str(row, "text") : label
+                let children = decode(Net.array(row, key: "children"), parent: path)
+                let user = Net.str(row, "type") == "U" && !id.isEmpty && !name.isEmpty
+                    ? FormOption(id: id, name: name) : nil
+                guard user != nil || !children.isEmpty else { return nil }
+                return Self(id: path, name: name, user: user, children: children.isEmpty ? nil : children)
+            }
+        }
+    }
     @State private var userQuery = ""
     @State private var loadingUsers = false
     @State private var usersError: String?
@@ -70,15 +92,18 @@ struct ScheduleAuditScreen: View {
                         Text(error).foregroundColor(.red)
                         Button("重试") { Task { await load() } }
                     } else {
-                        approval
+                        approval.disabled(busy)
                         if let error = submitError {
                             Text(error).font(.footnote).foregroundColor(.red)
                         }
                         Button {
                             Task { await submit() }
                         } label: {
-                            Text(busy ? "提交中…" : "提交")
-                                .font(.system(size: 16, weight: .medium))
+                            HStack(spacing: 8) {
+                                if busy { ProgressView().tint(.white) }
+                                Text(busy ? "提交中…" : "提交")
+                                    .font(.system(size: 16, weight: .medium))
+                            }
                                 .frame(maxWidth: .infinity, minHeight: 44)
                                 .foregroundColor(.white)
                                 .background(busy ? C.sub : C.blue)
@@ -252,24 +277,35 @@ struct ScheduleAuditScreen: View {
                 } else if visible.isEmpty {
                     Text(query.isEmpty ? "暂无可选人员" : "未找到匹配姓名").foregroundColor(C.sub)
                 }
-                ForEach(visible) { user in
-                    Button {
-                        if selected.wrappedValue.contains(user.id) { selected.wrappedValue.remove(user.id) }
-                        else { selected.wrappedValue.insert(user.id) }
-                    } label: {
-                        HStack {
-                            Text(user.name)
-                            Spacer()
-                            if selected.wrappedValue.contains(user.id) { Image(systemName: "checkmark") }
-                        }
+                if query.isEmpty && !organization.isEmpty {
+                    OutlineGroup(organization, children: \.children) { node in
+                        if let user = node.user { userOption(user, selected: selected) }
+                        else { Label(node.name, systemImage: "building.2") }
                     }
-                    .accessibilityAddTraits(selected.wrappedValue.contains(user.id) ? .isSelected : [])
+                } else {
+                    ForEach(visible) { user in
+                        userOption(user, selected: selected)
+                    }
                 }
             }
             .listStyle(.plain)
             Button("完成（\(selected.wrappedValue.count)）") { selecting = nil }.padding()
         }
         .task { if users.isEmpty { await loadUsers() } }
+    }
+
+    private func userOption(_ user: FormOption, selected: Binding<Set<String>>) -> some View {
+        Button {
+            if selected.wrappedValue.contains(user.id) { selected.wrappedValue.remove(user.id) }
+            else { selected.wrappedValue.insert(user.id) }
+        } label: {
+            HStack {
+                Text(user.name)
+                Spacer()
+                if selected.wrappedValue.contains(user.id) { Image(systemName: "checkmark") }
+            }
+        }
+        .accessibilityAddTraits(selected.wrappedValue.contains(user.id) ? .isSelected : [])
     }
 
     private func load() async {
@@ -308,9 +344,10 @@ struct ScheduleAuditScreen: View {
         usersError = nil
         defer { loadingUsers = false }
         do {
-            let raw = try await Net.shared.post("SIPAIIS_Base/user/getUnitForTree_User.do")
+            let raw = try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do")
             try Task.checkCancellation()
             users = FormOption.treeOptions(from: raw, users: true)
+            organization = OrganizationNode.decode(Net.objectRows(Net.dict(raw)["result"]) ?? Net.array(raw))
         } catch {
             if !Task.isCancelled { usersError = error.localizedDescription }
         }
@@ -336,12 +373,10 @@ struct ScheduleAuditScreen: View {
         defer { busy = false }
         do {
             if !uploaded && !photos.isEmpty {
-                let files = try photos.enumerated().map { index, image -> Net.UploadFile in
-                    guard let data = image.resized(maxSide: 1600).jpegData(compressionQuality: 0.75) else {
-                        throw APIError.message("第 \(index + 1) 张照片无法读取。")
-                    }
-                    return Net.UploadFile(field: "filelist", filename: "\(UUID().uuidString).jpg",
-                                          mime: "image/jpeg", data: data)
+                let images = try await UIImage.uploadJPEGs(photos, quality: 0.75)
+                let files = images.map { data in
+                    Net.UploadFile(field: "filelist", filename: "\(UUID().uuidString).jpg",
+                                   mime: "image/jpeg", data: data)
                 }
                 let response = try await Net.shared.upload(
                     "SIPAIIS_Base/base/updateFile.do",

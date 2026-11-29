@@ -12,9 +12,9 @@ final class AlarmStore: ObservableObject {
     private var filters: [String: String] = [:]
     private let pageSize = 50
 
-    func load(unit: String, start: Date, end: Date, query: String, level: String) async {
+    func load(unit: String, start: Date, end: Date, query: String, level: String, category: String) async {
         guard !loading else { return }
-        guard start <= end else {
+        guard DateRangeBar.calendar.compare(start, to: end, toGranularity: .minute) != .orderedDescending else {
             error = "开始时间应早于结束时间"
             return
         }
@@ -22,24 +22,26 @@ final class AlarmStore: ObservableObject {
         format.locale = Locale(identifier: "en_US_POSIX")
         format.timeZone = TimeZone(identifier: "Asia/Shanghai")
         format.dateFormat = "yyyy-MM-dd HH:mm"
-        filters = ["unitId": unit, "rows": String(pageSize), "sort": "insdt", "order": "desc",
-                   "stdt": format.string(from: start) + ":00", "eddt": format.string(from: end) + ":59",
-                   "alarmLevel": level, "alarmType": "", "subscription": "",
-                   "describe": query.trimmingCharacters(in: .whitespacesAndNewlines)]
-        page = 0
-        rows = []
-        hasMore = false
-        await loadPage()
+        let nextFilters = ["unitId": unit, "rows": String(pageSize), "sort": "insdt", "order": "desc",
+                           "stdt": format.string(from: start) + ":00", "eddt": format.string(from: end) + ":59",
+                           "alarmLevel": level, "alarmType": category, "subscription": "",
+                           "describe": query.trimmingCharacters(in: .whitespacesAndNewlines)]
+        if filters != nextFilters {
+            filters = nextFilters
+            page = 0
+            rows = []
+            hasMore = false
+        }
+        await loadPage(1)
     }
 
     func loadMore() async {
         guard hasMore else { return }
-        await loadPage()
+        await loadPage(page + 1)
     }
 
-    private func loadPage() async {
+    private func loadPage(_ nextPage: Int) async {
         guard !loading else { return }
-        let nextPage = page + 1
         var parameters = filters
         parameters["page"] = String(nextPage)
         loading = true
@@ -55,7 +57,8 @@ final class AlarmStore: ObservableObject {
             guard let received = Net.objectRows(payload) else {
                 throw APIError.message("后台未返回报警记录列表")
             }
-            rows.append(contentsOf: received)
+            if nextPage == 1 { rows = received }
+            else { rows.append(contentsOf: received) }
             page = nextPage
             let total = result["total"] ?? root["total"]
             let count = total.flatMap { Int(String(describing: $0)) }
@@ -67,16 +70,37 @@ final class AlarmStore: ObservableObject {
 }
 
 struct AlarmScreen: View {
+    private enum Category: String, CaseIterable, Identifiable {
+        case all = "", water = "pro", equipment = "change", security = "camera", communication = "COMMU"
+        var id: Self { self }
+        var title: String {
+            switch self {
+            case .all: return "全部类别"
+            case .water: return "水质水量"
+            case .equipment: return "关键设备"
+            case .security: return "安防"
+            case .communication: return "通讯"
+            }
+        }
+    }
     @EnvironmentObject var app: AppState
     @StateObject private var store = AlarmStore()
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var level = ""
+    @State private var category = Category.all
     @State private var start = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
     @State private var end = Date()
 
+    private func categoryName(_ row: [String: Any]) -> String {
+        let levelOne = Net.str(row, "alarmTypeLv1")
+        let code = levelOne.isEmpty ? Net.str(row, "alarmType") : levelOne
+        return Category(rawValue: code)?.title ?? code
+    }
+
     private func reload() async {
-        await store.load(unit: app.unit, start: start, end: end, query: query, level: level)
+        await store.load(unit: app.unit, start: start, end: end, query: query, level: level,
+                         category: category.rawValue)
     }
 
     var body: some View {
@@ -104,41 +128,41 @@ struct AlarmScreen: View {
                 .padding(.horizontal, 14)
                 .frame(height: 50)
                 .background(C.bar, ignoresSafeAreaEdges: .top)
-                HStack {
-                    DatePicker("开始时间", selection: $start).labelsHidden().accessibilityLabel("开始时间")
-                    Text("至").foregroundColor(.secondary)
-                    DatePicker("结束时间", selection: $end).labelsHidden().accessibilityLabel("结束时间")
-                }
-                .padding(.vertical, 8)
-                .environment(\.timeZone, TimeZone(identifier: "Asia/Shanghai") ?? .current)
-                Picker("报警级别", selection: $level) {
-                    Text("全部").tag("")
-                    ForEach(1...4, id: \.self) { index in
-                        Text(levelName(String(index))).tag(String(index))
+                DateRangeBar(start: $start, end: $end, includesTime: true)
+                HStack(spacing: 16) {
+                    Picker("报警类别", selection: $category) {
+                        ForEach(Category.allCases) { item in Text(item.title).tag(item) }
+                    }
+                    Picker("报警级别", selection: $level) {
+                        Text("全部级别").tag("")
+                        ForEach(1...4, id: \.self) { index in
+                            Text(levelName(String(index))).tag(String(index))
+                        }
                     }
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
                 .onChange(of: level) { _ in Task { await reload() } }
+                .onChange(of: category) { _ in Task { await reload() } }
                 .disabled(store.loading)
                 if let error = store.error, !store.rows.isEmpty {
                     Text(error).font(.footnote).foregroundColor(.red)
                 }
-                if store.loading && store.rows.isEmpty {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if store.rows.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: "bell.slash").font(.largeTitle)
-                            .foregroundColor(C.grayText.opacity(0.6))
-                        Text(store.error ?? "暂无报警记录").font(.system(size: 14))
-                            .foregroundColor(C.grayText)
-                        if store.error != nil {
-                            Button("重试") { Task { await reload() } }
+                PullRefreshScrollView(centerShortContent: store.rows.isEmpty,
+                                      refresh: { await reload() }) {
+                    if store.loading && store.rows.isEmpty {
+                        ProgressView()
+                    } else if store.rows.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "bell.slash").font(.largeTitle)
+                                .foregroundColor(C.grayText.opacity(0.6))
+                            Text(store.error ?? "暂无报警记录").font(.system(size: 14))
+                                .foregroundColor(C.grayText)
+                            if store.error != nil {
+                                Button("重试") { Task { await reload() } }
+                            }
                         }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
+                    } else {
                         LazyVStack(spacing: 0) {
                             ForEach(Array(store.rows.enumerated()), id: \.offset) { _, d in
                                 alarmRow(d)
@@ -150,7 +174,6 @@ struct AlarmScreen: View {
                             }
                         }
                     }
-                    .refreshable { await reload() }
                 }
             }
             .background(C.bg)
@@ -193,7 +216,7 @@ struct AlarmScreen: View {
                         .padding(.leading, 8).padding(.trailing, 8)
                         .padding(.top, 3).padding(.bottom, 3)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(Net.str(d, "alarmTypeLv1").isEmpty ? Net.str(d, "alarmType") : Net.str(d, "alarmTypeLv1"))
+                    Text(categoryName(d))
                         .font(.system(size: 13))
                         .foregroundColor(Color(hex: 0x67686C))
                         .padding(.leading, 8).padding(.trailing, 8)

@@ -335,6 +335,7 @@ struct RemarkImageScreen: View {
             // 图片网格区 120dp
             PhotoGrid(photos: $photos)
                 .frame(height: 120)
+                .disabled(busy)
 
             if let error = uploadError { Text(error).font(.footnote).foregroundColor(.red).padding(.horizontal) }
 
@@ -364,18 +365,14 @@ struct RemarkImageScreen: View {
         busy = true
         defer { busy = false }
         uploadError = nil
-        var files: [Net.UploadFile] = []
-        for (i, img) in photos.enumerated() {
-            guard let data = img.jpegData(compressionQuality: 0.72) else { continue }
-            files.append(Net.UploadFile(field: "filelist",
-                                        filename: "IMG_\(Int(Date().timeIntervalSince1970))_\(i).jpg",
-                                        mime: "image/jpeg", data: data))
-        }
-        guard files.count == photos.count else {
-            uploadError = "图片编码失败，请重新选择图片。"
-            return
-        }
         do {
+            let selected = photos
+            let images = try await UIImage.uploadJPEGs(selected, quality: 0.72)
+            let timestamp = Int(Date().timeIntervalSince1970)
+            let files = images.enumerated().map { index, data in
+                Net.UploadFile(field: "filelist", filename: "IMG_\(timestamp)_\(index).jpg",
+                               mime: "image/jpeg", data: data)
+            }
             let raw = try await Net.shared.upload(
                 "SIPAIIS_Base/base/updateFile.do",
                 fields: ["masterId": recordId, "tbName": "TB_TimeEfficiency_PatrolRecord_file",

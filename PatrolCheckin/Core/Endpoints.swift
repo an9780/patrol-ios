@@ -77,7 +77,7 @@ enum Endpoints {
         .init(path: "SIPAIIS_Patrol/timeEfficiency/patrolRecord/getEquipmentByPatrolPoint4APP.do",
               module: "巡检", params: ["patrolRecordId", "patrolPointId", "unitId"]),
         .init(path: "SIPAIIS_Patrol/timeEfficiency/patrolRecord/subEquipment4APP.do",
-              module: "巡检", params: ["id"]),
+              module: "巡检", params: ["equipmentId", "patrolPointId", "patrolRecordId"]),
         .init(path: "SIPAIIS_Patrol/timeEfficiency/workerPosition/saveBatch.do",
               module: "定位", params: ["latitude", "longitude", "insdt", "insuser", "time", "patrolRecordId"]),
 

@@ -48,37 +48,51 @@ final class FaultStore: ObservableObject {
     @Published var rows: [GenericRow] = []
     @Published var loading = false
     @Published var error: String?
+    @Published private(set) var updatedAt: Date?
     private var requestNumber = 0
+    private var filter: Filter?
+
+    private struct Filter: Equatable {
+        let tab: FaultTab
+        let unit: String
+        let search: String
+    }
 
     func load(tab: FaultTab, unit: String, search: String) async {
+        let next = Filter(tab: tab, unit: unit, search: search)
+        let sameFilter = filter == next
+        guard !loading || !sameFilter else { return }
+        if !sameFilter {
+            filter = next
+            rows = []
+            updatedAt = nil
+        }
         requestNumber += 1
         let request = requestNumber
         loading = true
         error = nil
-        rows = []
         defer { if requestNumber == request { loading = false } }
         do {
             let raw = try await Net.shared.query(tab.path, tab.params(unit: unit, search: search))
             try Task.checkCancellation()
             guard requestNumber == request else { return }
-            rows = FaultStore.rows(from: raw, tab: tab)
+            guard let decoded = FaultStore.rows(from: raw, tab: tab) else {
+                throw APIError.message(Net.message(raw, fallback: "工单列表刷新失败"))
+            }
+            rows = decoded
+            updatedAt = Date()
         } catch {
             if requestNumber == request && !Task.isCancelled { self.error = error.localizedDescription }
         }
     }
 
-    static func rows(from raw: Any, tab: FaultTab) -> [GenericRow] {
-        var arr: [[String: Any]] = []
-        if let a = raw as? [[String: Any]] {
-            arr = a
-        } else if let d = raw as? [String: Any] {
-            for k in ["content1", "result", "rows", "list", "data"] {
-                if let a = d[k] as? [[String: Any]] { arr = a; break }
-                if let sub = d[k] as? [String: Any],
-                   let a = sub["rows"] as? [[String: Any]] { arr = a; break }
-            }
-        }
-        return arr.compactMap { row in
+    static func rows(from raw: Any, tab: FaultTab) -> [GenericRow]? {
+        let root = Net.dict(raw)
+        let records = Net.objectRows(raw) ?? ["content1", "result", "rows", "list", "data"].lazy
+            .compactMap { key in Net.objectRows(root[key]) ?? Net.objectRows(Net.dict(root[key])["rows"]) }
+            .first
+        guard let arr = records else { return nil }
+        let decoded: [GenericRow] = arr.compactMap { row in
             if tab == .abnormity {
                 let id = Net.str(row, "id")
                 guard !id.isEmpty else { return nil }
@@ -94,6 +108,7 @@ final class FaultStore: ObservableObject {
             return GenericRow(id: taskId, title: title,
                               subtitle: Net.str(task, "createTime"), status: Net.str(task, "name"), raw: row)
         }
+        return arr.isEmpty || !decoded.isEmpty ? decoded : nil
     }
 }
 
@@ -181,30 +196,8 @@ struct FaultScreen: View {
                 // ── 列表区：左右 9，上 8 ──
                 if tab == .dispatch {
                     DispatchScreen(keyword: search).environmentObject(app)
-                } else if store.loading && store.rows.isEmpty {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(C.bg)
-                } else if store.rows.isEmpty {
-                    EmptyHint(text: store.error ?? "暂无工单")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(C.bg)
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 8) {
-                            ForEach(store.rows) { r in
-                                NavigationLink {
-                                    destination(for: r)
-                                } label: {
-                                    faultRow(r)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.leading, 9)
-                        .padding(.trailing, 9)
-                        .padding(.top, 8)
-                    }
-                    .background(C.bg)
+                    faultList
                 }
             }
             .navigationBarHidden(true)
@@ -219,6 +212,36 @@ struct FaultScreen: View {
             .task(id: app.foregroundRefresh) { await reload() }
         }
         .navigationViewStyle(.stack)
+    }
+
+    private var faultList: some View {
+        PullRefreshScrollView(updatedAt: store.updatedAt, centerShortContent: store.rows.isEmpty,
+                              refresh: { await reload() }) {
+            if store.loading && store.rows.isEmpty {
+                ProgressView()
+            } else if store.rows.isEmpty {
+                EmptyHint(text: store.error ?? "暂无工单")
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+            } else {
+                LazyVStack(spacing: 8) {
+                    if let error = store.error {
+                        Text(error).font(.footnote).foregroundColor(C.sub)
+                    }
+                    ForEach(store.rows) { row in
+                        NavigationLink {
+                            destination(for: row)
+                        } label: {
+                            faultRow(row)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.top, 8)
+            }
+        }
+        .background(C.bg)
     }
 
     private func faultRow(_ r: GenericRow) -> some View {

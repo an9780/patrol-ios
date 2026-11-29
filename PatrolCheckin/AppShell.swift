@@ -227,9 +227,11 @@ struct RootView: View {
 
 struct LoginView: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var password = ""
     @State private var showPassword = false
     @State private var showSettings = false
+    @State private var showAbout = false
     @State private var showPreview = false
     @State private var previewRequested = false
 
@@ -285,6 +287,7 @@ struct LoginView: View {
                         Text(Net.shared.base)
                         Text("内网地址待配置").foregroundColor(.secondary)
                     }
+                    Button("关于软件") { showAbout = true }
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("--patrol-ui-test") {
                         Button("本地巡检演示") { previewRequested = true; showSettings = false }
@@ -300,6 +303,7 @@ struct LoginView: View {
             }
             .navigationViewStyle(.stack)
             .environmentObject(app)
+            .fullScreenCover(isPresented: $showAbout) { AboutScreen() }
         }
         .fullScreenCover(isPresented: $showPreview) {
             VStack(spacing: 0) {
@@ -347,13 +351,17 @@ struct LoginView: View {
                 .accessibilityLabel(showPassword ? "隐藏密码" : "显示密码")
             }
 
-            HStack {
-                loginOption("记住密码", checked: app.rememberPassword) {
-                    app.setRememberPassword(!app.rememberPassword)
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 0) {
+                    rememberPasswordOption
+                    autoLoginOption
                 }
-                Spacer(minLength: 12)
-                loginOption("自动登录", checked: app.autoLogin) {
-                    app.setAutoLogin(!app.autoLogin)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack {
+                    rememberPasswordOption
+                    Spacer(minLength: 4)
+                    autoLoginOption
                 }
             }
 
@@ -391,6 +399,18 @@ struct LoginView: View {
         .shadow(color: Color(hex: 0x102D66).opacity(0.36), radius: 18, x: 0, y: 8)
         .environment(\.colorScheme, .light)
         .disabled(app.busy)
+    }
+
+    private var rememberPasswordOption: some View {
+        loginOption("记住密码", checked: app.rememberPassword) {
+            app.setRememberPassword(!app.rememberPassword)
+        }
+    }
+
+    private var autoLoginOption: some View {
+        loginOption("自动登录", checked: app.autoLogin) {
+            app.setAutoLogin(!app.autoLogin)
+        }
     }
 
     private func loginField<Content: View>(icon: String,
@@ -435,6 +455,7 @@ struct TabItem {
 
 struct MainTabView: View {
     @EnvironmentObject var app: AppState
+    @State private var visitedTabs: Set<Int> = []
 
     private let tabs = [
         TabItem(title: "主页", iconFull: "moudle_tab_main_full", iconEmpty: "moudle_tab_main_empty"),
@@ -445,12 +466,16 @@ struct MainTabView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Group {
-                switch app.tab {
-                case 0: HomeScreen()
-                case 1: FaultScreen()
-                case 3: MyScreen()
-                default: ProductionMonitoringScreen()
+            ZStack {
+                ForEach(tabs.indices, id: \.self) { index in
+                    if index == app.tab || visitedTabs.contains(index) {
+                        let isActive = index == app.tab
+                        tabScreen(index)
+                            .opacity(isActive ? 1 : 0)
+                            .allowsHitTesting(isActive)
+                            .accessibilityHidden(!isActive)
+                            .zIndex(isActive ? 1 : 0)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -458,6 +483,10 @@ struct MainTabView: View {
             HStack(spacing: 0) {
                 ForEach(0..<4) { i in
                     Button {
+                        guard app.tab != i else { return }
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                                         to: nil, from: nil, for: nil)
+                        visitedTabs.insert(app.tab)
                         app.tab = i
                     } label: {
                         VStack(spacing: 0) {
@@ -479,6 +508,15 @@ struct MainTabView: View {
             }
             .frame(height: 50)
             .background(Color.white, ignoresSafeAreaEdges: .bottom)
+        }
+    }
+
+    @ViewBuilder private func tabScreen(_ index: Int) -> some View {
+        switch index {
+        case 0: HomeScreen()
+        case 1: FaultScreen()
+        case 3: MyScreen()
+        default: ProductionMonitoringScreen()
         }
     }
 }

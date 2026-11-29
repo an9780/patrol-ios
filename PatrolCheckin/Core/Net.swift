@@ -75,7 +75,7 @@ final class Net {
 
     // MARK: 文件上传（multipart，对应 base/updateFile.do）
 
-    struct UploadFile {
+    struct UploadFile: Sendable {
         let field: String
         let filename: String
         let mime: String
@@ -84,8 +84,25 @@ final class Net {
 
     func upload(_ path: String, fields: [String: String], files: [UploadFile],
                 acceptsPlainSuccess: Bool = false) async throws -> Any {
+        let identity = sessionID
         let boundary = "----PatrolFormBoundary\(UUID().uuidString)"
+        let body = await Task.detached(priority: .userInitiated) {
+            Self.multipartBody(boundary: boundary, fields: fields, files: files)
+        }.value
+        try Task.checkCancellation()
+        guard sessionID == identity else { throw APIError.authenticationRequired }
+        var req = URLRequest(url: URL(string: base + "/" + path)!)
+        req.httpMethod = "POST"
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        if !token.isEmpty { req.setValue(token, forHTTPHeaderField: "token") }
+        req.httpBody = body
+        return try await send(req, acceptsPlainSuccess: acceptsPlainSuccess)
+    }
+
+    nonisolated private static func multipartBody(boundary: String, fields: [String: String],
+                                                  files: [UploadFile]) -> Data {
         var body = Data()
+        body.reserveCapacity(files.reduce(0) { $0 + $1.data.count })
 
         func append(_ s: String) {
             body.append(s.data(using: .utf8) ?? Data())
@@ -104,13 +121,7 @@ final class Net {
             append("\r\n")
         }
         append("--\(boundary)--\r\n")
-
-        var req = URLRequest(url: URL(string: base + "/" + path)!)
-        req.httpMethod = "POST"
-        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        if !token.isEmpty { req.setValue(token, forHTTPHeaderField: "token") }
-        req.httpBody = body
-        return try await send(req, acceptsPlainSuccess: acceptsPlainSuccess)
+        return body
     }
 
     private func encode(_ form: [String: String]) -> Data {
