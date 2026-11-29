@@ -135,10 +135,11 @@ struct ScheduleListScreen: View {
             .background(C.bg)
         }
         .navigationBarHidden(true)
-        .fullScreenCover(isPresented: $creating, onDismiss: {
-            Task { await store.load(unit: app.unit, keyword: keyword) }
-        }) {
+        .push(isPresented: $creating) {
             ScheduleCreateScreen().environmentObject(app)
+        }
+        .onChange(of: creating) { showing in
+            if !showing { Task { await store.load(unit: app.unit, keyword: keyword) } }
         }
         .task { await store.load(unit: app.unit, keyword: keyword) }
     }

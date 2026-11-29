@@ -7,24 +7,30 @@ enum RememberedLogin {
         let password: String
     }
 
-    private static var query: [String: Any] {
+    private static func query(_ account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "com.patrol.checkin.login",
-            kSecAttrAccount as String: Net.server
+            kSecAttrAccount as String: account
         ]
     }
 
     static func password(for user: String) -> String? {
-        var request = query
+        guard !user.isEmpty else { return nil }
+        let credential = read(account: key(for: user)) ?? read(account: Net.server)
+        return credential?.user == user ? credential?.password : nil
+    }
+
+    private static func key(for user: String) -> String { Net.server + "\n" + user }
+
+    private static func read(account: String) -> Credential? {
+        var request = query(account)
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data,
-              let credential = try? JSONDecoder().decode(Credential.self, from: data),
-              credential.user == user else { return nil }
-        return credential.password
+              let data = result as? Data else { return nil }
+        return try? JSONDecoder().decode(Credential.self, from: data)
     }
 
     @discardableResult
@@ -34,16 +40,21 @@ enum RememberedLogin {
         let attributes: [String: Any] = [
             kSecValueData as String: data
         ]
-        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        let request = query(key(for: user))
+        let status = SecItemUpdate(request as CFDictionary, attributes as CFDictionary)
         if status == errSecSuccess { return true }
         guard status == errSecItemNotFound else { return false }
-        var item = query
+        var item = request
         item[kSecValueData as String] = data
         item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
     }
 
-    static func clear() {
-        SecItemDelete(query as CFDictionary)
+    static func clear(user: String) {
+        guard !user.isEmpty else { return }
+        SecItemDelete(query(key(for: user)) as CFDictionary)
+        if read(account: Net.server)?.user == user {
+            SecItemDelete(query(Net.server) as CFDictionary)
+        }
     }
 }

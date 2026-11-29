@@ -366,18 +366,25 @@ struct PatrolScreen: View {
     @State private var didPullToRefresh = false
 
     var body: some View {
-        NavigationView {
-            content
-                .navigationBarHidden(true)
-                .onAppear { listVisible = true }
-                .onDisappear { listVisible = false }
+        Group {
+            if store.demonstration {
+                NavigationView { taskList }.navigationViewStyle(.stack)
+            } else {
+                taskList
+            }
         }
-        .navigationViewStyle(.stack)
         .task { await store.load(unit: app.unit, date: app.date) }
         .onChange(of: app.foregroundRefresh) { _ in
             guard listVisible else { return }
             Task { await store.load(unit: app.unit, date: app.date) }
         }
+    }
+
+    private var taskList: some View {
+        content
+            .navigationBarHidden(true)
+            .onAppear { listVisible = true }
+            .onDisappear { listVisible = false }
     }
 
     private var content: some View {
@@ -718,22 +725,16 @@ struct PatrolDetailScreen: View {
                  ? "提交时将上传本次现场定位。"
                  : "还有点位未检查。提交时会一并上传备注和本次现场定位。")
         }
-        .fullScreenCover(isPresented: $showReport) {
+        .push(isPresented: $showReport) {
             FaultReportScreen(patrolRecordID: shiftId).environmentObject(app)
         }
-        .fullScreenCover(isPresented: $showImages) {
-            NavigationView {
-                RemarkImageScreen(recordId: shiftId)
-                    .environmentObject(app)
-            }
+        .push(isPresented: $showImages) {
+            RemarkImageScreen(recordId: shiftId).environmentObject(app)
         }
-        .fullScreenCover(isPresented: $showRemarks) {
-            NavigationView {
-                TaskRemarksScreen(recordId: shiftId)
-                    .environmentObject(app)
-            }
+        .push(isPresented: $showRemarks) {
+            TaskRemarksScreen(recordId: shiftId).environmentObject(app)
         }
-        .fullScreenCover(item: $equipmentPoint) { point in
+        .push(item: $equipmentPoint) { point in
             if let shift {
                 PatrolEquDetailScreen(point: point, shift: shift, unit: app.unit) {
                     await store.refreshEquipmentPoint(point, shiftID: shiftId)

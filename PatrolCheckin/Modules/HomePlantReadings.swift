@@ -74,7 +74,7 @@ struct HomePlantReadings: View {
         }
         .background(Color.white)
         .task(id: [unit, String(app.foregroundRefresh)]) { await load() }
-        .fullScreenCover(item: $history) { row in
+        .push(item: $history) { row in
             PointHistoryScreen(pointId: row.pointId, pointName: row.name)
         }
     }

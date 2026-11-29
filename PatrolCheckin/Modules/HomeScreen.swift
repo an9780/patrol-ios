@@ -59,16 +59,6 @@ struct HomeScreen: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @StateObject private var store = HomeStore()
-    @State private var showPatrol = false
-    @State private var showAlarm = false
-    @State private var showMaintain = false
-    @State private var showReport = false
-    @State private var showEquSearch = false
-    @State private var showDispatch = false
-    @State private var showPipeline = false
-    @State private var showVideo = false
-    @State private var showPlants = false
-    @State private var selectedPlant = ""
 
     var body: some View {
         ScrollView {
@@ -76,31 +66,7 @@ struct HomeScreen: View {
                 ZStack(alignment: .top) {
                     VStack(spacing: 0) {
                         // 当前厂区 30dp
-                        Button {
-                            selectedPlant = app.unit
-                            showPlants = true
-                        } label: {
-                            HStack(spacing: 0) {
-                                Text("当前厂区")
-                                    .font(.system(size: 14))
-                                    .foregroundColor(Color.white.opacity(0.5))
-                                    .frame(width: 72, height: 30)
-                                Rectangle().fill(Color.white).frame(width: 1, height: 30)
-                                Text(app.unitName)
-                                    .font(.system(size: 16))
-                                    .foregroundColor(.white)
-                                    .padding(.leading, 5)
-                                    .lineLimit(1)
-                                Spacer()
-                                Image("moudle_location")
-                                    .resizable().scaledToFit()
-                                    .padding(4).frame(width: 30, height: 30)
-                                    .padding(.trailing, 8)
-                            }
-                            .frame(height: 36)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                        plantHeader
                         .padding(.top, 10)
 
                         // 三个计数 75dp
@@ -126,14 +92,16 @@ struct HomeScreen: View {
                     repeating: GridItem(.flexible(), spacing: 6),
                     count: dynamicTypeSize.isAccessibilitySize ? 2 : 4
                 ), spacing: 10) {
-                    module("巡检任务", "moudle_fg_main_patrol") { showPatrol = true }
-                    module("异常上报", "moudle_fg_main_fault") { showReport = true }
-                    module("调度申请", "moudle_fg_main_data") { showDispatch = true }
-                    module("设备查询", "moudle_fg_main_equ") { showEquSearch = true }
-                    module("历史报警", "moudle_fg_main_alarm") { showAlarm = true }
-                    module("保养工单", "moudle_fg_main_com_adj") { showMaintain = true }
-                    module("管网巡检", "moudle_fg_main_file") { showPipeline = true }
-                    module("视频监控", "moudle_fg_main_video") { showVideo = true }
+                    module("巡检任务", "moudle_fg_main_patrol") { PatrolScreen() }
+                    module("异常上报", "moudle_fg_main_fault") { FaultReportScreen() }
+                    module("调度申请", "moudle_fg_main_data") { ScheduleListScreen() }
+                    module("设备查询", "moudle_fg_main_equ") { EquipmentSearchScreen() }
+                    module("历史报警", "moudle_fg_main_alarm") { AlarmScreen() }
+                    module("保养工单", "moudle_fg_main_com_adj") { MaintainScreen() }
+                    module("管网巡检", "moudle_fg_main_file") {
+                        PipelineMapScreen(unit: app.unit, plant: app.unitName, date: app.date)
+                    }
+                    module("视频监控", "moudle_fg_main_video") { VideoCatalogScreen() }
                 }
                 .padding(.vertical, 10)
                 .frame(maxWidth: .infinity)
@@ -144,74 +112,48 @@ struct HomeScreen: View {
         }
         .background(Color.white, ignoresSafeAreaEdges: [])
         .navigationBarHidden(true)
-        .fullScreenCover(isPresented: $showPatrol, onDismiss: {
-            Task { await store.load(unit: app.unit, date: app.date) }
-        }) {
-            PatrolScreen().environmentObject(app)
-        }
-        .fullScreenCover(isPresented: $showReport) { FaultReportScreen().environmentObject(app) }
-        .fullScreenCover(isPresented: $showAlarm) { AlarmScreen().environmentObject(app) }
-        .fullScreenCover(isPresented: $showMaintain) { MaintainScreen().environmentObject(app) }
-        .fullScreenCover(isPresented: $showEquSearch) {
-            NavigationView { EquipmentSearchScreen().environmentObject(app) }
-        }
-        .fullScreenCover(isPresented: $showDispatch) {
-            NavigationView { ScheduleListScreen().environmentObject(app) }
-        }
-        .fullScreenCover(isPresented: $showPipeline) {
-            PipelineMapScreen(unit: app.unit, plant: app.unitName, date: app.date)
-        }
-        .fullScreenCover(isPresented: $showVideo) {
-            NavigationView {
-                VideoCatalogScreen()
-                    .environmentObject(app)
-                    .toolbar {
-                        ToolbarItem(placement: .navigationBarLeading) {
-                            Button("返回") { showVideo = false }
-                        }
-                    }
-            }
-            .navigationViewStyle(.stack)
-        }
-        .sheet(isPresented: $showPlants) {
-            VStack(spacing: 12) {
-                HStack {
-                    Button("取消") { showPlants = false }.foregroundColor(C.sub)
-                    Spacer()
-                    Button("完成") {
-                        if !selectedPlant.isEmpty { app.unit = selectedPlant }
-                        showPlants = false
-                    }.disabled(selectedPlant.isEmpty)
-                }
-                .padding(16)
-                if app.loadingPlants {
-                    ProgressView()
-                } else if let error = app.plantError, app.plants.isEmpty {
-                    Text(error).foregroundColor(C.sub)
-                    Button("重试") { Task { await app.loadPlants() } }
-                } else {
-                    ForEach(app.plants) { plant in
-                        Button {
-                            selectedPlant = plant.id
-                        } label: {
-                            HStack {
-                                Text(plant.name)
-                                Spacer()
-                                if selectedPlant == plant.id { Image(systemName: "checkmark") }
-                            }
-                            .padding(.horizontal, 18)
-                            .frame(minHeight: 44)
-                        }
-                        Divider()
-                    }
-                }
-                Spacer()
-            }
-            .modifier(PlantSheetHeight())
-        }
         .task(id: [app.unit, String(app.foregroundRefresh)]) {
             await store.load(unit: app.unit, date: app.date)
         }
+    }
+
+    private var plantHeader: some View {
+        HStack(spacing: 6) {
+            Menu {
+                ForEach(app.plants) { plant in
+                    Button { app.unit = plant.id } label: {
+                        if app.unit == plant.id { Label(plant.name, systemImage: "checkmark") }
+                        else { Text(plant.name) }
+                    }
+                }
+                if app.plants.isEmpty {
+                    Text(app.loadingPlants ? "正在读取厂区" : app.plantError ?? "暂无可选厂区")
+                    if !app.loadingPlants { Button("重新读取") { Task { await app.loadPlants() } } }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text("当前厂区").font(.subheadline).foregroundStyle(.white.opacity(0.75))
+                    Text(app.unitName).foregroundStyle(.white).lineLimit(1)
+                    Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 44)
+            }
+            .accessibilityLabel("切换厂区")
+            .accessibilityValue(app.unitName)
+            Spacer(minLength: 0)
+            NavigationLink {
+                PipelineMapScreen(unit: app.unit, plant: app.unitName, date: app.date, locationOnly: true)
+            } label: {
+                Image("moudle_location").resizable().scaledToFit().frame(width: 22, height: 22)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(app.unit.isEmpty)
+            .accessibilityLabel("查看厂区位置")
+        }
+        .padding(.trailing, 6)
     }
 
     private var currentTaskCard: some View {
@@ -263,8 +205,9 @@ struct HomeScreen: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func module(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    private func module<Destination: View>(_ title: String, _ icon: String,
+                                          @ViewBuilder destination: () -> Destination) -> some View {
+        NavigationLink(destination: destination()) {
             VStack(spacing: 4) {
                 Image(icon).resizable().scaledToFit()
                     .frame(width: 38, height: 38)
@@ -279,17 +222,5 @@ struct HomeScreen: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-    }
-}
-
-
-private struct PlantSheetHeight: ViewModifier {
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 16.0, *) {
-            content.presentationDetents([.medium, .large])
-        } else {
-            content
-        }
     }
 }

@@ -54,57 +54,54 @@ struct MaintainScreen: View {
     }
 
     var body: some View {
-        NavigationView {
-            VStack(spacing: 0) {
-                ZStack {
-                    C.bar
-                    Text("保养工单").font(.system(size: 15)).foregroundColor(.white)
+        VStack(spacing: 0) {
+            ZStack {
+                C.bar
+                Text("保养工单").font(.system(size: 15)).foregroundColor(.white)
+            }
+            .frame(height: 50)
+            .background(C.bar, ignoresSafeAreaEdges: .top)
+            .overlay(alignment: .leading) {
+                Button { dismiss() } label: {
+                    Image(systemName: "arrow.left").foregroundColor(.white).padding(.horizontal)
+                }.accessibilityLabel("返回")
+            }
+            DateRangeBar(start: $start, end: $end)
+            Picker("工单状态", selection: $status) {
+                Text("全部").tag("")
+                ForEach(["1", "2", "3"], id: \.self) { value in
+                    Text(statusText(value)).tag(value)
                 }
-                .frame(height: 50)
-                .background(C.bar, ignoresSafeAreaEdges: .top)
-                .overlay(alignment: .leading) {
-                    Button { dismiss() } label: {
-                        Image(systemName: "arrow.left").foregroundColor(.white).padding(.horizontal)
-                    }.accessibilityLabel("返回")
-                }
-                DateRangeBar(start: $start, end: $end)
-                Picker("工单状态", selection: $status) {
-                    Text("全部").tag("")
-                    ForEach(["1", "2", "3"], id: \.self) { value in
-                        Text(statusText(value)).tag(value)
-                    }
-                }.pickerStyle(.menu)
-                if let error = store.error, !store.rows.isEmpty {
-                    Text(error).font(.footnote).foregroundColor(.red)
-                }
+            }.pickerStyle(.menu)
+            if let error = store.error, !store.rows.isEmpty {
+                Text(error).font(.footnote).foregroundColor(.red)
+            }
 
-                PullRefreshScrollView(centerShortContent: store.rows.isEmpty,
-                                      refresh: { await reload() }) {
-                    if store.loading && store.rows.isEmpty {
-                        ProgressView()
-                    } else if store.rows.isEmpty {
-                        EmptyHint(text: store.error ?? "暂无维保工单")
-                    } else {
-                        LazyVStack(spacing: 0) {
-                            ForEach(store.rows) { r in
-                                NavigationLink {
-                                    MaintainDetailScreen(order: r)
-                                } label: {
-                                    maintainCard(r)
-                                }
-                                .buttonStyle(.plain)
+            PullRefreshScrollView(centerShortContent: store.rows.isEmpty,
+                                  refresh: { await reload() }) {
+                if store.loading && store.rows.isEmpty {
+                    ProgressView()
+                } else if store.rows.isEmpty {
+                    EmptyHint(text: store.error ?? "暂无维保工单")
+                } else {
+                    LazyVStack(spacing: 0) {
+                        ForEach(store.rows) { r in
+                            NavigationLink {
+                                MaintainDetailScreen(order: r)
+                            } label: {
+                                maintainCard(r)
                             }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
             }
-            .background(C.bg)
-            .navigationBarHidden(true)
-            .task(id: "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)") {
-                await reload()
-            }
         }
-        .navigationViewStyle(.stack)
+        .background(C.bg)
+        .navigationBarHidden(true)
+        .task(id: "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)") {
+            await reload()
+        }
     }
 
     private func maintainCard(_ row: GenericRow) -> some View {

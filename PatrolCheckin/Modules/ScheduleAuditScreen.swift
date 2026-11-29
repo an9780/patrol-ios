@@ -126,7 +126,7 @@ struct ScheduleAuditScreen: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .fullScreenCover(item: $selecting) { selection in
+        .push(item: $selecting) { selection in
             userPicker(selection, selected: selection == .recipients ? $recipients : $copies)
         }
     }

@@ -7,6 +7,7 @@ struct PipelineMapScreen: View {
     let unit: String
     let plant: String
     let date: String
+    var locationOnly = false
 
     @State private var map: PipelineMapData?
     @State private var plans: [Shift] = []
@@ -23,7 +24,7 @@ struct PipelineMapScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "管网巡检", back: { if submitting == nil { dismiss() } })
+            BlueHeader(title: locationOnly ? "厂区位置" : "管网巡检", back: { if submitting == nil { dismiss() } })
             if let map {
                 PipelineMap(data: map, completed: Set(records.filter(\.done).map(\.id)))
                     .frame(maxHeight: .infinity)
@@ -38,7 +39,33 @@ struct PipelineMapScreen: View {
                 .padding()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            VStack(alignment: .leading, spacing: 10) {
+            if locationOnly {
+                Text(plant).font(.headline)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .background(.background)
+            } else {
+                planSummary
+            }
+        }
+        .background(C.bg)
+        .navigationBarHidden(true)
+        .task(id: unit) {
+            if locationOnly {
+                await loadMap()
+            } else {
+                async let mapLoad: Void = loadMap()
+                async let taskLoad: Void = loadPlans()
+                _ = await (mapLoad, taskLoad)
+            }
+        }
+        .task(id: planID) {
+            if !planID.isEmpty { await loadRecords(for: planID) }
+        }
+    }
+
+    private var planSummary: some View {
+        VStack(alignment: .leading, spacing: 10) {
                 Text(plant).font(.headline)
                 if plans.isEmpty {
                     Text(taskError ?? (loading ? "正在读取任务…" : "今日暂无管网巡检任务"))
@@ -83,20 +110,10 @@ struct PipelineMapScreen: View {
                         Text("该任务暂无巡检点").font(.footnote).foregroundStyle(.secondary)
                     }
                 }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .background(.background)
         }
-        .background(C.bg)
-        .task(id: unit) {
-            async let mapLoad: Void = loadMap()
-            async let taskLoad: Void = loadPlans()
-            _ = await (mapLoad, taskLoad)
-        }
-        .task(id: planID) {
-            if !planID.isEmpty { await loadRecords(for: planID) }
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(.background)
     }
 
     private func loadMap() async {
@@ -109,6 +126,20 @@ struct PipelineMapScreen: View {
             guard let config = Net.objectRows(Net.dict(raw)["result"])?.first else {
                 throw APIError.message(Net.message(raw, fallback: "后台未返回厂区地图配置"))
             }
+            let coordinate = CLLocationCoordinate2D(latitude: Double(Net.str(config, "lttd")) ?? .nan,
+                                                    longitude: Double(Net.str(config, "lgtd")) ?? .nan)
+            let hasCoordinate = CLLocationCoordinate2DIsValid(coordinate)
+                && (coordinate.latitude != 0 || coordinate.longitude != 0)
+            if locationOnly {
+                guard hasCoordinate else { throw APIError.message("当前厂区未配置位置") }
+                let marker = MKPointAnnotation()
+                marker.coordinate = coordinate
+                try Task.checkCancellation()
+                map = PipelineMapData(center: coordinate, lines: [],
+                    points: [.init(id: unit, name: plant, shapes: [marker])])
+                mapError = nil
+                return
+            }
             let line = try PipelineMapData.layer(Net.str(config, "LINE_MAP_URL"))
             let point = try PipelineMapData.layer(Net.str(config, "POINT_MAP_URL"))
             guard line != nil || point != nil else {
@@ -118,10 +149,8 @@ struct PipelineMapScreen: View {
             async let pointFeatures = PipelineMapData.features(point)
             let features = try await (lineFeatures, pointFeatures)
             try Task.checkCancellation()
-            let coordinate = CLLocationCoordinate2D(latitude: Double(Net.str(config, "lttd")) ?? .nan,
-                                                    longitude: Double(Net.str(config, "lgtd")) ?? .nan)
             map = PipelineMapData(
-                center: CLLocationCoordinate2DIsValid(coordinate) ? coordinate : nil,
+                center: hasCoordinate ? coordinate : nil,
                 lines: features.0, points: features.1
             )
             mapError = nil

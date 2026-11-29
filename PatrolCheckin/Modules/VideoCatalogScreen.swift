@@ -28,6 +28,7 @@ struct VideoCatalogScreen: View {
             }
         }
         .navigationTitle("视频监控")
+        .navigationBarHidden(false)
         .task(id: app.unit) { await load(first: true) }
         .refreshable { await load(first: true) }
     }

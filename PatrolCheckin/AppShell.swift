@@ -52,6 +52,7 @@ final class AppState: ObservableObject {
     @Published private(set) var loadingPlants = false
     var unitName: String { plants.first { $0.id == unit }?.name ?? unit }
     @Published var user: String
+    @Published private(set) var recentAccounts: [String]
     @Published var date: String
     @Published var busy = false
     @Published var toast: String?
@@ -64,7 +65,9 @@ final class AppState: ObservableObject {
     init() {
         let d = UserDefaults.standard
         unit = ""
-        user = d.string(forKey: "user") ?? ""
+        let previousUser = d.string(forKey: "user") ?? ""
+        user = previousUser
+        recentAccounts = d.stringArray(forKey: "recentAccounts") ?? (previousUser.isEmpty ? [] : [previousUser])
         date = AppState.today()
         let remember = d.bool(forKey: "rememberPassword")
         rememberPassword = remember
@@ -87,7 +90,7 @@ final class AppState: ObservableObject {
         rememberPassword = enabled
         UserDefaults.standard.set(enabled, forKey: "rememberPassword")
         if !enabled {
-            RememberedLogin.clear()
+            RememberedLogin.clear(user: user)
             setAutoLogin(false)
         }
     }
@@ -103,6 +106,13 @@ final class AppState: ObservableObject {
         return RememberedLogin.password(for: user) ?? ""
     }
 
+    func chooseAccount(_ account: String) {
+        guard account != user, recentAccounts.contains(account) else { return }
+        rememberPassword = RememberedLogin.password(for: account) != nil
+        user = account
+        setAutoLogin(false)
+    }
+
     func refreshAfterReturningToForeground() {
         guard loggedIn else { return }
         let today = Self.today()
@@ -113,7 +123,7 @@ final class AppState: ObservableObject {
     func passwordDidChange(_ password: String) {
         Net.shared.updateSessionPassword(password, for: user)
         if rememberPassword && !RememberedLogin.save(user: user, password: password) {
-            RememberedLogin.clear()
+            RememberedLogin.clear(user: user)
             setAutoLogin(false)
             show("新密码未能保存到钥匙串。")
         }
@@ -147,10 +157,14 @@ final class AppState: ObservableObject {
             totalLoginHours = r.totalLoginHours
             lastLogin = r.lastLogin
             if rememberPassword && !RememberedLogin.save(user: account, password: password) {
-                RememberedLogin.clear()
+                RememberedLogin.clear(user: account)
                 setAutoLogin(false)
                 show("登录成功，密码未能保存到钥匙串。")
             }
+            recentAccounts.removeAll { $0 == account }
+            recentAccounts.insert(account, at: 0)
+            UserDefaults.standard.set(recentAccounts, forKey: "recentAccounts")
+            UserDefaults.standard.set(rememberPassword, forKey: "rememberPassword")
             UserDefaults.standard.set(account, forKey: "user")
             loggedIn = true
         } catch {
@@ -232,11 +246,12 @@ struct LoginView: View {
     @State private var showPassword = false
     @State private var showSettings = false
     @State private var showAbout = false
-    @State private var showPreview = false
-    @State private var previewRequested = false
-    #if DEBUG
-    @State private var auditPreviewRequested = false
-    #endif
+    private enum LoginPreview: String, Identifiable {
+        case patrol, schedule
+        var id: Self { self }
+    }
+    @State private var preview: LoginPreview?
+    @State private var requestedPreview: LoginPreview?
 
     var body: some View {
         GeometryReader { geometry in
@@ -250,7 +265,7 @@ struct LoginView: View {
                             .frame(width: 62, height: 62)
                             .accessibilityHidden(true)
                         Text("运营管理")
-                            .font(.largeTitle.bold())
+                            .font(.title2.weight(.semibold))
                             .foregroundColor(.white)
                             .accessibilityAddTraits(.isHeader)
                     }
@@ -271,8 +286,8 @@ struct LoginView: View {
             }
         }
         .background {
-            LinearGradient(colors: [Color(hex: 0x102D66), Color(hex: 0x215DBB), Color(hex: 0x174882)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            LinearGradient(colors: [Color(hex: 0x155FBF), Color(hex: 0x237BDC)],
+                           startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea(.container)
         }
         .preferredColorScheme(.dark)
@@ -282,7 +297,8 @@ struct LoginView: View {
         }
         .onChange(of: app.user) { _ in password = app.savedPassword() }
         .sheet(isPresented: $showSettings, onDismiss: {
-            if previewRequested { previewRequested = false; showPreview = true }
+            preview = requestedPreview
+            requestedPreview = nil
         }) {
             NavigationView {
                 List {
@@ -294,13 +310,11 @@ struct LoginView: View {
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("--patrol-ui-test") {
                         Button("本地巡检演示") {
-                            auditPreviewRequested = false
-                            previewRequested = true
+                            requestedPreview = .patrol
                             showSettings = false
                         }
                         Button("调度审核预览") {
-                            auditPreviewRequested = true
-                            previewRequested = true
+                            requestedPreview = .schedule
                             showSettings = false
                         }
                     }
@@ -317,9 +331,8 @@ struct LoginView: View {
             .environmentObject(app)
             .fullScreenCover(isPresented: $showAbout) { AboutScreen() }
         }
-        .fullScreenCover(isPresented: $showPreview) {
-            #if DEBUG
-            if auditPreviewRequested {
+        .fullScreenCover(item: $preview) { selection in
+            if selection == .schedule {
                 ScheduleAuditScreen(
                     taskId: "", businessId: "",
                     previewContents: "下班前请测量药剂投加量，并上传图片。",
@@ -330,15 +343,12 @@ struct LoginView: View {
             } else {
                 patrolPreview
             }
-            #else
-            patrolPreview
-            #endif
         }
     }
 
     private var patrolPreview: some View {
         VStack(spacing: 0) {
-            HStack { Spacer(); Button("退出演示") { showPreview = false }.padding(.horizontal) }
+            HStack { Spacer(); Button("退出演示") { preview = nil }.padding(.horizontal) }
             PatrolScreen(demonstration: true).environmentObject(app)
         }
     }
@@ -348,7 +358,7 @@ struct LoginView: View {
         return VStack(spacing: 12) {
             Label("外网", systemImage: "globe")
                 .font(.subheadline.weight(.medium))
-                .foregroundColor(C.sub)
+                .foregroundStyle(.white.opacity(0.85))
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             loginField(icon: "person") {
@@ -356,6 +366,23 @@ struct LoginView: View {
                     .textContentType(.username)
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
+                Menu {
+                    if app.recentAccounts.isEmpty { Text("暂无登录过的账号") }
+                    ForEach(app.recentAccounts, id: \.self) { account in
+                        Button {
+                            app.chooseAccount(account)
+                            showPassword = false
+                        } label: {
+                            if account == app.user { Label(account, systemImage: "checkmark") }
+                            else { Text(account) }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.footnote.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("选择账号")
             }
             loginField(icon: "lock") {
                 Group {
@@ -373,7 +400,7 @@ struct LoginView: View {
                     showPassword.toggle()
                 } label: {
                     Image(systemName: showPassword ? "eye.slash" : "eye")
-                        .foregroundColor(C.sub)
+                        .foregroundStyle(.white.opacity(0.85))
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
@@ -402,12 +429,12 @@ struct LoginView: View {
                     if app.busy { ProgressView().tint(.white) }
                     Text("登录").font(.body.weight(.semibold))
                 }
-                .foregroundColor(.white)
                 .frame(maxWidth: .infinity, minHeight: 48)
                 .background(
                     RoundedRectangle(cornerRadius: 9)
-                        .fill(canLogin ? Color(hex: 0x174AB4) : Color(hex: 0x516C96))
+                        .fill(canLogin ? Color(hex: 0xFFFFFF) : .white.opacity(0.25))
                 )
+                .foregroundColor(canLogin ? Color(hex: 0x155FBF) : .white)
             }
             .buttonStyle(.plain)
             .disabled(!canLogin)
@@ -415,19 +442,16 @@ struct LoginView: View {
             Button { showSettings = true } label: {
                 Text("设置")
                     .font(.subheadline.weight(.medium))
-                    .foregroundColor(Color(hex: 0x174AB4))
+                    .foregroundColor(.white)
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .background(
                         RoundedRectangle(cornerRadius: 9)
-                            .strokeBorder(Color(hex: 0xCAD7EA), lineWidth: 1)
+                            .strokeBorder(.white.opacity(0.45), lineWidth: 1)
                     )
             }
             .buttonStyle(.plain)
         }
-        .padding(19)
-        .background(RoundedRectangle(cornerRadius: 14).fill(.white))
-        .shadow(color: Color(hex: 0x102D66).opacity(0.36), radius: 18, x: 0, y: 8)
-        .environment(\.colorScheme, .light)
+        .foregroundColor(.white)
         .disabled(app.busy)
     }
 
@@ -447,26 +471,27 @@ struct LoginView: View {
                                           @ViewBuilder content: () -> Content) -> some View {
         HStack(spacing: 10) {
             Image(systemName: icon)
-                .foregroundColor(C.sub)
+                .foregroundStyle(.white.opacity(0.85))
                 .frame(width: 20)
                 .accessibilityHidden(true)
             content()
                 .font(.body)
-                .foregroundColor(Color(hex: 0x18273F))
+                .foregroundColor(.white)
         }
         .padding(.leading, 13)
         .padding(.trailing, 5)
         .frame(minHeight: 49)
         .background(
-            RoundedRectangle(cornerRadius: 9).fill(Color(hex: 0xF1F5FA))
+            RoundedRectangle(cornerRadius: 9).fill(.white.opacity(0.14))
         )
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.28), lineWidth: 1))
     }
 
     private func loginOption(_ title: String, checked: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: checked ? "checkmark.square.fill" : "square")
                 .font(.system(size: 14))
-                .foregroundColor(checked ? Color(hex: 0x174AB4) : C.sub)
+                .foregroundColor(.white.opacity(checked ? 1 : 0.82))
                 .frame(minHeight: 44)
         }
         .buttonStyle(.plain)
@@ -495,6 +520,13 @@ struct MainTabView: View {
     ]
 
     var body: some View {
+        NavigationView {
+            tabContent.navigationBarHidden(true)
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private var tabContent: some View {
         VStack(spacing: 0) {
             ZStack {
                 ForEach(tabs.indices, id: \.self) { index in
@@ -550,6 +582,25 @@ struct MainTabView: View {
         case 1: FaultScreen()
         case 3: MyScreen()
         default: ProductionMonitoringScreen()
+        }
+    }
+}
+
+extension View {
+    func push<Destination: View>(isPresented: Binding<Bool>,
+                                 @ViewBuilder destination: @escaping () -> Destination) -> some View {
+        background {
+            NavigationLink(isActive: isPresented) { destination() } label: { EmptyView() }
+                .accessibilityHidden(true)
+        }
+    }
+
+    func push<Item, Destination: View>(item: Binding<Item?>,
+                                       @ViewBuilder destination: @escaping (Item) -> Destination) -> some View {
+        let active = Binding(get: { item.wrappedValue != nil },
+                             set: { if !$0 { item.wrappedValue = nil } })
+        return push(isPresented: active) {
+            if let selected = item.wrappedValue { destination(selected) }
         }
     }
 }

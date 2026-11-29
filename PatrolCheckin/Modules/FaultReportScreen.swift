@@ -37,14 +37,14 @@ struct FaultReportScreen: View {
         }
         .navigationBarHidden(true)
         .interactiveDismissDisabled(busy)
-        .fullScreenCover(isPresented: $showSectionPicker) {
+        .push(isPresented: $showSectionPicker) {
             OptionPicker(title: "选择工艺段", options: sections, selectedID: sectionId) { o in
                 guard sectionId != o.id else { return }
                 sectionId = o.id
                 clearEquipment()
             }
         }
-        .fullScreenCover(isPresented: $showEquPicker) {
+        .push(isPresented: $showEquPicker) {
             EquipmentSearchScreen(
                 sectionId: sectionId,
                 sectionName: sections.first { $0.id == sectionId }?.name ?? "",

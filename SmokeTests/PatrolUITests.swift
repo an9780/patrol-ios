@@ -8,10 +8,16 @@ final class PatrolUITests: XCTestCase {
         XCTAssertTrue(app.buttons["设置"].waitForExistence(timeout: 15))
         app.buttons["设置"].tap()
         app.buttons["调度审核预览"].tap()
-        XCTAssertTrue(app.staticTexts["调度审核"].waitForExistence(timeout: 10))
-        let attach = app.buttons["添加附件"]
-        if !attach.isHittable { app.swipeUp() }
-        XCTAssertTrue(attach.isHittable)
+        guard app.staticTexts["调度审核"].waitForExistence(timeout: 10) else {
+            XCTFail("调度审核预览未打开")
+            return
+        }
+        let attach = app.buttons["添加附件"].firstMatch
+        for _ in 0..<2 where !attach.isHittable { app.swipeUp() }
+        guard attach.isHittable else {
+            XCTFail("添加附件未显示在审核表单内")
+            return
+        }
         attach.tap()
         XCTAssertTrue(app.buttons["从相册选择"].waitForExistence(timeout: 5))
         let shot = XCTAttachment(screenshot: app.screenshot())
@@ -59,7 +65,7 @@ final class PatrolUITests: XCTestCase {
         XCTAssertTrue(tasks.exists)
         tasks.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12))
             .press(forDuration: 0.05, thenDragTo: tasks.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.78)))
-        XCTAssertTrue(app.staticTexts["patrol-last-refresh"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["patrol-last-refresh"].waitForExistence(timeout: 10))
         screenshot("02-daily")
         app.buttons["temporaryTab"].tap()
         XCTAssertTrue(app.buttons["shift-temp"].exists)

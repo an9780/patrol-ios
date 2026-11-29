@@ -39,77 +39,74 @@ struct ProductionMonitoringScreen: View {
     }
 
     var body: some View {
-        NavigationView {
-            VStack(spacing: 0) {
-                BlueHeader(title: "生产监视")
-                MonitoringTabs(titles: ["集控监视", "所有点"], selection: $tab)
-                if tab == 0 {
-                    centralMonitoring
-                } else {
-                    HStack(spacing: 0) {
-                        Picker("工艺段", selection: $sectionCode) {
-                            if sections.isEmpty { Text("工艺段").tag("") }
-                            ForEach(sections) { section in Text(section.name).tag(section.id) }
-                        }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
-                        .accessibilityLabel("工艺段")
-                        .frame(maxWidth: .infinity)
-                        Divider().frame(height: 22)
-                        Picker("信号类型", selection: $signal) {
-                            Text("全部信号").tag("")
-                            ForEach(["AI", "DI", "AO", "DO"], id: \.self) { type in
-                                Text(type).tag(type)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
-                        .accessibilityLabel("信号类型")
-                        .frame(maxWidth: .infinity)
+        VStack(spacing: 0) {
+            BlueHeader(title: "生产监视")
+            MonitoringTabs(titles: ["集控监视", "所有点"], selection: $tab)
+            if tab == 0 {
+                centralMonitoring
+            } else {
+                HStack(spacing: 0) {
+                    Picker("工艺段", selection: $sectionCode) {
+                        if sections.isEmpty { Text("工艺段").tag("") }
+                        ForEach(sections) { section in Text(section.name).tag(section.id) }
                     }
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 40)
-                    .background(Color(uiColor: .systemGray6))
-                    .disabled(!sectionsLoaded)
-                    List {
-                        if let sectionError = sectionError {
-                            Text(sectionError).foregroundColor(.red)
-                            Button("重试读取工艺段") { Task { await loadSections() } }
-                        }
-                        if let error = error {
-                            Text(error).foregroundColor(.red)
-                            Button("重试") { Task { await load(page: 1) } }
-                        } else if sectionsLoaded && points.isEmpty && !loading {
-                            Text("暂无测点").foregroundColor(.secondary)
-                        }
-                        ForEach(points) { point in
-                            readingLink(point)
-                        }
-                        if loading { ProgressView() }
-                        if more && !loading {
-                            Button("加载更多") { Task { await load(page: page + 1) } }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .accessibilityLabel("工艺段")
+                    .frame(maxWidth: .infinity)
+                    Divider().frame(height: 22)
+                    Picker("信号类型", selection: $signal) {
+                        Text("全部信号").tag("")
+                        ForEach(["AI", "DI", "AO", "DO"], id: \.self) { type in
+                            Text(type).tag(type)
                         }
                     }
-                    .listStyle(.plain)
-                    .refreshable { await load(page: 1) }
-                    .task(id: filter) { await load(page: 1) }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .accessibilityLabel("信号类型")
+                    .frame(maxWidth: .infinity)
                 }
-            }
-            .task(id: app.unit) {
-                async let allPointOptions: Void = loadSections()
-                async let centralOptions: Void = loadGroups()
-                _ = await (allPointOptions, centralOptions)
-            }
-            .onChange(of: app.foregroundRefresh) { _ in
-                if tab == 0 && groups.isEmpty {
-                    Task { await loadGroups() }
-                } else if tab == 1 && !sectionsLoaded {
-                    Task { await loadSections() }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 40)
+                .background(Color(uiColor: .systemGray6))
+                .disabled(!sectionsLoaded)
+                List {
+                    if let sectionError = sectionError {
+                        Text(sectionError).foregroundColor(.red)
+                        Button("重试读取工艺段") { Task { await loadSections() } }
+                    }
+                    if let error = error {
+                        Text(error).foregroundColor(.red)
+                        Button("重试") { Task { await load(page: 1) } }
+                    } else if sectionsLoaded && points.isEmpty && !loading {
+                        Text("暂无测点").foregroundColor(.secondary)
+                    }
+                    ForEach(points) { point in
+                        readingLink(point)
+                    }
+                    if loading { ProgressView() }
+                    if more && !loading {
+                        Button("加载更多") { Task { await load(page: page + 1) } }
+                    }
                 }
+                .listStyle(.plain)
+                .refreshable { await load(page: 1) }
+                .task(id: filter) { await load(page: 1) }
             }
-            .navigationBarHidden(true)
         }
-        .navigationViewStyle(.stack)
+        .task(id: app.unit) {
+            async let allPointOptions: Void = loadSections()
+            async let centralOptions: Void = loadGroups()
+            _ = await (allPointOptions, centralOptions)
+        }
+        .onChange(of: app.foregroundRefresh) { _ in
+            if tab == 0 && groups.isEmpty {
+                Task { await loadGroups() }
+            } else if tab == 1 && !sectionsLoaded {
+                Task { await loadSections() }
+            }
+        }
+        .navigationBarHidden(true)
     }
 
     private var centralMonitoring: some View {

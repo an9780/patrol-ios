@@ -164,7 +164,7 @@ struct HistoryListScreen: View {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(store.rows.enumerated()), id: \.offset) { _, d in
                         NavigationLink {
-                            HistoryDetailScreen(recordId: Net.str(d, "id"), abnormal: abnormal)
+                            HistoryDetailScreen(record: d, abnormal: abnormal)
                                 .environmentObject(app)
                         } label: {
                             if abnormal {

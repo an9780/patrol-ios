@@ -238,7 +238,7 @@ struct FaultAuditScreen: View {
     }
 }
 
-private struct WorkOrderAttachments: View {
+struct WorkOrderAttachments: View {
     let masterID: String
     let abnormal: Bool
     @State private var files: [FlowFileItem] = []
@@ -364,7 +364,7 @@ struct MaintainDetailScreen: View {
         }
         .navigationBarHidden(true)
         .task(id: order.id) { await load() }
-        .fullScreenCover(isPresented: $showEntryForm) {
+        .push(isPresented: $showEntryForm) {
             MaintainFillScreen(maintenanceId: order.id) { Task { await load() } }
         }
     }
@@ -434,7 +434,7 @@ struct MaintainFillScreen: View {
         }
         .navigationBarHidden(true)
         .onChange(of: start) { value in if end < value { end = value } }
-        .fullScreenCover(isPresented: $chooseEquipment) {
+        .push(isPresented: $chooseEquipment) {
             EquipmentSearchScreen(onSelect: { row in
                 let id = Net.str(row, "id")
                 if !id.isEmpty { equipment = FormOption(id: id, name: Net.str(row, "equipmentname")) }

@@ -104,83 +104,80 @@ struct AlarmScreen: View {
     }
 
     var body: some View {
-        NavigationView {
-            VStack(spacing: 0) {
-                HStack {
-                    Button { dismiss() } label: {
-                        Image(systemName: "arrow.left").foregroundColor(.white)
-                    }
-                    .accessibilityLabel("返回")
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundColor(C.sub)
-                            .accessibilityHidden(true)
-                        TextField("按测点或报警内容搜索", text: $query)
-                            .font(.subheadline)
-                            .submitLabel(.search)
-                            .onSubmit { Task { await reload() } }
-                    }
-                        .padding(7)
-                        .background(Color.white)
-                        .clipShape(Capsule())
-                    Button("搜索") { Task { await reload() } }.foregroundColor(.white).disabled(store.loading)
+        VStack(spacing: 0) {
+            HStack {
+                Button { dismiss() } label: {
+                    Image(systemName: "arrow.left").foregroundColor(.white)
                 }
-                .padding(.horizontal, 14)
-                .frame(height: 50)
-                .background(C.bar, ignoresSafeAreaEdges: .top)
-                DateRangeBar(start: $start, end: $end, includesTime: true)
-                HStack(spacing: 16) {
-                    Picker("报警类别", selection: $category) {
-                        ForEach(Category.allCases) { item in Text(item.title).tag(item) }
+                .accessibilityLabel("返回")
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(C.sub)
+                        .accessibilityHidden(true)
+                    TextField("按测点或报警内容搜索", text: $query)
+                        .font(.subheadline)
+                        .submitLabel(.search)
+                        .onSubmit { Task { await reload() } }
+                }
+                    .padding(7)
+                    .background(Color.white)
+                    .clipShape(Capsule())
+                Button("搜索") { Task { await reload() } }.foregroundColor(.white).disabled(store.loading)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 50)
+            .background(C.bar, ignoresSafeAreaEdges: .top)
+            DateRangeBar(start: $start, end: $end, includesTime: true)
+            HStack(spacing: 16) {
+                Picker("报警类别", selection: $category) {
+                    ForEach(Category.allCases) { item in Text(item.title).tag(item) }
+                }
+                Picker("报警级别", selection: $level) {
+                    Text("全部级别").tag("")
+                    ForEach(1...4, id: \.self) { index in
+                        Text(levelName(String(index))).tag(String(index))
                     }
-                    Picker("报警级别", selection: $level) {
-                        Text("全部级别").tag("")
-                        ForEach(1...4, id: \.self) { index in
-                            Text(levelName(String(index))).tag(String(index))
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .onChange(of: level) { _ in Task { await reload() } }
+            .onChange(of: category) { _ in Task { await reload() } }
+            .disabled(store.loading)
+            if let error = store.error, !store.rows.isEmpty {
+                Text(error).font(.footnote).foregroundColor(.red)
+            }
+            PullRefreshScrollView(centerShortContent: store.rows.isEmpty,
+                                  refresh: { await reload() }) {
+                if store.loading && store.rows.isEmpty {
+                    ProgressView()
+                } else if store.rows.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "bell.slash").font(.largeTitle)
+                            .foregroundColor(C.grayText.opacity(0.6))
+                        Text(store.error ?? "暂无报警记录").font(.system(size: 14))
+                            .foregroundColor(C.grayText)
+                        if store.error != nil {
+                            Button("重试") { Task { await reload() } }
                         }
                     }
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .onChange(of: level) { _ in Task { await reload() } }
-                .onChange(of: category) { _ in Task { await reload() } }
-                .disabled(store.loading)
-                if let error = store.error, !store.rows.isEmpty {
-                    Text(error).font(.footnote).foregroundColor(.red)
-                }
-                PullRefreshScrollView(centerShortContent: store.rows.isEmpty,
-                                      refresh: { await reload() }) {
-                    if store.loading && store.rows.isEmpty {
-                        ProgressView()
-                    } else if store.rows.isEmpty {
-                        VStack(spacing: 8) {
-                            Image(systemName: "bell.slash").font(.largeTitle)
-                                .foregroundColor(C.grayText.opacity(0.6))
-                            Text(store.error ?? "暂无报警记录").font(.system(size: 14))
-                                .foregroundColor(C.grayText)
-                            if store.error != nil {
-                                Button("重试") { Task { await reload() } }
-                            }
+                } else {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(store.rows.enumerated()), id: \.offset) { _, d in
+                            alarmRow(d)
                         }
-                    } else {
-                        LazyVStack(spacing: 0) {
-                            ForEach(Array(store.rows.enumerated()), id: \.offset) { _, d in
-                                alarmRow(d)
-                            }
-                            if store.loading {
-                                ProgressView().padding()
-                            } else if store.hasMore {
-                                Button("加载更多") { Task { await store.loadMore() } }.padding()
-                            }
+                        if store.loading {
+                            ProgressView().padding()
+                        } else if store.hasMore {
+                            Button("加载更多") { Task { await store.loadMore() } }.padding()
                         }
                     }
                 }
             }
-            .background(C.bg)
-            .navigationBarHidden(true)
-            .task { await reload() }
         }
-        .navigationViewStyle(.stack)
+        .background(C.bg)
+        .navigationBarHidden(true)
+        .task { await reload() }
     }
 
     /// 严格照 item_alarm.xml：白底圆角 3、外边距 8/3/8/2、图标 50dp

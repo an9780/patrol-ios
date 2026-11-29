@@ -162,31 +162,102 @@ final class DetailStore: ObservableObject {
 // MARK: - 历史任务详情
 
 struct HistoryDetailScreen: View {
-    let recordId: String
-    var abnormal = false
-    @StateObject private var store = DetailStore()
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var app: AppState
+    let record: [String: Any]
+    let abnormal: Bool
+    @State private var detail: [String: Any] = [:]
+    @State private var loading = true
+    @State private var error: String?
+
+    private var recordID: String { Net.str(record, "id") }
+
+    private func first(_ values: String...) -> String {
+        values.first { !$0.isEmpty && $0 != "null" } ?? ""
+    }
+
+    private func stamp(_ value: String) -> String {
+        guard !value.hasPrefix("1900-01-01"), !value.hasPrefix("0000-") else { return "" }
+        return String(value.replacingOccurrences(of: "T", with: " ").prefix(16))
+    }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 12) {
-                if store.loading {
-                    ProgressView().padding(.top, 60)
-                } else if !store.fields.isEmpty {
-                    DetailFieldList(fields: store.fields)
-                } else {
-                    EmptyHint(text: store.error ?? "没有详情数据")
+        let unit = first(Net.str(Net.dict(record["unit"]), "name"),
+                         Net.str(Net.dict(record["company"]), "name"), app.unitName)
+        let section = Net.dict(record["processSection"])
+        let reporter = first(Net.str(Net.dict(record["insertUser"]), "caption"),
+                             Net.str(Net.dict(record["submitUser"]), "caption"), Net.str(record, "insuserName"))
+        let description = first(Net.str(record, "abnormityDescription"), Net.str(record, "problemcontent"),
+                                Net.str(detail, "problemcontent"))
+        let result = first(Net.str(detail, "problemresult"), Net.str(record, "problemresult"))
+        let status = Net.str(abnormal ? record : record.merging(detail) { _, new in new }, "status")
+        let statusName = ["0": "工单处理中", "1": "已完成", "2": "待处理", "3": "已关闭", "4": "已退回"][status]
+        VStack(spacing: 0) {
+            BlueHeader(title: abnormal ? "异常记录详情" : "缺陷记录详情", back: { dismiss() })
+            Form {
+                Section("问题描述") {
+                    Text(description.isEmpty ? "暂无描述" : description).textSelection(.enabled)
+                    if let statusName { workOrderValue("状态", statusName) }
                 }
+                Section("上报信息") {
+                    workOrderValue("所属厂区", unit)
+                    workOrderValue("工艺段", first(Net.str(section, "sname"), Net.str(section, "name"),
+                                                  Net.str(record, "processSectionName")))
+                    workOrderValue("涉及设备", first(Net.str(record, "equipmentNames"),
+                                                    Net.str(record, "equipmentName"), Net.str(detail, "equipmentNames")))
+                    workOrderValue("上报人", reporter)
+                    workOrderValue("上报时间", stamp(Net.str(record, "insdt")))
+                    let number = first(Net.str(detail, "detailNumber"), Net.str(record, "detailNumber"))
+                    if !number.isEmpty { workOrderValue("工单编号", number) }
+                }
+                Section("处理结果") {
+                    if loading { ProgressView("正在读取处理结果") }
+                    if let error {
+                        Text(error).foregroundStyle(.secondary)
+                        Button("重试") { Task { await load() } }
+                    }
+                    if !result.isEmpty {
+                        Text(result).textSelection(.enabled)
+                    } else if !loading && error == nil {
+                        Text("暂无处理结果").foregroundStyle(.secondary)
+                    }
+                    let finish = stamp(first(Net.str(detail, "actualFinishDate"), Net.str(detail, "solvetime"),
+                                             Net.str(record, "solvetime")))
+                    if !finish.isEmpty { workOrderValue("完成时间", finish) }
+                    let money = first(Net.str(detail, "actualMoney"), Net.str(record, "actualMoney"))
+                    if !money.isEmpty { workOrderValue("实际费用", money + " 元") }
+                    let remark = Net.str(record, "remark")
+                    if !remark.isEmpty { workOrderValue("备注", remark) }
+                }
+                if abnormal && !recordID.isEmpty { WorkOrderAttachments(masterID: recordID, abnormal: true) }
             }
-            .padding(12)
         }
         .background(C.bg)
-        .navigationTitle("详情")
-        .navigationBarTitleDisplayMode(.inline)
-        .task {
-            await store.load(
-                path: abnormal ? "SIPAIIS_Equipment/maintenance/getMaintenanceDetailsByAbnormal.do"
-                    : "SIPAIIS_Equipment/maintenance/showMaintenanceDetailView.do",
-                params: [abnormal ? "abnormalId" : "id": recordId])
+        .navigationBarHidden(true)
+        .task(id: recordID) { await load() }
+    }
+
+    private func load() async {
+        loading = true
+        error = nil
+        defer { loading = false }
+        guard !recordID.isEmpty else { return }
+        do {
+            let path = abnormal ? "getMaintenanceDetailsByAbnormal" : "showMaintenanceDetailView"
+            let raw = try await Net.shared.query("SIPAIIS_Equipment/maintenance/\(path).do",
+                [abnormal ? "abnormalId" : "id": recordID])
+            let root = Net.dict(raw)
+            if let rows = Net.objectRows(root["result"]) ?? Net.objectRows(raw) {
+                detail = rows.first ?? [:]
+            } else {
+                let result = Net.dict(root["result"])
+                let data = Net.dict(root["data"])
+                let resolved = !result.isEmpty ? result : (!data.isEmpty ? data : root)
+                let maintenance = Net.dict(resolved["maintenanceDetail"])
+                detail = maintenance.isEmpty ? resolved : maintenance
+            }
+        } catch {
+            if !Task.isCancelled { self.error = error.localizedDescription }
         }
     }
 }

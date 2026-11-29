@@ -121,91 +121,86 @@ struct FaultScreen: View {
     @State private var showReport = false
 
     var body: some View {
-        NavigationView {
-            VStack(spacing: 0) {
-                // ── 标题栏：bg_title 渐变，50dp ──
-                HStack(spacing: 0) {
-                    Color.clear.frame(maxWidth: .infinity)
-                    Text("异常处理")
-                        .font(.system(size: 15)).foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                    Button("历史记录") { showHistory = true }
-                        .font(.system(size: 13)).foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                }
-                .frame(height: 50)
-                .background(C.bar, ignoresSafeAreaEdges: .top)
+        VStack(spacing: 0) {
+            // ── 标题栏：bg_title 渐变，50dp ──
+            HStack(spacing: 0) {
+                Color.clear.frame(maxWidth: .infinity)
+                Text("异常处理")
+                    .font(.system(size: 15)).foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                Button("历史记录") { showHistory = true }
+                    .font(.system(size: 13)).foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+            }
+            .frame(height: 50)
+            .background(C.bar, ignoresSafeAreaEdges: .top)
 
-                // ── 搜索行：padding 16 ──
-                HStack(spacing: 0) {
-                    ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 6).fill(Color.white)
-                        HStack(spacing: 0) {
-                            Spacer().frame(width: 12)
-                            Image("moudle_search")
-                                .resizable().scaledToFit()
-                                .padding(8)
-                                .frame(width: 36, height: 36)
-                            TextField("", text: $search)
+            // ── 搜索行：padding 16 ──
+            HStack(spacing: 0) {
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 6).fill(Color.white)
+                    HStack(spacing: 0) {
+                        Spacer().frame(width: 12)
+                        Image("moudle_search")
+                            .resizable().scaledToFit()
+                            .padding(8)
+                            .frame(width: 36, height: 36)
+                        TextField("", text: $search)
+                            .font(.system(size: 14))
+                            .padding(.leading, 9)
+                            .padding(.trailing, 8)
+                            .onSubmit { Task { await reload() } }
+                    }
+                }
+                .frame(height: 36)
+                .padding(.trailing, 28)
+
+                Button("异常上报") { showReport = true }
+                    .font(.system(size: 12)).foregroundColor(C.bar)
+                    .frame(width: 90, height: 32)
+                    .background(Color(hex: 0xEBF5FE))
+                    .cornerRadius(4)
+            }
+            .padding(16)
+
+            // ── 5 个页签：横向滚动，34dp 白色胶囊 ──
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(FaultTab.allCases) { t in
+                        Button {
+                            tab = t
+                            Task { await reload() }
+                        } label: {
+                            Text(t.rawValue)
                                 .font(.system(size: 14))
-                                .padding(.leading, 9)
-                                .padding(.trailing, 8)
-                                .onSubmit { Task { await reload() } }
+                                .foregroundColor(tab == t ? .white : Color(hex: 0x6179FF))
+                                .padding(.horizontal, 18)
+                                .frame(height: 34)
+                                .background(tab == t ? Color(hex: 0x6179FF) : Color.white)
+                                .cornerRadius(17)
                         }
+                        .buttonStyle(.plain)
                     }
-                    .frame(height: 36)
-                    .padding(.trailing, 28)
-
-                    Button("异常上报") { showReport = true }
-                        .font(.system(size: 12)).foregroundColor(C.bar)
-                        .frame(width: 90, height: 32)
-                        .background(Color(hex: 0xEBF5FE))
-                        .cornerRadius(4)
                 }
-                .padding(16)
-
-                // ── 5 个页签：横向滚动，34dp 白色胶囊 ──
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(FaultTab.allCases) { t in
-                            Button {
-                                tab = t
-                                Task { await reload() }
-                            } label: {
-                                Text(t.rawValue)
-                                    .font(.system(size: 14))
-                                    .foregroundColor(tab == t ? .white : Color(hex: 0x6179FF))
-                                    .padding(.horizontal, 18)
-                                    .frame(height: 34)
-                                    .background(tab == t ? Color(hex: 0x6179FF) : Color.white)
-                                    .cornerRadius(17)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                }
-                .frame(height: 35)
-
-                // ── 列表区：左右 9，上 8 ──
-                if tab == .dispatch {
-                    DispatchScreen(keyword: search).environmentObject(app)
-                } else {
-                    faultList
-                }
+                .padding(.horizontal, 16)
             }
-            .navigationBarHidden(true)
-            .fullScreenCover(isPresented: $showReport) {
-                FaultReportScreen().environmentObject(app)
+            .frame(height: 35)
+
+            // ── 列表区：左右 9，上 8 ──
+            if tab == .dispatch {
+                DispatchScreen(keyword: search).environmentObject(app)
+            } else {
+                faultList
             }
-            .fullScreenCover(isPresented: $showHistory) {
-                NavigationView {
-                    HistoryListScreen(abnormal: tab == .abnormity).environmentObject(app)
-                }
-            }
-            .task(id: app.foregroundRefresh) { await reload() }
         }
-        .navigationViewStyle(.stack)
+        .navigationBarHidden(true)
+        .push(isPresented: $showReport) {
+            FaultReportScreen().environmentObject(app)
+        }
+        .push(isPresented: $showHistory) {
+            HistoryListScreen(abnormal: tab == .abnormity).environmentObject(app)
+        }
+        .task(id: app.foregroundRefresh) { await reload() }
     }
 
     private var faultList: some View {
