@@ -10,7 +10,7 @@ options:
 settings:
   base:
     MARKETING_VERSION: "1.02"
-    CURRENT_PROJECT_VERSION: "10"
+    CURRENT_PROJECT_VERSION: "11"
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
     ENABLE_BITCODE: "NO"
@@ -41,6 +41,7 @@ targets:
         NSPhotoLibraryUsageDescription: 用于从相册选择巡检照片
         NSPhotoLibraryAddUsageDescription: 用于保存拍摄的巡检照片
         NSLocationWhenInUseUsageDescription: 提交巡检任务时获取并上传现场位置
+        NSLocalNetworkUsageDescription: 播放厂区局域网内的摄像头视频
   PatrolCheckinTests:
     type: bundle.unit-test
     platform: iOS

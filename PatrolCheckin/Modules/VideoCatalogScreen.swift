@@ -1,4 +1,5 @@
 import AVKit
+import MobileVLCKit
 import SwiftUI
 
 struct VideoCatalogScreen: View {
@@ -65,7 +66,6 @@ struct VideoCatalogScreen: View {
 }
 
 private struct CameraDetail: View {
-    @Environment(\.openURL) private var openURL
     let row: GenericRow
     @State private var mode: Mode = .live
     @State private var start = Date().addingTimeInterval(-3600)
@@ -73,6 +73,7 @@ private struct CameraDetail: View {
     @State private var request: Request?
     @State private var stream: URL?
     @State private var player: AVPlayer?
+    @State private var connecting = false
     @State private var error: String?
 
     private enum Mode: String, Hashable {
@@ -98,22 +99,26 @@ private struct CameraDetail: View {
                 if mode == .replay {
                     DateRangeBar(start: $start, end: $end, includesTime: true)
                 }
-                if let player {
+                if let player, let item = player.currentItem {
                     VideoPlayer(player: player).aspectRatio(16 / 9, contentMode: .fit)
-                } else if let stream {
-                    Button("用 VLC 播放") {
-                        var link = URLComponents()
-                        link.scheme = "vlc-x-callback"
-                        link.host = "x-callback-url"
-                        link.path = "/stream"
-                        link.queryItems = [URLQueryItem(name: "url", value: stream.absoluteString)]
-                        if let url = link.url {
-                            openURL(url) { accepted in
-                                if !accepted { error = "请先在 iPhone 安装 VLC，再打开 RTSP 视频。" }
-                            }
+                        .onReceive(item.publisher(for: \.status).receive(on: DispatchQueue.main)) { status in
+                            guard status == .failed, self.player === player else { return }
+                            player.pause()
+                            self.player = nil
+                            connecting = true
                         }
+                } else if let stream {
+                    let currentRequest = request
+                    CameraStreamPlayer(url: stream) { failure in
+                        guard request == currentRequest else { return }
+                        connecting = false
+                        if let failure { error = failure; self.stream = nil }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .id(currentRequest?.revision)
+                    .aspectRatio(16 / 9, contentMode: .fit)
+                    .overlay {
+                        if connecting { ProgressView("正在连接视频…").tint(.white).foregroundStyle(.white) }
+                    }
                 }
                 if request != nil && stream == nil && error == nil {
                     ProgressView("正在获取视频地址…")
@@ -138,7 +143,7 @@ private struct CameraDetail: View {
         .task(id: request) {
             if let request { await load(request) }
         }
-        .onDisappear { player?.pause(); player = nil }
+        .onDisappear { reset() }
     }
 
     private func reset() {
@@ -147,6 +152,7 @@ private struct CameraDetail: View {
         player = nil
         stream = nil
         error = nil
+        connecting = false
     }
 
     private func startRequest() {
@@ -185,15 +191,17 @@ private struct CameraDetail: View {
             }
             try Task.checkCancellation()
             guard self.request == request else { return }
-            if Self.nativeStream(url) {
+            switch url.scheme?.lowercased() {
+            case "https":
                 let playback = AVPlayer(url: url)
                 player = playback
                 stream = url
                 playback.play()
-            } else if ["rtsp", "rtsps"].contains(url.scheme?.lowercased() ?? "") {
+            case "rtsp", "rtsps":
                 stream = url
-            } else {
-                throw APIError.message("后台返回的播放格式需要厂商播放器")
+                connecting = true
+            default:
+                throw APIError.message("该摄像头未提供 iPhone 可播放的 HTTPS 或 RTSP 视频流，请联系监控平台管理员。")
             }
         } catch {
             if !Task.isCancelled, self.request == request { self.error = error.localizedDescription }
@@ -212,4 +220,75 @@ private struct CameraDetail: View {
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return formatter
     }()
+}
+
+private struct CameraStreamPlayer: UIViewRepresentable {
+    let url: URL
+    let onPlayback: (String?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPlayback: onPlayback) }
+
+    func makeUIView(context: Context) -> UIView {
+        let surface = UIView()
+        surface.backgroundColor = .black
+        surface.clipsToBounds = true
+        context.coordinator.play(url, in: surface)
+        return surface
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+
+    final class Coordinator: NSObject, VLCMediaPlayerDelegate {
+        private let player = VLCMediaPlayer()
+        private let onPlayback: (String?) -> Void
+        private var timeout: Task<Void, Never>?
+        private var active = false
+
+        init(onPlayback: @escaping (String?) -> Void) { self.onPlayback = onPlayback }
+
+        func play(_ url: URL, in surface: UIView) {
+            active = true
+            let media = VLCMedia(url: url)
+            if ["rtsp", "rtsps"].contains(url.scheme?.lowercased()) {
+                media.addOption(":rtsp-tcp")
+            }
+            player.delegate = self
+            player.drawable = surface
+            player.media = media
+            player.play()
+            timeout = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 16_000_000_000)
+                guard !Task.isCancelled, let self, self.active else { return }
+                self.onPlayback("连接视频超时，请重试或检查摄像头网络。")
+            }
+        }
+
+        func stop() {
+            active = false
+            timeout?.cancel()
+            player.delegate = nil
+            player.stop()
+            player.drawable = nil
+        }
+
+        func mediaPlayerStateChanged(_ notification: Notification) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.active else { return }
+                switch self.player.state {
+                case .playing:
+                    self.timeout?.cancel()
+                    self.onPlayback(nil)
+                case .error:
+                    self.timeout?.cancel()
+                    self.onPlayback("视频播放失败，请重试。若持续失败，请检查摄像头网络或播放格式。")
+                default:
+                    break
+                }
+            }
+        }
+    }
 }

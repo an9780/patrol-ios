@@ -5,11 +5,12 @@ if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
 xcodebuild -version
 xcodegen --version
 xcodegen generate --spec project.yml
-xcodebuild -list -project PatrolCheckin.xcodeproj
+pod install
+xcodebuild -list -workspace PatrolCheckin.xcworkspace
 stage="$(mktemp -d)"
 out="$PWD/dist"
 mkdir -p "$out" "$stage/Payload"
-xcodebuild -project PatrolCheckin.xcodeproj -scheme PatrolCheckin \
+xcodebuild -workspace PatrolCheckin.xcworkspace -scheme PatrolCheckin \
   -configuration Release -destination 'generic/platform=iOS' -sdk iphoneos \
   -derivedDataPath "$stage/products" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY="" build
