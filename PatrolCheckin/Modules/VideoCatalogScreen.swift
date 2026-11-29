@@ -107,6 +107,8 @@ struct VideoCatalogScreen: View {
 }
 
 private struct CameraDetail: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     let row: GenericRow
     @State private var mode: Mode = .live
     @State private var start = Date().addingTimeInterval(-3600)
@@ -116,6 +118,7 @@ private struct CameraDetail: View {
     @State private var player: AVPlayer?
     @State private var connecting = false
     @State private var error: String?
+    @State private var playbackStopped = false
 
     private enum Mode: String, Hashable {
         case live = "实时预览"
@@ -126,6 +129,7 @@ private struct CameraDetail: View {
         let mode: Mode
         let start: Date
         let end: Date
+        let preferTCP: Bool
         let revision = UUID()
     }
 
@@ -157,6 +161,15 @@ private struct CameraDetail: View {
                 .buttonStyle(.bordered)
                 .controlSize(.large)
                 .disabled(mode == .replay && start >= end)
+                if request != nil && error == nil {
+                    Button("停止播放", action: stopPlayback)
+                }
+                if error != nil, let stream, Self.isRTSP(stream), let request {
+                    if request.preferTCP {
+                        Button("用兼容模式重试") { startRequest(preferTCP: false) }
+                    }
+                    Button("用 VLC 打开") { openInVLC(stream) }
+                }
             }
             .padding(16)
             .frame(maxWidth: 640)
@@ -173,6 +186,15 @@ private struct CameraDetail: View {
         .task(id: request) {
             if let request { await load(request) }
         }
+        .task(id: connecting ? request?.revision : nil) {
+            guard connecting, let playback = player else { return }
+            do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
+            guard connecting, self.player === playback else { return }
+            useFallback(for: playback)
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background { stopPlayback() }
+        }
         .onDisappear { reset() }
     }
 
@@ -183,17 +205,17 @@ private struct CameraDetail: View {
                 if let player, let item = player.currentItem {
                     VideoPlayer(player: player)
                         .onReceive(item.publisher(for: \.status).receive(on: DispatchQueue.main)) { status in
-                            guard status == .failed, self.player === player else { return }
-                            player.pause()
-                            self.player = nil
-                            connecting = true
+                            if status == .failed { useFallback(for: player) }
                         }
-                } else if let stream {
+                        .onReceive(player.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main)) { status in
+                            if status == .playing, self.player === player { connecting = false }
+                        }
+                } else if let stream, error == nil {
                     let currentRequest = request
-                    CameraStreamPlayer(url: stream) { failure in
+                    CameraStreamPlayer(url: stream, preferTCP: currentRequest?.preferTCP ?? true) { failure in
                         guard request == currentRequest else { return }
                         connecting = false
-                        if let failure { error = failure; self.stream = nil }
+                        if let failure { error = failure }
                     }
                     .id(currentRequest?.revision)
                 }
@@ -203,7 +225,7 @@ private struct CameraDetail: View {
                     ProgressView(connecting ? "正在连接视频…" : "正在获取视频…")
                         .tint(.white).foregroundStyle(.white)
                 } else if request == nil {
-                    videoStatus("请选择时段，查询录像", icon: "play.rectangle")
+                    videoStatus(playbackStopped ? "播放已停止" : "请选择时段，查询录像", icon: "play.rectangle")
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -225,17 +247,42 @@ private struct CameraDetail: View {
         stream = nil
         error = nil
         connecting = false
+        playbackStopped = false
     }
 
-    private func startRequest() {
+    private func startRequest(preferTCP: Bool = true) {
         reset()
-        request = Request(mode: mode, start: start, end: end)
+        request = Request(mode: mode, start: start, end: end, preferTCP: preferTCP)
+    }
+
+    private func stopPlayback() {
+        reset()
+        playbackStopped = true
+    }
+
+    private func useFallback(for playback: AVPlayer) {
+        guard player === playback else { return }
+        playback.pause()
+        connecting = true
+        player = nil
+    }
+
+    private func openInVLC(_ stream: URL) {
+        var link = URLComponents()
+        link.scheme = "vlc-x-callback"
+        link.host = "x-callback-url"
+        link.path = "/stream"
+        link.queryItems = [URLQueryItem(name: "url", value: stream.absoluteString)]
+        guard let url = link.url else { return }
+        openURL(url) { accepted in
+            if !accepted { error = "请先安装 iPhone 版 VLC，再试打开视频。" }
+        }
     }
 
     private func load(_ request: Request) async {
         let camera = Net.str(row.raw, "cameraIndexCode")
         do {
-            let directURL = URL(string: Net.str(row.raw, "url"))
+            let directURL = CameraStreamAddress.parse(Net.str(row.raw, "url"))
             let url: URL
             if request.mode == .live, let directURL, Self.nativeStream(directURL) {
                 url = directURL
@@ -251,11 +298,7 @@ private struct CameraDetail: View {
                     fields["recordLocation"] = "1"
                 }
                 let raw = try await Net.shared.queryJSON("SIPAIIS_Visual/work/camera/\(endpoint).do", fields)
-                let result = Net.dict(Net.dict(raw)["result"])
-                guard let returned = URL(string: Net.str(result, "url")), returned.host != nil else {
-                    throw APIError.message(Net.message(raw, fallback: "后台未返回可播放地址"))
-                }
-                url = returned
+                url = try CameraStreamAddress.fromResponse(raw, liveFallback: request.mode == .live ? directURL : nil)
             } else if let directURL, request.mode == .live, directURL.host != nil {
                 url = directURL
             } else {
@@ -268,6 +311,7 @@ private struct CameraDetail: View {
                 let playback = AVPlayer(url: url)
                 player = playback
                 stream = url
+                connecting = true
                 playback.play()
             case "rtsp", "rtsps":
                 stream = url
@@ -285,6 +329,10 @@ private struct CameraDetail: View {
             && ["m3u8", "mp4", "mov"].contains(url.pathExtension.lowercased())
     }
 
+    private static func isRTSP(_ url: URL) -> Bool {
+        ["rtsp", "rtsps"].contains(url.scheme?.lowercased() ?? "")
+    }
+
     private static let timestamp: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -294,8 +342,52 @@ private struct CameraDetail: View {
     }()
 }
 
+enum CameraStreamAddress {
+    static func parse(_ value: String) -> URL? {
+        let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: value), let host = url.host, !host.isEmpty else { return nil }
+        return url
+    }
+
+    static func fromResponse(_ response: Any, liveFallback: URL?) throws -> URL {
+        let envelope = Net.dict(response)
+        let result = envelope["result"]
+        if let jsonText = result as? String {
+            if let address = parse(jsonText) { return address }
+            if let decoded = try? JSONSerialization.jsonObject(with: Data(jsonText.utf8)),
+               let address = parse(Net.str(Net.dict(decoded), "url")) { return address }
+        }
+        if let address = parse(Net.str(Net.dict(result), "url")) ?? parse(Net.str(envelope, "url")) {
+            return address
+        }
+        let code = Net.str(envelope, "code")
+        if (code.isEmpty || code == "1"), let liveFallback,
+           ["https", "rtsp", "rtsps"].contains(liveFallback.scheme?.lowercased() ?? "") {
+            return liveFallback
+        }
+        throw APIError.message(Net.message(response, fallback: "后台未返回可播放地址"))
+    }
+}
+
+#if DEBUG
+struct CameraPlaybackPreview: View {
+    var body: some View {
+        NavigationView {
+            List {
+                NavigationLink("连接测试") {
+                    CameraDetail(row: GenericRow.from(["name": "连接测试", "url": "rtsp://127.0.0.1:1/fixture"], index: 0))
+                }
+            }
+            .navigationTitle("测试摄像头")
+        }
+        .navigationViewStyle(.stack)
+    }
+}
+#endif
+
 private struct CameraStreamPlayer: UIViewRepresentable {
     let url: URL
+    let preferTCP: Bool
     let onPlayback: (String?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onPlayback: onPlayback) }
@@ -304,7 +396,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         let surface = UIView()
         surface.backgroundColor = .black
         surface.clipsToBounds = true
-        context.coordinator.play(url, in: surface)
+        context.coordinator.play(url, preferTCP: preferTCP, in: surface)
         return surface
     }
 
@@ -314,49 +406,120 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         coordinator.stop()
     }
 
+    @MainActor
     final class Coordinator: NSObject, VLCMediaPlayerDelegate {
-        private let player = VLCMediaPlayer()
+        // VLCKit stops asynchronously. Keep each session alive until the stop event.
+        private static var sessions: [ObjectIdentifier: Coordinator] = [:]
+        private let worker = DispatchQueue(label: "com.patrol.checkin.camera-player", qos: .userInitiated)
+        private var player: VLCMediaPlayer?
+        private var surface: UIView?
         private let onPlayback: (String?) -> Void
         private var timeout: Task<Void, Never>?
-        private var active = false
+        private var closing = false
+        private var waitingForPicture = false
 
         init(onPlayback: @escaping (String?) -> Void) { self.onPlayback = onPlayback }
 
-        func play(_ url: URL, in surface: UIView) {
-            active = true
-            let media = VLCMedia(url: url)
-            if ["rtsp", "rtsps"].contains(url.scheme?.lowercased() ?? "") {
-                media.addOption(":rtsp-tcp")
+        func play(_ url: URL, preferTCP: Bool, in surface: UIView) {
+            guard Self.sessions.count < 2 else {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.closing else { return }
+                    self.onPlayback("上次播放还在关闭，请稍后重试。")
+                }
+                return
+            }
+            Self.sessions[ObjectIdentifier(self)] = self
+            self.surface = surface
+            let isRTSP = ["rtsp", "rtsps"].contains(url.scheme?.lowercased() ?? "")
+            worker.async {
+                let player = VLCMediaPlayer()
+                let media = VLCMedia(url: url)
+                if isRTSP && preferTCP { media.addOption(":rtsp-tcp") }
+                player.drawable = surface
+                player.media = media
+                DispatchQueue.main.async { self.install(player) }
+            }
+            timeout = Task { @MainActor [weak self] in
+                do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
+                guard let self, !self.closing else { return }
+                self.onPlayback(self.waitingForPicture
+                    ? "播放器已连接，但未收到可显示的画面。"
+                    : "连接视频超时，请重试或检查摄像头网络。")
+                self.stop()
+            }
+        }
+
+        private func install(_ player: VLCMediaPlayer) {
+            self.player = player
+            if closing {
+                finish()
+                return
             }
             player.delegate = self
-            player.drawable = surface
-            player.media = media
-            player.play()
-            timeout = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 16_000_000_000)
-                guard !Task.isCancelled, let self, self.active else { return }
-                self.onPlayback("连接视频超时，请重试或检查摄像头网络。")
-            }
+            worker.async { player.play() }
         }
 
         func stop() {
-            active = false
+            guard !closing else { return }
+            closing = true
             timeout?.cancel()
-            player.delegate = nil
-            player.stop()
-            player.drawable = nil
+            if let player { worker.async { player.stop() } }
         }
 
-        func mediaPlayerStateChanged(_ notification: Notification) {
+        private func finish() {
+            guard let player else { return }
+            player.delegate = nil
+            self.player = nil
+            worker.async {
+                player.drawable = nil
+                DispatchQueue.main.async {
+                    self.surface = nil
+                    Self.sessions.removeValue(forKey: ObjectIdentifier(self))
+                }
+            }
+        }
+
+        private func checkForPicture(_ player: VLCMediaPlayer) {
+            worker.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+                let hasPicture = player.hasVideoOut
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.closing, self.player === player else { return }
+                    if hasPicture {
+                        self.timeout?.cancel()
+                        self.onPlayback(nil)
+                    } else {
+                        self.checkForPicture(player)
+                    }
+                }
+            }
+        }
+
+        nonisolated func mediaPlayerStateChanged(_ notification: Notification) {
+            guard let changedPlayer = notification.object as? VLCMediaPlayer else { return }
+            let state = changedPlayer.state
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.active else { return }
-                switch self.player.state {
+                guard let self, self.player === changedPlayer else { return }
+                if self.closing {
+                    if state == .stopped { self.finish() }
+                    return
+                }
+                switch state {
                 case .playing:
-                    self.timeout?.cancel()
-                    self.onPlayback(nil)
+                    if !self.waitingForPicture {
+                        self.waitingForPicture = true
+                        self.checkForPicture(changedPlayer)
+                    }
                 case .error:
-                    self.timeout?.cancel()
                     self.onPlayback("视频播放失败，请重试。若持续失败，请检查摄像头网络或播放格式。")
+                    self.stop()
+                case .ended:
+                    self.onPlayback("播放已结束，可以重新连接或查询录像。")
+                    self.stop()
+                case .stopped:
+                    self.closing = true
+                    self.timeout?.cancel()
+                    self.onPlayback("播放已停止，请重新连接。")
+                    self.finish()
                 default:
                     break
                 }

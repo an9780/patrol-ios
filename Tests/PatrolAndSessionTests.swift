@@ -3,6 +3,21 @@ import XCTest
 @testable import PatrolCheckin
 
 final class PatrolAndSessionTests: XCTestCase {
+    func testCameraResponseDecodesSignedAddressesAndKeepsReplaySeparate() throws {
+        let address = "rtsp://stream.example/recording?token=sample%2Btoken"
+        let data = ["url": address]
+        let serialized = String(decoding: try JSONSerialization.data(withJSONObject: data), as: UTF8.self)
+        let formats: [Any] = [data, serialized, address]
+        for result in formats {
+            let url = try CameraStreamAddress.fromResponse(["code": 1, "result": result], liveFallback: nil)
+            XCTAssertEqual(url.absoluteString, address)
+        }
+        let catalogURL = URL(string: "https://stream.example/preview")!
+        XCTAssertEqual(try CameraStreamAddress.fromResponse(["code": 1], liveFallback: catalogURL), catalogURL)
+        XCTAssertThrowsError(try CameraStreamAddress.fromResponse(["code": 1], liveFallback: nil))
+        XCTAssertThrowsError(try CameraStreamAddress.fromResponse(["code": 0], liveFallback: catalogURL))
+    }
+
     func testMorningShiftsAreExpiredAt1307() {
         let clock = DateFormatter()
         clock.locale = Locale(identifier: "en_US_POSIX")
@@ -29,6 +44,24 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertEqual(shift.phase(at: now), .active)
         shift.serverStatus = "3"
         XCTAssertEqual(shift.phase(at: now), .done)
+    }
+
+    func testAutomaticSubmissionRequiresAllPointsAndAnOpenScheduledShift() {
+        let clock = ISO8601DateFormatter()
+        let beginning = clock.date(from: "2026-11-30T00:00:00Z")!
+        let ending = clock.date(from: "2026-11-30T02:00:00Z")!
+        var shift = Shift(id: "shift", name: "巡检", start: "2026-11-30 08:00:00",
+                          end: "2026-11-30 10:00:00", resultId: "")
+        XCTAssertFalse(shift.canAutomaticallySubmit(at: beginning))
+        shift.points = [Point(id: "point", recordId: "record", name: "点位", area: "",
+                              status: "0", worker: "", finish: "")]
+        XCTAssertFalse(shift.canAutomaticallySubmit(at: beginning))
+        shift.points[0].status = "3"
+        XCTAssertFalse(shift.canAutomaticallySubmit(at: beginning.addingTimeInterval(-1)))
+        XCTAssertTrue(shift.canAutomaticallySubmit(at: beginning))
+        XCTAssertFalse(shift.canAutomaticallySubmit(at: ending))
+        shift.serverStatus = "3"
+        XCTAssertFalse(shift.canAutomaticallySubmit(at: beginning))
     }
 
     @MainActor

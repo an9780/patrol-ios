@@ -1,6 +1,30 @@
 import XCTest
 
 final class PatrolUITests: XCTestCase {
+    func testCameraCanExitAndRetryWhenStreamIsUnavailable() {
+        let app = XCUIApplication()
+        app.launchArguments.append("--camera-playback-test")
+        app.launch()
+
+        let camera = app.buttons["连接测试"]
+        XCTAssertTrue(camera.waitForExistence(timeout: 15))
+        camera.tap()
+        let retry = app.buttons["重新连接"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 10))
+        let back = app.navigationBars.buttons.firstMatch
+        XCTAssertTrue(back.isHittable)
+        back.tap()
+        XCTAssertTrue(camera.waitForExistence(timeout: 10))
+
+        camera.tap()
+        let compatibility = app.buttons["用兼容模式重试"]
+        XCTAssertTrue(compatibility.waitForExistence(timeout: 18))
+        compatibility.tap()
+        XCTAssertTrue(retry.isHittable)
+        back.tap()
+        XCTAssertTrue(camera.waitForExistence(timeout: 10))
+    }
+
     func testScheduleAttachmentMenuIsInForm() {
         let app = XCUIApplication()
         app.launchArguments.append("--patrol-ui-test")

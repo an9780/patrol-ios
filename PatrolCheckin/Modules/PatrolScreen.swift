@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - 巡检任务列表（照 activity_pro_patrol_task_list.xml + item_pro_patrol_task_list.xml）
 
@@ -54,6 +55,11 @@ struct Shift: Identifiable, Codable {
     }
 
     var startDate: Date? { Self.parseTime(start) }
+
+    func canAutomaticallySubmit(at now: Date) -> Bool {
+        guard let beginning = startDate, let ending = Self.parseTime(end) else { return false }
+        return allPointsDone && beginning <= now && now < ending && phase(at: now) == .active
+    }
 
     func phase(at now: Date) -> Phase {
         if serverStatus == "3" { return .done }
@@ -273,7 +279,8 @@ final class PatrolStore: ObservableObject {
         }
     }
 
-    func submit(shiftID: String, remarks: String, location: PatrolSubmissionLocation) async throws {
+    func submit(shiftID: String, remarks: String, location: PatrolSubmissionLocation,
+                automatic: Bool = false) async throws {
         guard !demonstration, !Net.shared.token.isEmpty, !Net.shared.userid.isEmpty else {
             throw APIError.authenticationRequired
         }
@@ -284,6 +291,7 @@ final class PatrolStore: ObservableObject {
             throw APIError.message("点位未加载，请先刷新")
         }
         if let restriction = shift.checkInRestriction(at: Date()) { throw APIError.message(restriction) }
+        try checkAutomaticSubmission(shiftID, enabled: automatic)
         guard shift.allPointsDone || !remarks.isEmpty else {
             throw APIError.message("请填写未巡检点位的原因")
         }
@@ -299,6 +307,7 @@ final class PatrolStore: ObservableObject {
         locatingForSubmission = false
         guard Net.shared.userid == workerID else { throw APIError.authenticationRequired }
         if let restriction = shift.checkInRestriction(at: Date()) { throw APIError.message(restriction) }
+        try checkAutomaticSubmission(shiftID, enabled: automatic)
         let result = try await Net.shared.postJSONArray(
             "SIPAIIS_Patrol/timeEfficiency/workerPosition/saveBatch.do",
             [fix.payload(for: shiftID, workerID: workerID)])
@@ -306,6 +315,7 @@ final class PatrolStore: ObservableObject {
             throw APIError.message(Net.message(result, fallback: "现场位置上传失败"))
         }
         guard Net.shared.userid == workerID else { throw APIError.authenticationRequired }
+        try checkAutomaticSubmission(shiftID, enabled: automatic)
         let response: Any
         do {
             response = try await Net.shared.post(
@@ -320,6 +330,17 @@ final class PatrolStore: ObservableObject {
         if let index = shifts.firstIndex(where: { $0.id == shiftID }) {
             shifts[index].serverStatus = shift.allPointsDone ? "3" : "4"
             shifts[index].workResult = remarks
+        }
+    }
+
+    private func checkAutomaticSubmission(_ shiftID: String, enabled: Bool) throws {
+        guard enabled else { return }
+        try Task.checkCancellation()
+        guard UIApplication.shared.applicationState != .background else {
+            throw APIError.message("请返回巡检页面后提交")
+        }
+        guard shifts.first(where: { $0.id == shiftID })?.canAutomaticallySubmit(at: Date()) == true else {
+            throw APIError.message("自动提交条件已变化，请刷新任务后重试")
         }
     }
 
@@ -556,6 +577,7 @@ struct PatrolScreen: View {
 
 struct PatrolDetailScreen: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var store: PatrolStore
     let shiftId: String
     @Environment(\.dismiss) private var dismiss
@@ -569,6 +591,7 @@ struct PatrolDetailScreen: View {
     @State private var submissionMessage: String?
     @State private var pointErrors: [String: String] = [:]
     @State private var equipmentPoint: Point?
+    @State private var isVisible = false
 
     private var shift: Shift? { store.shifts.first { $0.id == shiftId } }
     private var submittingShift: Bool { store.submittingShiftID == shiftId }
@@ -716,10 +739,12 @@ struct PatrolDetailScreen: View {
             .background(Color.white)
         }
         .navigationBarHidden(true)
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
         .task { await loadDetails() }
         .alert("确认提交巡检任务", isPresented: $confirmSubmission) {
             Button("取消", role: .cancel) { }
-            Button("提交") { Task { await submit() } }
+            Button("提交") { Task { await submit(remarks: pendingRemarks) } }
         } message: {
             Text(shift?.allPointsDone == true
                  ? "提交时将上传本次现场定位。"
@@ -738,6 +763,7 @@ struct PatrolDetailScreen: View {
             if let shift {
                 PatrolEquDetailScreen(point: point, shift: shift, unit: app.unit) {
                     await store.refreshEquipmentPoint(point, shiftID: shiftId)
+                    if equipmentPoint?.id == point.id { await submitWhenComplete() }
                 }
             }
         }
@@ -773,8 +799,7 @@ struct PatrolDetailScreen: View {
             submissionMessage = "请等当前点位打卡结束后再提交"
             return
         }
-        pendingRemarks = TaskRemarksScreen.draft(userID: Net.shared.userid, unit: app.unit, recordID: shiftId)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        pendingRemarks = currentRemarks
         guard shift.allPointsDone || !pendingRemarks.isEmpty else {
             submissionMessage = "还有 \(shift.points.count - shift.doneCount) 个未巡检点位。请完成打卡，或填写备注说明原因后提交。"
             return
@@ -782,13 +807,26 @@ struct PatrolDetailScreen: View {
         confirmSubmission = true
     }
 
-    private func submit() async {
+    private var currentRemarks: String {
+        TaskRemarksScreen.draft(userID: Net.shared.userid, unit: app.unit, recordID: shiftId)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func submitWhenComplete() async {
+        guard scenePhase == .active, !store.demonstration, !loadingDetails, detailsError == nil,
+              store.checkingInRecords.isEmpty, store.submittingShiftID == nil, !confirmSubmission,
+              shift?.canAutomaticallySubmit(at: Date()) == true else { return }
+        await submit(remarks: currentRemarks, automatic: true)
+    }
+
+    private func submit(remarks: String, automatic: Bool = false) async {
         submissionMessage = nil
         do {
-            try await store.submit(shiftID: shiftId, remarks: pendingRemarks, location: PatrolSubmissionLocation())
+            try await store.submit(shiftID: shiftId, remarks: remarks, location: PatrolSubmissionLocation(),
+                                   automatic: automatic)
             submissionMessage = "巡检任务提交成功"
         } catch {
-            submissionMessage = error.localizedDescription
+            submissionMessage = automatic ? "自动提交未完成：\(error.localizedDescription)" : error.localizedDescription
         }
     }
 
@@ -808,6 +846,7 @@ struct PatrolDetailScreen: View {
                 Task {
                     do {
                         try await store.checkIn(p, shiftID: shiftId)
+                        if isVisible { await submitWhenComplete() }
                     } catch {
                         pointErrors[p.id] = error.localizedDescription
                     }

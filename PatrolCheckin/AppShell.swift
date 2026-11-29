@@ -209,7 +209,17 @@ final class AppState: ObservableObject {
 @main
 struct PatrolCheckinApp: App {
     var body: some Scene {
-        WindowGroup { RootView() }
+        WindowGroup {
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("--camera-playback-test") {
+                CameraPlaybackPreview()
+            } else {
+                RootView()
+            }
+            #else
+            RootView()
+            #endif
+        }
     }
 }
 
