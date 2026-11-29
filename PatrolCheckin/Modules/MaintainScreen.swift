@@ -57,11 +57,11 @@ struct MaintainScreen: View {
         NavigationView {
             VStack(spacing: 0) {
                 ZStack {
-                    LinearGradient(colors: [C.gradStart, C.gradEnd],
-                                   startPoint: .leading, endPoint: .trailing)
+                    C.bar
                     Text("保养工单").font(.system(size: 15)).foregroundColor(.white)
                 }
                 .frame(height: 50)
+                .background(C.bar, ignoresSafeAreaEdges: .top)
                 .overlay(alignment: .leading) {
                     Button { dismiss() } label: {
                         Image(systemName: "arrow.left").foregroundColor(.white).padding(.horizontal)

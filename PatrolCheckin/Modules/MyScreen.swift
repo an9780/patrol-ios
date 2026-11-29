@@ -14,18 +14,10 @@ struct MyScreen: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            Color(hex: 0xF5F7FA).ignoresSafeArea()
-            Color.clear
-                .frame(height: 1)
-                .background(C.bar, ignoresSafeAreaEdges: .top)
-
+            Color(hex: 0xF5F7FA).ignoresSafeArea(.container, edges: .bottom)
             ScrollView {
                 VStack(spacing: 0) {
                     ZStack(alignment: .topLeading) {
-                        Image("moudle_fifth_fg_bg")
-                            .resizable().scaledToFill()
-                            .frame(height: 112).clipped()
-
                         Image("moudle_ic_default_man")
                             .resizable().scaledToFill()
                             .frame(width: 55, height: 55)
@@ -33,7 +25,8 @@ struct MyScreen: View {
                             .padding(.leading, 20)
                             .padding(.top, 31)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
+                    .background { HeaderArtwork(asset: "moudle_fifth_fg_bg") }
 
                     VStack(alignment: .leading, spacing: 9) {
                         Text(app.caption.isEmpty ? app.user : app.caption)

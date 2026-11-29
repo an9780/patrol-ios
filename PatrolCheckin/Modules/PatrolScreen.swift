@@ -635,10 +635,7 @@ struct PatrolDetailScreen: View {
                         .padding(.bottom, 22)
                 }
             }
-            .background(
-                LinearGradient(colors: [C.gradStart, C.gradEnd],
-                               startPoint: .leading, endPoint: .trailing)
-            )
+            .background(C.bar, ignoresSafeAreaEdges: .top)
 
             // 白色点位区（顶部圆角 10）
             ScrollView {

@@ -120,24 +120,18 @@ struct FaultScreen: View {
     @State private var showHistory = false
     @State private var showReport = false
 
-    private let grad = LinearGradient(colors: [C.gradStart, C.gradEnd],
-                                      startPoint: .leading, endPoint: .trailing)
-
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
                 // ── 标题栏：bg_title 渐变，50dp ──
-                ZStack {
-                    grad
-                    HStack(spacing: 0) {
-                        Color.clear.frame(maxWidth: .infinity)
-                        Text("异常处理")
-                            .font(.system(size: 15)).foregroundColor(.white)
-                            .frame(maxWidth: .infinity)
-                        Button("历史记录") { showHistory = true }
-                            .font(.system(size: 13)).foregroundColor(.white)
-                            .frame(maxWidth: .infinity)
-                    }
+                HStack(spacing: 0) {
+                    Color.clear.frame(maxWidth: .infinity)
+                    Text("异常处理")
+                        .font(.system(size: 15)).foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                    Button("历史记录") { showHistory = true }
+                        .font(.system(size: 13)).foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
                 }
                 .frame(height: 50)
                 .background(C.bar, ignoresSafeAreaEdges: .top)

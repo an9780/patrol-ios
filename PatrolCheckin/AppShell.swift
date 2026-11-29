@@ -509,6 +509,9 @@ struct MainTabView: View {
             .frame(height: 50)
             .background(Color.white, ignoresSafeAreaEdges: .bottom)
         }
+        .background(alignment: .top) {
+            Color.clear.frame(height: 1).background(C.bar, ignoresSafeAreaEdges: .top)
+        }
     }
 
     @ViewBuilder private func tabScreen(_ index: Int) -> some View {
@@ -525,6 +528,30 @@ struct MainTabView: View {
 
 
 // MARK: - 通用组件
+
+struct HeaderArtwork: View {
+    let asset: String
+    var bottomCornerRadius: CGFloat = 0
+
+    var body: some View {
+        GeometryReader { bounds in
+            ZStack {
+                C.bar
+                Image(asset)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: bounds.size.width, height: bounds.size.height)
+                    .clipped()
+                    .mask(LinearGradient(stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .black, location: 0.42)
+                    ], startPoint: .top, endPoint: .bottom))
+            }
+            .clipShape(RoundCorners(corners: [.bottomLeft, .bottomRight], radius: bottomCornerRadius))
+        }
+        .accessibilityHidden(true)
+    }
+}
 
 struct BlueHeader: View {
     let title: String

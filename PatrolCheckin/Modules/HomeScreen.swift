@@ -74,12 +74,6 @@ struct HomeScreen: View {
         ScrollView {
             VStack(spacing: 0) {
                 ZStack(alignment: .top) {
-                    Image("moudle_main_title_bg")
-                        .resizable().scaledToFill()
-                        .frame(height: 152)
-                        .clipped()
-                        .clipShape(RoundCorners(corners: [.bottomLeft, .bottomRight], radius: 16))
-
                     VStack(spacing: 0) {
                         // 当前厂区 30dp
                         Button {
@@ -120,6 +114,8 @@ struct HomeScreen: View {
                         .padding(.top, 6)
                     }
                 }
+                .frame(height: 152, alignment: .top)
+                .background { HeaderArtwork(asset: "moudle_main_title_bg", bottomCornerRadius: 16) }
 
                 currentTaskCard
                     .padding(.horizontal, 14)
@@ -146,10 +142,6 @@ struct HomeScreen: View {
                 HomePlantReadings(unit: app.unit)
             }
         }
-        .background(alignment: .top) {
-            Color.clear.frame(height: 1)
-                .background(C.bar, ignoresSafeAreaEdges: .top)
-        }
         .background(Color.white, ignoresSafeAreaEdges: [])
         .navigationBarHidden(true)
         .fullScreenCover(isPresented: $showPatrol, onDismiss: {
@@ -167,12 +159,7 @@ struct HomeScreen: View {
             NavigationView { ScheduleListScreen().environmentObject(app) }
         }
         .fullScreenCover(isPresented: $showPipeline) {
-            VStack(spacing: 0) {
-                BlueHeader(title: "管网巡检", back: { showPipeline = false })
-                EmptyHint(text: "管网地图暂未接入")
-                Spacer()
-            }
-            .background(C.bg)
+            PipelineMapScreen(unit: app.unit, plant: app.unitName, date: app.date)
         }
         .fullScreenCover(isPresented: $showVideo) {
             NavigationView {

@@ -182,11 +182,11 @@ struct MaintainFillScreen: View {
     var body: some View {
         VStack(spacing: 0) {
             ZStack {
-                LinearGradient(colors: [C.gradStart, C.gradEnd],
-                               startPoint: .leading, endPoint: .trailing)
+                C.bar
                 Text("维保填报").font(.system(size: 15)).foregroundColor(.white)
             }
             .frame(height: 50)
+            .background(C.bar, ignoresSafeAreaEdges: .top)
 
             ScrollView {
                 VStack(spacing: 0) {

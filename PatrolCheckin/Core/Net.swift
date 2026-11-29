@@ -167,6 +167,10 @@ final class Net {
         try await send(jsonRequest(path, json, includeToken: true), acceptsPlainSuccess: acceptsPlainSuccess)
     }
 
+    func queryJSON(_ path: String, _ json: [String: Any]) async throws -> Any {
+        try await sendQuery(jsonRequest(path, json, includeToken: true))
+    }
+
     func postJSONArray(_ path: String, _ rows: [[String: String]]) async throws -> Any {
         try await send(jsonRequest(path, rows, includeToken: true))
     }
@@ -188,6 +192,15 @@ final class Net {
 
     func getQuery(_ path: String, _ fields: [String: String]) async throws -> Any {
         try await sendQuery(try getRequest(path, fields))
+    }
+
+    func postWithQueryItems(_ path: String, _ fields: [String: String], readOnly: Bool) async throws -> Any {
+        var request = try getRequest(path, fields)
+        request.httpMethod = "POST"
+        request.httpBody = encode([:])
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        if readOnly { return try await sendQuery(request) }
+        return try await send(request)
     }
 
     func downloadKnowledgeFile(path: String, displayName: String) async throws -> URL {
