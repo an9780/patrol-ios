@@ -11,41 +11,80 @@ struct VideoCatalogScreen: View {
     @State private var busy = false
     @State private var error: String?
     @State private var loadedQuery = ""
+    @State private var loadedUnit = ""
+    @State private var loadID = UUID()
 
     var body: some View {
         List {
-            HStack {
-                TextField("摄像头名称", text: $query).onSubmit { Task { await load(first: true) } }
-                Button("搜索") { Task { await load(first: true) } }.disabled(busy)
-            }
-            if let error = error { Text(error).foregroundColor(.red) }
             ForEach(rows) { camera in
-                NavigationLink(camera.title) { CameraDetail(row: camera) }
+                NavigationLink {
+                    CameraDetail(row: camera)
+                } label: {
+                    Label {
+                        Text(camera.title).font(.body.weight(.medium))
+                    } icon: {
+                        Image(systemName: "video.fill")
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 34, height: 34)
+                            .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+                    }
+                    .padding(.vertical, 4)
+                }
             }
-            if busy { ProgressView() }
-            else if rows.isEmpty && error == nil { Text("暂无摄像头") }
+            if busy {
+                ProgressView().frame(maxWidth: .infinity).accessibilityLabel("正在加载摄像头")
+            } else if let error {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
+                    Button("重试") { Task { await load(first: true) } }
+                }
+            } else if rows.isEmpty {
+                Label(query.isEmpty ? "暂无摄像头" : "未找到匹配的摄像头", systemImage: "video.slash")
+                    .foregroundStyle(.secondary)
+            }
             if hasMore && !rows.isEmpty {
                 Button("加载更多") { Task { await load(first: false) } }.disabled(busy)
             }
         }
+        .listStyle(.insetGrouped)
         .navigationTitle("视频监控")
         .navigationBarHidden(false)
-        .task(id: app.unit) { await load(first: true) }
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索摄像头")
+        .task(id: Search(unit: app.unit, query: query)) {
+            if !query.isEmpty {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            await load(first: true)
+        }
         .refreshable { await load(first: true) }
     }
 
+    private struct Search: Equatable {
+        let unit: String
+        let query: String
+    }
+
     private func load(first: Bool) async {
-        guard !busy else { return }
+        guard first || !busy else { return }
+        let id = UUID()
+        loadID = id
         busy = true
-        defer { busy = false }
+        defer { if loadID == id { busy = false } }
         error = nil
         let next = first ? 1 : page + 1
-        let search = first ? query : loadedQuery
+        let unit = app.unit
+        let search = first ? query.trimmingCharacters(in: .whitespacesAndNewlines) : loadedQuery
+        if first && (unit != loadedUnit || search != loadedQuery) {
+            rows = []
+            hasMore = false
+        }
         do {
             let raw = try await Net.shared.query("SIPAIIS_Visual/work/camera/getStatusList.do",
-                ["unitId": app.unit, "page": String(next), "rows": "30",
+                ["unitId": unit, "page": String(next), "rows": "30",
                  "sort": "unit_id", "order": "asc", "search_name": search])
             try Task.checkCancellation()
+            guard loadID == id else { return }
             let response = Net.dict(raw)
             guard response["rows"] != nil else { throw APIError.message("服务未返回摄像头列表") }
             let data = Net.array(response, key: "rows")
@@ -56,11 +95,12 @@ struct VideoCatalogScreen: View {
                 if seen.insert(row.id).inserted { results.append(row) }
             }
             rows = results
+            loadedUnit = unit
             loadedQuery = search
             page = next
             hasMore = response["total"] == nil ? data.count == 30 : next*30 < Net.int(response, "total")
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            if !Task.isCancelled, loadID == id { self.error = error.localizedDescription }
         }
     }
 }
@@ -90,17 +130,57 @@ private struct CameraDetail: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 14) {
+            VStack(spacing: 16) {
                 Picker("播放方式", selection: $mode) {
-                    Text(Mode.live.rawValue).tag(Mode.live)
-                    Text(Mode.replay.rawValue).tag(Mode.replay)
+                    Label(Mode.live.rawValue, systemImage: "video").tag(Mode.live)
+                    Label(Mode.replay.rawValue, systemImage: "clock.arrow.circlepath").tag(Mode.replay)
                 }
                 .pickerStyle(.segmented)
+                videoSurface
                 if mode == .replay {
-                    DateRangeBar(start: $start, end: $end, includesTime: true)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("录像时段", systemImage: "calendar").font(.subheadline.weight(.semibold))
+                        DateRangeBar(start: $start, end: $end, includesTime: true)
+                        if start >= end {
+                            Text("结束时间需晚于开始时间").font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
                 }
+                Button { startRequest() } label: {
+                    Label(mode == .live ? "重新连接" : "查询录像", systemImage: mode == .live ? "arrow.clockwise" : "magnifyingglass")
+                        .frame(maxWidth: .infinity, minHeight: 30)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .disabled(mode == .replay && start >= end)
+            }
+            .padding(16)
+            .frame(maxWidth: 640)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+        .navigationTitle(row.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { if mode == .live, request == nil { startRequest() } }
+        .onChange(of: mode) { newMode in
+            reset()
+            if newMode == .live { startRequest() }
+        }
+        .task(id: request) {
+            if let request { await load(request) }
+        }
+        .onDisappear { reset() }
+    }
+
+    private var videoSurface: some View {
+        Color.black
+            .aspectRatio(16 / 9, contentMode: .fit)
+            .overlay {
                 if let player, let item = player.currentItem {
-                    VideoPlayer(player: player).aspectRatio(16 / 9, contentMode: .fit)
+                    VideoPlayer(player: player)
                         .onReceive(item.publisher(for: \.status).receive(on: DispatchQueue.main)) { status in
                             guard status == .failed, self.player === player else { return }
                             player.pause()
@@ -115,35 +195,26 @@ private struct CameraDetail: View {
                         if let failure { error = failure; self.stream = nil }
                     }
                     .id(currentRequest?.revision)
-                    .aspectRatio(16 / 9, contentMode: .fit)
-                    .overlay {
-                        if connecting { ProgressView("正在连接视频…").tint(.white).foregroundStyle(.white) }
-                    }
-                }
-                if request != nil && stream == nil && error == nil {
-                    ProgressView("正在获取视频地址…")
                 }
                 if let error {
-                    Text(error).font(.footnote).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    videoStatus(error, icon: "exclamationmark.circle")
+                } else if connecting || (request != nil && stream == nil) {
+                    ProgressView(connecting ? "正在连接视频…" : "正在获取视频…")
+                        .tint(.white).foregroundStyle(.white)
+                } else if request == nil {
+                    videoStatus("请选择时段，查询录像", icon: "play.rectangle")
                 }
-                Button(mode == .live ? "重新获取直播" : "查询录像") { startRequest() }
-                    .buttonStyle(.bordered)
-                    .disabled(mode == .replay && start >= end)
             }
-            .padding(16)
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func videoStatus(_ message: String, icon: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: icon).font(.title2).accessibilityHidden(true)
+            Text(message).font(.footnote).multilineTextAlignment(.center)
         }
-        .navigationTitle(row.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear { if mode == .live, request == nil { startRequest() } }
-        .onChange(of: mode) { newMode in
-            reset()
-            if newMode == .live { startRequest() }
-        }
-        .task(id: request) {
-            if let request { await load(request) }
-        }
-        .onDisappear { reset() }
+        .foregroundStyle(.white.opacity(0.85))
+        .padding(16)
     }
 
     private func reset() {
@@ -253,7 +324,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         func play(_ url: URL, in surface: UIView) {
             active = true
             let media = VLCMedia(url: url)
-            if ["rtsp", "rtsps"].contains(url.scheme?.lowercased()) {
+            if ["rtsp", "rtsps"].contains(url.scheme?.lowercased() ?? "") {
                 media.addOption(":rtsp-tcp")
             }
             player.delegate = self

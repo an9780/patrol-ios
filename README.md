@@ -1,6 +1,6 @@
 # 巡检打卡 iOS 工程
 
-界面对照为《巡检打卡_点卡片即完成》Android 2.77。工程沿用 SwiftUI、iOS 15.0 起和 com.patrol.checkin。正式业务使用已有账号的单位。本地演示入口仅在 Debug 版由自动化测试参数启用。正式版首页提供原版业务入口，视频监控和管网地图按使用范围省略。正式点位卡显示服务端状态，现场核验仍需接入。
+运营管理使用 SwiftUI，支持 iOS 15.0 起，Bundle ID 为 com.patrol.checkin。正式业务读取当前账号所属厂区。演示数据仅用于 Debug 版自动化测试。
 
 ## 用 Codemagic 构建（Windows 用户）
 
@@ -27,4 +27,6 @@
 
 `project.yml` 是工程配置源。在安装了 Xcode、Homebrew 的 Mac 上，仓库根目录运行 `bash ci/build-ipa.sh`。有 iPhone 模拟器时再运行 `bash ci/simulator.sh`。整个过程使用 XcodeGen，从 Swift 源文件与 Assets.xcassets 生成单应用及 UI 测试目标。
 
-视频目录使用已有账号访问；播放仅支持摄像头列表实际返回的 HTTPS HLS、MP4 或 MOV。RTSP、专用协议、录像回放尚待对接。离线页保存当前账号及单位下的任务和点位快照，供登录会话中查看。备注是本机草稿。GIS 图层编辑、NFC 核验、通知和后台离线提交尚待接入。
+摄像头列表、直播和录像回放使用当前账号的监控接口。播放器优先使用 AVPlayer 播放 HTTPS 视频，标准 RTSP 使用内置的 [VideoLAN MobileVLCKit 3.7.5](https://github.com/videolan/vlckit/tree/3.7.5)。打开生成的工程前，在工程根目录执行 `pod install`，随后打开 `PatrolCheckin.xcworkspace`。厂商专用格式需要监控平台提供标准流或对应的 iOS 播放 SDK。
+
+管网巡检读取厂区 GIS 配置、ArcGIS 图层、当日任务及任务点位。点位打卡时获取现场位置并由后台确认提交。
