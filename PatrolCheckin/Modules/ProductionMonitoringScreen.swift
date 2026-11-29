@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ProductionMonitoringScreen: View {
     @EnvironmentObject private var app: AppState
+    @Environment(\.scenePhase) private var scenePhase
     @State private var tab = 0
     @State private var groups: [FormOption] = []
     @State private var group = ""
@@ -29,6 +30,17 @@ struct ProductionMonitoringScreen: View {
 
     private var filter: PointFilter {
         PointFilter(unit: app.unit, section: sectionCode, signal: signal, refresh: app.foregroundRefresh)
+    }
+
+    private struct LiveFilter: Equatable {
+        let active: Bool
+        let tab: Int
+        let group: String
+        let points: PointFilter
+    }
+
+    private var liveFilter: LiveFilter {
+        LiveFilter(active: scenePhase == .active && app.tab == 2, tab: tab, group: group, points: filter)
     }
 
     private struct Reading: Identifiable {
@@ -106,6 +118,19 @@ struct ProductionMonitoringScreen: View {
                 Task { await loadSections() }
             }
         }
+        .task(id: liveFilter) {
+            let activeFilter = liveFilter
+            guard activeFilter.active else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
+                guard activeFilter == liveFilter else { return }
+                if activeFilter.tab == 0 && !centralLoading {
+                    await loadGroupPoints(quiet: true)
+                } else if activeFilter.tab == 1 && !loading {
+                    await load(page: 1, quiet: true)
+                }
+            }
+        }
         .navigationBarHidden(true)
     }
 
@@ -171,15 +196,14 @@ struct ProductionMonitoringScreen: View {
         }
     }
 
-    private func loadGroupPoints() async {
+    private func loadGroupPoints(quiet: Bool = false) async {
         let requestedGroup = group
         guard !requestedGroup.isEmpty else {
             centralPoints = []
             centralLoading = false
             return
         }
-        centralLoading = true
-        centralError = nil
+        if !quiet { centralLoading = true; centralError = nil }
         defer { if requestedGroup == group { centralLoading = false } }
         do {
             let response = try await Net.shared.query(
@@ -193,8 +217,9 @@ struct ProductionMonitoringScreen: View {
             centralPoints = rows.compactMap { item in
                 makeReading(Net.dict(item["mPoint"]))
             }
+            centralError = nil
         } catch {
-            if !Task.isCancelled { centralError = error.localizedDescription }
+            if !Task.isCancelled && (!quiet || centralPoints.isEmpty) { centralError = error.localizedDescription }
         }
     }
 
@@ -216,19 +241,19 @@ struct ProductionMonitoringScreen: View {
                        digital: digital)
     }
 
-    private func load(page requestedPage: Int) async {
+    private func load(page requestedPage: Int, quiet: Bool = false) async {
         let current = filter
         guard !current.section.isEmpty, requestedPage == 1 || !loading else { return }
         requestNumber += 1
         let request = requestNumber
-        if requestedPage == 1 {
+        if requestedPage == 1 && !quiet {
             points = []
             page = 0
             more = false
         }
-        loading = true
+        if !quiet { loading = true }
         defer { if requestNumber == request { loading = false } }
-        error = nil
+        if !quiet { error = nil }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/processSection/getMPointByProcessSection4APP.do",
@@ -243,16 +268,24 @@ struct ProductionMonitoringScreen: View {
                 throw APIError.message("服务未返回测点列表")
             }
             let sectionName = sections.first { $0.id == current.section }?.name ?? ""
-            var ids = Set(points.map(\.id))
             let decoded = rows.compactMap { makeReading($0, sectionName: sectionName) }
+            if quiet && page > 1 {
+                let updates = Dictionary(decoded.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                points = points.map { updates[$0.id] ?? $0 }
+                error = nil
+                return
+            }
+            if quiet { points = [] }
+            var ids = Set(points.map(\.id))
             for point in decoded where ids.insert(point.id).inserted {
                 points.append(point)
             }
             page = requestedPage
             let total = Net.int(result, "total")
             more = !rows.isEmpty && (total > 0 ? requestedPage * 20 < total : rows.count == 20)
+            error = nil
         } catch {
-            if !Task.isCancelled && requestNumber == request { self.error = error.localizedDescription }
+            if !Task.isCancelled && requestNumber == request && (!quiet || points.isEmpty) { self.error = error.localizedDescription }
         }
     }
 

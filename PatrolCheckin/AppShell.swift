@@ -52,6 +52,12 @@ final class AppState: ObservableObject {
     @Published private(set) var loadingPlants = false
     var unitName: String { plants.first { $0.id == unit }?.name ?? unit }
     @Published var user: String
+    var currentUserName: String { caption.isEmpty ? user : caption }
+    var currentUserOption: FormOption? {
+        let id = Net.shared.userid
+        guard loggedIn, !id.isEmpty else { return nil }
+        return FormOption(id: id, name: currentUserName)
+    }
     @Published private(set) var recentAccounts: [String]
     @Published var date: String
     @Published var busy = false

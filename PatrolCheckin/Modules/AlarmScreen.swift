@@ -91,6 +91,10 @@ struct AlarmScreen: View {
     @State private var category = Category.all
     @State private var start = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
     @State private var end = Date()
+    @State private var alarmToConfirm: String?
+    @State private var showConfirmation = false
+    @State private var confirming = false
+    @State private var confirmationError: String?
 
     private func categoryName(_ row: [String: Any]) -> String {
         let levelOne = Net.str(row, "alarmTypeLv1")
@@ -147,6 +151,9 @@ struct AlarmScreen: View {
             if let error = store.error, !store.rows.isEmpty {
                 Text(error).font(.footnote).foregroundColor(.red)
             }
+            if let confirmationError {
+                Text(confirmationError).font(.footnote).foregroundStyle(.red).padding(.horizontal)
+            }
             PullRefreshScrollView(centerShortContent: store.rows.isEmpty,
                                   refresh: { await reload() }) {
                 if store.loading && store.rows.isEmpty {
@@ -178,6 +185,32 @@ struct AlarmScreen: View {
         .background(C.bg)
         .navigationBarHidden(true)
         .task { await reload() }
+        .confirmationDialog("确认这条报警？", isPresented: $showConfirmation, titleVisibility: .visible) {
+            Button("确认报警") {
+                if let id = alarmToConfirm { Task { await confirmAlarm(id) } }
+            }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private func confirmAlarm(_ id: String) async {
+        guard !confirming, !id.isEmpty else { return }
+        confirming = true
+        confirmationError = nil
+        defer { confirming = false }
+        do {
+            let raw = try await Net.shared.post("SIPAIIS_DataCenter/work/scadaAlarm/confirm.do", ["alarmId": id])
+            guard Net.str(Net.dict(raw), "code") == "1" else {
+                throw APIError.message(Net.message(raw, fallback: "后台未确认报警操作"))
+            }
+            if let index = store.rows.firstIndex(where: { Net.str($0, "id") == id && Net.str($0, "status") == "0" }) {
+                store.rows[index]["status"] = "1"
+            }
+            app.show("报警已确认")
+            await reload()
+        } catch {
+            confirmationError = error.localizedDescription
+        }
     }
 
     /// 严格照 item_alarm.xml：白底圆角 3、外边距 8/3/8/2、图标 50dp
@@ -227,6 +260,13 @@ struct AlarmScreen: View {
                     .foregroundColor(Color(hex: 0x67686C))
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                let id = Net.str(d, "id")
+                if Net.str(d, "status") == "0", !id.isEmpty {
+                    Button("确认报警") { alarmToConfirm = id; showConfirmation = true }
+                        .buttonStyle(.bordered)
+                        .disabled(confirming)
+                        .padding([.horizontal, .bottom], 8)
+                }
             }
         }
         .background(

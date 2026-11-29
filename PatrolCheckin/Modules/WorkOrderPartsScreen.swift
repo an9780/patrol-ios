@@ -1,0 +1,109 @@
+import SwiftUI
+
+struct WorkOrderPartsScreen: View {
+    @EnvironmentObject private var app: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var equipment: FormOption?
+    @State private var choosingEquipment = false
+    @State private var parts: [[String: Any]] = []
+    @State private var name = ""
+    @State private var code = ""
+    @State private var specification = ""
+    @State private var loading = false
+    @State private var saving = false
+    @State private var error: String?
+    @State private var confirmSave = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            BlueHeader(title: "设备备件", back: { if !saving { dismiss() } })
+            Form {
+                Section("设备") {
+                    Button(equipment?.name ?? "选择设备") { choosingEquipment = true }.disabled(saving)
+                }
+                if let equipment {
+                    Section("已登记备件") {
+                        if loading { ProgressView("正在读取备件") }
+                        if parts.isEmpty && !loading { Text("暂无备件").foregroundStyle(.secondary) }
+                        ForEach(parts.indices, id: \.self) { index in
+                            let part = parts[index]
+                            workOrderValue(Net.str(part, "partsName"), Net.str(part, "partsId"))
+                        }
+                    }
+                    Section("新增备件") {
+                        TextField("备件名称", text: $name)
+                        TextField("备件编号", text: $code)
+                        TextField("规格型号", text: $specification)
+                        Button(saving ? "正在保存…" : "保存备件") { confirmSave = true }
+                            .disabled(saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                      || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .disabled(saving)
+                    .confirmationDialog("将备件登记到\(equipment.name)？", isPresented: $confirmSave) {
+                        Button("确认保存") { Task { await save(for: equipment) } }
+                        Button("取消", role: .cancel) {}
+                    }
+                }
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            .refreshable { if let equipment { await load(equipment.id) } }
+        }
+        .navigationBarHidden(true)
+        .push(isPresented: $choosingEquipment) {
+            EquipmentSearchScreen(onSelect: { row in
+                let id = Net.str(row, "id")
+                guard !id.isEmpty else { return }
+                equipment = FormOption(id: id, name: Net.str(row, "equipmentname"))
+                parts = []
+                error = nil
+                name = ""
+                code = ""
+                specification = ""
+            })
+        }
+        .task(id: equipment?.id) { if let equipment { await load(equipment.id) } }
+    }
+
+    private func load(_ id: String) async {
+        loading = true
+        defer { if equipment?.id == id { loading = false } }
+        do {
+            let raw = try await Net.shared.getQuery("SIPAIIS_Equipment/equipment/equipmentParts/getList.do", [
+                "equipmentId": id, "unit_id": app.unit, "partsId": "", "search_name": "",
+                "rows": "50", "page": "1", "order": "asc", "sort": ""
+            ])
+            try Task.checkCancellation()
+            guard equipment?.id == id else { return }
+            let root = Net.dict(raw)
+            let result = Net.dict(root["result"])
+            guard let rows = Net.objectRows(root["rows"] ?? result["rows"] ?? root["result"] ?? raw) else {
+                throw APIError.message(Net.message(raw, fallback: "后台未返回设备备件列表"))
+            }
+            parts = rows
+            error = nil
+        } catch {
+            if !Task.isCancelled, equipment?.id == id { self.error = error.localizedDescription }
+        }
+    }
+
+    private func save(for selected: FormOption) async {
+        let partName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let partCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !saving, equipment?.id == selected.id, !app.unit.isEmpty, !partName.isEmpty, !partCode.isEmpty else { return }
+        saving = true
+        error = nil
+        defer { saving = false }
+        do {
+            let raw = try await Net.shared.post("SIPAIIS_Equipment/equipment/equipmentParts/save.do", [
+                "equipmentId": selected.id, "unitId": app.unit, "partsName": partName,
+                "partsId": partCode, "partsSpecification": specification.trimmingCharacters(in: .whitespacesAndNewlines)
+            ])
+            guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "后台未确认保存备件")) }
+            name = ""
+            code = ""
+            specification = ""
+            app.show("备件已保存")
+            await load(selected.id)
+        } catch { self.error = error.localizedDescription }
+    }
+}

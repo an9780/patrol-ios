@@ -9,15 +9,9 @@ struct PullRefreshScrollView<Content: View>: View {
 
     var body: some View {
         GeometryReader { viewport in
-            if #available(iOS 16.4, *) {
-                ScrollView { page(height: viewport.size.height) }
-                    .scrollBounceBehavior(.always, axes: .vertical)
-                    .refreshable { await refresh() }
-            } else {
-                ScrollView {
-                    page(height: viewport.size.height)
-                        .background(RefreshControlHost(updatedAt: updatedAt, refresh: refresh))
-                }
+            ScrollView {
+                page(height: viewport.size.height + 1)
+                    .background(RefreshControlHost(updatedAt: updatedAt, refresh: refresh))
             }
         }
     }

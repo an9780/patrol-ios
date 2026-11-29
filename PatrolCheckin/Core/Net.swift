@@ -82,6 +82,74 @@ final class Net {
         let data: Data
     }
 
+    func uploadWorkOrderAttachment(_ file: URL, identifier: UUID, taskID: String) async throws {
+        let identity = sessionID
+        guard !taskID.isEmpty, !token.isEmpty else { throw APIError.authenticationRequired }
+        let access = file.startAccessingSecurityScopedResource()
+        defer { if access { file.stopAccessingSecurityScopedResource() } }
+        let attributes = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard attributes.isRegularFile == true, let size = attributes.fileSize, size > 0 else {
+            throw APIError.message("所选附件不是可读取的文件")
+        }
+        let bucket = "taskmaterial"
+        let table = "tb_common_file"
+        let task = "SIPAIIS_Base/base/minioTask"
+        let id = identifier.uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let chunkSize = 5 * 1024 * 1024
+        let partCount = (size - 1) / chunkSize + 1
+        let initialized = try await postJSON(task, ["bucketName": bucket, "identifier": id,
+            "fileName": file.lastPathComponent, "chunkSize": chunkSize, "totalSize": size])
+        let record = Self.dict(Self.dict(Self.dict(initialized)["result"])["taskRecord"])
+        guard Self.int(record, "chunkNum") == partCount else {
+            throw APIError.message(Self.message(initialized, fallback: "后台未建立附件分片任务"))
+        }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        for part in 1...partCount {
+            try Task.checkCancellation()
+            guard sessionID == identity else { throw APIError.authenticationRequired }
+            let raw = try await getQuery("\(task)/\(bucket)/\(id)/\(part)", [:])
+            let result = Self.dict(raw)
+            guard Self.str(result, "code") == "1",
+                  let address = URLComponents(string: Self.str(result, "result")),
+                  let filePath = address.percentEncodedPath.range(of: "/SIPAIIS_File/"),
+                  var origin = URLComponents(string: base), origin.scheme == "https" else {
+                throw APIError.message(Self.message(raw, fallback: "后台未提供 iOS 可用的分片地址"))
+            }
+            origin.percentEncodedPath = String(address.percentEncodedPath[filePath.lowerBound...])
+            origin.percentEncodedQuery = address.percentEncodedQuery
+            guard let target = origin.url, sessionID == identity else { throw APIError.authenticationRequired }
+            let expectedBytes = min(chunkSize, size - (part - 1) * chunkSize)
+            guard let bytes = try handle.read(upToCount: expectedBytes), bytes.count == expectedBytes else {
+                throw APIError.message("读取附件分片失败")
+            }
+            var request = URLRequest(url: target)
+            request.httpMethod = "PUT"
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            request.setValue(token, forHTTPHeaderField: "token")
+            let (_, response) = try await session.upload(for: request, from: bytes, delegate: NoUploadRedirect())
+            guard let code = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(code) else {
+                throw APIError.message("附件第 \(part) 片上传失败")
+            }
+        }
+        try Task.checkCancellation()
+        guard sessionID == identity else { throw APIError.authenticationRequired }
+        let merged = try await postJSON("\(task)/merge", ["bucketName": bucket, "identifier": id,
+            "masterId": taskID, "tableName": table])
+        let payload = Self.dict(merged)
+        guard Self.str(payload, "code") == "1", let result = payload["result"], !(result is NSNull),
+              !String(describing: result).isEmpty else {
+            throw APIError.message(Self.message(merged, fallback: "后台未确认附件合并"))
+        }
+    }
+
+    private final class NoUploadRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
     func upload(_ path: String, fields: [String: String], files: [UploadFile],
                 acceptsPlainSuccess: Bool = false) async throws -> Any {
         let identity = sessionID

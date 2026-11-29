@@ -174,7 +174,7 @@ struct ScheduleCreateScreen: View {
     @State private var reviewers: [FormOption] = []
     @State private var types: [FormOption] = []
     @State private var plant = ""
-    @State private var reviewer = ""
+    @State private var selectedReviewer: String?
     @State private var type = ""
     @State private var level = "1"
     @State private var start: Date?
@@ -183,6 +183,13 @@ struct ScheduleCreateScreen: View {
     @State private var loadingOptions = true
     @State private var busy = false
     @State private var message: String?
+
+    private var reviewer: String { selectedReviewer ?? app.currentUserOption?.id ?? "" }
+
+    private var reviewerOptions: [FormOption] {
+        guard let account = app.currentUserOption else { return reviewers }
+        return [account] + reviewers.filter { $0.id != account.id }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -217,7 +224,9 @@ struct ScheduleCreateScreen: View {
                         }
                         .padding(12)
                         Divider()
-                        optionsRow("审核人", options: reviewers, selection: $reviewer)
+                        optionsRow("审核人", options: reviewerOptions, selection: Binding(
+                            get: { reviewer }, set: { selectedReviewer = $0 }
+                        ))
                     }
                     .background(Color.white)
                     Button {
@@ -294,11 +303,13 @@ struct ScheduleCreateScreen: View {
         defer { loadingOptions = false }
         do {
             async let plantData = Net.shared.getQuery("SIPAIIS_Base/user/getUnitForTree_Workshop.do", [:])
-            async let reviewerData = Net.shared.post("SIPAIIS_Base/user/getUnitForTree_User.do", [:])
+            async let reviewerData = try? Net.shared.post("SIPAIIS_Base/user/getUnitForTree_User.do", [:])
             async let typeData = Net.shared.post("SIPAIIS_Base/base/dict/data.do",
                                                 ["dictType": "Business_ProcessAdjustment", "unitId": app.unit])
             plants = try FormOption.treeOptions(from: await plantData, users: false)
-            reviewers = try FormOption.treeOptions(from: await reviewerData, users: true)
+            if let directory = await reviewerData {
+                reviewers = FormOption.treeOptions(from: directory, users: true)
+            }
             types = try Net.array(await typeData, key: "result").compactMap { row in
                 let id = Net.str(row, "value")
                 let name = Net.str(row, "label")
@@ -306,7 +317,7 @@ struct ScheduleCreateScreen: View {
                 return FormOption(id: id, name: name)
             }
             type = types.first?.id ?? ""
-            if plants.isEmpty || reviewers.isEmpty || types.isEmpty {
+            if plants.isEmpty || reviewerOptions.isEmpty || types.isEmpty {
                 message = "厂区、审核人或调度类型未返回，请重新打开申请页重试。"
             }
         } catch {

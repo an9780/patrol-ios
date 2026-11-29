@@ -1,5 +1,6 @@
 import QuickLook
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct FaultDetailScreen: View {
     @EnvironmentObject private var app: AppState
@@ -10,12 +11,13 @@ struct FaultDetailScreen: View {
     @State private var handling = 0
     @State private var due = Date()
     @State private var cost = ""
-    @State private var solver: FormOption?
+    @State private var chosenSolver: FormOption?
     @State private var choosingSolver = false
     @State private var busy = false
     @State private var message: String?
 
     private let methods = ["内部处理", "外包处理", "联合处理"]
+    private var solver: FormOption? { chosenSolver ?? app.currentUserOption }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -40,10 +42,8 @@ struct FaultDetailScreen: View {
                         .environment(\.locale, Locale(identifier: "zh_CN"))
                     TextField("计划费用", text: $cost).keyboardType(.decimalPad)
                     Button(solver?.name ?? "选择接收人") { choosingSolver = true }
-                    Button("选本人") {
-                        solver = FormOption(id: Net.shared.userid, name: app.caption.isEmpty ? app.user : app.caption)
-                    }
-                    .disabled(Net.shared.userid.isEmpty)
+                    Button("选本人") { chosenSolver = nil }
+                        .disabled(app.currentUserOption == nil)
                 }
                 .disabled(busy)
                 if let message { Text(message).font(.footnote).foregroundStyle(.red) }
@@ -53,7 +53,7 @@ struct FaultDetailScreen: View {
         }
         .navigationBarHidden(true)
         .sheet(isPresented: $choosingSolver) {
-            UserPickerScreen(multiple: false) { solver = $0.first }
+            UserPickerScreen(multiple: false, preselected: solver.map { [$0] } ?? []) { chosenSolver = $0.first }
         }
     }
 
@@ -110,6 +110,24 @@ struct FaultAuditScreen: View {
     @State private var actionError: String?
     @State private var chooseTransfer = false
     @State private var transfer: FormOption?
+    @State private var routeOptions: [[String: Any]] = []
+    @State private var selectedRoute = ""
+    @State private var passed = true
+    @State private var outcome = ""
+    @State private var opinion = ""
+    @State private var actualCost = ""
+    @State private var fieldValues: [Int: String] = [:]
+    @State private var selectedHandler: FormOption?
+    @State private var choosingHandler = false
+    @State private var importingAttachments = false
+    @State private var attachments: [PendingAttachment] = []
+    @State private var uploadedCount = 0
+    @State private var choosingParts = false
+
+    private struct PendingAttachment: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
 
     private var task: [String: Any] { Net.dict(order.raw["task"]) }
     private var state: String { Net.str(task, "status") }
@@ -119,6 +137,19 @@ struct FaultAuditScreen: View {
     private var isUnassigned: Bool { assignment.isEmpty || assignment.lowercased() == "null" }
     private var isMine: Bool { claimed || (!Net.shared.userid.isEmpty && assignment == Net.shared.userid) }
     private var workflow: [String: Any] { Net.dict(detail[audit ? "businessUnitAudit" : "businessUnitHandle"]) }
+    private var workflowFields: [[String: Any]] { Net.array(workflow, key: "details") }
+    private var handler: FormOption? { selectedHandler ?? app.currentUserOption }
+    private var availableRoutes: [[String: Any]] {
+        routeOptions.filter { route in
+            guard audit, route["passFlag"] != nil else { return true }
+            let flag = Net.str(route, "passFlag").lowercased()
+            return ["1", "true"].contains(flag) == passed
+        }
+    }
+    private var destination: [String: Any]? {
+        availableRoutes.first { Net.str($0, "routeNum") == selectedRoute }
+    }
+    private var requiresHandler: Bool { destination.map { !routeName($0).hasPrefix("结束") } ?? false }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -133,6 +164,13 @@ struct FaultAuditScreen: View {
                     }
                 }
                 WorkOrderAttachments(masterID: order.id, abnormal: false)
+                if !loading && loadError == nil && isMine && supportsHandoff && !workflow.isEmpty {
+                    workflowForm.disabled(busy)
+                    if !audit {
+                        Button { choosingParts = true } label: { Label("设备备件", systemImage: "wrench.and.screwdriver") }
+                            .disabled(busy)
+                    }
+                }
                 if !loading && loadError == nil && supportsHandoff {
                     Section("工单操作") {
                         if isMine && !Net.str(workflow, "taskid").isEmpty {
@@ -156,11 +194,79 @@ struct FaultAuditScreen: View {
         .sheet(isPresented: $chooseTransfer) {
             UserPickerScreen(multiple: false) { transfer = $0.first }
         }
+        .sheet(isPresented: $choosingHandler) {
+            UserPickerScreen(multiple: false, preselected: handler.map { [$0] } ?? []) {
+                selectedHandler = $0.first
+            }
+        }
+        .push(isPresented: $choosingParts) {
+            WorkOrderPartsScreen()
+        }
+        .fileImporter(isPresented: $importingAttachments, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let files):
+                for file in files where !attachments.contains(where: { $0.url == file }) {
+                    attachments.append(PendingAttachment(url: file))
+                }
+            case .failure(let error): actionError = error.localizedDescription
+            }
+        }
         .alert(item: $transfer) { person in
             Alert(title: Text("转派工单"), message: Text("将工单转派给\(person.name)"),
                   primaryButton: .default(Text("确认转派")) { Task { await act(receiver: person) } },
                   secondaryButton: .cancel())
         }
+    }
+
+    private var workflowForm: some View {
+        Section(audit ? "审核工单" : "填写处理结果") {
+            if audit {
+                Picker("审核结果", selection: $passed) {
+                    Text("通过").tag(true)
+                    Text("驳回").tag(false)
+                }
+                if !passed { TextField("驳回意见", text: $opinion) }
+            } else {
+                TextField("处理结果", text: $outcome)
+                TextField("实际费用（元）", text: $actualCost).keyboardType(.decimalPad)
+            }
+            ForEach(workflowFields.indices, id: \.self) { index in
+                let row = workflowFields[index]
+                let title = Net.str(row, "formDesc")
+                if !title.isEmpty {
+                    TextField(title, text: Binding(get: { fieldValues[index] ?? Net.str(row, "formValue") },
+                                                  set: { fieldValues[index] = $0 }))
+                }
+            }
+            Picker("下一节点", selection: $selectedRoute) {
+                if availableRoutes.isEmpty { Text("暂无可选节点").tag("") }
+                ForEach(availableRoutes.indices, id: \.self) { index in
+                    let route = availableRoutes[index]
+                    Text(routeName(route)).tag(Net.str(route, "routeNum"))
+                }
+            }
+            if requiresHandler {
+                Button { choosingHandler = true } label: { workOrderValue("接收人", handler?.name ?? "选择人员") }
+            }
+            ForEach(attachments) { item in
+                HStack {
+                    Label(item.url.lastPathComponent, systemImage: "paperclip")
+                    Spacer()
+                    Button("移除", role: .destructive) { attachments.removeAll { $0.id == item.id } }
+                        .buttonStyle(.borderless)
+                }
+            }
+            if uploadedCount > 0 { Text("已上传 \(uploadedCount) 个附件").foregroundStyle(.secondary) }
+            Button { importingAttachments = true } label: { Label("添加附件", systemImage: "plus.circle") }
+            Button(audit ? "提交审核" : "提交处理结果") { Task { await submitWorkflow() } }
+                .disabled(destination == nil || (requiresHandler && handler == nil))
+        }
+        .onChange(of: passed) { _ in selectedRoute = availableRoutes.first.map { Net.str($0, "routeNum") } ?? "" }
+    }
+
+    private func routeName(_ route: [String: Any]) -> String {
+        let title = Net.str(route, "text")
+        return title.isEmpty ? Net.str(route, "name") : title
     }
 
     private var summary: some View {
@@ -196,9 +302,81 @@ struct FaultAuditScreen: View {
             }
             try Task.checkCancellation()
             detail = loaded
+            let node = Net.dict(loaded[audit ? "businessUnitAudit" : "businessUnitHandle"])
+            let next = Net.array(node, key: "workTasks")
+            routeOptions = (next.isEmpty ? Net.array(loaded, key: "workTasks") : next).filter {
+                !Net.str($0, "routeNum").isEmpty && !routeName($0).isEmpty
+            }
+            if destination == nil { selectedRoute = availableRoutes.first.map { Net.str($0, "routeNum") } ?? "" }
         } catch {
             if !Task.isCancelled { loadError = error.localizedDescription }
         }
+    }
+
+    private func submitWorkflow() async {
+        guard !busy, isMine, supportsHandoff, let destination else { return }
+        guard !requiresHandler || handler != nil else { return }
+        let recordID = Net.str(Net.dict(detail["maintenanceDetail"]), "id")
+        let taskID = Net.str(workflow, "taskid")
+        let processID = Net.str(workflow, "processid")
+        let businessID = Net.str(workflow, "businessid")
+        let taskKey = Net.str(workflow, "taskdefinitionkey")
+        guard ![recordID, taskID, processID, businessID, taskKey].contains("") else {
+            actionError = "后台缺少这张工单的流程信息。"
+            return
+        }
+        let result = outcome.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = opinion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cost = actualCost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard audit ? (passed || !reason.isEmpty) : !result.isEmpty else {
+            actionError = audit ? "请填写驳回意见。" : "请填写处理结果。"
+            return
+        }
+        guard cost.isEmpty || (Decimal(string: cost) ?? -1) >= 0 else { actionError = "请输入有效的实际费用。"; return }
+        busy = true
+        actionError = nil
+        defer { busy = false }
+        do {
+            while let attachment = attachments.first {
+                try await Net.shared.uploadWorkOrderAttachment(attachment.url, identifier: attachment.id, taskID: taskID)
+                attachments.removeFirst()
+                uploadedCount += 1
+            }
+            let extra = workflowFields.enumerated().map { index, row in
+                ["fieldName": Net.str(row, "fieldName"), "formKey": Net.str(row, "formKey"),
+                 "formId": Net.str(row, "formId"), "formDesc": Net.str(row, "formDesc"),
+                 "fieldValue": fieldValues[index] ?? Net.str(row, "formValue"), "valueType": Net.str(row, "extId")]
+            }
+            var fields = ["id": recordID, "taskid": taskID, "processid": processID, "businessid": businessID,
+                          "taskdefinitionkey": taskKey, "routeNum": selectedRoute, "type": Net.str(detail, "type"),
+                          "targetusers": requiresHandler ? handler?.id ?? "" : "", "taskCopyUserIds": "",
+                          "multiInstance": Net.str(destination, "multiInstance"), "fieldList": try jsonString(extra)]
+            if audit {
+                fields["unitid"] = Net.str(workflow, "unitid")
+                fields["passstatus"] = passed ? "true" : "false"
+                if !passed { fields["auditopinion"] = reason }
+            } else {
+                let format = DateFormatter()
+                format.timeZone = TimeZone(identifier: "Asia/Shanghai")
+                format.dateFormat = "yyyy-MM-dd HH:mm:ss"
+                fields["actualMoney"] = cost.isEmpty ? "0" : cost
+                fields["fieldName"] = "maintenanceMan"
+                fields["fieldValue"] = ""
+                fields["details"] = try jsonString([["id": "", "handledetail": result,
+                    "detailsupplement": "", "handledt": format.string(from: Date())]])
+            }
+            let endpoint = audit ? "SIPAIIS_Equipment/maintenance/doAuditDetail.do"
+                : "SIPAIIS_Equipment/maintenance/doHandleDetail.do"
+            let raw = try await Net.shared.post(endpoint, fields)
+            guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "后台未确认提交")) }
+            app.show(audit ? "工单审核已提交" : "工单处理结果已提交")
+            onChanged()
+            dismiss()
+        } catch { actionError = error.localizedDescription }
+    }
+
+    private func jsonString(_ value: Any) throws -> String {
+        String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)
     }
 
     private func act(receiver: FormOption?) async {
@@ -324,6 +502,7 @@ struct MaintainDetailScreen: View {
     @State private var loading = true
     @State private var error: String?
     @State private var showEntryForm = false
+    @State private var editingEntry: GenericRow?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -352,6 +531,9 @@ struct MaintainDetailScreen: View {
                             if !content.isEmpty { Text(content) }
                             if !resolution.isEmpty { Text(resolution).foregroundStyle(.secondary) }
                             if !finished.isEmpty { Text(finished).font(.footnote).foregroundStyle(.secondary) }
+                            if Net.str(entry.raw, "status") == "0", !Net.str(entry.raw, "id").isEmpty {
+                                Button("填写保养结果") { editingEntry = entry }.buttonStyle(.borderless)
+                            }
                         }
                         .padding(.vertical, 5)
                     }
@@ -366,6 +548,9 @@ struct MaintainDetailScreen: View {
         .task(id: order.id) { await load() }
         .push(isPresented: $showEntryForm) {
             MaintainFillScreen(maintenanceId: order.id) { Task { await load() } }
+        }
+        .push(item: $editingEntry) { entry in
+            MaintainResultScreen(maintenanceID: order.id, entryID: entry.id) { Task { await load() } }
         }
     }
 
@@ -389,6 +574,58 @@ struct MaintainDetailScreen: View {
     }
 }
 
+private struct MaintainResultScreen: View {
+    @EnvironmentObject private var app: AppState
+    @Environment(\.dismiss) private var dismiss
+    let maintenanceID: String
+    let entryID: String
+    let onSaved: () -> Void
+    @State private var result = ""
+    @State private var completed = Date()
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            BlueHeader(title: "保养结果", back: { if !busy { dismiss() } })
+            Form {
+                Section("完成情况") {
+                    DatePicker("完成时间", selection: $completed, in: ...Date())
+                    TextEditor(text: $result).frame(minHeight: 94).accessibilityLabel("保养结果")
+                }
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            .environment(\.locale, Locale(identifier: "zh_CN"))
+            .disabled(busy)
+            workOrderSubmit("提交保养结果", busy: busy) { Task { await submit() } }
+                .disabled(busy || result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .navigationBarHidden(true)
+    }
+
+    private func submit() async {
+        let outcome = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !busy, !outcome.isEmpty, !maintenanceID.isEmpty, !entryID.isEmpty else { return }
+        busy = true
+        error = nil
+        defer { busy = false }
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        format.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        do {
+            let raw = try await Net.shared.postJSON("SIPAIIS_Equipment/maintenance/updateDetailNoFlow.do", [
+                "id": entryID, "maintenanceid": maintenanceID, "status": "1",
+                "problemresult": outcome, "solvetime": format.string(from: completed)
+            ])
+            guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "后台未确认保养结果")) }
+            app.show("保养结果已提交")
+            onSaved()
+            dismiss()
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
 struct MaintainFillScreen: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var app: AppState
@@ -399,11 +636,15 @@ struct MaintainFillScreen: View {
     @State private var instructions = ""
     @State private var cost = ""
     @State private var equipment: FormOption?
-    @State private var staff: [FormOption] = []
+    @State private var selectedStaff: [FormOption]?
     @State private var chooseEquipment = false
     @State private var chooseStaff = false
     @State private var busy = false
     @State private var error: String?
+
+    private var staff: [FormOption] {
+        selectedStaff ?? app.currentUserOption.map { [$0] } ?? []
+    }
 
     private var ready: Bool {
         equipment != nil && !staff.isEmpty && start <= end && !instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -441,7 +682,7 @@ struct MaintainFillScreen: View {
             })
         }
         .sheet(isPresented: $chooseStaff) {
-            UserPickerScreen(multiple: true) { staff = $0 }
+            UserPickerScreen(multiple: true, preselected: staff) { selectedStaff = $0 }
         }
     }
 

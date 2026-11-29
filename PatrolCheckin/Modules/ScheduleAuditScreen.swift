@@ -42,7 +42,7 @@ struct ScheduleAuditScreen: View {
     @State private var userQuery = ""
     @State private var loadingUsers = false
     @State private var usersError: String?
-    @State private var recipients: Set<String> = []
+    @State private var selectedRecipients: Set<String>?
     @State private var copies: Set<String> = []
     @State private var pass = true
     @State private var opinion = ""
@@ -87,6 +87,17 @@ struct ScheduleAuditScreen: View {
         return !selection.name.hasPrefix("结束")
     }
 
+    private var ownRecipient: Set<String> {
+        guard let account = app.currentUserOption else { return [] }
+        return [account.id]
+    }
+
+    private var recipients: Set<String> { selectedRecipients ?? ownRecipient }
+
+    private var recipientSelection: Binding<Set<String>> {
+        Binding(get: { recipients }, set: { selectedRecipients = $0 })
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: "调度审核", back: { if !busy { dismiss() } })
@@ -127,7 +138,7 @@ struct ScheduleAuditScreen: View {
             }
         }
         .push(item: $selecting) { selection in
-            userPicker(selection, selected: selection == .recipients ? $recipients : $copies)
+            userPicker(selection, selected: selection == .recipients ? recipientSelection : $copies)
         }
     }
 
@@ -204,10 +215,12 @@ struct ScheduleAuditScreen: View {
             if needsRecipient {
                 HStack {
                     personRow("接收人", .recipients, recipients)
-                    Button("选本人") { recipients = [Net.shared.userid] }
+                    Button("选本人") { selectedRecipients = nil }
                         .buttonStyle(.borderless)
-                        .disabled(Net.shared.userid.isEmpty)
+                        .disabled(ownRecipient.isEmpty)
                 }
+            } else if !route.isEmpty {
+                detailRow("当前审核人", app.currentUserName)
             }
             personRow("抄送人", .copies, copies)
             if !pass {
@@ -216,7 +229,6 @@ struct ScheduleAuditScreen: View {
         }
         .listRowSeparatorTint(Color(uiColor: .separator))
         .onChange(of: pass) { _ in route = routes.first?.id ?? "" }
-        .onChange(of: route) { _ in recipients.removeAll() }
     }
 
     private var attachments: some View {
@@ -262,7 +274,7 @@ struct ScheduleAuditScreen: View {
 
     private func personRow(_ title: String, _ selection: UserSelection, _ ids: Set<String>) -> some View {
         let names = ids.sorted().map { id in
-            id == Net.shared.userid ? app.caption : users.first { $0.id == id }?.name ?? id
+            id == app.currentUserOption?.id ? app.currentUserName : users.first { $0.id == id }?.name ?? id
         }
         return HStack {
             Text(title)

@@ -92,12 +92,21 @@ struct UserPickerScreen: View {
 
     let multiple: Bool
     let onPick: ([FormOption]) -> Void
+    private let preselected: [FormOption]
 
     @State private var keyword = ""
     @State private var users: [FormOption] = []
     @State private var selected: Set<String> = []
     @State private var loading = false
     @State private var error: String?
+
+    init(multiple: Bool, preselected: [FormOption] = [], onPick: @escaping ([FormOption]) -> Void) {
+        self.multiple = multiple
+        self.preselected = preselected
+        self.onPick = onPick
+        _users = State(initialValue: preselected)
+        _selected = State(initialValue: Set(preselected.map(\.id)))
+    }
 
     var body: some View {
         NavigationView {
@@ -185,13 +194,15 @@ struct UserPickerScreen: View {
                        let a = sub["rows"] as? [[String: Any]] { arr = a; break }
                 }
             }
-            users = arr.compactMap {
+            let directory: [FormOption] = arr.compactMap {
                 let id = Net.str($0, "id")
                 let cap = Net.str($0, "caption")
                 let name = Net.str($0, "name")
                 guard !id.isEmpty else { return nil }
                 return FormOption(id: id, name: cap.isEmpty ? name : cap)
             }
+            let selectedIDs = Set(preselected.map(\.id))
+            users = preselected + directory.filter { !selectedIDs.contains($0.id) }
         } catch {
             self.error = error.localizedDescription
         }
