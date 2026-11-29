@@ -20,6 +20,41 @@ struct Shift: Identifiable, Codable {
     }
     var allPointsDone: Bool { serverStatus == "3" || (!points.isEmpty && doneCount == points.count) }
     var doneCount: Int { points.filter(\.isDone).count }
+
+    enum Phase: String {
+        case upcoming = "任务未开始"
+        case active = "执行中"
+        case expired = "任务已过期"
+        case done = "已完成"
+        case partial = "部分巡检"
+        case unavailable = "无法巡检"
+        case unknown = "状态待确认"
+    }
+
+    private static let clock: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter
+    }()
+
+    private static func parseTime(_ value: String) -> Date? {
+        let time = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "T", with: " ")
+        return clock.date(from: time.count == 16 ? time + ":00" : String(time.prefix(19)))
+    }
+
+    var startDate: Date? { Self.parseTime(start) }
+
+    func phase(at now: Date) -> Phase {
+        if allPointsDone { return .done }
+        if serverStatus == "4" { return .partial }
+        if serverStatus == "5" { return .unavailable }
+        if let ending = Self.parseTime(end), now >= ending { return .expired }
+        if let startDate { return now < startDate ? .upcoming : .active }
+        return serverStatus == "2" || doneCount > 0 ? .active : .unknown
+    }
 }
 
 struct Point: Identifiable, Codable {
@@ -134,12 +169,7 @@ final class PatrolStore: ObservableObject {
         }
         guard !current.isDone else { throw APIError.message("此点位已打卡") }
         guard shift.serverStatus != "3" else { throw APIError.message("任务已完成") }
-        let clock = DateFormatter()
-        clock.locale = Locale(identifier: "en_US_POSIX")
-        clock.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        clock.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        let start = shift.start.replacingOccurrences(of: "T", with: " ")
-        if let begins = clock.date(from: String(start.prefix(19))), begins > Date() {
+        if let begins = shift.startDate, begins > Date() {
             throw APIError.message("任务尚未开始")
         }
 
@@ -154,14 +184,18 @@ final class PatrolStore: ObservableObject {
         }
 
         current.status = "3"
-        if let updated = try? await loadPoints(recordId: shiftID),
-           let confirmed = updated.first(where: { $0.recordId == current.recordId && $0.isDone }) {
-            current = confirmed
-        }
         if let i = shifts.firstIndex(where: { $0.id == shiftID }),
-           let j = shifts[i].points.firstIndex(where: { $0.recordId == current.recordId }) {
+           let j = shifts[i].points.firstIndex(where: { $0.recordId == current.recordId && $0.id == point.id }) {
             shifts[i].points[j] = current
         }
+    }
+
+    func refreshCheckedInPoint(_ point: Point, shiftID: String) async {
+        guard let updated = try? await loadPoints(recordId: shiftID),
+              let confirmed = updated.first(where: { $0.recordId == point.recordId && $0.id == point.id && $0.isDone }),
+              let i = shifts.firstIndex(where: { $0.id == shiftID }),
+              let j = shifts[i].points.firstIndex(where: { $0.recordId == point.recordId && $0.id == point.id }) else { return }
+        shifts[i].points[j] = confirmed
     }
 
     func markSample(_ point: Point, shiftID: String) {
@@ -267,34 +301,37 @@ struct PatrolScreen: View {
                 EmptyHint(text: store.error ?? "暂无任务")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(visibleShifts) { s in
-                            NavigationLink {
-                                PatrolDetailScreen(store: store, shiftId: s.id)
-                            } label: {
-                                shiftCard(s)
+                TimelineView(.everyMinute) { clock in
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(visibleShifts) { s in
+                                NavigationLink {
+                                    PatrolDetailScreen(store: store, shiftId: s.id)
+                                } label: {
+                                    shiftCard(s, phase: s.phase(at: clock.date))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("shift-" + s.id)
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("shift-" + s.id)
                         }
+                        .padding(.horizontal, 8)
+                        .padding(.top, 2)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.top, 2)
+                    .background(Color(hex: 0xFEFEFE))
                 }
-                .background(Color(hex: 0xFEFEFE))
             }
         }
     }
 
     /// 照 item_pro_patrol_task_list.xml
-    private func shiftCard(_ s: Shift) -> some View {
-        VStack(spacing: 0) {
+    private func shiftCard(_ s: Shift, phase: Shift.Phase) -> some View {
+        let accent = statusColor(phase)
+        return VStack(spacing: 0) {
             // 顶部 10dp 色带
             HStack(spacing: 0) {
-                Rectangle().fill(statusBand(s, trailing: false))
+                Rectangle().fill(statusBand(phase, trailing: false))
                     .frame(height: 10)
-                Rectangle().fill(statusBand(s, trailing: true))
+                Rectangle().fill(statusBand(phase, trailing: true))
                     .frame(height: 10)
             }
 
@@ -306,12 +343,12 @@ struct PatrolScreen: View {
                     .frame(height: 30, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                Text(statusText(s))
+                Text(phase.rawValue)
                     .font(.system(size: 12))
-                    .foregroundColor(statusColor(s))
+                    .foregroundColor(accent)
                     .frame(height: 22)
                     .padding(.horizontal, 10)
-                    .background(statusBg(s))
+                    .background(accent.opacity(0.11))
                     .cornerRadius(11)
                     .padding(.trailing, 5)
             }
@@ -324,7 +361,7 @@ struct PatrolScreen: View {
                 .frame(height: 20, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            Text("生产巡检")
+            Text(s.content.isEmpty ? "生产巡检" : s.content)
                 .font(.system(size: 14))
                 .foregroundColor(.black)
                 .padding(.leading, 10)
@@ -341,33 +378,23 @@ struct PatrolScreen: View {
         .padding(.bottom, 10)
     }
 
-    private func statusText(_ shift: Shift) -> String {
-        if shift.allPointsDone { return "已完成" }
-        switch shift.serverStatus {
-        case "4": return "部分巡检"
-        case "5": return "无法巡检"
-        case "2": return "执行中"
-        default: return shift.doneCount > 0 ? "执行中" : "任务未开始"
+    private func statusBand(_ phase: Shift.Phase, trailing: Bool) -> Color {
+        switch phase {
+        case .done: return Color(hex: 0x70D9EF)
+        case .partial: return trailing ? Color(hex: 0xFF666B) : C.bar
+        case .active: return C.bar
+        case .expired: return Color(hex: 0xC78751)
+        default: return Color(hex: 0xBDBDBD)
         }
     }
 
-    private func statusBand(_ shift: Shift, trailing: Bool) -> Color {
-        if shift.allPointsDone { return Color(hex: 0x70D9EF) }
-        if shift.serverStatus == "4" { return trailing ? Color(hex: 0xFF666B) : C.bar }
-        if shift.serverStatus == "2" || shift.doneCount > 0 { return C.bar }
-        return Color(hex: 0xBDBDBD)
-    }
-
-    private func statusColor(_ shift: Shift) -> Color {
-        if shift.allPointsDone { return Color(hex: 0x338DA0) }
-        if shift.serverStatus == "4" { return Color(hex: 0x9A4B09) }
-        return shift.serverStatus == "2" ? C.bar : C.grayText
-    }
-
-    private func statusBg(_ shift: Shift) -> Color {
-        if shift.allPointsDone { return Color(hex: 0xDDF9FB) }
-        if shift.serverStatus == "4" { return Color(hex: 0xF8DF8B) }
-        return shift.serverStatus == "2" ? C.doingBg : Color(hex: 0xF0F0F0)
+    private func statusColor(_ phase: Shift.Phase) -> Color {
+        switch phase {
+        case .done: return Color(hex: 0x338DA0)
+        case .partial, .expired: return Color(hex: 0x9A4B09)
+        case .active: return C.bar
+        default: return C.sub
+        }
     }
 }
 
@@ -533,6 +560,7 @@ struct PatrolDetailScreen: View {
                     do {
                         try await store.checkIn(p, shiftID: shiftId)
                         app.show("打卡成功")
+                        await store.refreshCheckedInPoint(p, shiftID: shiftId)
                     } catch {
                         app.show("打卡失败：\(error.localizedDescription)")
                     }
@@ -566,7 +594,7 @@ struct PatrolDetailScreen: View {
             .shadow(color: .black.opacity(0.12), radius: 2, y: 2)
         }
         .buttonStyle(.plain)
-        .disabled(p.isDone || !canCheckIn || store.checkingInRecordId != nil)
+        .disabled(loadingDetails || p.isDone || !canCheckIn || store.checkingInRecordId != nil)
         .accessibilityIdentifier("point-" + p.id)
         .accessibilityValue(submitting ? "正在打卡" : pointStatus)
     }

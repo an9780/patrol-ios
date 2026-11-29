@@ -72,6 +72,9 @@ final class DispatchStore: ObservableObject {
     @Published var orders: [DispatchOrder] = []
     @Published var loading = false
     @Published var listError: String?
+    @Published private(set) var hasMore = false
+    private var listPage = 0
+    private let pageSize = 20
 
     @Published var contents = ""
     @Published var status = ""
@@ -82,24 +85,36 @@ final class DispatchStore: ObservableObject {
     // MARK: 列表
     /// 照 j5/a.smali：调度单页签走 processAdjustment/getTaskList.do
     /// 参数 page / rows / sort / order / taskIds
-    func loadList() async {
+    func loadList(nextPage: Bool = false) async {
+        guard !loading, !nextPage || hasMore else { return }
+        let page = nextPage ? listPage + 1 : 1
         loading = true
         listError = nil
+        defer { loading = false }
         do {
             let raw = try await Net.shared.post(
                 "SIPAIIS_DataCenter/work/processAdjustment/getTaskList.do",
-                ["page": "1", "rows": "50", "sort": "insdt",
+                ["page": String(page), "rows": String(pageSize), "sort": "insdt",
                  "order": "desc", "taskIds": ""])
-
-            let result = Net.dict(Net.dict(raw)["result"])
-            guard let records = result["rows"] ?? Net.dict(raw)["rows"], !(records is NSNull) else {
-                throw APIError.message(Net.message(raw))
+            try Task.checkCancellation()
+            let root = Net.dict(raw)
+            let result = Net.dict(root["result"])
+            guard let records = Net.objectRows(result["rows"]) ?? Net.objectRows(root["rows"]) else {
+                throw APIError.message(Net.message(raw, fallback: "调度单加载失败"))
             }
-            orders = Net.array(records).compactMap(DispatchOrder.init)
+            let pageOrders = records.compactMap(DispatchOrder.init)
+            guard records.isEmpty || !pageOrders.isEmpty else {
+                throw APIError.message("后台返回的调度单数据无法读取")
+            }
+            var identifiers = Set(nextPage ? orders.map(\.id) : [])
+            let newOrders = pageOrders.filter { identifiers.insert($0.id).inserted }
+            orders = nextPage ? orders + newOrders : newOrders
+            listPage = page
+            let total = Net.str(result, "total").isEmpty ? Net.str(root, "total") : Net.str(result, "total")
+            hasMore = !newOrders.isEmpty && (Int(total).map { page * pageSize < $0 } ?? (records.count == pageSize))
         } catch {
-            listError = error.localizedDescription
+            if !Task.isCancelled { listError = error.localizedDescription }
         }
-        loading = false
     }
 
     nonisolated static func fields(for order: [String: Any]) -> [(String, String)] {
@@ -181,11 +196,19 @@ struct DispatchScreen: View {
         ScrollView {
             if store.loading && store.orders.isEmpty {
                 ProgressView().frame(maxWidth: .infinity).padding(.top, 50)
-            } else if visibleOrders.isEmpty {
-                EmptyHint(text: store.listError ?? "暂无工单")
-                    .frame(maxWidth: .infinity, minHeight: 360)
+            } else if let error = store.listError, store.orders.isEmpty {
+                VStack(spacing: 0) {
+                    EmptyHint(text: error)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                    retryButton
+                }
+                .frame(maxWidth: .infinity, minHeight: 360)
             } else {
                 LazyVStack(spacing: 6) {
+                    if visibleOrders.isEmpty {
+                        EmptyHint(text: store.orders.isEmpty ? "暂无工单" : "暂无匹配工单")
+                    }
                     ForEach(visibleOrders) { order in
                         NavigationLink {
                             if order.taskId.isEmpty {
@@ -202,6 +225,14 @@ struct DispatchScreen: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    if let error = store.listError {
+                        Text(error).font(.footnote).foregroundColor(C.sub)
+                        retryButton
+                    } else if store.hasMore {
+                        Button("加载更多") { Task { await store.loadList(nextPage: true) } }
+                            .frame(minHeight: 44)
+                            .disabled(store.loading)
+                    }
                 }
                 .padding(12)
             }
@@ -209,6 +240,14 @@ struct DispatchScreen: View {
         .background(C.bg)
         .task(id: app.unit) { await store.loadList() }
         .refreshable { await store.loadList() }
+    }
+
+    private var retryButton: some View {
+        Button("重新加载") { Task { await store.loadList() } }
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundColor(C.bar)
+            .frame(minHeight: 44)
+            .disabled(store.loading)
     }
 
     private func card(_ order: DispatchOrder) -> some View {

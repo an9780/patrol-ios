@@ -8,7 +8,7 @@ enum C {
     static let gradStart = Color(hex: 0x4C76F8)    // bg_patrol_task_detail 渐变起
     static let gradEnd = Color(hex: 0x2541EF)      // 渐变止
     static let pointUncom = Color(hex: 0xF9F9F9)   // bg_patrol_point_uncom
-    static let pointCom = Color(hex: 0xE2FFFF)     // bg_patrol_point_com
+    static let pointCom = Color(hex: 0xD9ECFF)
     static let pointArea = Color(hex: 0x828585)    // bg_patrol_point_area
     static let errorYellow = Color(hex: 0xFF8400)  // error_yellow
     static let grayText = Color(hex: 0xA8A8A8)     // gray_text
@@ -196,7 +196,7 @@ struct RootView: View {
     }
 }
 
-// MARK: - 登录页（照 activity_login.xml 还原）
+// MARK: - 登录页
 
 struct LoginView: View {
     @EnvironmentObject var app: AppState
@@ -207,154 +207,42 @@ struct LoginView: View {
     @State private var previewRequested = false
 
     var body: some View {
-        GeometryReader { geo in
+        GeometryReader { geometry in
             ScrollView {
-                VStack(spacing: 0) {
-                    // Logo：295x100，padding 18，marginTop 70
-                    Image("moudle_ipatrol_logo")
-                        .resizable()
-                        .scaledToFit()
-                        .padding(18)
-                        .frame(width: 295, height: 100)
-                        .padding(.top, min(70, geo.size.height * 0.08))
-
-                    // 输入区：左右 25，top 20
-                    VStack(spacing: 0) {
-                        HStack(spacing: 0) {
-                            Image("moudle_icon_man")
-                                .resizable().scaledToFit()
-                                .padding(8).frame(width: 34, height: 34)
-                            TextField("", text: $app.user,
-                                      prompt: Text("请输入用户名").foregroundColor(.white))
-                                .font(.system(size: 16))
-                                .foregroundColor(.white)
-                                .textContentType(.username)
-                                .autocapitalization(.none)
-                                .disableAutocorrection(true)
-                                .padding(.horizontal, 15)
-                                .frame(height: 34)
-                        }
-                        .frame(width: 260)
-
-                        Rectangle().fill(C.line).frame(width: 250, height: 0.3)
-
-                        HStack(spacing: 0) {
-                            Image("moudle_icon_lock")
-                                .resizable().scaledToFit()
-                                .padding(8).frame(width: 34, height: 34)
-                            Group {
-                                if showPassword {
-                                    TextField("", text: $password, prompt: Text("请输入密码").foregroundColor(.white.opacity(0.75)))
-                                        .autocapitalization(.none).disableAutocorrection(true)
-                                } else {
-                                    SecureField("", text: $password, prompt: Text("请输入密码").foregroundColor(.white.opacity(0.75)))
-                                }
-                            }
-                                .textContentType(.password)
-                                .font(.system(size: 16))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 15)
-                                .frame(height: 34)
-                            Button { showPassword.toggle() } label: {
-                                Image("moudle_eye").resizable().scaledToFit()
-                                    .padding(8).frame(width: 34, height: 34)
-                            }
-                            .accessibilityLabel(showPassword ? "隐藏密码" : "显示密码")
-                        }
-                        .frame(width: 260)
-                        .padding(.top, 25)
-
-                        Rectangle().fill(C.line).frame(width: 250, height: 0.3)
+                VStack(spacing: 22) {
+                    Spacer(minLength: 18)
+                    VStack(spacing: 12) {
+                        Image("moudle_ipatrol_logo")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 62, height: 62)
+                            .accessibilityHidden(true)
+                        Text("运营管理")
+                            .font(.largeTitle.bold())
+                            .foregroundColor(.white)
+                            .accessibilityAddTraits(.isHeader)
                     }
-                    .padding(.horizontal, 25)
-                    .padding(.top, 20)
 
-                    // 内网/外网
-                    HStack(spacing: 17) {
-                        HStack(spacing: 4) {
-                            Text("外网").font(.system(size: 12)).foregroundColor(.white)
-                            Image(systemName: "network").foregroundColor(.white)
-
-                        }
-                        .frame(width: 80, alignment: .leading)
-                        Spacer()
-                    }
-                    .frame(width: 260)
-                    .padding(.top, 15)
-                    .frame(height: 40)
-
-                    HStack {
-                        loginOption("记住密码", checked: app.rememberPassword) {
-                            app.setRememberPassword(!app.rememberPassword)
-                        }
-                        Spacer(minLength: 10)
-                        loginOption("自动登录", checked: app.autoLogin) {
-                            app.setAutoLogin(!app.autoLogin)
-                        }
-                    }
-                    .frame(width: 250)
-                    .padding(.top, 4)
-
-                    // 登录
-                    Button {
-                        Task { await app.login(password: password) }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if app.busy { ProgressView().tint(.white).scaleEffect(0.8) }
-                            Text("登录").font(.system(size: 15)).foregroundColor(.white)
-                        }
-                        .frame(width: 250, height: 38)
-                        .background(C.blue)
-                        .cornerRadius(5)
-                    }
-                    .disabled(app.busy || app.user.isEmpty || password.isEmpty)
-                    .padding(.top, 22)
-
-                    // 设置
-                    Button { showSettings = true } label: {
-                        Text("设置")
-                            .font(.system(size: 15)).foregroundColor(.white)
-                            .frame(width: 250, height: 38)
-                            .background(Color.white.opacity(0.5))
-                            .cornerRadius(3)
-                    }
-                    .padding(.top, 12)
-
-                    Spacer(minLength: 30)
+                    loginForm
+                    Spacer(minLength: 18)
 
                     Text("本平台为互联网非涉密平台，严禁处理、传输国家秘密")
-                        .font(.system(size: 16))
-                        .foregroundColor(.red)
+                        .font(.footnote)
+                        .foregroundColor(Color(hex: 0xFFE5D5))
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 14)
-
-                    // 版本 + 备案号
-                    VStack(alignment: .trailing, spacing: 4) {
-                        Text("v2.77")
-                            .font(.system(size: 13)).foregroundColor(.white)
-                        Text("ICP备案/许可证号:粤ICP备2022148356号")
-                            .font(.system(size: 10)).foregroundColor(.white)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.trailing, 15)
-                    .padding(.bottom, 10)
+                        .frame(maxWidth: .infinity)
                 }
-                .frame(minHeight: geo.size.height)
-                .disabled(app.busy)
+                .frame(maxWidth: 360)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 20)
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
         }
         .background {
-            GeometryReader { background in
-                Image("moudle_ic_login_bg")
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: background.size.width, height: background.size.height)
-                    .clipped()
-            }
-            .ignoresSafeArea(.container)
+            LinearGradient(colors: [Color(hex: 0x102D66), Color(hex: 0x215DBB), Color(hex: 0x174882)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+                .ignoresSafeArea(.container)
         }
-        .background(Color(hex: 0x1469D4).ignoresSafeArea())
         .preferredColorScheme(.dark)
         .task {
             password = app.savedPassword()
@@ -393,12 +281,116 @@ struct LoginView: View {
             }
         }
     }
+
+    private var loginForm: some View {
+        let canLogin = !app.busy && !app.user.isEmpty && !password.isEmpty
+        return VStack(spacing: 12) {
+            Label("外网", systemImage: "globe")
+                .font(.subheadline.weight(.medium))
+                .foregroundColor(C.sub)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            loginField(icon: "person") {
+                TextField("账号", text: $app.user)
+                    .textContentType(.username)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+            }
+            loginField(icon: "lock") {
+                Group {
+                    if showPassword {
+                        TextField("密码", text: $password)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                    } else {
+                        SecureField("密码", text: $password)
+                    }
+                }
+                .textContentType(.password)
+
+                Button {
+                    showPassword.toggle()
+                } label: {
+                    Image(systemName: showPassword ? "eye.slash" : "eye")
+                        .foregroundColor(C.sub)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(showPassword ? "隐藏密码" : "显示密码")
+            }
+
+            HStack {
+                loginOption("记住密码", checked: app.rememberPassword) {
+                    app.setRememberPassword(!app.rememberPassword)
+                }
+                Spacer(minLength: 12)
+                loginOption("自动登录", checked: app.autoLogin) {
+                    app.setAutoLogin(!app.autoLogin)
+                }
+            }
+
+            Button {
+                Task { await app.login(password: password) }
+            } label: {
+                HStack(spacing: 8) {
+                    if app.busy { ProgressView().tint(.white) }
+                    Text("登录").font(.body.weight(.semibold))
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(
+                    RoundedRectangle(cornerRadius: 9)
+                        .fill(canLogin ? Color(hex: 0x174AB4) : Color(hex: 0x516C96))
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(!canLogin)
+
+            Button { showSettings = true } label: {
+                Text("设置")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundColor(Color(hex: 0x174AB4))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9)
+                            .strokeBorder(Color(hex: 0xCAD7EA), lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(19)
+        .background(RoundedRectangle(cornerRadius: 14).fill(.white))
+        .shadow(color: Color(hex: 0x102D66).opacity(0.36), radius: 18, x: 0, y: 8)
+        .environment(\.colorScheme, .light)
+        .disabled(app.busy)
+    }
+
+    private func loginField<Content: View>(icon: String,
+                                          @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .foregroundColor(C.sub)
+                .frame(width: 20)
+                .accessibilityHidden(true)
+            content()
+                .font(.body)
+                .foregroundColor(Color(hex: 0x18273F))
+        }
+        .padding(.leading, 13)
+        .padding(.trailing, 5)
+        .frame(minHeight: 49)
+        .background(
+            RoundedRectangle(cornerRadius: 9).fill(Color(hex: 0xF1F5FA))
+        )
+    }
+
     private func loginOption(_ title: String, checked: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: checked ? "checkmark.square.fill" : "square")
                 .font(.system(size: 14))
-                .foregroundColor(.white)
-                .frame(minHeight: 34)
+                .foregroundColor(checked ? Color(hex: 0x174AB4) : C.sub)
+                .frame(minHeight: 44)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(checked ? .isSelected : [])

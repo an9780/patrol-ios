@@ -233,11 +233,15 @@ final class Net {
         return false
     }
 
-    static func message(_ any: Any) -> String {
+    static func message(_ any: Any, fallback: String? = nil) -> String {
         let d = dict(any)
         for k in ["msg", "message", "error"] {
-            let s = str(d, k)
+            let s = fallback == nil ? str(d, k) : (d[k] as? String ?? "")
             if !s.isEmpty && s != "null" { return s }
+        }
+        if let fallback {
+            let code = str(d, "code")
+            return Int(code) == nil || isOK(any) ? fallback : "\(fallback)（错误码 \(code)）"
         }
         return String(describing: any).prefix(200).description
     }

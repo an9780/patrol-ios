@@ -1,7 +1,6 @@
 import SwiftUI
 
 struct PointHistoryScreen: View {
-    @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     let pointId: String
     let pointName: String
@@ -52,8 +51,12 @@ struct PointHistoryScreen: View {
             Group {
                 if loading {
                     ProgressView()
+                } else if let error {
+                    EmptyHint(text: error)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
                 } else if samples.isEmpty {
-                    EmptyHint(text: error ?? "该时段暂无历史数据")
+                    EmptyHint(text: "该时段暂无历史数据")
                 } else {
                     HistoryChart(samples: samples, pointName: pointName)
                 }
@@ -133,8 +136,14 @@ struct PointHistoryScreen: View {
         error = nil
         samples = []
         defer { if !Task.isCancelled { loading = false } }
-        guard !PlantReadingValue.clean(pointId).isEmpty else {
+        let id = PlantReadingValue.clean(pointId)
+        guard !id.isEmpty else {
             error = "后台未提供此测点的历史编号"
+            return
+        }
+        let bizID = Net.shared.bizid
+        guard !bizID.isEmpty else {
+            error = "登录信息缺少所属组织，请重新登录"
             return
         }
         guard window.duration > 0 else {
@@ -144,15 +153,11 @@ struct PointHistoryScreen: View {
         do {
             let raw = try await Net.shared.post(
                 "SIPAIIS_DataCenter/work/mpoint/getHistory.do",
-                ["bizId": app.unit, "ids": pointId, "sort": "insdt", "order": "desc",
+                ["bizId": bizID, "ids": id, "sort": "insdt", "order": "desc",
                  "sdt": Self.timestamp.string(from: window.start), "edt": Self.timestamp.string(from: window.end)])
             try Task.checkCancellation()
-            let root = Net.dict(raw)
-            let payload = root["result"] ?? root["rows"] ?? raw
-            let result = Net.dict(payload)
-            guard let records = (payload as? [[[String: Any]]])?.first
-                    ?? Net.objectRows(result["rows"] ?? result["list"] ?? payload) else {
-                throw APIError.message("服务未返回历史数据列表")
+            guard let records = Self.historyRows(raw) else {
+                throw APIError.message(Net.message(raw, fallback: "历史数据查询失败，请重试"))
             }
             samples = records.compactMap { record in
                 let time = Net.str(record, "measuredt").replacingOccurrences(of: "T", with: " ")
@@ -166,6 +171,23 @@ struct PointHistoryScreen: View {
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
         }
+    }
+
+    private static func historyRows(_ value: Any) -> [[String: Any]]? {
+        if let rows = Net.objectRows(value) { return rows }
+        // 一次查询一个测点。接口直接返回时，最外层按测点分组。
+        if let series = value as? [[[String: Any]]], series.count == 1 {
+            return series[0]
+        }
+        if let text = value as? String,
+           let decoded = try? JSONSerialization.jsonObject(with: Data(text.utf8)) {
+            return historyRows(decoded)
+        }
+        let payload = Net.dict(value)
+        for key in ["result", "data", "rows", "list"] {
+            if let nested = payload[key], let rows = historyRows(nested) { return rows }
+        }
+        return nil
     }
 
     fileprivate static func formatter(_ pattern: String) -> DateFormatter {
