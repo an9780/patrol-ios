@@ -19,5 +19,6 @@ workflows:
       - dist/SHA256.txt
       - dist/commit.txt
       - dist/build.log
+      - dist/simulator.log
       - dist/screenshots/*.png
       - dist/Smoke.xcresult

@@ -10,6 +10,11 @@ print(next(d["udid"] for runtime,devices in sorted(sets.items(), reverse=True)
 xcodebuild test -project PatrolCheckin.xcodeproj -scheme PatrolCheckin \
   -destination "platform=iOS Simulator,id=$udid" -parallel-testing-enabled NO \
   -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \
-  -resultBundlePath "$PWD/dist/Smoke.xcresult" -derivedDataPath "$PWD/build/simulator"
-xcrun xcresulttool export attachments --path "$PWD/dist/Smoke.xcresult" --output-path "$PWD/dist/screenshots"
+  -resultBundlePath "$PWD/dist/Smoke.xcresult" -derivedDataPath "$PWD/build/simulator" \
+  2>&1 | tee "$PWD/dist/simulator.log" || test_exit=$?
+if [ -d "$PWD/dist/Smoke.xcresult" ]; then
+  xcrun xcresulttool export attachments --path "$PWD/dist/Smoke.xcresult" \
+    --output-path "$PWD/dist/screenshots" || echo "Could not export simulator attachments."
+fi
+exit "${test_exit:-0}"
 
