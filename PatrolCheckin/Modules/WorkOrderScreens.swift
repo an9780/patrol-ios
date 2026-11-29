@@ -317,7 +317,166 @@ private struct WorkOrderAttachments: View {
     }
 }
 
-private func workOrderValue(_ name: String, _ value: String) -> some View {
+struct MaintainDetailScreen: View {
+    @Environment(\.dismiss) private var dismiss
+    let order: GenericRow
+    @State private var entries: [GenericRow] = []
+    @State private var loading = true
+    @State private var error: String?
+    @State private var showEntryForm = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            BlueHeader(title: "保养工单详情", back: { dismiss() })
+            Form {
+                Section("工单信息") {
+                    workOrderValue("工单编号", order.id)
+                    workOrderValue("厂区", order.title)
+                    workOrderValue("月份", Net.str(order.raw, "month"))
+                }
+                Section("保养明细") {
+                    if loading { ProgressView("正在读取…") }
+                    if let error {
+                        Text(error).foregroundStyle(.secondary)
+                        Button("重试") { Task { await load() } }
+                    } else if !loading && entries.isEmpty {
+                        Text("暂无保养明细").foregroundStyle(.secondary)
+                    }
+                    ForEach(entries) { entry in
+                        VStack(alignment: .leading, spacing: 6) {
+                            let device = Net.str(entry.raw, "equipmentNames")
+                            let content = Net.str(entry.raw, "problemcontent")
+                            let resolution = Net.str(entry.raw, "problemresult")
+                            let finished = Net.str(entry.raw, "solvetime")
+                            Text(device.isEmpty ? entry.title : device).font(.headline)
+                            if !content.isEmpty { Text(content) }
+                            if !resolution.isEmpty { Text(resolution).foregroundStyle(.secondary) }
+                            if !finished.isEmpty { Text(finished).font(.footnote).foregroundStyle(.secondary) }
+                        }
+                        .padding(.vertical, 5)
+                    }
+                    Button { showEntryForm = true } label: {
+                        Label("新增保养明细", systemImage: "plus.circle")
+                    }
+                }
+            }
+            .refreshable { await load() }
+        }
+        .navigationBarHidden(true)
+        .task(id: order.id) { await load() }
+        .fullScreenCover(isPresented: $showEntryForm) {
+            MaintainFillScreen(maintenanceId: order.id) { Task { await load() } }
+        }
+    }
+
+    private func load() async {
+        loading = true
+        error = nil
+        defer { loading = false }
+        do {
+            let raw = try await Net.shared.query(
+                "SIPAIIS_Equipment/maintenance/getListMaintenanceDetail.do",
+                ["maintenanceId": order.id, "page": "1", "rows": "50", "sort": "insdt", "order": "desc"])
+            let payload = Net.dict(raw)
+            guard let rows = Net.objectRows(payload["rows"] ?? Net.dict(payload["result"])["rows"]) else {
+                throw APIError.message(Net.message(raw, fallback: "后台未返回保养明细"))
+            }
+            try Task.checkCancellation()
+            entries = rows.enumerated().map { GenericRow.from($0.element, index: $0.offset) }
+        } catch {
+            if !Task.isCancelled { self.error = error.localizedDescription }
+        }
+    }
+}
+
+struct MaintainFillScreen: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var app: AppState
+    let maintenanceId: String
+    let onSaved: () -> Void
+    @State private var start = Date()
+    @State private var end = Date().addingTimeInterval(3600)
+    @State private var instructions = ""
+    @State private var cost = ""
+    @State private var equipment: FormOption?
+    @State private var staff: [FormOption] = []
+    @State private var chooseEquipment = false
+    @State private var chooseStaff = false
+    @State private var busy = false
+    @State private var error: String?
+
+    private var ready: Bool {
+        equipment != nil && !staff.isEmpty && start <= end && !instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            BlueHeader(title: "保养填报", back: { if !busy { dismiss() } })
+            Form {
+                Section("保养安排") {
+                    DatePicker("开始时间", selection: $start)
+                    DatePicker("预计完成", selection: $end, in: start...)
+                    Button(equipment?.name ?? "选择设备") { chooseEquipment = true }
+                    Button(staff.isEmpty ? "选择保养人员" : staff.map(\.name).joined(separator: "、")) {
+                        chooseStaff = true
+                    }
+                    TextField("计划费用（元）", text: $cost).keyboardType(.decimalPad)
+                }
+                Section("工作要求") {
+                    TextEditor(text: $instructions).frame(minHeight: 96).accessibilityLabel("工作要求")
+                }
+                if let error { Text(error).font(.footnote).foregroundStyle(.red) }
+            }
+            .environment(\.locale, Locale(identifier: "zh_CN"))
+            .disabled(busy)
+            workOrderSubmit("提交保养明细", busy: busy) { Task { await submit() } }
+                .disabled(busy || !ready)
+        }
+        .navigationBarHidden(true)
+        .onChange(of: start) { value in if end < value { end = value } }
+        .fullScreenCover(isPresented: $chooseEquipment) {
+            EquipmentSearchScreen(onSelect: { row in
+                let id = Net.str(row, "id")
+                if !id.isEmpty { equipment = FormOption(id: id, name: Net.str(row, "equipmentname")) }
+            })
+        }
+        .sheet(isPresented: $chooseStaff) {
+            UserPickerScreen(multiple: true) { staff = $0 }
+        }
+    }
+
+    private func submit() async {
+        guard !busy, ready, let equipment else { return }
+        let amount = cost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard amount.isEmpty || (Decimal(string: amount, locale: Locale(identifier: "zh_CN")) ?? -1) >= 0 else {
+            error = "请输入有效的计划费用"
+            return
+        }
+        busy = true
+        error = nil
+        defer { busy = false }
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        format.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        do {
+            let raw = try await Net.shared.postJSON(
+                "SIPAIIS_Equipment/maintenance/insetMaintenanceDetailNoFlow.do",
+                ["maintenanceId": "", "maintenanceid": maintenanceId, "equipmentId": equipment.id,
+                 "maintenanceMan": staff.map(\.id).joined(separator: ","),
+                 "startDate": format.string(from: start), "plannedenddt": format.string(from: end),
+                 "planMoney": amount, "problemcontent": instructions.trimmingCharacters(in: .whitespacesAndNewlines)])
+            guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "后台未确认保养明细")) }
+            app.show("保养明细已提交")
+            onSaved()
+            dismiss()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+func workOrderValue(_ name: String, _ value: String) -> some View {
     HStack(alignment: .firstTextBaseline, spacing: 10) {
         Text(name)
         Spacer(minLength: 4)
@@ -327,7 +486,7 @@ private func workOrderValue(_ name: String, _ value: String) -> some View {
     .listRowSeparatorTint(Color(uiColor: .separator))
 }
 
-private func workOrderSubmit(_ title: String, busy: Bool, action: @escaping () -> Void) -> some View {
+func workOrderSubmit(_ title: String, busy: Bool, action: @escaping () -> Void) -> some View {
     Button(action: action) {
         HStack(spacing: 8) {
             if busy { ProgressView().tint(.white) }

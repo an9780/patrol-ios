@@ -88,7 +88,7 @@ struct MaintainScreen: View {
                         LazyVStack(spacing: 0) {
                             ForEach(store.rows) { r in
                                 NavigationLink {
-                                    MaintainDetailScreen(maintenanceId: r.id)
+                                    MaintainDetailScreen(order: r)
                                 } label: {
                                     maintainCard(r)
                                 }

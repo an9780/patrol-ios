@@ -27,204 +27,13 @@ struct FaultReportScreen: View {
     @State private var showSectionPicker = false
     @State private var showEquPicker = false
 
-    private let blue = Color(hex: 0x419DE4)
-
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: "异常上报", back: {
                 if !busy { presentation.wrappedValue.dismiss() }
             })
 
-            ScrollView {
-                VStack(spacing: 0) {
-                    // 表单卡
-                    VStack(alignment: .leading, spacing: 0) {
-                        formField("* 所属厂区", value: app.unitName)
-                        divider
-                        formField("* 上报人", value: app.caption)
-                        divider
-
-                        // *工艺段：
-                        Button {
-                            showSectionPicker = true
-                        } label: {
-                            HStack(spacing: 0) {
-                                Text("*工艺段：")
-                                    .font(.system(size: 16))
-                                    .padding(.leading, 10)
-                                    .frame(width: 110, height: 40, alignment: .leading)
-                                Text(sections.first { $0.id == sectionId }?.name ?? "请选择")
-                                    .font(.system(size: 16))
-                                    .foregroundColor(sectionId.isEmpty ? C.sub : .black)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                Image("iv_down")
-                                    .resizable().scaledToFit()
-                                    .padding(8)
-                                    .frame(width: 30, height: 40)
-                                    .padding(.trailing, 30)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(loadingSections || sections.isEmpty)
-
-                        divider
-                        if loadingSections {
-                            ProgressView("正在读取工艺段").padding(10)
-                        } else if let error = sectionsError {
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(error).font(.footnote).foregroundColor(.red)
-                                Button("重试") { Task { await loadSections() } }.font(.subheadline)
-                            }
-                            .padding(10)
-                        }
-
-                        // 异常描述（高 135，输入框 100）
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text("* 异常描述")
-                                .font(.system(size: 16))
-                                .padding(.leading, 10).padding(.trailing, 10)
-                                .frame(height: 35, alignment: .center)
-                            ZStack(alignment: .topLeading) {
-                                TextEditor(text: $description)
-                                    .font(.system(size: 16))
-                                    .padding(.leading, 4)
-                                    .frame(height: 100)
-                                    .accessibilityLabel("异常描述")
-                                if description.isEmpty {
-                                    Text("填写异常描述")
-                                        .font(.system(size: 16))
-                                        .foregroundColor(C.sub)
-                                        .padding(.leading, 10).padding(.top, 8)
-                                        .allowsHitTesting(false)
-                                }
-                            }
-                        }
-                        .frame(height: 135, alignment: .top)
-
-                        divider
-
-                        // 附件提示
-                        Text("点击查看附件，长按删除")
-                            .font(.system(size: 14))
-                            .padding(6)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .overlay(Rectangle().stroke(Color(hex: 0xE9E9E9), lineWidth: 1))
-                            .padding(.horizontal, 5)
-
-                        // 附件区（高 105）
-                        HStack(alignment: .center, spacing: 0) {
-                            Button { showPhotoLibrary = true } label: {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 25, weight: .light))
-                                    .foregroundColor(C.bar)
-                                    .frame(width: 55, height: 55)
-                                    .background(RoundedRectangle(cornerRadius: 8).fill(C.doingBg))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("从相册选择附件")
-                            .padding(.leading, 10)
-
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 6) {
-                                    ForEach(Array(photos.enumerated()), id: \.offset) { idx, img in
-                                        ZStack(alignment: .topTrailing) {
-                                            Button {
-                                                preview = img
-                                                showPreview = true
-                                            } label: {
-                                                Image(uiImage: img)
-                                                    .resizable().scaledToFill()
-                                                    .frame(width: 80, height: 100).clipped()
-                                                    .cornerRadius(4)
-                                            }
-                                            .buttonStyle(.plain)
-                                            .contextMenu {
-                                                Button("删除附件", role: .destructive) {
-                                                    if photos.indices.contains(idx) { photos.remove(at: idx) }
-                                                }
-                                            }
-                                            .accessibilityLabel("查看附件 \(idx + 1)")
-                                            Button { photos.remove(at: idx) } label: {
-                                                Image(systemName: "xmark.circle.fill")
-                                                    .foregroundColor(.white)
-                                                    .background(Circle().fill(Color.black.opacity(0.5)))
-                                            }
-                                            .offset(x: 3, y: -3)
-                                        }
-                                    }
-                                }
-                                .padding(.leading, 5)
-                            }
-                            .frame(height: 100)
-                        }
-                        .frame(height: 105)
-
-                        // 拍照按钮 65×30
-                        HStack(spacing: 0) {
-                            Button { showCameraPicker() } label: {
-                                Text("拍照")
-                                    .font(.system(size: 16)).foregroundColor(.white)
-                                    .frame(width: 65, height: 30)
-                                    .background(blue).cornerRadius(3)
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.leading, 10).padding(.trailing, 10)
-                            .padding(.vertical, 5)
-                            Spacer()
-                        }
-
-                        divider
-
-                        Button {
-                            showEquPicker = true
-                        } label: {
-                            HStack {
-                                Label(equipmentId.isEmpty ? "选择故障设备" : "更换故障设备",
-                                      systemImage: "wrench.and.screwdriver")
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.caption)
-                            }
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(C.bar)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(sectionId.isEmpty)
-
-                        formField("设备名称", value: equipmentName)
-                        formField("设备编号", value: equipmentCode)
-                    }
-                    .disabled(busy || saved)
-                    .padding(6)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(C.line, lineWidth: 1))
-                    .padding(.horizontal, 12)
-                    .padding(.top, 10)
-
-                    // 提交 19sp 高 40
-                    Button {
-                        Task { await submit() }
-                    } label: {
-                        HStack(spacing: 8) {
-                            if busy { ProgressView().tint(.white) }
-                            Text(busy ? "提交中…" : saved ? "重试上传附件" : "提 交")
-                                .font(.system(size: 19)).foregroundColor(.white)
-                        }
-                        .frame(maxWidth: .infinity).frame(height: 40)
-                        .background(blue).cornerRadius(3)
-                    }
-                    .disabled(busy || (!saved && (description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || sectionId.isEmpty)))
-                    .padding(20).padding(.top, 10)
-
-                    if let m = message {
-                        Text(m).font(.system(size: 12)).foregroundColor(.red)
-                            .padding(.horizontal, 20).padding(.bottom, 20)
-                    }
-                }
-            }
-            .background(C.bg)
+            reportForm
         }
         .navigationBarHidden(true)
         .interactiveDismissDisabled(busy)
@@ -267,20 +76,101 @@ struct FaultReportScreen: View {
 
     @State private var showPickerCamera = false
 
-    private func showCameraPicker() { showPickerCamera = true }
-
-    private var divider: some View {
-        Rectangle().fill(blue).frame(height: 0.3)
+    private var reportForm: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section("上报信息") {
+                    workOrderValue("所属厂区", app.unitName)
+                    workOrderValue("上报人", app.caption)
+                    Button { showSectionPicker = true } label: {
+                        HStack {
+                            Text("工艺段").foregroundStyle(.primary)
+                            Spacer()
+                            Text(sections.first { $0.id == sectionId }?.name ?? "请选择")
+                            Image(systemName: "chevron.right").font(.footnote)
+                        }
+                    }
+                    .disabled(loadingSections || sections.isEmpty)
+                    if loadingSections { ProgressView("正在读取工艺段") }
+                    if let sectionsError {
+                        Text(sectionsError).font(.footnote).foregroundStyle(.red)
+                        Button("重新读取") { Task { await loadSections() } }
+                    }
+                }
+                Section("异常描述") {
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $description).frame(minHeight: 100)
+                            .accessibilityLabel("异常描述")
+                        if description.isEmpty {
+                            Text("填写异常描述").foregroundStyle(.secondary)
+                                .padding(.top, 8).padding(.leading, 5).allowsHitTesting(false)
+                        }
+                    }
+                }
+                Section("故障设备") {
+                    Button { showEquPicker = true } label: {
+                        Label(equipmentId.isEmpty ? "选择故障设备" : "更换故障设备",
+                              systemImage: "wrench.and.screwdriver")
+                    }
+                    .disabled(sectionId.isEmpty)
+                    if !equipmentId.isEmpty {
+                        workOrderValue("设备名称", equipmentName)
+                        workOrderValue("设备编号", equipmentCode)
+                    }
+                }
+                Section("附件") {
+                    if !photos.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(photos.indices, id: \.self) { index in
+                                    Button {
+                                        preview = photos[index]
+                                        showPreview = true
+                                    } label: {
+                                        Image(uiImage: photos[index]).resizable().scaledToFill()
+                                            .frame(width: 64, height: 64)
+                                            .clipShape(RoundedRectangle(cornerRadius: 9))
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("查看附件 \(index + 1)")
+                                    .contextMenu {
+                                        if !saved {
+                                            Button("删除附件", role: .destructive) {
+                                                if photos.indices.contains(index) { photos.remove(at: index) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Menu {
+                        Button { showPhotoLibrary = true } label: {
+                            Label("从相册选择", systemImage: "photo.on.rectangle")
+                        }
+                        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                            Button { showPickerCamera = true } label: { Label("拍照", systemImage: "camera") }
+                        }
+                    } label: {
+                        Label("添加附件", systemImage: "plus.circle")
+                            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                    }
+                }
+                if let message { Text(message).font(.footnote).foregroundStyle(.red) }
+            }
+            .disabled(busy || saved)
+            workOrderSubmit(saved ? "重试上传附件" : "提交上报", busy: busy) { Task { await submit() } }
+                .disabled(busy || (!saved && (description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                               || sectionId.isEmpty)))
+        }
     }
-
-    // MARK: 数据
 
     private func loadSections() async {
         loadingSections = true
         sectionsError = nil
         defer { loadingSections = false }
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/processSection/getlist.do",
                 ["unitId": app.unit, "page": "1", "rows": "1000"])
             try Task.checkCancellation()
@@ -309,17 +199,6 @@ struct FaultReportScreen: View {
         equipmentId = ""
         equipmentName = ""
         equipmentCode = ""
-    }
-
-    private func formField(_ label: String, value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(label).foregroundColor(C.sub).frame(width: 80, alignment: .leading)
-            Text(value.isEmpty ? "—" : value)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .font(.subheadline)
-        .padding(.horizontal, 12)
-        .frame(minHeight: 38)
     }
 
     private func submit() async {
