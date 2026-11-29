@@ -3,6 +3,10 @@ platform :ios, '15.0'
 
 target 'PatrolCheckin' do
   pod 'MobileVLCKit', '3.7.5'
+
+  target 'PatrolCheckinTests' do
+    inherit! :search_paths
+  end
 end
 
 post_install do |installer|
