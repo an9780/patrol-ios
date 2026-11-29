@@ -1,6 +1,25 @@
 import XCTest
 
 final class PatrolUITests: XCTestCase {
+    func testScheduleAttachmentMenuIsInForm() {
+        let app = XCUIApplication()
+        app.launchArguments.append("--patrol-ui-test")
+        app.launch()
+        XCTAssertTrue(app.buttons["设置"].waitForExistence(timeout: 15))
+        app.buttons["设置"].tap()
+        app.buttons["调度审核预览"].tap()
+        XCTAssertTrue(app.staticTexts["调度审核"].waitForExistence(timeout: 10))
+        let attach = app.buttons["添加附件"]
+        if !attach.isHittable { app.swipeUp() }
+        XCTAssertTrue(attach.isHittable)
+        attach.tap()
+        XCTAssertTrue(app.buttons["从相册选择"].waitForExistence(timeout: 5))
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "05-schedule-attachment"
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
     func testAboutFromLoginSettings() {
         let app = XCUIApplication()
         app.launchArguments.append("--patrol-ui-test")

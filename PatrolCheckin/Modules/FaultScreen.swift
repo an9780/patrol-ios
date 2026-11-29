@@ -274,13 +274,11 @@ struct FaultScreen: View {
     private func destination(for r: GenericRow) -> some View {
         switch tab {
         case .abnormity:
-            FaultDetailScreen(abnormalId: r.id)
+            FaultDetailScreen(report: r) { Task { await reload() } }
         case .dispose, .repairTask, .maintainTask:
-            let process = Net.dict(r.raw["processInstance"])
-            FaultAuditScreen(taskId: r.id, processInstanceId: Net.str(process, "id"),
-                             title: tab.rawValue)
-        default:
-            FaultDetailScreen(abnormalId: r.id)
+            FaultAuditScreen(order: r, title: tab.rawValue) { Task { await reload() } }
+        case .dispatch:
+            EmptyView()
         }
     }
 

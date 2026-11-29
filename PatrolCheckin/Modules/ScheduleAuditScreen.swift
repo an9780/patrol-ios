@@ -8,12 +8,15 @@ struct ScheduleAuditScreen: View {
     let taskId: String
     let businessId: String
     var previewContents = ""
+    var previewOrder: [String: Any] = [:]
     var onSubmitted: () -> Void = {}
+    var previewOnly = false
 
     @State private var order: [String: Any] = [:]
     @State private var task: [String: Any] = [:]
     @State private var workTasks: [[String: Any]] = []
     @State private var users: [FormOption] = []
+    @State private var typeNames: [String: String] = [:]
     @State private var organization: [OrganizationNode] = []
 
     private struct OrganizationNode: Identifiable {
@@ -50,7 +53,6 @@ struct ScheduleAuditScreen: View {
     @State private var busy = false
     @State private var loadError: String?
     @State private var submitError: String?
-    @State private var showSources = false
     @State private var showLibrary = false
     @State private var showCamera = false
     @State private var selecting: UserSelection?
@@ -80,52 +82,41 @@ struct ScheduleAuditScreen: View {
         }
     }
 
+    private var needsRecipient: Bool {
+        guard let selection = routes.first(where: { $0.id == route }) else { return false }
+        return !selection.name.hasPrefix("结束")
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: "调度审核", back: { if !busy { dismiss() } })
-            ScrollView {
-                VStack(spacing: 14) {
-                    details
-                    if loading {
-                        ProgressView("正在加载审核信息").padding(16)
-                    } else if let error = loadError {
-                        Text(error).foregroundColor(.red)
+            Form {
+                details
+                if loading {
+                    ProgressView("正在加载审核信息")
+                } else if let error = loadError {
+                    Section {
+                        Text(error).foregroundStyle(.secondary)
                         Button("重试") { Task { await load() } }
-                    } else {
-                        approval.disabled(busy)
-                        if let error = submitError {
-                            Text(error).font(.footnote).foregroundColor(.red)
-                        }
-                        Button {
-                            Task { await submit() }
-                        } label: {
-                            HStack(spacing: 8) {
-                                if busy { ProgressView().tint(.white) }
-                                Text(busy ? "提交中…" : "提交")
-                                    .font(.system(size: 16, weight: .medium))
-                            }
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .foregroundColor(.white)
-                                .background(busy ? C.sub : C.blue)
-                                .cornerRadius(3)
-                        }
-                        .disabled(busy)
+                    }
+                } else {
+                    approval.disabled(busy)
+                    attachments.disabled(busy)
+                    if let error = submitError {
+                        Text(error).font(.footnote).foregroundColor(.red)
                     }
                 }
-                .padding(9)
             }
+            if !loading && loadError == nil { submitBar }
         }
-        .background(Color.white)
+        .background(Color(uiColor: .systemGroupedBackground))
         .navigationBarHidden(true)
         .interactiveDismissDisabled(busy)
-        .task { await load() }
-        .confirmationDialog("添加附件", isPresented: $showSources, titleVisibility: .visible) {
-            Button("从相册选择") { showLibrary = true }
-            if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                Button("拍照") { showCamera = true }
-            }
-            Button("取消", role: .cancel) {}
+        .task {
+            if previewOnly { loading = false }
+            else { await load() }
         }
+        .task(id: app.unit) { if !previewOnly { await loadTypeNames() } }
         .sheet(isPresented: $showLibrary) { DispatchPhotoLibrary(images: $photos) }
         .sheet(isPresented: $showCamera) { CameraPicker(images: $photos, useCamera: true) }
         .fullScreenCover(item: $preview) { item in
@@ -140,103 +131,133 @@ struct ScheduleAuditScreen: View {
         }
     }
 
-    private var details: some View {
-        let company = Net.dict(order["targetCompany"])
-        let companyName = Net.str(company, "name")
-        let start = String(Net.str(order, "stdt").prefix(10))
-        let end = String(Net.str(order, "eddt").prefix(10))
-        let content = Net.str(order, "contents")
-        return VStack(alignment: .leading, spacing: 0) {
-            Text("*详情").foregroundColor(C.sub).padding(.bottom, 8)
-            detailRow("调度厂区", companyName.isEmpty ? Net.str(company, "sname") : companyName)
-            detailRow("调度类型", Net.str(order, "typeName"))
-            detailRow("调度等级", Net.str(order, "adjustmentLevel"))
-            detailRow("调度日期", [start, end].filter { !$0.isEmpty }.joined(separator: " --- "))
-            Text("调度内容：").foregroundColor(C.sub).padding(.vertical, 9)
-            Text(content.isEmpty ? previewContents : content)
-                .frame(maxWidth: .infinity, alignment: .leading).padding(7)
-                .overlay(Rectangle().stroke(Color.gray.opacity(0.25), lineWidth: 0.5))
+    private var submitBar: some View {
+        Button {
+            Task { await submit() }
+        } label: {
+            HStack(spacing: 8) {
+                if busy { ProgressView().tint(.white) }
+                Text(busy ? "提交中…" : "提交审核").fontWeight(.semibold)
+            }
+            .frame(maxWidth: .infinity, minHeight: 30)
         }
-        .font(.system(size: 14))
-        .padding(12)
-        .overlay(Rectangle().stroke(C.bar.opacity(0.45), lineWidth: 0.6))
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+        .tint(C.bar)
+        .disabled(busy || previewOnly)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(.bar)
+    }
+
+    private var details: some View {
+        let data = previewOrder.merging(order) { preview, loaded in
+            if loaded is NSNull || (loaded as? String)?.isEmpty == true { return preview }
+            return loaded
+        }
+        let company = Net.dict(data["targetCompany"])
+        let companyName = Net.str(company, "name")
+        let start = String(Net.str(data, "stdt").prefix(10))
+        let end = String(Net.str(data, "eddt").prefix(10))
+        let content = Net.str(data, "contents")
+        return Section("调度详情") {
+            detailRow("调度厂区", companyName.isEmpty ? Net.str(company, "sname") : companyName)
+            let typeName = Net.str(data, "typeName")
+            detailRow("调度类型", typeName.isEmpty ? typeNames[Net.str(data, "type")] ?? "" : typeName)
+            detailRow("调度等级", Net.str(data, "adjustmentLevel"))
+            detailRow("调度日期", start == end ? start : [start, end].filter { !$0.isEmpty }.joined(separator: " 至 "))
+            VStack(alignment: .leading, spacing: 5) {
+                Text("调度内容").font(.footnote).foregroundStyle(.secondary)
+                Text(content.isEmpty ? previewContents : content)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
+            }
+        }
+        .listRowSeparatorTint(Color(uiColor: .separator))
     }
 
     private func detailRow(_ label: String, _ value: String) -> some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: 4) {
-                Text(label + "：").foregroundColor(C.sub).frame(width: 90, alignment: .leading)
-                Text(value).frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.vertical, 11)
-            Divider()
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(label)
+            Spacer(minLength: 4)
+            Text(value.isEmpty ? "—" : value)
+                .multilineTextAlignment(.trailing)
+                .foregroundStyle(.secondary)
         }
     }
 
     private var approval: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("*请审批工单").foregroundColor(C.sub)
-            HStack {
-                Text("*审核结果").frame(width: 85, alignment: .leading)
-                Picker("审核结果", selection: $pass) {
-                    Text("通过").tag(true)
-                    Text("驳回").tag(false)
-                }.pickerStyle(.menu).background(C.bg)
+        Section("审核") {
+            Picker("审核结果", selection: $pass) {
+                Text("通过").tag(true)
+                Text("驳回").tag(false)
             }
-            HStack {
-                Text("*下一节点").frame(width: 85, alignment: .leading)
-                Picker("下一节点", selection: $route) {
-                    if routes.isEmpty { Text("无").tag("") }
-                    ForEach(routes) { Text($0.name).tag($0.id) }
-                }.pickerStyle(.menu).background(C.bg)
+            .pickerStyle(.segmented)
+            Picker("下一节点", selection: $route) {
+                if routes.isEmpty { Text("无").tag("") }
+                ForEach(routes) { Text($0.name).tag($0.id) }
             }
-            HStack {
-                personRow("*接收人", .recipients, recipients)
-                Button("选本人") { recipients = [Net.shared.userid] }
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .foregroundColor(.white).background(C.blue).cornerRadius(3)
-                    .disabled(Net.shared.userid.isEmpty)
+            .pickerStyle(.menu)
+            if needsRecipient {
+                HStack {
+                    personRow("接收人", .recipients, recipients)
+                    Button("选本人") { recipients = [Net.shared.userid] }
+                        .buttonStyle(.borderless)
+                        .disabled(Net.shared.userid.isEmpty)
+                }
             }
             personRow("抄送人", .copies, copies)
             if !pass {
                 TextField("填写驳回意见", text: $opinion)
-                    .textFieldStyle(.roundedBorder)
             }
-            Text(uploaded ? "附件已上传" : "点击查看附件，长按删除")
-                .foregroundColor(C.sub).padding(6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .overlay(Rectangle().stroke(Color.gray.opacity(0.25), lineWidth: 0.5))
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(photos.indices, id: \.self) { index in
-                        Button { preview = AttachmentPreview(image: photos[index]) } label: {
-                            Image(uiImage: photos[index]).resizable().scaledToFill()
-                                .frame(width: 62, height: 62).clipped()
-                        }
-                        .contextMenu {
-                            if !uploaded {
-                                Button("删除附件", role: .destructive) {
-                                    if photos.indices.contains(index) { photos.remove(at: index) }
+        }
+        .listRowSeparatorTint(Color(uiColor: .separator))
+        .onChange(of: pass) { _ in route = routes.first?.id ?? "" }
+        .onChange(of: route) { _ in recipients.removeAll() }
+    }
+
+    private var attachments: some View {
+        Section("附件") {
+            if !photos.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(photos.indices, id: \.self) { index in
+                            Button { preview = AttachmentPreview(image: photos[index]) } label: {
+                                Image(uiImage: photos[index]).resizable().scaledToFill()
+                                    .frame(width: 64, height: 64)
+                                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("预览第 \(index + 1) 张附件")
+                            .contextMenu {
+                                if !uploaded {
+                                    Button("删除附件", role: .destructive) {
+                                        if photos.indices.contains(index) { photos.remove(at: index) }
+                                    }
                                 }
                             }
                         }
                     }
-                    if !uploaded {
-                        Button { showSources = true } label: {
-                            Image(systemName: "plus").font(.system(size: 30, weight: .light))
-                                .frame(width: 62, height: 62)
-                        }
-                        .accessibilityLabel("添加附件")
-                        Button("从相册选择") { showLibrary = true }
+                }
+            }
+            if uploaded {
+                Label("附件已上传", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+            } else {
+                Menu {
+                    Button { showLibrary = true } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                        Button { showCamera = true } label: { Label("拍照", systemImage: "camera") }
                     }
+                } label: {
+                    Label("添加附件", systemImage: "plus.circle")
+                        .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
                 }
             }
         }
-        .font(.system(size: 14))
-        .padding(12)
-        .overlay(Rectangle().stroke(Color.red.opacity(0.4), lineWidth: 0.6))
-        .disabled(busy)
-        .onChange(of: pass) { _ in route = routes.first?.id ?? "" }
+        .listRowSeparatorTint(Color(uiColor: .separator))
     }
 
     private func personRow(_ title: String, _ selection: UserSelection, _ ids: Set<String>) -> some View {
@@ -244,11 +265,12 @@ struct ScheduleAuditScreen: View {
             id == Net.shared.userid ? app.caption : users.first { $0.id == id }?.name ?? id
         }
         return HStack {
-            Text(title + "：").frame(width: 85, alignment: .leading)
+            Text(title)
             Button(names.isEmpty ? "点击选择" + selection.rawValue : names.joined(separator: "、")) {
                 userQuery = ""
                 selecting = selection
             }
+            .buttonStyle(.borderless)
             Spacer(minLength: 0)
         }
         .frame(minHeight: 30)
@@ -353,13 +375,27 @@ struct ScheduleAuditScreen: View {
         }
     }
 
+    private func loadTypeNames() async {
+        do {
+            let raw = try await Net.shared.query("SIPAIIS_Base/base/dict/data.do",
+                ["dictType": "Business_ProcessAdjustment", "unitId": app.unit])
+            for row in Net.array(raw, key: "result") {
+                let value = Net.str(row, "value")
+                let name = Net.str(row, "label")
+                if !value.isEmpty && !name.isEmpty { typeNames[value] = name }
+            }
+        } catch {
+            // The work order's own type name remains available.
+        }
+    }
+
     private func submit() async {
-        guard !busy else { return }
+        guard !busy, !previewOnly else { return }
         if !routes.isEmpty && route.isEmpty {
             submitError = "请选择下一节点。"
             return
         }
-        if !routes.isEmpty && recipients.isEmpty {
+        if needsRecipient && recipients.isEmpty {
             submitError = "请选择接收人。"
             return
         }
@@ -391,7 +427,7 @@ struct ScheduleAuditScreen: View {
             var fields: [String: Any] = [
                 "taskid": taskId, "taskdefinitionkey": Net.str(task, "taskDefinitionKey"),
                 "taskCopyUserIds": copies.sorted().joined(separator: ","),
-                "targetusers": recipients.sorted().joined(separator: ","),
+                "targetusers": needsRecipient ? recipients.sorted().joined(separator: ",") : "",
                 "processid": Net.str(task, "processInstanceId"),
                 "processDefId": Net.str(task, "processDefinitionId"),
                 "passstatus": pass, "businessid": businessId,

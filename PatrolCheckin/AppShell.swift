@@ -234,6 +234,9 @@ struct LoginView: View {
     @State private var showAbout = false
     @State private var showPreview = false
     @State private var previewRequested = false
+    #if DEBUG
+    @State private var auditPreviewRequested = false
+    #endif
 
     var body: some View {
         GeometryReader { geometry in
@@ -290,7 +293,16 @@ struct LoginView: View {
                     Button("关于软件") { showAbout = true }
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("--patrol-ui-test") {
-                        Button("本地巡检演示") { previewRequested = true; showSettings = false }
+                        Button("本地巡检演示") {
+                            auditPreviewRequested = false
+                            previewRequested = true
+                            showSettings = false
+                        }
+                        Button("调度审核预览") {
+                            auditPreviewRequested = true
+                            previewRequested = true
+                            showSettings = false
+                        }
                     }
                     #endif
                 }
@@ -306,10 +318,28 @@ struct LoginView: View {
             .fullScreenCover(isPresented: $showAbout) { AboutScreen() }
         }
         .fullScreenCover(isPresented: $showPreview) {
-            VStack(spacing: 0) {
-                HStack { Spacer(); Button("退出演示") { showPreview = false }.padding(.horizontal) }
-                PatrolScreen(demonstration: true).environmentObject(app)
+            #if DEBUG
+            if auditPreviewRequested {
+                ScheduleAuditScreen(
+                    taskId: "", businessId: "",
+                    previewContents: "下班前请测量药剂投加量，并上传图片。",
+                    previewOrder: ["targetCompany": ["name": "演示厂区"], "typeName": "其他调度",
+                                   "adjustmentLevel": "2", "stdt": app.date, "eddt": app.date],
+                    previewOnly: true
+                ).environmentObject(app)
+            } else {
+                patrolPreview
             }
+            #else
+            patrolPreview
+            #endif
+        }
+    }
+
+    private var patrolPreview: some View {
+        VStack(spacing: 0) {
+            HStack { Spacer(); Button("退出演示") { showPreview = false }.padding(.horizontal) }
+            PatrolScreen(demonstration: true).environmentObject(app)
         }
     }
 

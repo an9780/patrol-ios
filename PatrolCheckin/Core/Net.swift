@@ -209,6 +209,12 @@ final class Net {
         return try await downloadAttachment(request, displayName: displayName)
     }
 
+    func downloadWorkOrderFile(path: String, namespace: String, displayName: String) async throws -> URL {
+        let request = try getRequest("SIPAIIS_Base/base/download.do",
+            ["fileName": path, "nameSpace": namespace, "ng": ""])
+        return try await downloadAttachment(request, displayName: displayName)
+    }
+
     func downloadTaskAttachment(path: String, displayName: String) async throws -> URL {
         let decoded = path.removingPercentEncoding ?? path
         let segments = decoded.split(separator: "/")
@@ -258,7 +264,7 @@ final class Net {
             text = String(data: data, encoding: String.Encoding(rawValue: gbk))
         }
         guard let s = text else { throw APIError.message("编码无法识别") }
-        if let obj = try? JSONSerialization.jsonObject(with: Data(s.utf8)) {
+        if let obj = try? JSONSerialization.jsonObject(with: Data(s.utf8), options: [.fragmentsAllowed]) {
             return obj
         }
         if acceptsPlainSuccess && s.trimmingCharacters(in: .whitespacesAndNewlines) == "suc" { return "suc" }

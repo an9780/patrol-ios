@@ -24,11 +24,13 @@ struct DispatchOrder: Identifiable {
     let statusText: String
     let company: String
     let insdt: String
+    let previewOrder: [String: Any]
 
     init?(_ row: [String: Any]) {
         let task = Net.dict(row["task"])
         let business = Net.dict(row["businessEntity"])
         let company = Net.dict(business["targetCompany"])
+        previewOrder = business
         let businessId = Net.str(row, "businessId")
         let entityId = Net.str(business, "id")
         self.businessId = businessId.isEmpty ? entityId : businessId
@@ -216,10 +218,12 @@ struct DispatchScreen: View {
                         NavigationLink {
                             if order.taskId.isEmpty {
                                 DispatchDetailScreen(orderId: order.businessId, previewContents: order.contents,
+                                                     previewOrder: order.previewOrder,
                                                      previewStatus: order.statusText)
                             } else {
                                 ScheduleAuditScreen(taskId: order.taskId, businessId: order.businessId,
-                                                    previewContents: order.contents, onSubmitted: {
+                                                    previewContents: order.contents, previewOrder: order.previewOrder,
+                                                    onSubmitted: {
                                     Task { await store.loadList() }
                                 })
                             }
@@ -391,6 +395,7 @@ struct DispatchDetailScreen: View {
         }
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 12).fill(Color.white))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
     }
 
     private var timeline: some View {
@@ -429,6 +434,7 @@ struct DispatchDetailScreen: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 12).fill(Color.white))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
     }
 
     private func attachmentRow(_ file: FlowFileItem, number: Int) -> some View {
