@@ -187,7 +187,7 @@ struct PlantReadingValue: View {
     let digital: Bool
     var valueColor: Color = .secondary
 
-    static func clean(_ value: String) -> String {
+    nonisolated static func clean(_ value: String) -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         let missing = ["", "-", "--", "—", "null", "<null>", "nan", "n/a"]
         return missing.contains(trimmed.lowercased()) ? "" : trimmed

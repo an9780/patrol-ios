@@ -113,16 +113,31 @@ enum CameraPlaybackOption: String, CaseIterable, Identifiable {
     case software = "RTSP TCP · 软件解码"
     case hls = "HLS · 系统播放器"
     case hlsVLC = "HLS · 内置 VLC"
+    case rtmp = "RTMP · 内置 VLC"
     case direct = "摄像头目录地址"
 
     var id: Self { self }
     var requestsHLS: Bool { self == .hls || self == .hlsVLC }
     var usesTCP: Bool { self == .tcp || self == .software }
-    var previewType: String { requestsHLS ? "hls" : "rtsp" }
+    var previewType: String {
+        if requestsHLS { return "hls" }
+        return self == .rtmp ? "rtmp" : "rtsp"
+    }
+
+    var nextAutomaticLiveOption: Self? {
+        switch self {
+        case .automatic: return .hls
+        case .hls: return .rtmp
+        default: return nil
+        }
+    }
 
     func accepts(_ url: URL) -> Bool {
         let scheme = url.scheme?.lowercased() ?? ""
-        if requestsHLS { return scheme == "https" }
+        if requestsHLS {
+            return scheme == "https" || (self == .hlsVLC && scheme == "http" && url.pathExtension.lowercased() == "m3u8")
+        }
+        if self == .rtmp { return ["rtmp", "rtmps"].contains(scheme) }
         if self == .automatic || self == .direct { return ["https", "rtsp", "rtsps"].contains(scheme) }
         return ["rtsp", "rtsps"].contains(scheme)
     }
@@ -138,6 +153,7 @@ private struct CameraDetail: View {
     @State private var end = Date()
     @State private var request: Request?
     @State private var stream: URL?
+    @State private var rtspFallback: URL?
     @State private var player: AVPlayer?
     @State private var connecting = false
     @State private var error: String?
@@ -170,7 +186,7 @@ private struct CameraDetail: View {
         .onChange(of: mode) { newMode in
             reset()
             results.removeAll()
-            if option == .direct { option = .automatic }
+            if option == .direct || option == .rtmp { option = .automatic }
             if newMode == .live { startRequest() }
         }
         .onChange(of: start) { _ in resetReplayRange() }
@@ -227,8 +243,8 @@ private struct CameraDetail: View {
                 if request != nil && error == nil {
                     Button("停止播放", action: stopPlayback)
                 }
-                if error != nil, let stream, Self.isRTSP(stream) {
-                    Button("用 VLC 打开") { openInVLC(stream) }
+                if error != nil, let rtspFallback {
+                    Button("用 VLC 打开") { openInVLC(rtspFallback) }
                     Button("打开系统设置") {
                         if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                     }
@@ -283,7 +299,7 @@ private struct CameraDetail: View {
     }
 
     private var availableOptions: [CameraPlaybackOption] {
-        CameraPlaybackOption.allCases.filter { $0 != .direct || mode == .live }
+        CameraPlaybackOption.allCases.filter { mode == .live || ($0 != .direct && $0 != .rtmp) }
     }
 
     private var protocolLabel: String {
@@ -339,6 +355,7 @@ private struct CameraDetail: View {
         player?.pause()
         player = nil
         stream = nil
+        rtspFallback = nil
         error = nil
         connecting = false
         playbackStopped = false
@@ -360,6 +377,17 @@ private struct CameraDetail: View {
         connecting = false
         error = failure
         results[request.option] = failure ?? "播放成功（\(protocolLabel)）"
+        if failure != nil, option == .automatic, request.mode == .live,
+           !Net.str(row.raw, "cameraIndexCode").isEmpty, let alternative = request.option.nextAutomaticLiveOption {
+            tryLiveAlternative(alternative, from: request)
+        }
+    }
+
+    private func tryLiveAlternative(_ alternative: CameraPlaybackOption, from previous: Request) {
+        let previousRTSP = rtspFallback
+        reset()
+        rtspFallback = previousRTSP
+        request = Request(mode: previous.mode, start: previous.start, end: previous.end, option: alternative)
     }
 
     private func stopPlayback() {
@@ -370,7 +398,7 @@ private struct CameraDetail: View {
     private func useFallback(for playback: AVPlayer) {
         guard player === playback else { return }
         playback.pause()
-        if request?.option == .hls {
+        if request?.option == .hls && option != .automatic {
             player = nil
             reportPlayback("系统播放器未能打开 HTTPS 流，可试 HLS · 内置 VLC。")
             return
@@ -418,20 +446,21 @@ private struct CameraDetail: View {
                 let raw = try await Net.shared.queryJSON("SIPAIIS_Visual/work/camera/\(endpoint).do", fields)
                 let fallback = request.mode == .live && request.option == .automatic ? directURL : nil
                 url = try CameraStreamAddress.fromResponse(raw, liveFallback: fallback)
-            } else if let directURL, request.mode == .live, !request.option.requestsHLS {
+            } else if let directURL, request.mode == .live, request.option.previewType == "rtsp" {
                 url = directURL
-            } else if request.option.requestsHLS {
-                throw APIError.message("摄像头缺少预览编号，无法向后台请求 HLS。")
+            } else if request.option.requestsHLS || request.option == .rtmp {
+                throw APIError.message("摄像头缺少预览编号，无法向后台请求 \(request.option.previewType.uppercased())。")
             } else {
                 throw APIError.message("此摄像头缺少预览编号")
             }
             try Task.checkCancellation()
             guard self.request == request else { return }
-            guard request.option.accepts(url) else {
-                let scheme = Self.isRTSP(url) ? "RTSP" : (url.scheme?.lowercased() == "https" ? "HTTPS" : "其他协议")
-                throw APIError.message("后台返回\(scheme)，当前方案无法使用。")
+            let automaticHLS = option == .automatic && request.option == .hls
+            guard request.option.accepts(url) || (automaticHLS && CameraPlaybackOption.hlsVLC.accepts(url)) else {
+                throw APIError.message(CameraStreamAddress.incompatibleMessage(for: url))
             }
             stream = url
+            if Self.isRTSP(url) { rtspFallback = url }
             connecting = true
             if url.scheme?.lowercased() == "https", request.option != .hlsVLC {
                 let playback = AVPlayer(url: url)
@@ -462,6 +491,19 @@ private struct CameraDetail: View {
 }
 
 enum CameraStreamAddress {
+    static func incompatibleMessage(for url: URL) -> String {
+        switch url.scheme?.lowercased() {
+        case "http" where url.pathExtension.lowercased() == "m3u8":
+            return "后台返回 HTTP HLS，可选「HLS · 内置 VLC」播放。"
+        case "hik", "hikvision", "priv", "private":
+            return "后台返回厂商专用视频流，需要海康 iOS 播放 SDK，或由后台提供标准流。"
+        case let scheme? where ["http", "https", "rtsp", "rtsps", "rtmp", "rtmps", "ws", "wss"].contains(scheme):
+            return "后台返回 \(scheme.uppercased())，当前方案无法使用。"
+        default:
+            return "后台返回未知视频协议，当前方案无法使用。"
+        }
+    }
+
     static func parse(_ value: String) -> URL? {
         let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: value), let host = url.host, !host.isEmpty else { return nil }
@@ -470,14 +512,14 @@ enum CameraStreamAddress {
 
     static func fromResponse(_ response: Any, liveFallback: URL?) throws -> URL {
         let envelope = Net.dict(response)
-        let result = envelope["result"]
-        if let jsonText = result as? String {
-            if let address = parse(jsonText) { return address }
-            if let decoded = try? JSONSerialization.jsonObject(with: Data(jsonText.utf8)),
-               let address = parse(Net.str(Net.dict(decoded), "url")) { return address }
-        }
-        if let address = parse(Net.str(Net.dict(result), "url")) ?? parse(Net.str(envelope, "url")) {
-            return address
+        let payloads: [Any?] = [envelope["result"], envelope["data"], response]
+        for payload in payloads {
+            if let jsonText = payload as? String {
+                if let address = parse(jsonText) { return address }
+                if let decoded = try? JSONSerialization.jsonObject(with: Data(jsonText.utf8)),
+                   let address = parse(Net.str(Net.dict(decoded), "url")) { return address }
+            }
+            if let address = parse(Net.str(Net.dict(payload), "url")) { return address }
         }
         let code = Net.str(envelope, "code")
         if (code.isEmpty || code == "1"), let liveFallback,

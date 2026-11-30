@@ -52,7 +52,14 @@ struct ProductionMonitoringScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "生产监视")
+            BlueHeader(title: "生产监视", trailing: AnyView(
+                NavigationLink {
+                    ProductionBoardScreen()
+                } label: {
+                    Text("生产看板").font(.subheadline).foregroundColor(.white)
+                        .frame(minHeight: 44)
+                }
+            ))
             MonitoringTabs(titles: ["集控监视", "所有点"], selection: $tab)
             if tab == 0 {
                 centralMonitoring

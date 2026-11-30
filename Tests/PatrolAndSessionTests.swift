@@ -3,6 +3,53 @@ import XCTest
 @testable import PatrolCheckin
 
 final class PatrolAndSessionTests: XCTestCase {
+    func testProductionBoardDecodesTheThreeAndroidResponseShapes() throws {
+        let overview = try ProductionBoardGroup.decode(["code": "1", "result": [["name": "测试厂区", "flow": "42.1"]]], kind: .overview)
+        XCTAssertEqual(overview.first?.title, "测试厂区")
+        XCTAssertEqual(overview.first?.rows.first?.value, "42.1")
+
+        let flow = try ProductionBoardGroup.decode(["result": ["instantaneousFlow": "2", "yesterdayFlow": "12", "monFlow": "34"]], kind: .flow)
+        XCTAssertEqual(flow.first?.rows.map(\.value), ["2", "12", "34"])
+
+        let water: [String: Any] = ["result": ["data": [["title": "区", "biz": [["bizName": "厂", "OUTPH": "8.409700000000001"]]]]]]
+        let quality = try ProductionBoardGroup.decode(water, kind: .quality)
+        XCTAssertEqual(quality.first?.title, "区 · 厂")
+        XCTAssertEqual(quality.first?.rows.first?.value, "8.4097")
+        XCTAssertThrowsError(try ProductionBoardGroup.decode(["code": "10001"], kind: .quality))
+    }
+
+    func testAutomaticCameraFallbackTriesSeparateLiveProtocolsOnce() throws {
+        XCTAssertEqual(CameraPlaybackOption.automatic.nextAutomaticLiveOption, .hls)
+        XCTAssertEqual(CameraPlaybackOption.hls.nextAutomaticLiveOption, .rtmp)
+        XCTAssertNil(CameraPlaybackOption.rtmp.nextAutomaticLiveOption)
+        XCTAssertEqual(CameraPlaybackOption.rtmp.previewType, "rtmp")
+        let rtmp = try XCTUnwrap(URL(string: "rtmps://example.invalid/live"))
+        XCTAssertTrue(CameraPlaybackOption.rtmp.accepts(rtmp))
+        XCTAssertFalse(CameraPlaybackOption.hls.accepts(rtmp))
+    }
+
+    func testWorkOrderOnlyUsesAssignmentFromMatchingTaskAndSession() {
+        let listed: [String: Any] = ["id": "task", "assignee": NSNull()]
+        let detail = ["id": "task", "assignee": "current-user"]
+        let assignee = WorkOrderNode.assignee(taskID: "task", listed: listed, detail: detail)
+        XCTAssertTrue(WorkOrderNode.isAssigned(to: "current-user", assignee: assignee, claimedBy: ""))
+        XCTAssertEqual(WorkOrderNode.assignee(taskID: "different-task", listed: listed, detail: detail), "")
+        XCTAssertFalse(WorkOrderNode.isAssigned(to: "current-user", assignee: "other-user", claimedBy: "current-user"))
+        XCTAssertFalse(WorkOrderNode.isAssigned(to: "current-user", assignee: "", claimedBy: "previous-user"))
+        XCTAssertTrue(WorkOrderNode.isAssigned(to: "current-user", assignee: "", claimedBy: "current-user"))
+    }
+
+    func testCameraUsesHTTPHLSOnlyWithVLCAndIdentifiesVendorProtocol() throws {
+        let source = "http://example.invalid/stream.m3u8?session=test"
+        let httpHLS = try CameraStreamAddress.fromResponse(["code": "0", "data": ["url": source]], liveFallback: nil)
+        XCTAssertTrue(CameraPlaybackOption.hlsVLC.accepts(httpHLS))
+        XCTAssertFalse(CameraPlaybackOption.hls.accepts(httpHLS))
+        XCTAssertTrue(CameraStreamAddress.incompatibleMessage(for: httpHLS).contains("HTTP HLS"))
+        let vendor = try XCTUnwrap(URL(string: "hik://example.invalid/stream"))
+        XCTAssertFalse(CameraPlaybackOption.automatic.accepts(vendor))
+        XCTAssertTrue(CameraStreamAddress.incompatibleMessage(for: vendor).contains("海康 iOS"))
+    }
+
     func testWorkOrderHistoryKeepsFlowAndStepAttachments() throws {
         let response: [String: Any] = ["result": [
             "maintenanceDetail": ["id": "fixture-order"],

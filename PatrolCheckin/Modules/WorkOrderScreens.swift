@@ -103,6 +103,16 @@ enum WorkOrderNode: String {
 
     var isAudit: Bool { self == .audit || self == .commonAudit }
     var supportsHandoff: Bool { self == .commonHandle || self == .commonAudit }
+
+    static func assignee(taskID: String, listed: [String: Any], detail: [String: Any]) -> String {
+        let authoritative = Net.str(detail, "id") == taskID && detail["assignee"] != nil ? detail : listed
+        let value = Net.str(authoritative, "assignee").trimmingCharacters(in: .whitespacesAndNewlines)
+        return ["null", "<null>"].contains(value.lowercased()) ? "" : value
+    }
+
+    static func isAssigned(to currentUser: String, assignee: String, claimedBy: String) -> Bool {
+        !currentUser.isEmpty && (assignee.isEmpty ? claimedBy == currentUser : assignee == currentUser)
+    }
 }
 
 struct FaultAuditScreen: View {
@@ -115,7 +125,7 @@ struct FaultAuditScreen: View {
     @State private var detail: [String: Any] = [:]
     @State private var loading = true
     @State private var busy = false
-    @State private var claimed = false
+    @State private var claimedBy = ""
     @State private var loadError: String?
     @State private var actionError: String?
     @State private var chooseTransfer = false
@@ -173,10 +183,15 @@ struct FaultAuditScreen: View {
     private var audit: Bool { node?.isAudit == true }
     private var supportsHandoff: Bool { node?.supportsHandoff == true }
     private var supportsWorkflow: Bool { node != nil }
-    private var assignment: String { Net.str(task, "assignee").trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var isUnassigned: Bool { assignment.isEmpty || ["null", "<null>"].contains(assignment.lowercased()) }
-    private var isMine: Bool { claimed || (!Net.shared.userid.isEmpty && assignment == Net.shared.userid) }
+    private var assignment: String {
+        WorkOrderNode.assignee(taskID: order.id, listed: task, detail: Net.dict(detail["task"]))
+    }
+    private var isUnassigned: Bool { assignment.isEmpty }
+    private var isMine: Bool { WorkOrderNode.isAssigned(to: Net.shared.userid, assignee: assignment, claimedBy: claimedBy) }
     private var canClaim: Bool { supportsWorkflow && !audit && isUnassigned && !isMine && !Net.shared.userid.isEmpty }
+    private var showsForm: Bool { !loading && loadError == nil && supportsWorkflow && !workflow.isEmpty }
+    private var mayEdit: Bool { isMine || canClaim }
+    private var routeRequest: Bool? { showsForm && mayEdit ? passed : nil }
     private var workflow: [String: Any] { Net.dict(detail[audit ? "businessUnitAudit" : "businessUnitHandle"]) }
     private var recordID: String { Net.str(Net.dict(detail["maintenanceDetail"]), "id") }
     private var workflowFields: [[String: Any]] { Net.array(workflow, key: "details") }
@@ -207,9 +222,9 @@ struct FaultAuditScreen: View {
                     }
                 }
                 WorkOrderAttachments(masterID: order.id, abnormal: false)
-                if !loading && loadError == nil && isMine && supportsWorkflow && !workflow.isEmpty {
-                    workflowForm.disabled(busy)
-                    if node == .commonHandle {
+                if showsForm {
+                    workflowForm.disabled(busy || !mayEdit)
+                    if isMine && node == .commonHandle {
                         Button { choosingParts = true } label: { Label("设备备件", systemImage: "wrench.and.screwdriver") }
                             .disabled(busy)
                     }
@@ -224,9 +239,11 @@ struct FaultAuditScreen: View {
                     }
                 }
             }
+            if showsForm { workflowSubmitBar }
         }
         .navigationBarHidden(true)
         .task(id: order.id) { await load() }
+        .task(id: routeRequest) { if routeRequest != nil { await readRoutes() } }
         .task(id: recordID) {
             if node == .audit, flow.isEmpty { await loadFlow() }
         }
@@ -267,24 +284,53 @@ struct FaultAuditScreen: View {
         }
     }
 
+    private var workflowSubmitBar: some View {
+        VStack(spacing: 4) {
+            if let hint = workflowSubmitHint {
+                Text(hint)
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+            }
+            workOrderSubmit(canClaim ? "领取工单" : (audit ? "提交审核" : "提交处理结果"), busy: busy) {
+                Task {
+                    if canClaim { await act(receiver: nil) }
+                    else { await submitWorkflow() }
+                }
+            }
+            .disabled(busy || (!canClaim && (!isMine || readingRoutes || destination == nil || (requiresHandler && handler == nil))))
+            .accessibilityIdentifier("work-order-submit")
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+    }
+
+    private var workflowSubmitHint: String? {
+        if busy { return nil }
+        if canClaim { return "可先填写。领取成功后即可提交。" }
+        if !isMine {
+            return isUnassigned ? "后台尚未确认此工单由当前账号审核。" : "该工单由其他人员办理。"
+        }
+        if readingRoutes { return "正在读取下一节点…" }
+        if destination == nil { return "暂未取得可提交的下一节点。" }
+        return nil
+    }
+
     @ViewBuilder
     private var workOrderActions: some View {
         if !loading, loadError == nil, supportsWorkflow {
             let canTransfer = supportsHandoff && isMine && !Net.str(workflow, "taskid").isEmpty
-            if canTransfer || canClaim || !isMine || workflow.isEmpty || busy || actionError != nil {
+            if canTransfer || (!showsForm && (canClaim || !isMine || workflow.isEmpty)) || actionError != nil {
                 Section("工单操作") {
                     if canTransfer {
                         Button { chooseTransfer = true } label: { Label("转派工单", systemImage: "person.2") }
-                    } else if canClaim {
+                    } else if !showsForm && canClaim {
                         Button { Task { await act(receiver: nil) } } label: {
                             Label("领取工单", systemImage: "tray.and.arrow.down")
                         }
-                    } else if !isMine {
+                    } else if !showsForm && !isMine {
                         Text(isUnassigned ? "等待工单分配" : "该工单由其他人员办理").foregroundStyle(.secondary)
-                    } else if workflow.isEmpty {
+                    } else if !showsForm && workflow.isEmpty {
                         Text("后台未返回此节点的办理表单").foregroundStyle(.secondary)
                     }
-                    if busy { ProgressView("正在提交…") }
                     if let actionError { Text(actionError).font(.footnote).foregroundStyle(.red) }
                 }
                 .disabled(busy)
@@ -387,10 +433,7 @@ struct FaultAuditScreen: View {
             } label: {
                 Label("添加附件", systemImage: "plus.circle")
             }
-            Button(audit ? "提交审核" : "提交处理结果") { Task { await submitWorkflow() } }
-                .disabled(readingRoutes || destination == nil || (requiresHandler && handler == nil))
         }
-        .task(id: passed) { await readRoutes() }
     }
 
     private func routeName(_ route: [String: Any]) -> String {
@@ -455,7 +498,7 @@ struct FaultAuditScreen: View {
     }
 
     private func readRoutes() async {
-        guard isMine, supportsWorkflow, !workflow.isEmpty else { return }
+        guard mayEdit, supportsWorkflow, !workflow.isEmpty else { return }
         let decision = passed
         let requestID = UUID()
         routeRequestID = requestID
@@ -586,6 +629,7 @@ struct FaultAuditScreen: View {
             action = "claim"
             fields = ["taskId": order.id]
         }
+        let requestingUser = Net.shared.userid
         busy = true
         actionError = nil
         defer { busy = false }
@@ -595,7 +639,8 @@ struct FaultAuditScreen: View {
                 throw APIError.message(Net.message(raw, fallback: "后台未确认工单操作"))
             }
             if receiver == nil {
-                claimed = true
+                guard Net.shared.userid == requestingUser else { return }
+                claimedBy = requestingUser
                 app.show("工单已领取")
                 await load()
             } else {

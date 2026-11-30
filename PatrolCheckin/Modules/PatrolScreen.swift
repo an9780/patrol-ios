@@ -457,35 +457,41 @@ struct PatrolScreen: View {
 
             // 列表
             TimelineView(.everyMinute) { clock in
-                PullRefreshScrollView(updatedAt: store.updatedAt, centerShortContent: visibleShifts.isEmpty,
-                                      refresh: { await refreshTasks() }) {
-                    if store.loading && store.shifts.isEmpty {
-                        ProgressView()
-                    } else if visibleShifts.isEmpty {
-                        EmptyHint(text: store.error ?? "暂无任务")
-                    } else {
-                        LazyVStack(spacing: 0) {
-                            if let error = store.error {
-                                Text(error).font(.footnote).foregroundColor(C.sub).padding(8)
-                            } else if didPullToRefresh, let updatedAt = store.updatedAt {
-                                Text("上次更新 " + updatedAt.formatted(.dateTime.hour().minute()))
-                                    .font(.footnote).foregroundColor(C.sub).padding(8)
-                                    .accessibilityIdentifier("patrol-last-refresh")
-                            }
-                            ForEach(visibleShifts) { s in
-                                NavigationLink {
-                                    PatrolDetailScreen(store: store, shiftId: s.id)
-                                } label: {
-                                    shiftCard(s, phase: s.phase(at: clock.date))
+                List {
+                    Group {
+                        if store.loading && store.shifts.isEmpty {
+                            ProgressView().frame(maxWidth: .infinity)
+                        } else if visibleShifts.isEmpty {
+                            EmptyHint(text: store.error ?? "暂无任务")
+                        } else {
+                            VStack(spacing: 0) {
+                                if let error = store.error {
+                                    Text(error).font(.footnote).foregroundColor(C.sub).padding(8)
+                                } else if didPullToRefresh, let updatedAt = store.updatedAt {
+                                    Text("上次更新 " + updatedAt.formatted(.dateTime.hour().minute()))
+                                        .font(.footnote).foregroundColor(C.sub).padding(8)
+                                        .accessibilityIdentifier("patrol-last-refresh")
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("shift-" + s.id)
+                                ForEach(visibleShifts) { s in
+                                    NavigationLink {
+                                        PatrolDetailScreen(store: store, shiftId: s.id)
+                                    } label: {
+                                        shiftCard(s, phase: s.phase(at: clock.date))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("shift-" + s.id)
+                                }
                             }
+                            .padding(.horizontal, 8)
+                            .padding(.top, 2)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.top, 2)
                     }
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
                 }
+                .listStyle(.plain)
+                .refreshable { await refreshTasks() }
+                .accessibilityIdentifier("patrol-task-list")
                 .background(Color(hex: 0xFEFEFE))
             }
         }
