@@ -616,13 +616,15 @@ private struct CameraStreamPlayer: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, VLCMediaPlayerDelegate {
-        // VLCKit stops asynchronously. Keep each session alive until the stop event.
-        private static var sessions: [ObjectIdentifier: Coordinator] = [:]
-        private let worker = DispatchQueue(label: "com.patrol.checkin.camera-player", qos: .userInitiated)
+        // Keep a single player active until VLC has stopped and detached its rendering view.
+        private static var active: Coordinator?
+        private static weak var waiting: Coordinator?
+        private static let worker = DispatchQueue(label: "com.patrol.checkin.camera-player", qos: .userInitiated)
         private var player: VLCMediaPlayer?
-        private var surface: UIView?
+        private var pending: (URL, CameraPlaybackOption, UIView)?
         private let onPlayback: (String?) -> Void
         private var timeout: Task<Void, Never>?
+        private var waitingTimeout: Task<Void, Never>?
         private var closing = false
         private var receivedBytes = 0
         private var decodedFrames = 0
@@ -630,23 +632,38 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         init(onPlayback: @escaping (String?) -> Void) { self.onPlayback = onPlayback }
 
         func play(_ url: URL, option: CameraPlaybackOption, in surface: UIView) {
-            guard Self.sessions.count < 2 else {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.closing else { return }
-                    self.onPlayback("上次播放还在关闭，请稍后重试。")
+            guard !closing else { return }
+            pending = (url, option, surface)
+            if Self.active == nil {
+                beginPendingPlayback()
+            } else {
+                Self.waiting?.stop()
+                Self.waiting = self
+                waitingTimeout = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
+                    guard let self, Self.waiting === self else { return }
+                    self.stop()
+                    self.onPlayback("上一条视频还在断开，尚未打开新视频。")
                 }
-                return
             }
-            Self.sessions[ObjectIdentifier(self)] = self
-            self.surface = surface
+        }
+
+        private func beginPendingPlayback() {
+            guard !closing, Self.active == nil, let (url, option, surface) = pending else { return }
+            if Self.waiting === self { Self.waiting = nil }
+            waitingTimeout?.cancel()
+            pending = nil
+            Self.active = self
             let isRTSP = ["rtsp", "rtsps"].contains(url.scheme?.lowercased() ?? "")
-            worker.async {
+            Self.worker.async {
                 var options = ["--network-caching=1500"]
                 if option == .software { options.append("--avcodec-hw=none") }
                 let player = VLCMediaPlayer(options: options)
                 let media = VLCMedia(url: url)
                 if isRTSP && option.usesTCP { media.addOption(":rtsp-tcp") }
-                DispatchQueue.main.async { self.install(player, media: media) }
+                player.drawable = surface
+                player.media = media
+                DispatchQueue.main.async { self.install(player) }
             }
             timeout = Task { @MainActor [weak self] in
                 let timeout: UInt64 = isRTSP ? 30_000_000_000 : 15_000_000_000
@@ -663,39 +680,44 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             return "内置播放器未收到视频数据。"
         }
 
-        private func install(_ player: VLCMediaPlayer, media: VLCMedia) {
+        private func install(_ player: VLCMediaPlayer) {
             self.player = player
             if closing {
                 finish()
                 return
             }
-            player.drawable = surface
             player.delegate = self
-            player.media = media
-            worker.async { player.play() }
+            Self.worker.async { player.play() }
             checkForPicture(player)
         }
 
         func stop() {
             guard !closing else { return }
             closing = true
+            pending = nil
+            waitingTimeout?.cancel()
+            if Self.waiting === self { Self.waiting = nil }
             timeout?.cancel()
-            if let player { worker.async { player.stop() } }
+            if let player { Self.worker.async { player.stop() } }
         }
 
         private func finish() {
             guard let player else { return }
             player.delegate = nil
-            player.drawable = nil
             self.player = nil
-            worker.async { withExtendedLifetime(player) {} }
-            surface = nil
-            Self.sessions.removeValue(forKey: ObjectIdentifier(self))
+            Self.worker.async {
+                player.drawable = nil
+                DispatchQueue.main.async {
+                    guard Self.active === self else { return }
+                    Self.active = nil
+                    Self.waiting?.beginPendingPlayback()
+                }
+            }
         }
 
         private func checkForPicture(_ player: VLCMediaPlayer) {
             guard let media = player.media else { return }
-            worker.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+            Self.worker.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
                 let stats = media.statistics
                 let received = max(Int(stats.readBytes), Int(stats.demuxReadBytes))
                 let decoded = Int(stats.decodedVideo)

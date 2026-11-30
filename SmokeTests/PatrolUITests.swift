@@ -61,6 +61,10 @@ final class PatrolUITests: XCTestCase {
         }
         app.buttons["返回"].tap()
         XCTAssertTrue(camera.waitForExistence(timeout: 10))
+        camera.tap()
+        XCTAssertTrue(playback.waitForExistence(timeout: 20), "退出后重新打开时未显示 RTSP 画面")
+        app.buttons["重新连接"].tap()
+        XCTAssertTrue(playback.waitForExistence(timeout: 20), "重新连接后未恢复 RTSP 画面")
     }
 
     func testScheduleAttachmentMenuIsInForm() {
@@ -96,7 +100,7 @@ final class PatrolUITests: XCTestCase {
         XCTAssertTrue(settings.waitForExistence(timeout: 15))
         settings.tap()
         app.buttons["关于软件"].tap()
-        XCTAssertTrue(app.staticTexts["版本 1.08"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["版本 1.09"].waitForExistence(timeout: 10))
         app.buttons["版本信息"].tap()
         XCTAssertTrue(app.staticTexts["omp.gdgyep.com"].waitForExistence(timeout: 5))
         let shot = XCTAttachment(screenshot: app.screenshot())
