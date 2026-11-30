@@ -7,6 +7,7 @@ sets=json.load(sys.stdin)["devices"]
 print(next(d["udid"] for runtime,devices in sorted(sets.items(), reverse=True)
            if ".iOS-" in runtime for d in devices if d["name"].startswith("iPhone")))
 ')"
+xcrun simctl bootstatus "$udid" -b
 xcodebuild test -workspace PatrolCheckin.xcworkspace -scheme PatrolCheckin \
   -destination "platform=iOS Simulator,id=$udid" -parallel-testing-enabled NO \
   -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \

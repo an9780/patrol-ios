@@ -2,10 +2,11 @@ import SwiftUI
 
 struct HomePlantReadings: View {
     @EnvironmentObject private var app: AppState
+    @Environment(\.scenePhase) private var scenePhase
     let unit: String
 
     private struct Reading: Identifiable {
-        let id = UUID()
+        var id: String { pointId + "/" + name }
         let pointId: String
         let name: String
         let value: String
@@ -30,6 +31,12 @@ struct HomePlantReadings: View {
     @State private var readings: [Category: [Reading]] = [:]
     @State private var loading = false
     @State private var error: String?
+    @State private var displayedUnit = ""
+    @State private var loadID = UUID()
+
+    private var refreshWaterVolume: Bool {
+        app.tab == 0 && scenePhase == .active && Category.allCases[selection] == .flow
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -48,7 +55,7 @@ struct HomePlantReadings: View {
                     ForEach(rows) { row in
                         Button { history = row } label: {
                             HStack(spacing: 9) {
-                                PlantReadingIcon(name: row.name)
+                                PlantReadingIcon(name: row.name, isWaterVolume: Category.allCases[selection] == .flow)
                                 Text(row.name)
                                     .foregroundColor(C.text)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -64,6 +71,7 @@ struct HomePlantReadings: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .disabled(row.pointId.isEmpty)
                         Divider().padding(.leading, 38)
                     }
                 }
@@ -74,21 +82,34 @@ struct HomePlantReadings: View {
         }
         .background(Color.white)
         .task(id: [unit, String(app.foregroundRefresh)]) { await load() }
+        .task(id: [unit, String(refreshWaterVolume)]) {
+            guard refreshWaterVolume, !unit.isEmpty else { return }
+            if displayedUnit == unit && !loading { await load(quiet: true) }
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
+                if !loading { await load(quiet: true) }
+            }
+        }
         .push(item: $history) { row in
             PointHistoryScreen(pointId: row.pointId, pointName: row.name)
         }
     }
 
-    private func load() async {
+    private func load(quiet: Bool = false) async {
         guard !unit.isEmpty else { return }
-        loading = true
-        error = nil
-        defer { if !Task.isCancelled { loading = false } }
+        let id = UUID()
+        loadID = id
+        if !quiet {
+            loading = true
+            error = nil
+        }
+        defer { if loadID == id { loading = false } }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/zone/getBizWaterDataByFile4GY.do",
                 ["unitId": unit, "ng": ""])
             try Task.checkCancellation()
+            guard loadID == id else { return }
             let root = Net.dict(raw)
             let payload = root["result"] ?? root["data"] ?? raw
             let decoded = Net.objectRows(payload)
@@ -117,6 +138,10 @@ struct HomePlantReadings: View {
                 case .quality, .flow:
                     let readings = entries.flatMap { group in
                         let options = Net.array(group, key: "option")
+                        if options.isEmpty {
+                            guard group["value"] != nil || group["mpointId"] != nil else { return [] as [Reading] }
+                            return reading(group).map { [$0] } ?? []
+                        }
                         return options.compactMap { reading($0, group: Net.str(group, "name")) }
                     }
                     let outflow = readings.filter { $0.name.hasPrefix("出水") }
@@ -124,12 +149,15 @@ struct HomePlantReadings: View {
                     let other = readings.filter { !$0.name.hasPrefix("出水") && !$0.name.hasPrefix("进水") }
                     rows = outflow + inflow + other
                 }
-                let visible = rows.filter { FormOption.showsProcessItem($0.name) }
-                next[category] = visible.filter { !$0.value.isEmpty } + visible.filter { $0.value.isEmpty }
+                var seen = Set<String>()
+                let visible = rows.filter { FormOption.showsProcessItem($0.name) && seen.insert($0.id).inserted }
+                next[category] = category == .flow ? visible : visible.filter { !$0.value.isEmpty } + visible.filter { $0.value.isEmpty }
             }
             readings = next
+            displayedUnit = unit
+            error = nil
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            if !Task.isCancelled, loadID == id, !quiet || displayedUnit != unit { self.error = error.localizedDescription }
         }
     }
 
@@ -147,7 +175,8 @@ struct HomePlantReadings: View {
         let signal = Net.str(item, "signaltype").uppercased()
         let digital = signal == "DI" || signal == "DO"
         let unit = PlantReadingValue.clean(Net.str(item, "unit"))
-        return Reading(pointId: Net.str(item, "mpointId"), name: title, value: digital || raw.isEmpty ? raw : raw + unit, digital: digital)
+        let value = digital || raw.isEmpty ? raw : PlantReadingValue.withUnit(raw, unit: unit)
+        return Reading(pointId: Net.str(item, "mpointId"), name: title, value: value, digital: digital)
     }
 
 }
@@ -162,6 +191,13 @@ struct PlantReadingValue: View {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         let missing = ["", "-", "--", "—", "null", "<null>", "nan", "n/a"]
         return missing.contains(trimmed.lowercased()) ? "" : trimmed
+    }
+
+    nonisolated static func withUnit(_ value: String, unit: String) -> String {
+        let unit = unit.replacingOccurrences(of: "m3", with: "m³", options: .caseInsensitive)
+        let value = value.replacingOccurrences(of: "m3", with: "m³", options: .caseInsensitive)
+        guard !unit.isEmpty, !value.lowercased().hasSuffix(unit.lowercased()) else { return value }
+        return value + " " + unit
     }
 
     private var lamp: Color {
@@ -184,8 +220,10 @@ struct PlantReadingValue: View {
 
 struct PlantReadingIcon: View {
     let name: String
+    var isWaterVolume = false
 
     private var asset: String {
+        if isWaterVolume { return "iv_flow" }
         let text = name.lowercased()
         let types: [(String, [String])] = [
             ("iv_temp", ["温度"]), ("iv_nh3", ["氨氮", "nh3"]),

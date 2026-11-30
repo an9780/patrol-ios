@@ -3,6 +3,12 @@ import XCTest
 @testable import PatrolCheckin
 
 final class PatrolAndSessionTests: XCTestCase {
+    func testReportedVolumeAndInstantaneousFlowKeepTheirOriginalValues() {
+        XCTAssertEqual(PlantReadingValue.withUnit("57.86", unit: "m3/h"), "57.86 m³/h")
+        XCTAssertEqual(PlantReadingValue.withUnit("517m3", unit: "m3"), "517m³")
+        XCTAssertEqual(PlantReadingValue.withUnit("1570650", unit: "m3"), "1570650 m³")
+    }
+
     func testCameraResponseDecodesSignedAddressesAndKeepsReplaySeparate() throws {
         let address = "rtsp://stream.example/recording?token=sample%2Btoken"
         let data = ["url": address]

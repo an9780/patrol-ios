@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - 配色（全部取自 APK res/values/colors.xml）
 
@@ -8,7 +9,7 @@ enum C {
     static let gradStart = Color(hex: 0x4C76F8)    // bg_patrol_task_detail 渐变起
     static let gradEnd = Color(hex: 0x2541EF)      // 渐变止
     static let pointUncom = Color(hex: 0xF9F9F9)   // bg_patrol_point_uncom
-    static let pointCom = Color(hex: 0xD9ECFF)
+    static let pointCom = Color(hex: 0xE2FFFF)
     static let pointArea = Color(hex: 0x828585)    // bg_patrol_point_area
     static let errorYellow = Color(hex: 0xFF8400)  // error_yellow
     static let grayText = Color(hex: 0xA8A8A8)     // gray_text
@@ -536,10 +537,15 @@ struct MainTabView: View {
     ]
 
     var body: some View {
-        NavigationView {
-            tabContent.navigationBarHidden(true)
+        ZStack(alignment: .top) {
+            Color.white.ignoresSafeArea()
+            C.bar.frame(height: 1).background(C.bar, ignoresSafeAreaEdges: .top)
+            NavigationView {
+                tabContent.navigationBarHidden(true)
+                    .background(NavigationTransitionBackground())
+            }
+            .navigationViewStyle(.stack)
         }
-        .navigationViewStyle(.stack)
     }
 
     private var tabContent: some View {
@@ -602,6 +608,26 @@ struct MainTabView: View {
     }
 }
 
+private struct NavigationTransitionBackground: UIViewRepresentable {
+    func makeUIView(context: Context) -> Probe { Probe() }
+    func updateUIView(_ view: Probe, context: Context) {}
+
+    final class Probe: UIView {
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else { return }
+            var responder: UIResponder? = self
+            while let current = responder {
+                if let navigation = (current as? UINavigationController) ?? (current as? UIViewController)?.navigationController {
+                    navigation.view.backgroundColor = UIColor(C.bar)
+                    return
+                }
+                responder = current.next
+            }
+        }
+    }
+}
+
 extension View {
     func push<Destination: View>(isPresented: Binding<Bool>,
                                  @ViewBuilder destination: @escaping () -> Destination) -> some View {
@@ -613,10 +639,28 @@ extension View {
 
     func push<Item, Destination: View>(item: Binding<Item?>,
                                        @ViewBuilder destination: @escaping (Item) -> Destination) -> some View {
-        let active = Binding(get: { item.wrappedValue != nil },
-                             set: { if !$0 { item.wrappedValue = nil } })
-        return push(isPresented: active) {
-            if let selected = item.wrappedValue { destination(selected) }
+        background {
+            RetainedNavigationLink(item: item, destination: destination)
+        }
+    }
+}
+
+private struct RetainedNavigationLink<Item, Destination: View>: View {
+    @Binding var item: Item?
+    let destination: (Item) -> Destination
+    @State private var lastItem: Item?
+
+    private var isActive: Bool { item != nil }
+
+    var body: some View {
+        NavigationLink(isActive: Binding(get: { isActive }, set: { active in
+            if !active, let selected = item { lastItem = selected; item = nil }
+        })) {
+            if let selected = item ?? lastItem { destination(selected) }
+        } label: { EmptyView() }
+        .accessibilityHidden(true)
+        .onChange(of: isActive) { active in
+            if active { lastItem = item }
         }
     }
 }

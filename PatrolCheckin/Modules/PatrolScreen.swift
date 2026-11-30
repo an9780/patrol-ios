@@ -643,17 +643,10 @@ struct PatrolDetailScreen: View {
 
                 if let s {
                     TimelineView(.everyMinute) { clock in
-                        HStack {
-                            Text(s.phase(at: clock.date).rawValue)
-                                .fontWeight(.semibold)
-                            Spacer()
-                            if !s.points.isEmpty {
-                                Text("已打卡 \(s.doneCount)/\(s.points.count)")
-                                    .monospacedDigit()
-                            }
-                        }
+                        Text(s.phase(at: clock.date).rawValue).fontWeight(.semibold)
                         .font(.footnote)
                         .foregroundColor(.white)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 30)
                         .padding(.bottom, 6)
                     }
@@ -891,7 +884,7 @@ struct PatrolDetailScreen: View {
             .shadow(color: .black.opacity(0.12), radius: 2, y: 2)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PatrolPointCardStyle())
         .disabled(loadingDetails || p.isDone || submitting || submittingShift)
         .accessibilityIdentifier("point-" + p.id)
         .accessibilityValue(submitting ? "正在打卡" : pointStatus)
@@ -912,5 +905,11 @@ struct PatrolDetailScreen: View {
         .frame(width: 50)
         .padding(.top, 11).padding(.bottom, 8)
         .padding(.leading, 15)
+    }
+}
+
+private struct PatrolPointCardStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.82 : 1)
     }
 }

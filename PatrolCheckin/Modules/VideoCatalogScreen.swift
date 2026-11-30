@@ -129,7 +129,7 @@ private struct CameraDetail: View {
         let mode: Mode
         let start: Date
         let end: Date
-        let preferTCP: Bool
+        let compatibilityMode: Bool
         let revision = UUID()
     }
 
@@ -165,8 +165,8 @@ private struct CameraDetail: View {
                     Button("停止播放", action: stopPlayback)
                 }
                 if error != nil, let stream, Self.isRTSP(stream), let request {
-                    if request.preferTCP {
-                        Button("用兼容模式重试") { startRequest(preferTCP: false) }
+                    if !request.compatibilityMode {
+                        Button("用兼容模式重试") { startRequest(compatibilityMode: true) }
                     }
                     Button("用 VLC 打开") { openInVLC(stream) }
                 }
@@ -212,7 +212,7 @@ private struct CameraDetail: View {
                         }
                 } else if let stream, error == nil {
                     let currentRequest = request
-                    CameraStreamPlayer(url: stream, preferTCP: currentRequest?.preferTCP ?? true) { failure in
+                    CameraStreamPlayer(url: stream, compatibilityMode: currentRequest?.compatibilityMode ?? false) { failure in
                         guard request == currentRequest else { return }
                         connecting = false
                         if let failure { error = failure }
@@ -250,9 +250,9 @@ private struct CameraDetail: View {
         playbackStopped = false
     }
 
-    private func startRequest(preferTCP: Bool = true) {
+    private func startRequest(compatibilityMode: Bool = false) {
         reset()
-        request = Request(mode: mode, start: start, end: end, preferTCP: preferTCP)
+        request = Request(mode: mode, start: start, end: end, compatibilityMode: compatibilityMode)
     }
 
     private func stopPlayback() {
@@ -387,23 +387,42 @@ struct CameraPlaybackPreview: View {
 
 private struct CameraStreamPlayer: UIViewRepresentable {
     let url: URL
-    let preferTCP: Bool
+    let compatibilityMode: Bool
     let onPlayback: (String?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onPlayback: onPlayback) }
 
-    func makeUIView(context: Context) -> UIView {
-        let surface = UIView()
+    func makeUIView(context: Context) -> PlaybackSurface {
+        let surface = PlaybackSurface()
         surface.backgroundColor = .black
         surface.clipsToBounds = true
-        context.coordinator.play(url, preferTCP: preferTCP, in: surface)
+        surface.onReady = { [weak coordinator = context.coordinator] view in
+            coordinator?.play(url, compatibilityMode: compatibilityMode, in: view)
+        }
         return surface
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {}
+    func updateUIView(_ uiView: PlaybackSurface, context: Context) {}
 
-    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+    static func dismantleUIView(_ uiView: PlaybackSurface, coordinator: Coordinator) {
+        uiView.onReady = nil
         coordinator.stop()
+    }
+
+    final class PlaybackSurface: UIView {
+        var onReady: ((UIView) -> Void)?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard window != nil, !bounds.isEmpty, let onReady else { return }
+            self.onReady = nil
+            onReady(self)
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { setNeedsLayout() }
+        }
     }
 
     @MainActor
@@ -420,7 +439,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
 
         init(onPlayback: @escaping (String?) -> Void) { self.onPlayback = onPlayback }
 
-        func play(_ url: URL, preferTCP: Bool, in surface: UIView) {
+        func play(_ url: URL, compatibilityMode: Bool, in surface: UIView) {
             guard Self.sessions.count < 2 else {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.closing else { return }
@@ -432,9 +451,9 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             self.surface = surface
             let isRTSP = ["rtsp", "rtsps"].contains(url.scheme?.lowercased() ?? "")
             worker.async {
-                let player = VLCMediaPlayer()
+                let player = compatibilityMode ? VLCMediaPlayer(options: ["--avcodec-hw=none"]) : VLCMediaPlayer()
                 let media = VLCMedia(url: url)
-                if isRTSP && preferTCP { media.addOption(":rtsp-tcp") }
+                if isRTSP && compatibilityMode { media.addOption(":rtsp-tcp") }
                 player.drawable = surface
                 player.media = media
                 DispatchQueue.main.async { self.install(player) }
