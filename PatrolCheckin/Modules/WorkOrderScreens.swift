@@ -95,6 +95,15 @@ struct FaultDetailScreen: View {
     }()
 }
 
+enum WorkOrderNode: String {
+    case handle, audit
+    case commonHandle = "common_handle"
+    case commonAudit = "common_audit"
+
+    var isAudit: Bool { self == .audit || self == .commonAudit }
+    var supportsHandoff: Bool { self == .commonHandle || self == .commonAudit }
+}
+
 struct FaultAuditScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
@@ -112,6 +121,10 @@ struct FaultAuditScreen: View {
     @State private var transfer: FormOption?
     @State private var routeOptions: [[String: Any]] = []
     @State private var selectedRoute = ""
+    @State private var routeError: String?
+    @State private var readingRoutes = false
+    @State private var routeRequestID = UUID()
+    @State private var routeDecision: Bool?
     @State private var passed = true
     @State private var outcome = ""
     @State private var opinion = ""
@@ -130,12 +143,16 @@ struct FaultAuditScreen: View {
     }
 
     private var task: [String: Any] { Net.dict(order.raw["task"]) }
-    private var state: String { Net.str(task, "status") }
-    private var audit: Bool { ["audit", "common_audit"].contains(state) }
-    private var supportsHandoff: Bool { ["common_handle", "common_audit"].contains(state) }
-    private var assignment: String { Net.str(task, "assignee") }
-    private var isUnassigned: Bool { assignment.isEmpty || assignment.lowercased() == "null" }
+    private var node: WorkOrderNode? {
+        WorkOrderNode(rawValue: Net.str(task, "status").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+    private var audit: Bool { node?.isAudit == true }
+    private var supportsHandoff: Bool { node?.supportsHandoff == true }
+    private var supportsWorkflow: Bool { node != nil }
+    private var assignment: String { Net.str(task, "assignee").trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isUnassigned: Bool { assignment.isEmpty || ["null", "<null>"].contains(assignment.lowercased()) }
     private var isMine: Bool { claimed || (!Net.shared.userid.isEmpty && assignment == Net.shared.userid) }
+    private var canClaim: Bool { supportsWorkflow && !audit && isUnassigned && !isMine && !Net.shared.userid.isEmpty }
     private var workflow: [String: Any] { Net.dict(detail[audit ? "businessUnitAudit" : "businessUnitHandle"]) }
     private var workflowFields: [[String: Any]] { Net.array(workflow, key: "details") }
     private var handler: FormOption? { selectedHandler ?? app.currentUserOption }
@@ -147,7 +164,8 @@ struct FaultAuditScreen: View {
         }
     }
     private var destination: [String: Any]? {
-        availableRoutes.first { Net.str($0, "routeNum") == selectedRoute }
+        guard !audit || routeDecision == passed else { return nil }
+        return availableRoutes.first { Net.str($0, "routeNum") == selectedRoute }
     }
     private var requiresHandler: Bool { destination.map { !routeName($0).hasPrefix("结束") } ?? false }
 
@@ -164,29 +182,15 @@ struct FaultAuditScreen: View {
                     }
                 }
                 WorkOrderAttachments(masterID: order.id, abnormal: false)
-                if !loading && loadError == nil && isMine && supportsHandoff && !workflow.isEmpty {
+                if !loading && loadError == nil && isMine && supportsWorkflow && !workflow.isEmpty {
                     workflowForm.disabled(busy)
-                    if !audit {
+                    if node == .commonHandle {
                         Button { choosingParts = true } label: { Label("设备备件", systemImage: "wrench.and.screwdriver") }
                             .disabled(busy)
                     }
                 }
-                if !loading && loadError == nil && supportsHandoff {
-                    Section("工单操作") {
-                        if isMine && !Net.str(workflow, "taskid").isEmpty {
-                            Button { chooseTransfer = true } label: {
-                                Label("转派工单", systemImage: "person.2")
-                            }
-                        } else if isUnassigned && !claimed && state == "common_handle" {
-                            Button { Task { await act(receiver: nil) } } label: {
-                                Label("领取工单", systemImage: "tray.and.arrow.down")
-                            }
-                        }
-                        if busy { ProgressView("正在提交…") }
-                        if let actionError { Text(actionError).font(.footnote).foregroundStyle(.red) }
-                    }
-                    .disabled(busy)
-                }
+                workOrderActions
+                handledHistory
             }
         }
         .navigationBarHidden(true)
@@ -218,6 +222,52 @@ struct FaultAuditScreen: View {
         }
     }
 
+    @ViewBuilder
+    private var workOrderActions: some View {
+        if !loading, loadError == nil, supportsWorkflow {
+            let canTransfer = supportsHandoff && isMine && !Net.str(workflow, "taskid").isEmpty
+            if canTransfer || canClaim || !isMine || workflow.isEmpty || busy || actionError != nil {
+                Section("工单操作") {
+                    if canTransfer {
+                        Button { chooseTransfer = true } label: { Label("转派工单", systemImage: "person.2") }
+                    } else if canClaim {
+                        Button { Task { await act(receiver: nil) } } label: {
+                            Label("领取工单", systemImage: "tray.and.arrow.down")
+                        }
+                    } else if !isMine {
+                        Text(isUnassigned ? "等待工单分配" : "该工单由其他人员办理").foregroundStyle(.secondary)
+                    } else if workflow.isEmpty {
+                        Text("后台未返回此节点的办理表单").foregroundStyle(.secondary)
+                    }
+                    if busy { ProgressView("正在提交…") }
+                    if let actionError { Text(actionError).font(.footnote).foregroundStyle(.red) }
+                }
+                .disabled(busy)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var handledHistory: some View {
+        let history = Net.array(detail, key: "businessUnitHandleDetailsList")
+        if !history.isEmpty {
+            Section("处理记录") {
+                ForEach(history.indices, id: \.self) { index in
+                    let entry = history[index]
+                    let text = Net.str(entry, "handledetail")
+                    let note = Net.str(entry, "detailsupplement")
+                    let metadata = [Net.str(entry, "insuserName"), Net.str(entry, "handledt")]
+                        .filter { !$0.isEmpty }.joined(separator: "  ")
+                    VStack(alignment: .leading, spacing: 5) {
+                        if !text.isEmpty { Text(text) }
+                        if !note.isEmpty { Text(note).foregroundStyle(.secondary) }
+                        if !metadata.isEmpty { Text(metadata).font(.footnote).foregroundStyle(.secondary) }
+                    }
+                }
+            }
+        }
+    }
+
     private var workflowForm: some View {
         Section(audit ? "审核工单" : "填写处理结果") {
             if audit {
@@ -237,6 +287,11 @@ struct FaultAuditScreen: View {
                     TextField(title, text: Binding(get: { fieldValues[index] ?? Net.str(row, "formValue") },
                                                   set: { fieldValues[index] = $0 }))
                 }
+            }
+            if readingRoutes { ProgressView("正在读取下一节点…") }
+            if let routeError {
+                Text(routeError).font(.footnote).foregroundStyle(.secondary)
+                Button("重新读取下一节点") { Task { await readRoutes() } }
             }
             Picker("下一节点", selection: $selectedRoute) {
                 if availableRoutes.isEmpty { Text("暂无可选节点").tag("") }
@@ -259,9 +314,9 @@ struct FaultAuditScreen: View {
             if uploadedCount > 0 { Text("已上传 \(uploadedCount) 个附件").foregroundStyle(.secondary) }
             Button { importingAttachments = true } label: { Label("添加附件", systemImage: "plus.circle") }
             Button(audit ? "提交审核" : "提交处理结果") { Task { await submitWorkflow() } }
-                .disabled(destination == nil || (requiresHandler && handler == nil))
+                .disabled(readingRoutes || destination == nil || (requiresHandler && handler == nil))
         }
-        .onChange(of: passed) { _ in selectedRoute = availableRoutes.first.map { Net.str($0, "routeNum") } ?? "" }
+        .task(id: passed) { await readRoutes() }
     }
 
     private func routeName(_ route: [String: Any]) -> String {
@@ -302,19 +357,49 @@ struct FaultAuditScreen: View {
             }
             try Task.checkCancellation()
             detail = loaded
-            let node = Net.dict(loaded[audit ? "businessUnitAudit" : "businessUnitHandle"])
-            let next = Net.array(node, key: "workTasks")
-            routeOptions = (next.isEmpty ? Net.array(loaded, key: "workTasks") : next).filter {
-                !Net.str($0, "routeNum").isEmpty && !routeName($0).isEmpty
-            }
-            if destination == nil { selectedRoute = availableRoutes.first.map { Net.str($0, "routeNum") } ?? "" }
         } catch {
             if !Task.isCancelled { loadError = error.localizedDescription }
         }
     }
 
+    private func readRoutes() async {
+        guard isMine, supportsWorkflow, !workflow.isEmpty else { return }
+        let decision = passed
+        let requestID = UUID()
+        routeRequestID = requestID
+        routeDecision = decision
+        routeError = nil
+        let next = Net.array(workflow, key: "workTasks")
+        routeOptions = (next.isEmpty ? Net.array(detail, key: "workTasks") : next).filter {
+            !Net.str($0, "routeNum").isEmpty && !routeName($0).isEmpty
+        }
+        selectedRoute = availableRoutes.first.map { Net.str($0, "routeNum") } ?? ""
+        readingRoutes = availableRoutes.isEmpty
+        guard readingRoutes else { return }
+        defer { if requestID == routeRequestID { readingRoutes = false } }
+        do {
+            let response = try await Net.shared.query("SIPAIIS_Base/activiti/workflow/getRoutesForSelect2.do",
+                ["taskId": order.id, "passFlag": audit && !decision ? "false" : "true"])
+            try Task.checkCancellation()
+            guard requestID == routeRequestID, passed == decision else { return }
+            let rows = Net.objectRows(response) ?? Net.objectRows(Net.dict(response)["result"])
+            guard let rows else { throw APIError.message(Net.message(response, fallback: "后台未返回下一节点")) }
+            routeOptions = rows.compactMap { row in
+                guard !routeName(row).isEmpty else { return nil }
+                var route = row
+                if Net.str(row, "routeNum").isEmpty { route["routeNum"] = Net.str(row, "id") }
+                guard !Net.str(route, "routeNum").isEmpty else { return nil }
+                route.removeValue(forKey: "passFlag")
+                return route
+            }
+            selectedRoute = availableRoutes.first.map { Net.str($0, "routeNum") } ?? ""
+        } catch {
+            if !Task.isCancelled, requestID == routeRequestID, passed == decision { routeError = error.localizedDescription }
+        }
+    }
+
     private func submitWorkflow() async {
-        guard !busy, isMine, supportsHandoff, let destination else { return }
+        guard !busy, !readingRoutes, isMine, supportsWorkflow, let destination else { return }
         guard !requiresHandler || handler != nil else { return }
         let recordID = Net.str(Net.dict(detail["maintenanceDetail"]), "id")
         let taskID = Net.str(workflow, "taskid")
@@ -380,16 +465,16 @@ struct FaultAuditScreen: View {
     }
 
     private func act(receiver: FormOption?) async {
-        guard !busy, supportsHandoff else { return }
+        guard !busy else { return }
         let action: String
         let fields: [String: String]
         if let receiver {
             let taskID = Net.str(workflow, "taskid")
-            guard isMine, !taskID.isEmpty else { return }
+            guard supportsHandoff, isMine, !taskID.isEmpty else { return }
             action = "changeUser"
             fields = ["taskId": taskID, "userId": receiver.id]
         } else {
-            guard state == "common_handle", isUnassigned, !isMine else { return }
+            guard canClaim else { return }
             action = "claim"
             fields = ["taskId": order.id]
         }

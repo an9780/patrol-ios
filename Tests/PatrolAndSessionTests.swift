@@ -3,6 +3,17 @@ import XCTest
 @testable import PatrolCheckin
 
 final class PatrolAndSessionTests: XCTestCase {
+    func testOrdinaryWorkOrderNodesAreRecognizedWithoutTransfer() throws {
+        let handle = try XCTUnwrap(WorkOrderNode(rawValue: "handle"))
+        let audit = try XCTUnwrap(WorkOrderNode(rawValue: "audit"))
+        XCTAssertFalse(handle.isAudit)
+        XCTAssertTrue(audit.isAudit)
+        XCTAssertFalse(handle.supportsHandoff)
+        XCTAssertFalse(audit.supportsHandoff)
+        XCTAssertTrue(WorkOrderNode.commonHandle.supportsHandoff)
+        XCTAssertTrue(WorkOrderNode.commonAudit.supportsHandoff)
+        XCTAssertNil(WorkOrderNode(rawValue: "closed"))
+    }
     func testCameraPlaybackOptionsMatchReturnedTransport() throws {
         let https = try XCTUnwrap(URL(string: "https://example.invalid/stream.m3u8"))
         let rtsp = try XCTUnwrap(URL(string: "rtsps://example.invalid/stream"))
