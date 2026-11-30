@@ -48,6 +48,7 @@ struct ProductionBoardGroup: Identifiable {
         let id: Int
         let label: String
         let value: String
+        var pointID: String? = nil
     }
 
     private static func values(_ data: [String: Any], fields: [(String, String)]) -> [Row] {
@@ -85,12 +86,20 @@ struct ProductionBoardGroup: Identifiable {
         case .flow:
             if Net.objectRows(payload)?.isEmpty == true { return [] }
             guard let row = payload as? [String: Any] else { break }
-            let fields = [("instantaneousFlow", "瞬时流量"), ("yesterdayFlow", "昨日水量"), ("monFlow", "累计水量")]
+            let fields = [("instantaneousFlow", "瞬时流量"), ("yesterdayFlow", "昨日水量"), ("monFlow", "本月累计水量")]
             if row.isEmpty { return [] }
             guard fields.contains(where: { row[$0.0] != nil }) else { break }
-            let metrics = values(row, fields: fields)
+            let metrics = values(row, fields: fields).map { metric in
+                var result = metric
+                let key = fields[metric.id].0
+                if key != "yesterdayFlow" {
+                    let id = PlantReadingValue.clean(Net.str(row, key + "Id"))
+                    if !id.isEmpty { result.pointID = id }
+                }
+                return result
+            }
             guard !metrics.isEmpty else { return [] }
-            return [Self(id: 0, title: "", rows: metrics)]
+            return [Self(id: 0, title: "水量概况", rows: metrics)]
         case .quality:
             guard let groups = Net.objectRows(Net.dict(payload)["data"] ?? payload) else { break }
             var result: [Self] = []
@@ -152,6 +161,7 @@ struct ProductionBoardScreen: View {
             .pickerStyle(.segmented)
             .padding()
             if kind == .flow {
+                Text("历史曲线时段").font(.footnote).foregroundStyle(.secondary)
                 DateRangeBar(start: $start, end: $end, includesTime: false)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 10)
@@ -165,16 +175,31 @@ struct ProductionBoardScreen: View {
                     Text(message).foregroundStyle(.secondary)
                     Button("重试") { Task { await load() } }
                 } else if groups.isEmpty {
-                    Text(kind == .flow ? "所选日期暂无水量统计，当前水量也未返回" : "当前厂区暂未返回\(kind.rawValue)数据")
+                    Text(kind == .flow ? "当前厂区暂未返回水量数据" : "当前厂区暂未返回\(kind.rawValue)数据")
                         .foregroundStyle(.secondary)
                     Button("重试") { Task { await load() } }
                 }
                 if snapshot && kind == .flow {
-                    Text("所选日期暂无水量统计。下方为当前厂区读数。").font(.footnote).foregroundStyle(.secondary)
+                    Text("下方为当前厂区读数。").font(.footnote).foregroundStyle(.secondary)
                 }
                 ForEach(groups) { group in
                     Section(group.title) {
                         ForEach(group.rows) { row in workOrderValue(row.label, row.value) }
+                    }
+                }
+                if kind == .flow && !loading && !groups.isEmpty {
+                    Section("历史曲线") {
+                        let readings = groups.flatMap(\.rows).filter { $0.pointID != nil }
+                        if readings.isEmpty {
+                            Text("后台未提供水量历史曲线的测点。").font(.footnote).foregroundStyle(.secondary)
+                        }
+                        ForEach(readings) { row in
+                            if let point = row.pointID {
+                                NavigationLink {
+                                    PointHistoryScreen(pointId: point, pointName: row.label, initialInterval: historyInterval)
+                                } label: { Text(row.label) }
+                            }
+                        }
                     }
                 }
             }
@@ -188,6 +213,13 @@ struct ProductionBoardScreen: View {
 
     private var fromDay: String { Self.dateFormat.string(from: start) }
     private var throughDay: String { Self.dateFormat.string(from: end) }
+    private var historyInterval: DateInterval {
+        let calendar = DateRangeBar.calendar
+        let first = calendar.startOfDay(for: start)
+        let last = calendar.startOfDay(for: end)
+        let nextDay = calendar.date(byAdding: .day, value: 1, to: last) ?? last.addingTimeInterval(86_400)
+        return DateInterval(start: first, end: max(first, nextDay.addingTimeInterval(-1)))
+    }
 
     private func load() async {
         let id = UUID()

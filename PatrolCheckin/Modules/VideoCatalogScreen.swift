@@ -246,6 +246,7 @@ private struct CameraDetail: View {
                 }
                 if error != nil, let rtspFallback {
                     Menu("用内置 VLC 重试同一地址") {
+                        Button("RTSP 默认") { retryInApp(rtspFallback, using: .rtsp) }
                         Button("RTSP TCP") { retryInApp(rtspFallback, using: .tcp) }
                         Button("RTSP TCP · 软件解码") { retryInApp(rtspFallback, using: .software) }
                     }
@@ -383,7 +384,17 @@ private struct CameraDetail: View {
         error = failure
         results[request.option] = failure ?? "播放成功（\(protocolLabel)）"
         if failure != nil, option == .automatic, request.mode == .live,
-           !Net.str(row.raw, "cameraIndexCode").isEmpty, let alternative = request.option.nextAutomaticLiveOption {
+           request.option == .automatic, let source = rtspFallback {
+            reset()
+            rtspFallback = source
+            self.request = Request(mode: request.mode, start: request.start, end: request.end,
+                                   option: .rtsp, sourceURL: source)
+            return
+        }
+        if failure != nil, option == .automatic, request.mode == .live,
+           !Net.str(row.raw, "cameraIndexCode").isEmpty,
+           let alternative = request.sourceURL != nil && request.option == .rtsp
+                ? CameraPlaybackOption.hls : request.option.nextAutomaticLiveOption {
             tryLiveAlternative(alternative, from: request)
         }
     }
@@ -609,13 +620,12 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         private static var sessions: [ObjectIdentifier: Coordinator] = [:]
         private let worker = DispatchQueue(label: "com.patrol.checkin.camera-player", qos: .userInitiated)
         private var player: VLCMediaPlayer?
-        private var playlist: VLCMediaListPlayer?
         private var surface: UIView?
         private let onPlayback: (String?) -> Void
         private var timeout: Task<Void, Never>?
         private var closing = false
-        private var receivedData = false
-        private var decodedVideo = false
+        private var receivedBytes = 0
+        private var decodedFrames = 0
 
         init(onPlayback: @escaping (String?) -> Void) { self.onPlayback = onPlayback }
 
@@ -633,11 +643,10 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             worker.async {
                 var options = ["--network-caching=1500"]
                 if option == .software { options.append("--avcodec-hw=none") }
-                let playlist = VLCMediaListPlayer(options: options)
+                let player = VLCMediaPlayer(options: options)
                 let media = VLCMedia(url: url)
                 if isRTSP && option.usesTCP { media.addOption(":rtsp-tcp") }
-                playlist.rootMedia = media
-                DispatchQueue.main.async { self.install(playlist, media: media) }
+                DispatchQueue.main.async { self.install(player, media: media) }
             }
             timeout = Task { @MainActor [weak self] in
                 let timeout: UInt64 = isRTSP ? 30_000_000_000 : 15_000_000_000
@@ -649,58 +658,57 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         }
 
         private var playbackFailure: String {
-            if decodedVideo { return "已解码视频，但画面输出失败。" }
-            if receivedData { return "已收到视频流，但未能解码出画面。" }
-            return "没有收到视频数据。请检查摄像头网络，局域网摄像头还需允许本地网络访问。"
+            if decodedFrames > 0 { return "已解码 \(decodedFrames) 帧，但画面输出失败。" }
+            if receivedBytes > 0 { return "已收到 \(receivedBytes) 字节，但未解码出画面。" }
+            return "内置播放器未收到视频数据。"
         }
 
-        private func install(_ playlist: VLCMediaListPlayer, media: VLCMedia) {
-            let player = playlist.mediaPlayer
+        private func install(_ player: VLCMediaPlayer, media: VLCMedia) {
             self.player = player
-            self.playlist = playlist
             if closing {
                 finish()
                 return
             }
             player.drawable = surface
             player.delegate = self
-            worker.async { playlist.play() }
-            checkForPicture(media)
+            player.media = media
+            worker.async { player.play() }
+            checkForPicture(player)
         }
 
         func stop() {
             guard !closing else { return }
             closing = true
             timeout?.cancel()
-            if let playlist { worker.async { playlist.stop() } }
+            if let player { worker.async { player.stop() } }
         }
 
         private func finish() {
-            guard let player, let playlist else { return }
+            guard let player else { return }
             player.delegate = nil
             player.drawable = nil
             self.player = nil
-            self.playlist = nil
-            worker.async { withExtendedLifetime(playlist) {} }
+            worker.async { withExtendedLifetime(player) {} }
             surface = nil
             Self.sessions.removeValue(forKey: ObjectIdentifier(self))
         }
 
-        private func checkForPicture(_ media: VLCMedia) {
+        private func checkForPicture(_ player: VLCMediaPlayer) {
+            guard let media = player.media else { return }
             worker.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
                 let stats = media.statistics
-                let received = stats.readBytes > 0 || stats.demuxReadBytes > 0
-                let decoded = stats.decodedVideo > 0
+                let received = max(Int(stats.readBytes), Int(stats.demuxReadBytes))
+                let decoded = Int(stats.decodedVideo)
                 let displayed = stats.displayedPictures > 0
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.closing else { return }
-                    self.receivedData = self.receivedData || received
-                    self.decodedVideo = self.decodedVideo || decoded
+                    self.receivedBytes = max(self.receivedBytes, received)
+                    self.decodedFrames = max(self.decodedFrames, decoded)
                     if displayed {
                         self.timeout?.cancel()
                         self.onPlayback(nil)
                     } else {
-                        self.checkForPicture(media)
+                        self.checkForPicture(player)
                     }
                 }
             }

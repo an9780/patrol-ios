@@ -279,18 +279,8 @@ struct ScheduleCreateScreen: View {
     private func dateRow(_ title: String, selection: Binding<Date?>) -> some View {
         HStack {
             Text(title + "：").frame(width: 104, alignment: .leading)
-            DatePicker(title, selection: Binding(
-                get: { selection.wrappedValue ?? Date() },
-                set: { selection.wrappedValue = $0 }
-            ), displayedComponents: .date)
-            .labelsHidden()
-            .overlay {
-                if selection.wrappedValue == nil {
-                    Text("点击选择").foregroundColor(C.sub)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.white)
-                        .allowsHitTesting(false)
-                }
+            BusinessDateButton(title: title, date: selection.wrappedValue) {
+                selection.wrappedValue = $0
             }
             Spacer()
         }
@@ -340,15 +330,13 @@ struct ScheduleCreateScreen: View {
         busy = true
         message = nil
         defer { busy = false }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
         do {
             let raw = try await Net.shared.get(
                 "SIPAIIS_DataCenter/work/processAdjustment/dostart.do",
                 ["id": "", "unitId": app.unit, "targetcompanyid": plant,
                  "type": type, "status": "0", "adjustmentLevel": level,
-                 "stdt": formatter.string(from: start) + " 00:00:00",
-                 "eddt": formatter.string(from: end) + " 00:00:00",
+                 "stdt": DateRangeBar.display(start, includesTime: false) + " 00:00:00",
+                 "eddt": DateRangeBar.display(end, includesTime: false) + " 00:00:00",
                  "contents": description, "targetuser": reviewer])
             guard Net.isOK(raw) else {
                 message = Net.message(raw)

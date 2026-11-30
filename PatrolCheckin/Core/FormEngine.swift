@@ -212,12 +212,9 @@ struct FormView: View {
                 }
 
             case .date:
-                DatePicker("",
-                           selection: Binding(
-                            get: { FormView.parseDate(store.value(f.key)) },
-                            set: { store.set(f.key, FormView.formatDate($0)) }),
-                           displayedComponents: [.date])
-                    .labelsHidden()
+                BusinessDateButton(title: f.label, date: store.value(f.key).isEmpty ? nil : FormView.parseDate(store.value(f.key))) {
+                    store.set(f.key, FormView.formatDate($0))
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -286,11 +283,13 @@ struct FormView: View {
     }
 
     static func parseDate(_ s: String) -> Date {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = DateRangeBar.zone
+        f.dateFormat = "yyyy-MM-dd"
         return f.date(from: s) ?? Date()
     }
     static func formatDate(_ d: Date) -> String {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: d)
+        DateRangeBar.display(d, includesTime: false)
     }
 }

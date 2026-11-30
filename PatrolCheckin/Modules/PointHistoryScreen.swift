@@ -13,7 +13,6 @@ struct PointHistoryScreen: View {
     @State private var loading = true
     @State private var error: String?
     @State private var editingDate: DateBoundary?
-    @State private var draftDate = Date()
 
     private enum DateBoundary: String, Identifiable {
         case start = "开始时间"
@@ -24,11 +23,11 @@ struct PointHistoryScreen: View {
     private static let zone = TimeZone(identifier: "Asia/Shanghai") ?? .current
     private static let timestamp = formatter("yyyy-MM-dd HH:mm:ss")
 
-    init(pointId: String, pointName: String) {
+    init(pointId: String, pointName: String, initialInterval: DateInterval? = nil) {
         self.pointId = pointId
         self.pointName = pointName
         let now = Date()
-        let window = DateInterval(start: now.addingTimeInterval(-86_400), end: now)
+        let window = initialInterval ?? DateInterval(start: now.addingTimeInterval(-86_400), end: now)
         _interval = State(initialValue: window)
         _query = State(initialValue: window)
     }
@@ -73,26 +72,16 @@ struct PointHistoryScreen: View {
         .navigationBarHidden(true)
         .task(id: [reloadCount, app.foregroundRefresh]) { await load(window: query) }
         .sheet(item: $editingDate) { boundary in
-            VStack(spacing: 16) {
-                BlueHeader(title: "选择" + boundary.rawValue, back: { editingDate = nil })
-                DatePicker(boundary.rawValue, selection: $draftDate, displayedComponents: [.date, .hourAndMinute])
-                    .labelsHidden()
-                    .datePickerStyle(.wheel)
-                action("确定") {
-                    updateDate(draftDate, start: boundary == .start)
-                    editingDate = nil
-                }
-                .padding(.horizontal, 16)
-                Spacer()
+            BusinessDatePickerSheet(title: "选择" + boundary.rawValue,
+                                    date: boundary == .start ? interval.start : interval.end, includesTime: true) {
+                updateDate($0, start: boundary == .start)
             }
-            .environment(\.timeZone, Self.zone)
         }
     }
 
     private func dateControl(_ boundary: DateBoundary, date: Date) -> some View {
-        let label = Self.timestamp.string(from: date)
+        let label = DateRangeBar.display(date, includesTime: true)
         return Button {
-            draftDate = date
             editingDate = boundary
         } label: {
             Text(label)

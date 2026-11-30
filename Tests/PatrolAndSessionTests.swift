@@ -22,8 +22,11 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertEqual(overview.first?.title, "测试厂区")
         XCTAssertEqual(overview.first?.rows.first?.value, "42.1")
 
-        let flow = try ProductionBoardGroup.decode(["result": ["instantaneousFlow": "2", "yesterdayFlow": "12", "monFlow": "34"]], kind: .flow)
+        let flow = try ProductionBoardGroup.decode(["result": ["instantaneousFlow": "2", "yesterdayFlow": "12",
+            "monFlow": "34", "instantaneousFlowId": "instant", "monFlowId": "month"]], kind: .flow)
         XCTAssertEqual(flow.first?.rows.map(\.value), ["2", "12", "34"])
+        XCTAssertEqual(flow.first?.rows.last?.label, "本月累计水量")
+        XCTAssertEqual(flow.first?.rows.compactMap(\.pointID), ["instant", "month"])
 
         let water: [String: Any] = ["result": ["data": [["title": "区", "biz": [["bizName": "厂", "OUTPH": "8.409700000000001"]]]]]]
         let quality = try ProductionBoardGroup.decode(water, kind: .quality)
@@ -72,6 +75,14 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertFalse(WorkOrderNode.commonAudit.supportsClaim)
         XCTAssertEqual(WorkOrderNode.fromStatus("work_evaluate"), .workEvaluate)
         XCTAssertFalse(WorkOrderNode.workEvaluate.supportsClaim)
+    }
+
+    func testWorkOrderSubmissionRecognizesLegacyResultCodes() {
+        XCTAssertTrue(WorkOrderNode.submitSucceeded(["res": 1]))
+        XCTAssertTrue(WorkOrderNode.submitSucceeded(["res": "2"]))
+        XCTAssertFalse(WorkOrderNode.submitSucceeded(["res": "0", "msg": "后台报错"]))
+        XCTAssertFalse(WorkOrderNode.submitSucceeded(["res": "0", "code": 1]))
+        XCTAssertTrue(WorkOrderNode.submitSucceeded(["code": "1"]))
     }
 
     func testWorkOrderOnlyUsesAssignmentFromMatchingTaskAndSession() {

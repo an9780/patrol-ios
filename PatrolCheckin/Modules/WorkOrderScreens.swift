@@ -54,8 +54,9 @@ struct FaultDetailScreen: View {
                     Picker("处理方式", selection: $handling) {
                         ForEach(methods.indices, id: \.self) { Text(methods[$0]).tag($0) }
                     }
-                    DatePicker("计划完成日期", selection: $due, displayedComponents: .date)
-                        .environment(\.locale, Locale(identifier: "zh_CN"))
+                    LabeledContentRow("计划完成日期") {
+                        BusinessDateButton(title: "计划完成日期", date: due) { due = $0 }
+                    }
                     TextField("计划费用", text: $cost).keyboardType(.decimalPad)
                     Button(solver?.name ?? "选择接收人") { choosingSolver = true }
                     Button("选本人") { chosenSolver = nil }
@@ -148,6 +149,12 @@ enum WorkOrderNode: String {
 
     static func isAssigned(to currentUser: String, assignee: String, claimedBy: String) -> Bool {
         !currentUser.isEmpty && (assignee.isEmpty ? claimedBy == currentUser : assignee == currentUser)
+    }
+
+    static func submitSucceeded(_ response: Any) -> Bool {
+        let body = Net.dict(response)
+        if body["res"] != nil { return ["1", "2"].contains(Net.str(body, "res")) }
+        return Net.isOK(response)
     }
 }
 
@@ -435,11 +442,14 @@ struct FaultAuditScreen: View {
                 }
                 if !passed { TextField("驳回意见", text: $opinion) }
             } else {
-                TextField("维修内容", text: $outcome)
-                TextField("使用材料", text: $materials)
-                TextField("实际费用（元）", text: $actualCost).keyboardType(.decimalPad)
-                DatePicker("维修日期", selection: $serviceDate, displayedComponents: .date)
-                    .environment(\.locale, Locale(identifier: "zh_CN"))
+                LabeledContentRow("维修内容") { TextField("填写维修内容", text: $outcome) }
+                LabeledContentRow("使用材料") { TextField("填写使用材料", text: $materials) }
+                LabeledContentRow("实际费用（元）") {
+                    TextField("0", text: $actualCost).keyboardType(.decimalPad)
+                }
+                LabeledContentRow("维修日期") {
+                    BusinessDateButton(title: "维修日期", date: serviceDate) { serviceDate = $0 }
+                }
             }
             ForEach(workflowFields.indices, id: \.self) { index in
                 let row = workflowFields[index]
@@ -617,7 +627,8 @@ struct FaultAuditScreen: View {
             actionError = evaluating ? "请填写评价意见。" : (audit ? "请填写驳回意见。" : "请填写处理结果。")
             return
         }
-        guard cost.isEmpty || (Decimal(string: cost) ?? -1) >= 0 else { actionError = "请输入有效的实际费用。"; return }
+        guard let amount = Decimal(string: cost.isEmpty ? "0" : cost, locale: Locale(identifier: "en_US_POSIX")),
+              amount >= 0 else { actionError = "请输入有效的实际费用。"; return }
         busy = true
         actionError = nil
         defer { busy = false }
@@ -650,8 +661,8 @@ struct FaultAuditScreen: View {
                 format.locale = Locale(identifier: "en_US_POSIX")
                 format.timeZone = TimeZone(identifier: "Asia/Shanghai")
                 format.dateFormat = "yyyy-MM-dd HH:mm:ss"
-                fields["actualMoney"] = cost.isEmpty ? "0" : cost
-                fields["fieldName"] = "maintenanceMan"
+                fields["actualMoney"] = NSDecimalNumber(decimal: amount).stringValue
+                fields["fieldName"] = node == .handle ? "" : "maintenanceMan"
                 fields["fieldValue"] = ""
                 fields["details"] = try jsonString([["id": "", "handledetail": result,
                     "detailsupplement": materials.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -669,7 +680,9 @@ struct FaultAuditScreen: View {
                 evaluationSaved = true
             }
             let raw = try await Net.shared.post(endpoint, fields)
-            guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "后台未确认提交")) }
+            guard WorkOrderNode.submitSucceeded(raw) else {
+                throw APIError.message(Net.message(raw, fallback: "后台未确认提交"))
+            }
             app.show(evaluating ? "维修评价已提交" : (audit ? "工单审核已提交" : "工单处理结果已提交"))
             onChanged()
             dismiss()
@@ -950,7 +963,10 @@ private struct MaintainResultScreen: View {
             BlueHeader(title: "保养结果", back: { if !busy { dismiss() } })
             Form {
                 Section("完成情况") {
-                    DatePicker("完成时间", selection: $completed, in: ...Date())
+                    LabeledContentRow("完成时间") {
+                        BusinessDateButton(title: "完成时间", date: completed, includesTime: true,
+                                           invalidMessage: "完成时间不能晚于现在", isValid: { $0 <= Date() }) { completed = $0 }
+                    }
                     TextEditor(text: $result).frame(minHeight: 94).accessibilityLabel("保养结果")
                 }
                 if let error { Text(error).foregroundStyle(.red) }
@@ -1015,8 +1031,14 @@ struct MaintainFillScreen: View {
             BlueHeader(title: "保养填报", back: { if !busy { dismiss() } })
             Form {
                 Section("保养安排") {
-                    DatePicker("开始时间", selection: $start)
-                    DatePicker("预计完成", selection: $end, in: start...)
+                    LabeledContentRow("开始时间") {
+                        BusinessDateButton(title: "开始时间", date: start, includesTime: true,
+                                           invalidMessage: "开始时间不能晚于预计完成时间", isValid: { $0 <= end }) { start = $0 }
+                    }
+                    LabeledContentRow("预计完成") {
+                        BusinessDateButton(title: "预计完成时间", date: end, includesTime: true,
+                                           invalidMessage: "预计完成时间不能早于开始时间", isValid: { $0 >= start }) { end = $0 }
+                    }
                     Button(equipment?.name ?? "选择设备") { chooseEquipment = true }
                     Button(staff.isEmpty ? "选择保养人员" : staff.map(\.name).joined(separator: "、")) {
                         chooseStaff = true
@@ -1073,6 +1095,24 @@ struct MaintainFillScreen: View {
             dismiss()
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+}
+
+private struct LabeledContentRow<Content: View>: View {
+    let title: String
+    let content: () -> Content
+
+    init(_ title: String, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.content = content
+    }
+
+    var body: some View {
+        HStack {
+            Text(title)
+            Spacer()
+            content().multilineTextAlignment(.trailing)
         }
     }
 }
