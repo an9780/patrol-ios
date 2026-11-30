@@ -9,7 +9,7 @@ enum C {
     static let gradStart = Color(hex: 0x4C76F8)    // bg_patrol_task_detail 渐变起
     static let gradEnd = Color(hex: 0x2541EF)      // 渐变止
     static let pointUncom = Color(hex: 0xF9F9F9)   // bg_patrol_point_uncom
-    static let pointCom = Color(hex: 0xE2FFFF)
+    static let pointCom = Color(hex: 0xE2EDFB)
     static let pointArea = Color(hex: 0x828585)    // bg_patrol_point_area
     static let errorYellow = Color(hex: 0xFF8400)  // error_yellow
     static let grayText = Color(hex: 0xA8A8A8)     // gray_text
@@ -200,7 +200,7 @@ final class AppState: ObservableObject {
         plants = []
         totalLoginHours = ""
         lastLogin = ""
-        Net.shared.clear()
+        Net.shared.endSession()
         loggedIn = false
     }
 }

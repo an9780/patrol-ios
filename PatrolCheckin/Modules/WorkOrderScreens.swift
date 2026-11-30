@@ -14,11 +14,20 @@ struct FaultDetailScreen: View {
     @State private var cost = ""
     @State private var chosenSolver: FormOption?
     @State private var choosingSolver = false
+    @State private var fault: FormOption?
+    @State private var choosingFault = false
     @State private var busy = false
     @State private var message: String?
 
     private let methods = ["内部处理", "外包处理", "联合处理"]
     private var solver: FormOption? { chosenSolver ?? app.currentUserOption }
+    private var mayDeleteAttachments: Bool {
+        let userID = Net.shared.userid
+        let authorID = Net.str(report.raw, "insuser")
+        let owner = authorID.isEmpty ? Net.str(report.raw, "submitUser") : authorID
+        let status = Net.str(report.raw, "status")
+        return !busy && !userID.isEmpty && owner == userID && (status.isEmpty || status == "2")
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -34,8 +43,14 @@ struct FaultDetailScreen: View {
                     let remark = Net.str(report.raw, "remark")
                     if !remark.isEmpty { workOrderValue("备注", remark) }
                 }
-                WorkOrderAttachments(masterID: report.id, abnormal: true)
+                WorkOrderAttachments(masterID: report.id, abnormal: true, mayDelete: mayDeleteAttachments)
                 Section("生成缺陷") {
+                    Button { choosingFault = true } label: {
+                        workOrderValue("故障库", fault?.name ?? "选填")
+                    }
+                    if fault != nil {
+                        Button("清除故障条目", role: .destructive) { fault = nil }
+                    }
                     Picker("处理方式", selection: $handling) {
                         ForEach(methods.indices, id: \.self) { Text(methods[$0]).tag($0) }
                     }
@@ -56,6 +71,9 @@ struct FaultDetailScreen: View {
         .sheet(isPresented: $choosingSolver) {
             UserPickerScreen(multiple: false, preselected: solver.map { [$0] } ?? []) { chosenSolver = $0.first }
         }
+        .sheet(isPresented: $choosingFault) {
+            FaultLibraryPicker(selectedID: fault?.id) { fault = $0 }
+        }
     }
 
     private func createDefect() async {
@@ -75,7 +93,7 @@ struct FaultDetailScreen: View {
                 ["maintenanceWay": String(handling), "plannedenddt": Self.dateFormat.string(from: due),
                  "solver": solver.id, "solverName": solver.name, "planMoney": amount.isEmpty ? "0" : amount,
                  "equipmentIds": Net.str(report.raw, "equipmentIds"), "equipmentNames": "", "problemcontent": "",
-                 "companyid": company, "ids": report.id, "faultLibraryId": ""])
+                 "companyid": company, "ids": report.id, "faultLibraryId": fault?.id ?? ""])
             guard Net.isOK(raw) || [1, 2].contains(raw as? Int ?? 0) || ["1", "2"].contains(raw as? String ?? "") else {
                 throw APIError.message(Net.message(raw, fallback: "生成缺陷失败"))
             }
@@ -100,9 +118,27 @@ enum WorkOrderNode: String {
     case handle, audit
     case commonHandle = "common_handle"
     case commonAudit = "common_audit"
+    case workEvaluate = "work_evaluate"
 
     var isAudit: Bool { self == .audit || self == .commonAudit }
     var supportsHandoff: Bool { self == .commonHandle || self == .commonAudit }
+    var supportsClaim: Bool { self != .commonAudit && self != .workEvaluate }
+
+    static func fromStatus(_ raw: String) -> Self? {
+        let status = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return status.contains(Self.workEvaluate.rawValue) ? .workEvaluate : Self(rawValue: status)
+    }
+
+    static func detailParameters(taskID: String, order: [String: Any], node: Self?) -> [String: String] {
+        let task = Net.dict(order["task"])
+        let processIDs = [Net.str(order, "processInstanceId"),
+                          Net.str(Net.dict(order["processInstance"]), "id"),
+                          Net.str(task, "processInstanceId")]
+        let processID = processIDs.first { !$0.isEmpty } ?? ""
+        var params = ["taskId": taskID, "processInstanceId": processID]
+        if let node, node.isAudit { params["unitId"] = node.rawValue }
+        return params
+    }
 
     static func assignee(taskID: String, listed: [String: Any], detail: [String: Any]) -> String {
         let authoritative = Net.str(detail, "id") == taskID && detail["assignee"] != nil ? detail : listed
@@ -141,6 +177,10 @@ struct FaultAuditScreen: View {
     @State private var materials = ""
     @State private var serviceDate = Date()
     @State private var opinion = ""
+    @State private var evaluationOpinion = ""
+    @State private var staffRating = 0
+    @State private var resultRating = 0
+    @State private var evaluationSaved = false
     @State private var actualCost = ""
     @State private var fieldValues: [Int: String] = [:]
     @State private var selectedHandler: FormOption?
@@ -178,7 +218,7 @@ struct FaultAuditScreen: View {
 
     private var task: [String: Any] { Net.dict(order.raw["task"]) }
     private var node: WorkOrderNode? {
-        WorkOrderNode(rawValue: Net.str(task, "status").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        WorkOrderNode.fromStatus(Net.str(task, "status"))
     }
     private var audit: Bool { node?.isAudit == true }
     private var supportsHandoff: Bool { node?.supportsHandoff == true }
@@ -188,7 +228,7 @@ struct FaultAuditScreen: View {
     }
     private var isUnassigned: Bool { assignment.isEmpty }
     private var isMine: Bool { WorkOrderNode.isAssigned(to: Net.shared.userid, assignee: assignment, claimedBy: claimedBy) }
-    private var canClaim: Bool { supportsWorkflow && !audit && isUnassigned && !isMine && !Net.shared.userid.isEmpty }
+    private var canClaim: Bool { node?.supportsClaim == true && isUnassigned && !isMine && !Net.shared.userid.isEmpty }
     private var showsForm: Bool { !loading && loadError == nil && supportsWorkflow && !workflow.isEmpty }
     private var mayEdit: Bool { isMine || canClaim }
     private var routeRequest: Bool? { showsForm && mayEdit ? passed : nil }
@@ -227,6 +267,14 @@ struct FaultAuditScreen: View {
                     if isMine && node == .commonHandle {
                         Button { choosingParts = true } label: { Label("设备备件", systemImage: "wrench.and.screwdriver") }
                             .disabled(busy)
+                    }
+                    if isMine && node == .commonHandle && !recordID.isEmpty {
+                        NavigationLink {
+                            WorkOrderRepairItemsScreen(recordID: recordID)
+                        } label: {
+                            Label("故障部件登记", systemImage: "checklist")
+                        }
+                        .disabled(busy)
                     }
                 }
                 workOrderActions
@@ -291,7 +339,7 @@ struct FaultAuditScreen: View {
                     .font(.footnote).foregroundStyle(.secondary)
                     .padding(.horizontal, 16)
             }
-            workOrderSubmit(canClaim ? "领取工单" : (audit ? "提交审核" : "提交处理结果"), busy: busy) {
+            workOrderSubmit(canClaim ? "领取工单" : submitTitle, busy: busy) {
                 Task {
                     if canClaim { await act(receiver: nil) }
                     else { await submitWorkflow() }
@@ -301,6 +349,11 @@ struct FaultAuditScreen: View {
             .accessibilityIdentifier("work-order-submit")
         }
         .background(Color(uiColor: .systemGroupedBackground))
+    }
+
+    private var submitTitle: String {
+        if node == .workEvaluate { return evaluationSaved ? "继续提交流程" : "提交评价" }
+        return audit ? "提交审核" : "提交处理结果"
     }
 
     private var workflowSubmitHint: String? {
@@ -361,8 +414,21 @@ struct FaultAuditScreen: View {
     }
 
     private var workflowForm: some View {
-        Section(audit ? "审核工单" : "填写处理结果") {
-            if audit {
+        Section(node == .workEvaluate ? "维修评价" : (audit ? "审核工单" : "填写处理结果")) {
+            if node == .workEvaluate {
+                Group {
+                    Picker("维修人员评分", selection: $staffRating) {
+                        Text("未评分").tag(0)
+                        ForEach(1...5, id: \.self) { Text("\($0) 星").tag($0) }
+                    }
+                    Picker("维修结果评分", selection: $resultRating) {
+                        Text("未评分").tag(0)
+                        ForEach(1...5, id: \.self) { Text("\($0) 星").tag($0) }
+                    }
+                    TextField("评价意见", text: $evaluationOpinion)
+                }
+                .disabled(evaluationSaved)
+            } else if audit {
                 Picker("审核结果", selection: $passed) {
                     Text("通过").tag(true)
                     Text("驳回").tag(false)
@@ -460,11 +526,7 @@ struct FaultAuditScreen: View {
         loading = true
         loadError = nil
         defer { loading = false }
-        let process = Net.str(Net.dict(order.raw["processInstance"]), "id")
-        let unit = Net.str(Net.dict(order.raw["businessEntity"]), "unitId")
-        let resolvedProcess = process.isEmpty ? Net.str(task, "processInstanceId") : process
-        var params = ["taskId": order.id, "processInstanceId": resolvedProcess]
-        if audit { params["unitId"] = unit.isEmpty ? app.unit : unit }
+        let params = WorkOrderNode.detailParameters(taskID: order.id, order: order.raw, node: node)
         do {
             let action = audit ? "showAuditDetail" : "showHandleDetail"
             let raw = try await Net.shared.query("SIPAIIS_Equipment/maintenance/\(action).do", params)
@@ -548,8 +610,11 @@ struct FaultAuditScreen: View {
         let result = outcome.trimmingCharacters(in: .whitespacesAndNewlines)
         let reason = opinion.trimmingCharacters(in: .whitespacesAndNewlines)
         let cost = actualCost.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard audit ? (passed || !reason.isEmpty) : !result.isEmpty else {
-            actionError = audit ? "请填写驳回意见。" : "请填写处理结果。"
+        let evaluating = node == .workEvaluate
+        let evaluation = evaluationOpinion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let missingText = evaluating ? evaluation.isEmpty : (audit ? !passed && reason.isEmpty : result.isEmpty)
+        guard !missingText else {
+            actionError = evaluating ? "请填写评价意见。" : (audit ? "请填写驳回意见。" : "请填写处理结果。")
             return
         }
         guard cost.isEmpty || (Decimal(string: cost) ?? -1) >= 0 else { actionError = "请输入有效的实际费用。"; return }
@@ -594,12 +659,25 @@ struct FaultAuditScreen: View {
             }
             let endpoint = audit ? "SIPAIIS_Equipment/maintenance/doAuditDetail.do"
                 : "SIPAIIS_Equipment/maintenance/doHandleDetail.do"
+            if evaluating && !evaluationSaved {
+                let raw = try await Net.shared.post("SIPAIIS_Equipment/maintenance/updateDetail.do",
+                    ["id": businessID, "baseOpinion": evaluation,
+                     "judgemaintainerstaff": String(staffRating), "judgeresult": String(resultRating)])
+                guard ["1", "2"].contains(Net.str(Net.dict(raw), "res")) else {
+                    throw APIError.message(Net.message(raw, fallback: "后台未确认保存评价"))
+                }
+                evaluationSaved = true
+            }
             let raw = try await Net.shared.post(endpoint, fields)
             guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "后台未确认提交")) }
-            app.show(audit ? "工单审核已提交" : "工单处理结果已提交")
+            app.show(evaluating ? "维修评价已提交" : (audit ? "工单审核已提交" : "工单处理结果已提交"))
             onChanged()
             dismiss()
-        } catch { actionError = error.localizedDescription }
+        } catch {
+            actionError = evaluating && evaluationSaved
+                ? "评价已保存，工单流程提交失败。\(error.localizedDescription)"
+                : error.localizedDescription
+        }
     }
 
     private func jsonString(_ value: Any) throws -> String {
@@ -657,12 +735,21 @@ struct FaultAuditScreen: View {
 struct WorkOrderAttachments: View {
     let masterID: String
     let abnormal: Bool
-    @State private var files: [FlowFileItem] = []
+    var mayDelete = false
+    @State private var files: [Attachment] = []
     @State private var loading = true
     @State private var loadError: String?
     @State private var downloadError: String?
     @State private var opening: String?
     @State private var preview: URL?
+    @State private var pendingDeletion: Attachment?
+    @State private var deleting = false
+
+    private struct Attachment: Identifiable {
+        let file: FlowFileItem
+        let serverKey: String?
+        var id: String { file.id }
+    }
 
     private var namespace: String { abnormal ? "maintenanceproblemfile" : "taskmaterial" }
 
@@ -676,7 +763,8 @@ struct WorkOrderAttachments: View {
             } else if files.isEmpty {
                 Text("暂无附件").foregroundStyle(.secondary)
             }
-            ForEach(files) { file in
+            ForEach(files) { attachment in
+                let file = attachment.file
                 Button { Task { await open(file) } } label: {
                     HStack {
                         Label(file.filename, systemImage: "paperclip")
@@ -684,12 +772,25 @@ struct WorkOrderAttachments: View {
                         if opening == file.id { ProgressView() }
                     }
                 }
-                .disabled(opening != nil)
+                .disabled(opening != nil || deleting)
+                .swipeActions(allowsFullSwipe: false) {
+                    if abnormal && mayDelete && attachment.serverKey != nil {
+                        Button(role: .destructive) { pendingDeletion = attachment } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                        .disabled(opening != nil || deleting)
+                    }
+                }
             }
             if let downloadError { Text(downloadError).font(.footnote).foregroundStyle(.red) }
         }
         .task(id: masterID) { await load() }
         .quickLookPreview($preview)
+        .alert(item: $pendingDeletion) { attachment in
+            Alert(title: Text("删除已上传附件？"), message: Text(attachment.file.filename),
+                  primaryButton: .destructive(Text("删除")) { Task { await remove(attachment) } },
+                  secondaryButton: .cancel())
+        }
     }
 
     private func load() async {
@@ -711,8 +812,10 @@ struct WorkOrderAttachments: View {
                 let path = Net.str(row, "filepath")
                 guard !path.isEmpty, seen.insert(path).inserted else { return nil }
                 let name = Net.str(row, "fileName")
-                return FlowFileItem(id: path, filename: name.isEmpty ? String(path.split(separator: "/").last ?? "附件") : name,
-                                    filepath: path)
+                let file = FlowFileItem(id: path,
+                    filename: name.isEmpty ? String(path.split(separator: "/").last ?? "附件") : name, filepath: path)
+                let key = Net.str(row, "id").trimmingCharacters(in: .whitespacesAndNewlines)
+                return Attachment(file: file, serverKey: key.isEmpty || key.lowercased() == "null" ? nil : key)
             }
         } catch {
             if !Task.isCancelled { loadError = error.localizedDescription }
@@ -720,13 +823,32 @@ struct WorkOrderAttachments: View {
     }
 
     private func open(_ file: FlowFileItem) async {
-        guard opening == nil else { return }
+        guard opening == nil, !deleting else { return }
         opening = file.id
         downloadError = nil
         defer { opening = nil }
         do {
             preview = try await Net.shared.downloadWorkOrderFile(path: file.filepath, namespace: namespace,
                                                                  displayName: file.filename)
+        } catch {
+            downloadError = error.localizedDescription
+        }
+    }
+
+    private func remove(_ attachment: Attachment) async {
+        guard abnormal, mayDelete, !deleting, opening == nil,
+              files.contains(where: { $0.id == attachment.id && $0.serverKey == attachment.serverKey }),
+              let key = attachment.serverKey else { return }
+        deleting = true
+        downloadError = nil
+        defer { deleting = false }
+        do {
+            let raw = try await Net.shared.post("SIPAIIS_Base/base/deleteInputFile.do",
+                ["key": key, "nameSpace": namespace, "tbName": "tb_maintenance_problem_fille"])
+            guard Net.dict(raw)["suc"] as? Bool == true else {
+                throw APIError.message(Net.message(raw, fallback: "后台未确认删除附件"))
+            }
+            files.removeAll { $0.id == attachment.id }
         } catch {
             downloadError = error.localizedDescription
         }

@@ -96,7 +96,7 @@ final class PatrolUITests: XCTestCase {
         XCTAssertTrue(settings.waitForExistence(timeout: 15))
         settings.tap()
         app.buttons["关于软件"].tap()
-        XCTAssertTrue(app.staticTexts["版本 1.06"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["版本 1.07"].waitForExistence(timeout: 10))
         app.buttons["版本信息"].tap()
         XCTAssertTrue(app.staticTexts["omp.gdgyep.com"].waitForExistence(timeout: 5))
         let shot = XCTAttachment(screenshot: app.screenshot())
@@ -133,6 +133,13 @@ final class PatrolUITests: XCTestCase {
         XCTAssertTrue(app.buttons["shift-temp"].exists)
         XCTAssertFalse(daily.exists)
         app.buttons["dailyTab"].tap()
+        let secondShift = app.buttons["shift-daily-next"]
+        XCTAssertTrue(secondShift.waitForExistence(timeout: 10))
+        secondShift.tap()
+        XCTAssertTrue(app.buttons["point-daily-next-0"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["point-daily-0"].exists)
+        app.buttons["返回任务列表"].tap()
+        XCTAssertTrue(daily.waitForExistence(timeout: 10))
         daily.tap()
         let point = app.buttons["point-daily-0"]
         XCTAssertTrue(point.waitForExistence(timeout: 10))

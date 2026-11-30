@@ -192,6 +192,7 @@ final class PatrolStore: ObservableObject {
     func loadDetail(_ id: String) async throws {
         guard !demonstration else { return }
         let points = try await loadPoints(recordId: id)
+        try Task.checkCancellation()
         if let index = shifts.firstIndex(where: { $0.id == id }) {
             shifts[index].points = points
         }
@@ -368,6 +369,7 @@ final class PatrolStore: ObservableObject {
             return shift
         }
         return [make("daily", "日常巡检（演示）", false, ["进水泵房", "配电间"]),
+                make("daily-next", "第二班巡检（演示）", false, ["出水池"]),
                 make("temp", "临时巡检（演示）", true, ["仪表间"])]
     }
 }
@@ -385,6 +387,7 @@ struct PatrolScreen: View {
     @State private var tabIndex = 0        // 0=日常 1=临时
     @State private var listVisible = false
     @State private var didPullToRefresh = false
+    @State private var selectedShiftID: String?
 
     var body: some View {
         Group {
@@ -404,6 +407,10 @@ struct PatrolScreen: View {
     private var taskList: some View {
         content
             .navigationBarHidden(true)
+            .push(item: $selectedShiftID) { id in
+                PatrolDetailScreen(store: store, shiftId: id)
+                    .id(id)
+            }
             .onAppear { listVisible = true }
             .onDisappear { listVisible = false }
     }
@@ -458,43 +465,36 @@ struct PatrolScreen: View {
             // 列表
             TimelineView(.everyMinute) { clock in
                 List {
-                    Group {
-                        if store.loading && store.shifts.isEmpty {
-                            ProgressView().frame(maxWidth: .infinity)
-                        } else if visibleShifts.isEmpty {
-                            EmptyHint(text: store.error ?? "暂无任务")
-                        } else {
-                            VStack(spacing: 0) {
-                                if let error = store.error {
-                                    Text(error).font(.footnote).foregroundColor(C.sub).padding(8)
-                                } else if didPullToRefresh, let updatedAt = store.updatedAt {
-                                    Text("上次更新 " + updatedAt.formatted(.dateTime.hour().minute()))
-                                        .font(.footnote).foregroundColor(C.sub).padding(8)
-                                        .accessibilityIdentifier("patrol-last-refresh")
-                                }
-                                ForEach(visibleShifts) { s in
-                                    NavigationLink {
-                                        PatrolDetailScreen(store: store, shiftId: s.id)
-                                    } label: {
-                                        shiftCard(s, phase: s.phase(at: clock.date))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityIdentifier("shift-" + s.id)
-                                }
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.top, 2)
-                        }
+                    if store.loading && store.shifts.isEmpty {
+                        ProgressView().frame(maxWidth: .infinity).listRowSeparator(.hidden)
+                    } else if visibleShifts.isEmpty {
+                        EmptyHint(text: store.error ?? "暂无任务").listRowSeparator(.hidden)
+                    } else if let error = store.error {
+                        Text(error).font(.footnote).foregroundColor(C.sub).listRowSeparator(.hidden)
+                    } else if didPullToRefresh, let updatedAt = store.updatedAt {
+                        Text("上次更新 " + updatedAt.formatted(.dateTime.hour().minute()))
+                            .font(.footnote).foregroundColor(C.sub)
+                            .accessibilityIdentifier("patrol-last-refresh")
+                            .listRowSeparator(.hidden)
                     }
-                    .listRowInsets(EdgeInsets())
-                    .listRowSeparator(.hidden)
+                    ForEach(visibleShifts) { shift in
+                        Button { selectedShiftID = shift.id } label: {
+                            shiftCard(shift, phase: shift.phase(at: clock.date))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("shift-" + shift.id)
+                        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 0, trailing: 8))
+                        .listRowSeparator(.hidden)
+                    }
                 }
                 .listStyle(.plain)
                 .refreshable { await refreshTasks() }
                 .accessibilityIdentifier("patrol-task-list")
-                .background(Color(hex: 0xFEFEFE))
+                .background(Color.white)
             }
         }
+        .background(Color.white, ignoresSafeAreaEdges: .bottom)
     }
 
     private func refreshTasks() async {
@@ -656,12 +656,14 @@ struct PatrolDetailScreen: View {
                         .padding(.horizontal, 30)
                         .padding(.bottom, 6)
                     }
-                    Text("巡检结果：" + (s.workResult.isEmpty ? "未填写" : s.workResult))
-                        .font(.footnote)
-                        .foregroundColor(.white)
-                        .lineLimit(2)
-                        .padding(.horizontal, 30)
-                        .padding(.bottom, 22)
+                    if !s.workResult.isEmpty {
+                        Text("备注：" + s.workResult)
+                            .font(.footnote)
+                            .foregroundColor(.white)
+                            .lineLimit(2)
+                            .padding(.horizontal, 30)
+                    }
+                    Spacer(minLength: 0).frame(height: 22)
                 }
             }
             .background(C.bar, ignoresSafeAreaEdges: .top)
@@ -735,12 +737,13 @@ struct PatrolDetailScreen: View {
                 .padding(.trailing, 15)
             }
             .frame(height: 62)
-            .background(Color.white)
+            .background(Color.white, ignoresSafeAreaEdges: .bottom)
         }
+        .background(Color.white, ignoresSafeAreaEdges: .bottom)
         .navigationBarHidden(true)
         .onAppear { isVisible = true }
         .onDisappear { isVisible = false }
-        .task { await loadDetails() }
+        .task(id: shiftId) { await loadDetails() }
         .alert("确认提交巡检任务", isPresented: $confirmSubmission) {
             Button("取消", role: .cancel) { }
             Button("提交") { Task { await submit(remarks: pendingRemarks) } }
@@ -771,9 +774,11 @@ struct PatrolDetailScreen: View {
     private func loadDetails() async {
         loadingDetails = true
         detailsError = nil
+        defer { loadingDetails = false }
         do { try await store.loadDetail(shiftId) }
-        catch { detailsError = error.localizedDescription }
-        loadingDetails = false
+        catch {
+            if !Task.isCancelled { detailsError = error.localizedDescription }
+        }
     }
 
     private func prepareSubmission() {
@@ -891,7 +896,7 @@ struct PatrolDetailScreen: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PatrolPointCardStyle())
-        .disabled(loadingDetails || p.isDone || submitting || submittingShift)
+        .disabled(loadingDetails || p.isDone || submitting || submittingShift || shift?.isSubmitted == true)
         .accessibilityIdentifier("point-" + p.id)
         .accessibilityValue(submitting ? "正在打卡" : pointStatus)
     }

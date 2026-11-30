@@ -3,6 +3,20 @@ import XCTest
 @testable import PatrolCheckin
 
 final class PatrolAndSessionTests: XCTestCase {
+    func testProductionSnapshotKeepsFlowAndDischargeQualitySeparate() {
+        let readings: [HomePlantReadings.Category: [HomePlantReadings.Reading]] = [
+            .flow: [.init(pointId: "flow", name: "出水瞬时流量", value: "12.3 m³/h", digital: false)],
+            .quality: [
+                .init(pointId: "out", name: "出水 PH", value: "7.1", digital: false),
+                .init(pointId: "in", name: "进水 PH", value: "8.2", digital: false)
+            ]
+        ]
+        let overview = ProductionBoardGroup.snapshot(readings, kind: .overview)
+        XCTAssertEqual(overview.map(\.title), ["当前水量", "当前出水水质"])
+        XCTAssertEqual(overview.last?.rows.map(\.label), ["出水 PH"])
+        XCTAssertEqual(ProductionBoardGroup.snapshot(readings, kind: .flow).first?.rows.first?.value, "12.3 m³/h")
+    }
+
     func testProductionBoardDecodesTheThreeAndroidResponseShapes() throws {
         let overview = try ProductionBoardGroup.decode(["code": "1", "result": [["name": "测试厂区", "flow": "42.1"]]], kind: .overview)
         XCTAssertEqual(overview.first?.title, "测试厂区")
@@ -18,7 +32,21 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertThrowsError(try ProductionBoardGroup.decode(["code": "10001"], kind: .quality))
     }
 
+    func testProductionBoardSeparatesEmptyResultsFromUnreadableResults() throws {
+        for kind in ProductionBoardKind.allCases {
+            XCTAssertTrue(try ProductionBoardGroup.decode(["code": "1", "result": NSNull()], kind: kind).isEmpty)
+        }
+        XCTAssertTrue(try ProductionBoardGroup.decode(["result": [String: Any]()], kind: .flow).isEmpty)
+        XCTAssertTrue(try ProductionBoardGroup.decode(["result": ["monFlow": NSNull()]], kind: .flow).isEmpty)
+        XCTAssertThrowsError(try ProductionBoardGroup.decode(["result": ["unrecognized": "value"]], kind: .flow))
+
+        let flow = try ProductionBoardGroup.decode(["result": #"{"monFlow":0}"#], kind: .flow)
+        XCTAssertEqual(flow.first?.rows.first?.value, "0")
+    }
+
     func testAutomaticCameraFallbackTriesSeparateLiveProtocolsOnce() throws {
+        XCTAssertTrue(CameraPlaybackOption.automatic.usesTCP)
+        XCTAssertFalse(CameraPlaybackOption.rtsp.usesTCP)
         XCTAssertEqual(CameraPlaybackOption.automatic.nextAutomaticLiveOption, .hls)
         XCTAssertEqual(CameraPlaybackOption.hls.nextAutomaticLiveOption, .rtmp)
         XCTAssertNil(CameraPlaybackOption.rtmp.nextAutomaticLiveOption)
@@ -26,6 +54,24 @@ final class PatrolAndSessionTests: XCTestCase {
         let rtmp = try XCTUnwrap(URL(string: "rtmps://example.invalid/live"))
         XCTAssertTrue(CameraPlaybackOption.rtmp.accepts(rtmp))
         XCTAssertFalse(CameraPlaybackOption.hls.accepts(rtmp))
+    }
+
+    func testWorkOrderDetailUsesOriginalWorkflowParameters() {
+        let order: [String: Any] = [
+            "processInstanceId": "order-process",
+            "processInstance": ["id": "other-process"],
+            "task": ["processInstanceId": "task-process"],
+            "businessEntity": ["unitId": "plant"]
+        ]
+        XCTAssertEqual(WorkOrderNode.detailParameters(taskID: "task", order: order, node: .audit),
+                       ["taskId": "task", "processInstanceId": "order-process", "unitId": "audit"])
+        XCTAssertEqual(WorkOrderNode.detailParameters(taskID: "task", order: order, node: .commonAudit)["unitId"],
+                       "common_audit")
+        XCTAssertNil(WorkOrderNode.detailParameters(taskID: "task", order: order, node: .handle)["unitId"])
+        XCTAssertTrue(WorkOrderNode.audit.supportsClaim)
+        XCTAssertFalse(WorkOrderNode.commonAudit.supportsClaim)
+        XCTAssertEqual(WorkOrderNode.fromStatus("work_evaluate"), .workEvaluate)
+        XCTAssertFalse(WorkOrderNode.workEvaluate.supportsClaim)
     }
 
     func testWorkOrderOnlyUsesAssignmentFromMatchingTaskAndSession() {

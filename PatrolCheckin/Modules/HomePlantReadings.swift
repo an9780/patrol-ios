@@ -5,7 +5,7 @@ struct HomePlantReadings: View {
     @Environment(\.scenePhase) private var scenePhase
     let unit: String
 
-    private struct Reading: Identifiable {
+    struct Reading: Identifiable {
         var id: String { pointId + "/" + name }
         let pointId: String
         let name: String
@@ -13,7 +13,7 @@ struct HomePlantReadings: View {
         let digital: Bool
     }
 
-    private enum Category: String, CaseIterable {
+    enum Category: String, CaseIterable {
         case quality, flow, instrument, equipment
 
         var title: String {
@@ -105,54 +105,9 @@ struct HomePlantReadings: View {
         }
         defer { if loadID == id { loading = false } }
         do {
-            let raw = try await Net.shared.query(
-                "SIPAIIS_DataCenter/zone/getBizWaterDataByFile4GY.do",
-                ["unitId": unit, "ng": ""])
+            let next = try await Self.fetch(unit: unit)
             try Task.checkCancellation()
             guard loadID == id else { return }
-            let root = Net.dict(raw)
-            let payload = root["result"] ?? root["data"] ?? raw
-            let decoded = Net.objectRows(payload)
-            let candidate = decoded?.first ?? Net.dict(payload)
-            guard decoded?.isEmpty == true || Category.allCases.contains(where: { candidate[$0.rawValue] != nil }) else {
-                throw APIError.message("服务器未返回厂区指标配置")
-            }
-            var next: [Category: [Reading]] = [:]
-            for category in Category.allCases {
-                let entries = Net.array(candidate, key: category.rawValue)
-                let rows: [Reading]
-                switch category {
-                case .equipment:
-                    rows = entries.flatMap { item -> [Reading] in
-                        let name = Net.str(item, "name")
-                        guard !name.isEmpty else { return [] }
-                        return [Reading(pointId: Net.str(item, "runMPointId"), name: name + "运行", value: PlantReadingValue.clean(Net.str(item, "runStatus")), digital: true),
-                                Reading(pointId: Net.str(item, "faultMPointId"), name: name + "故障", value: PlantReadingValue.clean(Net.str(item, "faultStatus")), digital: true)]
-                    }
-                case .instrument:
-                    rows = entries.flatMap { item -> [Reading] in
-                        let options = Net.array(item, key: "option")
-                        if options.isEmpty { return reading(item).map { [$0] } ?? [] }
-                        return options.compactMap { reading($0, group: Net.str(item, "name")) }
-                    }
-                case .quality, .flow:
-                    let readings = entries.flatMap { group in
-                        let options = Net.array(group, key: "option")
-                        if options.isEmpty {
-                            guard group["value"] != nil || group["mpointId"] != nil else { return [] as [Reading] }
-                            return reading(group).map { [$0] } ?? []
-                        }
-                        return options.compactMap { reading($0, group: Net.str(group, "name")) }
-                    }
-                    let outflow = readings.filter { $0.name.hasPrefix("出水") }
-                    let inflow = readings.filter { $0.name.hasPrefix("进水") }
-                    let other = readings.filter { !$0.name.hasPrefix("出水") && !$0.name.hasPrefix("进水") }
-                    rows = outflow + inflow + other
-                }
-                var seen = Set<String>()
-                let visible = rows.filter { FormOption.showsProcessItem($0.name) && seen.insert($0.id).inserted }
-                next[category] = category == .flow ? visible : visible.filter { !$0.value.isEmpty } + visible.filter { $0.value.isEmpty }
-            }
             readings = next
             displayedUnit = unit
             error = nil
@@ -161,7 +116,57 @@ struct HomePlantReadings: View {
         }
     }
 
-    private func reading(_ item: [String: Any], group: String = "") -> Reading? {
+    static func fetch(unit: String) async throws -> [Category: [Reading]] {
+        let raw = try await Net.shared.query(
+            "SIPAIIS_DataCenter/zone/getBizWaterDataByFile4GY.do",
+            ["unitId": unit, "ng": ""])
+        let root = Net.dict(raw)
+        let payload = root["result"] ?? root["data"] ?? raw
+        let decoded = Net.objectRows(payload)
+        let candidate = decoded?.first ?? Net.dict(payload)
+        guard decoded?.isEmpty == true || Category.allCases.contains(where: { candidate[$0.rawValue] != nil }) else {
+            throw APIError.message("服务器未返回厂区指标配置")
+        }
+        var next: [Category: [Reading]] = [:]
+        for category in Category.allCases {
+            let entries = Net.array(candidate, key: category.rawValue)
+            let rows: [Reading]
+            switch category {
+            case .equipment:
+                rows = entries.flatMap { item -> [Reading] in
+                    let name = Net.str(item, "name")
+                    guard !name.isEmpty else { return [] }
+                    return [Reading(pointId: Net.str(item, "runMPointId"), name: name + "运行", value: PlantReadingValue.clean(Net.str(item, "runStatus")), digital: true),
+                            Reading(pointId: Net.str(item, "faultMPointId"), name: name + "故障", value: PlantReadingValue.clean(Net.str(item, "faultStatus")), digital: true)]
+                }
+            case .instrument:
+                rows = entries.flatMap { item -> [Reading] in
+                    let options = Net.array(item, key: "option")
+                    if options.isEmpty { return reading(item).map { [$0] } ?? [] }
+                    return options.compactMap { reading($0, group: Net.str(item, "name")) }
+                }
+            case .quality, .flow:
+                let readings = entries.flatMap { group in
+                    let options = Net.array(group, key: "option")
+                    if options.isEmpty {
+                        guard group["value"] != nil || group["mpointId"] != nil else { return [] as [Reading] }
+                        return reading(group).map { [$0] } ?? []
+                    }
+                    return options.compactMap { reading($0, group: Net.str(group, "name")) }
+                }
+                let outflow = readings.filter { $0.name.hasPrefix("出水") }
+                let inflow = readings.filter { $0.name.hasPrefix("进水") }
+                let other = readings.filter { !$0.name.hasPrefix("出水") && !$0.name.hasPrefix("进水") }
+                rows = outflow + inflow + other
+            }
+            var seen = Set<String>()
+            let visible = rows.filter { FormOption.showsProcessItem($0.name) && seen.insert($0.id).inserted }
+            next[category] = category == .flow ? visible : visible.filter { !$0.value.isEmpty } + visible.filter { $0.value.isEmpty }
+        }
+        return next
+    }
+
+    private static func reading(_ item: [String: Any], group: String = "") -> Reading? {
         let name = PlantReadingValue.clean(Net.str(item, "name"))
         guard !name.isEmpty else { return nil }
         let groupName = PlantReadingValue.clean(group).replacingOccurrences(of: "入水", with: "进水")

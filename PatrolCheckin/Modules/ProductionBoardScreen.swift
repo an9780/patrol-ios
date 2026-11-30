@@ -1,5 +1,9 @@
 import SwiftUI
 
+private struct ProductionBoardPayloadError: LocalizedError {
+    var errorDescription: String? { "后台返回的看板数据格式无法读取" }
+}
+
 enum ProductionBoardKind: String, CaseIterable, Identifiable {
     case overview = "运行概况"
     case flow = "水量统计"
@@ -60,7 +64,15 @@ struct ProductionBoardGroup: Identifiable {
         guard code.isEmpty || code == "1" else {
             throw APIError.message(Net.message(response, fallback: "看板数据读取失败"))
         }
-        let payload = envelope["result"] ?? envelope["data"] ?? response
+        let packed = envelope["result"] ?? envelope["data"] ?? response
+        let payload: Any
+        if let string = packed as? String,
+           let decoded = try? JSONSerialization.jsonObject(with: Data(string.utf8), options: .fragmentsAllowed) {
+            payload = decoded
+        } else {
+            payload = packed
+        }
+        if payload is NSNull { return [] }
         switch kind {
         case .overview:
             guard let rows = Net.objectRows(payload) else { break }
@@ -71,12 +83,13 @@ struct ProductionBoardGroup: Identifiable {
                 return Self(id: index, title: Net.str(row, "name"), rows: metrics)
             }
         case .flow:
-            let row = Net.dict(payload)
-            let metrics = values(row, fields: [("instantaneousFlow", "瞬时流量"),
-                                               ("yesterdayFlow", "昨日水量"), ("monFlow", "累计水量")])
-            if metrics.isEmpty, !row.isEmpty { break }
-            if payload is NSNull || Net.objectRows(payload)?.isEmpty == true { return [] }
-            guard !row.isEmpty else { break }
+            if Net.objectRows(payload)?.isEmpty == true { return [] }
+            guard let row = payload as? [String: Any] else { break }
+            let fields = [("instantaneousFlow", "瞬时流量"), ("yesterdayFlow", "昨日水量"), ("monFlow", "累计水量")]
+            if row.isEmpty { return [] }
+            guard fields.contains(where: { row[$0.0] != nil }) else { break }
+            let metrics = values(row, fields: fields)
+            guard !metrics.isEmpty else { return [] }
             return [Self(id: 0, title: "", rows: metrics)]
         case .quality:
             guard let groups = Net.objectRows(Net.dict(payload)["data"] ?? payload) else { break }
@@ -95,7 +108,26 @@ struct ProductionBoardGroup: Identifiable {
             }
             return result
         }
-        throw APIError.message("后台返回的看板数据格式无法读取")
+        throw ProductionBoardPayloadError()
+    }
+
+    static func snapshot(_ readings: [HomePlantReadings.Category: [HomePlantReadings.Reading]],
+                         kind: ProductionBoardKind) -> [Self] {
+        let flows = readings[.flow] ?? []
+        let outflowQuality = (readings[.quality] ?? []).filter { $0.name.contains("出水") }
+        let values: [(String, [HomePlantReadings.Reading])]
+        switch kind {
+        case .overview: values = [("当前水量", flows), ("当前出水水质", outflowQuality)]
+        case .flow: values = [("当前水量", flows)]
+        case .quality: values = [("当前出水水质", outflowQuality)]
+        }
+        return values.enumerated().compactMap { index, entry in
+            let rows = entry.1.filter { !$0.value.isEmpty }.enumerated().map { offset, reading in
+                Row(id: offset, label: reading.name, value: PlantReadingValue.displayValue(reading.value))
+            }
+            guard !rows.isEmpty else { return nil }
+            return Self(id: index, title: entry.0, rows: rows)
+        }
     }
 }
 
@@ -108,6 +140,7 @@ struct ProductionBoardScreen: View {
     @State private var groups: [ProductionBoardGroup] = []
     @State private var loading = false
     @State private var message: String?
+    @State private var snapshot = false
     @State private var loadID = UUID()
 
     var body: some View {
@@ -124,12 +157,20 @@ struct ProductionBoardScreen: View {
                     .padding(.bottom, 10)
             }
             List {
+                if !app.unit.isEmpty {
+                    Text("当前厂区 · " + app.unitName).font(.footnote).foregroundStyle(.secondary)
+                }
                 if loading { ProgressView("正在读取看板数据") }
                 else if let message {
                     Text(message).foregroundStyle(.secondary)
                     Button("重试") { Task { await load() } }
                 } else if groups.isEmpty {
-                    Text("暂无看板数据").foregroundStyle(.secondary)
+                    Text(kind == .flow ? "所选日期暂无水量统计，当前水量也未返回" : "当前厂区暂未返回\(kind.rawValue)数据")
+                        .foregroundStyle(.secondary)
+                    Button("重试") { Task { await load() } }
+                }
+                if snapshot && kind == .flow {
+                    Text("所选日期暂无水量统计。下方为当前厂区读数。").font(.footnote).foregroundStyle(.secondary)
                 }
                 ForEach(groups) { group in
                     Section(group.title) {
@@ -153,6 +194,7 @@ struct ProductionBoardScreen: View {
         loadID = id
         groups = []
         message = nil
+        snapshot = false
         let unit = app.unit
         let selectedKind = kind
         let from = fromDay
@@ -164,12 +206,46 @@ struct ProductionBoardScreen: View {
             return
         }
         do {
-            let result = try await selectedKind.fetch(unit: unit, from: from, through: through)
+            var qualityReadError: String?
+            if selectedKind == .quality {
+                // 单厂出水水质与首页使用同一组厂区实时指标。
+                do {
+                    try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
+                } catch {
+                    qualityReadError = error.localizedDescription
+                }
+                try Task.checkCancellation()
+                guard loadID == id, groups.isEmpty else { return }
+            }
+            let result: [ProductionBoardGroup]
+            do {
+                result = try await selectedKind.fetch(unit: unit, from: from, through: through)
+            } catch let error as ProductionBoardPayloadError {
+                if selectedKind != .quality {
+                    try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
+                }
+                if loadID == id { message = error.localizedDescription }
+                return
+            }
             try Task.checkCancellation()
-            if loadID == id { groups = result }
+            guard loadID == id else { return }
+            if result.isEmpty, selectedKind != .quality {
+                try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
+            } else {
+                groups = result
+                if result.isEmpty { message = qualityReadError }
+            }
         } catch {
             if !Task.isCancelled, loadID == id { message = error.localizedDescription }
         }
+    }
+
+    private func loadSnapshot(unit: String, kind: ProductionBoardKind, id: UUID) async throws {
+        let readings = try await HomePlantReadings.fetch(unit: unit)
+        try Task.checkCancellation()
+        guard loadID == id else { return }
+        groups = ProductionBoardGroup.snapshot(readings, kind: kind)
+        snapshot = !groups.isEmpty
     }
 
     private static let dateFormat: DateFormatter = {

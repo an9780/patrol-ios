@@ -118,7 +118,7 @@ enum CameraPlaybackOption: String, CaseIterable, Identifiable {
 
     var id: Self { self }
     var requestsHLS: Bool { self == .hls || self == .hlsVLC }
-    var usesTCP: Bool { self == .tcp || self == .software }
+    var usesTCP: Bool { self == .automatic || self == .tcp || self == .software }
     var previewType: String {
         if requestsHLS { return "hls" }
         return self == .rtmp ? "rtmp" : "rtsp"
@@ -172,6 +172,7 @@ private struct CameraDetail: View {
         let start: Date
         let end: Date
         let option: CameraPlaybackOption
+        var sourceURL: URL? = nil
         let revision = UUID()
     }
 
@@ -244,6 +245,10 @@ private struct CameraDetail: View {
                     Button("停止播放", action: stopPlayback)
                 }
                 if error != nil, let rtspFallback {
+                    Menu("用内置 VLC 重试同一地址") {
+                        Button("RTSP TCP") { retryInApp(rtspFallback, using: .tcp) }
+                        Button("RTSP TCP · 软件解码") { retryInApp(rtspFallback, using: .software) }
+                    }
                     Button("用 VLC 打开") { openInVLC(rtspFallback) }
                     Button("打开系统设置") {
                         if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
@@ -395,6 +400,13 @@ private struct CameraDetail: View {
         playbackStopped = true
     }
 
+    private func retryInApp(_ url: URL, using playback: CameraPlaybackOption) {
+        reset()
+        rtspFallback = url
+        option = playback
+        request = Request(mode: mode, start: start, end: end, option: playback, sourceURL: url)
+    }
+
     private func useFallback(for playback: AVPlayer) {
         guard player === playback else { return }
         playback.pause()
@@ -424,7 +436,9 @@ private struct CameraDetail: View {
         do {
             let directURL = CameraStreamAddress.parse(Net.str(row.raw, "url"))
             let url: URL
-            if request.option == .direct {
+            if let source = request.sourceURL {
+                url = source
+            } else if request.option == .direct {
                 guard let directURL, request.option.accepts(directURL) else {
                     throw APIError.message("摄像头目录未提供可播放的地址。")
                 }
@@ -618,16 +632,16 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             let isRTSP = ["rtsp", "rtsps"].contains(url.scheme?.lowercased() ?? "")
             worker.async {
                 var options = ["--network-caching=1500"]
-                if option == .software { options += ["--avcodec-hw=none", "--codec=avcodec,all"] }
+                if option == .software { options.append("--avcodec-hw=none") }
                 let playlist = VLCMediaListPlayer(options: options)
                 let media = VLCMedia(url: url)
                 if isRTSP && option.usesTCP { media.addOption(":rtsp-tcp") }
-                playlist.mediaPlayer.drawable = surface
                 playlist.rootMedia = media
                 DispatchQueue.main.async { self.install(playlist, media: media) }
             }
             timeout = Task { @MainActor [weak self] in
-                do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
+                let timeout: UInt64 = isRTSP ? 30_000_000_000 : 15_000_000_000
+                do { try await Task.sleep(nanoseconds: timeout) } catch { return }
                 guard let self, !self.closing else { return }
                 self.onPlayback(self.playbackFailure)
                 self.stop()
@@ -648,6 +662,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 finish()
                 return
             }
+            player.drawable = surface
             player.delegate = self
             worker.async { playlist.play() }
             checkForPicture(media)
@@ -663,15 +678,12 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         private func finish() {
             guard let player, let playlist else { return }
             player.delegate = nil
+            player.drawable = nil
             self.player = nil
             self.playlist = nil
-            worker.async {
-                withExtendedLifetime(playlist) { player.drawable = nil }
-                DispatchQueue.main.async {
-                    self.surface = nil
-                    Self.sessions.removeValue(forKey: ObjectIdentifier(self))
-                }
-            }
+            worker.async { withExtendedLifetime(playlist) {} }
+            surface = nil
+            Self.sessions.removeValue(forKey: ObjectIdentifier(self))
         }
 
         private func checkForPicture(_ media: VLCMedia) {

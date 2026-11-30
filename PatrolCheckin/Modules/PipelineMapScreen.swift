@@ -19,6 +19,7 @@ struct PipelineMapScreen: View {
     @State private var submitting: String?
     @State private var loading = true
     @State private var loadingRecords = false
+    @State private var editingNetwork = false
 
     private let patrolRoot = "SIPAIIS_Patrol/timeEfficiency"
 
@@ -50,6 +51,13 @@ struct PipelineMapScreen: View {
         }
         .background(C.bg)
         .navigationBarHidden(true)
+        .sheet(isPresented: $editingNetwork) {
+            if let map {
+                PipelineEditorScreen(plant: plant, assets: map.lines.compactMap(\.editable) + map.points.compactMap(\.editable)) {
+                    Task { await loadMap() }
+                }
+            }
+        }
         .task(id: unit) {
             if locationOnly {
                 await loadMap()
@@ -66,7 +74,15 @@ struct PipelineMapScreen: View {
 
     private var planSummary: some View {
         VStack(alignment: .leading, spacing: 10) {
-                Text(plant).font(.headline)
+                HStack {
+                    Text(plant).font(.headline)
+                    Spacer()
+                    if let map, map.lines.contains(where: { $0.editable != nil }) || map.points.contains(where: { $0.editable != nil }) {
+                        Button("编辑管网") { editingNetwork = true }
+                            .font(.subheadline)
+                            .disabled(submitting != nil)
+                    }
+                }
                 if plans.isEmpty {
                     Text(taskError ?? (loading ? "正在读取任务…" : "今日暂无管网巡检任务"))
                         .font(.subheadline).foregroundStyle(.secondary)
@@ -140,13 +156,15 @@ struct PipelineMapScreen: View {
                 mapError = nil
                 return
             }
-            let line = try PipelineMapData.layer(Net.str(config, "LINE_MAP_URL"))
-            let point = try PipelineMapData.layer(Net.str(config, "POINT_MAP_URL"))
+            let linePath = Net.str(config, "LINE_MAP_URL")
+            let pointPath = Net.str(config, "POINT_MAP_URL")
+            let line = try PipelineMapData.layer(linePath)
+            let point = try PipelineMapData.layer(pointPath)
             guard line != nil || point != nil else {
                 throw APIError.message("该厂区尚未配置管网图层")
             }
-            async let lineFeatures = PipelineMapData.features(line)
-            async let pointFeatures = PipelineMapData.features(point)
+            async let lineFeatures = PipelineMapData.features(line, kind: .line, servicePath: linePath)
+            async let pointFeatures = PipelineMapData.features(point, kind: .point, servicePath: pointPath)
             let features = try await (lineFeatures, pointFeatures)
             try Task.checkCancellation()
             map = PipelineMapData(
@@ -249,6 +267,7 @@ private struct PipelineMapData {
         let id: String
         let name: String
         let shapes: [MKShape]
+        var editable: PipelineEditableAsset? = nil
 
         var center: CLLocationCoordinate2D? {
             let bounds = shapes.compactMap { ($0 as? MKOverlay)?.boundingMapRect }
@@ -276,7 +295,7 @@ private struct PipelineMapData {
             .appendingPathComponent("FeatureServer/0/query")
     }
 
-    static func features(_ layer: URL?) async throws -> [Feature] {
+    static func features(_ layer: URL?, kind: PipelineEditableAsset.Kind, servicePath: String) async throws -> [Feature] {
         guard let layer, var url = URLComponents(url: layer, resolvingAgainstBaseURL: false) else { return [] }
         url.queryItems = ["where": "1=1", "outFields": "*", "outSR": "4326", "f": "geojson"]
             .map { URLQueryItem(name: $0.key, value: $0.value) }
@@ -287,6 +306,8 @@ private struct PipelineMapData {
         }
         let decoder = MKGeoJSONDecoder()
         let decoded = try decoder.decode(data)
+        let serviceName = servicePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "/", maxSplits: 1).last.map(String.init) ?? ""
         return decoded.compactMap { object in
             guard let feature = object as? MKGeoJSONFeature else { return nil }
             let fields = feature.properties.flatMap { try? JSONSerialization.jsonObject(with: $0) }
@@ -296,7 +317,11 @@ private struct PipelineMapData {
             let lineName = Net.str(row, "PIPE_NAME")
             let name = lineName.isEmpty ? Net.str(row, "POINT_NAME") : lineName
             let key = start.isEmpty || end.isEmpty ? Net.str(row, "POINT_CODE") : "\(start)HLXPA\(end)"
-            return Feature(id: key, name: name, shapes: feature.geometry)
+            let objectID = Net.str(row, "OBJECTID")
+            let editable = !serviceName.isEmpty && Int(objectID).map { $0 > 0 } == true
+                ? PipelineEditableAsset(kind: kind, table: serviceName, objectID: objectID, attributes: row)
+                : nil
+            return Feature(id: key, name: name, shapes: feature.geometry, editable: editable)
         }
     }
 }

@@ -66,6 +66,13 @@ final class Net {
         token = ""; userid = ""; caption = ""; bizid = ""
     }
 
+    func endSession() {
+        guard !token.isEmpty else { clear(); return }
+        let request = formRequest("SIPAIIS_Base/Login/logout.do", [:])
+        clear()
+        Task { _ = try? await session.data(for: request) }
+    }
+
     func updateSessionPassword(_ password: String, for user: String) {
         guard account == user else { return }
         refreshTask?.cancel()
@@ -239,7 +246,7 @@ final class Net {
         try await sendQuery(jsonRequest(path, json, includeToken: true))
     }
 
-    func postJSONArray(_ path: String, _ rows: [[String: String]]) async throws -> Any {
+    func postJSONArray(_ path: String, _ rows: [[String: Any]]) async throws -> Any {
         try await send(jsonRequest(path, rows, includeToken: true))
     }
 
