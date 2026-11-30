@@ -8,6 +8,38 @@ print(next(d["udid"] for runtime,devices in sorted(sets.items(), reverse=True)
            if ".iOS-" in runtime for d in devices if d["name"].startswith("iPhone")))
 ')"
 xcrun simctl bootstatus "$udid" -b
+if ! command -v mediamtx >/dev/null; then brew install mediamtx; fi
+if ! command -v ffmpeg >/dev/null; then brew install ffmpeg; fi
+fixture_dir="$(mktemp -d)"
+cat > "$fixture_dir/mediamtx.yml" <<'YAML'
+rtspAddress: 127.0.0.1:18554
+rtspTransports: [tcp]
+rtmp: no
+hls: no
+webrtc: no
+srt: no
+paths:
+  patrol-fixture: {}
+YAML
+mediamtx "$fixture_dir/mediamtx.yml" > dist/rtsp-fixture.log 2>&1 &
+rtsp_pid=$!
+trap 'kill "$rtsp_pid" 2>/dev/null || true; if [ -n "${publisher_pid:-}" ]; then kill "$publisher_pid" 2>/dev/null || true; fi' EXIT
+for _ in {1..20}; do
+  if nc -z 127.0.0.1 18554; then break; fi
+  sleep 1
+done
+ffmpeg -loglevel error -re -f lavfi -i color=c=green:s=320x180:r=15 -an \
+  -c:v libx264 -preset ultrafast -tune zerolatency -g 15 -pix_fmt yuv420p \
+  -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:18554/patrol-fixture > dist/rtsp-publisher.log 2>&1 &
+publisher_pid=$!
+for _ in {1..20}; do
+  if grep -q "is publishing to path 'patrol-fixture'" dist/rtsp-fixture.log; then break; fi
+  sleep 1
+done
+if ! grep -q "is publishing to path 'patrol-fixture'" dist/rtsp-fixture.log; then
+  cat dist/rtsp-fixture.log dist/rtsp-publisher.log
+  exit 1
+fi
 xcodebuild test -workspace PatrolCheckin.xcworkspace -scheme PatrolCheckin \
   -destination "platform=iOS Simulator,id=$udid" -parallel-testing-enabled NO \
   -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \

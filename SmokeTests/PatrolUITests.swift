@@ -11,7 +11,7 @@ final class PatrolUITests: XCTestCase {
         camera.tap()
         let retry = app.buttons["重新连接"]
         XCTAssertTrue(retry.waitForExistence(timeout: 10))
-        let back = app.navigationBars.buttons.firstMatch
+        let back = app.buttons["返回"]
         XCTAssertTrue(back.isHittable)
         back.tap()
         XCTAssertTrue(camera.waitForExistence(timeout: 10))
@@ -22,6 +22,29 @@ final class PatrolUITests: XCTestCase {
         compatibility.tap()
         XCTAssertTrue(retry.isHittable)
         back.tap()
+        XCTAssertTrue(camera.waitForExistence(timeout: 10))
+    }
+
+    func testCameraDisplaysPictureFromLocalRTSP() {
+        let app = XCUIApplication()
+        app.launchArguments.append("--camera-playback-test")
+        app.launch()
+        let camera = app.buttons["画面测试"]
+        XCTAssertTrue(camera.waitForExistence(timeout: 15))
+        camera.tap()
+        let playback = app.descendants(matching: .any)["camera-playing"].firstMatch
+        guard playback.waitForExistence(timeout: 20) else {
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "camera-picture-failure"
+            shot.lifetime = .keepAlways
+            add(shot)
+            return XCTFail("模拟器未收到内置播放器的画面输出确认")
+        }
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "camera-picture-output"
+        shot.lifetime = .keepAlways
+        add(shot)
+        app.buttons["返回"].tap()
         XCTAssertTrue(camera.waitForExistence(timeout: 10))
     }
 

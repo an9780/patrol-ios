@@ -107,6 +107,7 @@ struct VideoCatalogScreen: View {
 }
 
 private struct CameraDetail: View {
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     let row: GenericRow
@@ -134,6 +135,33 @@ private struct CameraDetail: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            BlueHeader(title: row.title, back: { dismiss() })
+            playerContent
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+        .navigationBarHidden(true)
+        .onAppear { if mode == .live, request == nil { startRequest() } }
+        .onChange(of: mode) { newMode in
+            reset()
+            if newMode == .live { startRequest() }
+        }
+        .task(id: request) {
+            if let request { await load(request) }
+        }
+        .task(id: connecting ? request?.revision : nil) {
+            guard connecting, let playback = player else { return }
+            do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
+            guard connecting, self.player === playback else { return }
+            useFallback(for: playback)
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background { stopPlayback() }
+        }
+        .onDisappear { reset() }
+    }
+
+    private var playerContent: some View {
         ScrollView {
             VStack(spacing: 16) {
                 Picker("播放方式", selection: $mode) {
@@ -142,6 +170,11 @@ private struct CameraDetail: View {
                 }
                 .pickerStyle(.segmented)
                 videoSurface
+                if stream != nil, !connecting, error == nil {
+                    Label("正在播放", systemImage: "play.fill")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("camera-playing")
+                }
                 if mode == .replay {
                     VStack(alignment: .leading, spacing: 10) {
                         Label("录像时段", systemImage: "calendar").font(.subheadline.weight(.semibold))
@@ -169,33 +202,15 @@ private struct CameraDetail: View {
                         Button("用兼容模式重试") { startRequest(compatibilityMode: true) }
                     }
                     Button("用 VLC 打开") { openInVLC(stream) }
+                    Button("打开系统设置") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    }
                 }
             }
             .padding(16)
             .frame(maxWidth: 640)
             .frame(maxWidth: .infinity)
         }
-        .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle(row.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear { if mode == .live, request == nil { startRequest() } }
-        .onChange(of: mode) { newMode in
-            reset()
-            if newMode == .live { startRequest() }
-        }
-        .task(id: request) {
-            if let request { await load(request) }
-        }
-        .task(id: connecting ? request?.revision : nil) {
-            guard connecting, let playback = player else { return }
-            do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
-            guard connecting, self.player === playback else { return }
-            useFallback(for: playback)
-        }
-        .onChange(of: scenePhase) { phase in
-            if phase == .background { stopPlayback() }
-        }
-        .onDisappear { reset() }
     }
 
     private var videoSurface: some View {
@@ -212,12 +227,15 @@ private struct CameraDetail: View {
                         }
                 } else if let stream, error == nil {
                     let currentRequest = request
-                    CameraStreamPlayer(url: stream, compatibilityMode: currentRequest?.compatibilityMode ?? false) { failure in
-                        guard request == currentRequest else { return }
-                        connecting = false
-                        if let failure { error = failure }
+                    GeometryReader { geometry in
+                        CameraStreamPlayer(url: stream, compatibilityMode: currentRequest?.compatibilityMode ?? false) { failure in
+                            guard request == currentRequest else { return }
+                            connecting = false
+                            if let failure { error = failure }
+                        }
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .id(currentRequest?.revision)
                     }
-                    .id(currentRequest?.revision)
                 }
                 if let error {
                     videoStatus(error, icon: "exclamationmark.circle")
@@ -377,6 +395,9 @@ struct CameraPlaybackPreview: View {
                 NavigationLink("连接测试") {
                     CameraDetail(row: GenericRow.from(["name": "连接测试", "url": "rtsp://127.0.0.1:1/fixture"], index: 0))
                 }
+                NavigationLink("画面测试") {
+                    CameraDetail(row: GenericRow.from(["name": "画面测试", "url": "rtsp://127.0.0.1:18554/patrol-fixture"], index: 1))
+                }
             }
             .navigationTitle("测试摄像头")
         }
@@ -431,11 +452,13 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         private static var sessions: [ObjectIdentifier: Coordinator] = [:]
         private let worker = DispatchQueue(label: "com.patrol.checkin.camera-player", qos: .userInitiated)
         private var player: VLCMediaPlayer?
+        private var playlist: VLCMediaListPlayer?
         private var surface: UIView?
         private let onPlayback: (String?) -> Void
         private var timeout: Task<Void, Never>?
         private var closing = false
-        private var waitingForPicture = false
+        private var receivedData = false
+        private var decodedVideo = false
 
         init(onPlayback: @escaping (String?) -> Void) { self.onPlayback = onPlayback }
 
@@ -451,46 +474,55 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             self.surface = surface
             let isRTSP = ["rtsp", "rtsps"].contains(url.scheme?.lowercased() ?? "")
             worker.async {
-                let player = compatibilityMode ? VLCMediaPlayer(options: ["--avcodec-hw=none"]) : VLCMediaPlayer()
+                let options = compatibilityMode ? ["--avcodec-hw=none", "--codec=avcodec,all"] : ["--network-caching=1500"]
+                let playlist = VLCMediaListPlayer(options: options)
                 let media = VLCMedia(url: url)
                 if isRTSP && compatibilityMode { media.addOption(":rtsp-tcp") }
-                player.drawable = surface
-                player.media = media
-                DispatchQueue.main.async { self.install(player) }
+                playlist.mediaPlayer.drawable = surface
+                playlist.rootMedia = media
+                DispatchQueue.main.async { self.install(playlist, media: media) }
             }
             timeout = Task { @MainActor [weak self] in
-                do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
                 guard let self, !self.closing else { return }
-                self.onPlayback(self.waitingForPicture
-                    ? "播放器已连接，但未收到可显示的画面。"
-                    : "连接视频超时，请重试或检查摄像头网络。")
+                self.onPlayback(self.playbackFailure)
                 self.stop()
             }
         }
 
-        private func install(_ player: VLCMediaPlayer) {
+        private var playbackFailure: String {
+            if decodedVideo { return "已解码视频，但画面输出失败。" }
+            if receivedData { return "已收到视频流，但未能解码出画面。" }
+            return "没有收到视频数据。请检查摄像头网络，局域网摄像头还需允许本地网络访问。"
+        }
+
+        private func install(_ playlist: VLCMediaListPlayer, media: VLCMedia) {
+            let player = playlist.mediaPlayer
             self.player = player
+            self.playlist = playlist
             if closing {
                 finish()
                 return
             }
             player.delegate = self
-            worker.async { player.play() }
+            worker.async { playlist.play() }
+            checkForPicture(media)
         }
 
         func stop() {
             guard !closing else { return }
             closing = true
             timeout?.cancel()
-            if let player { worker.async { player.stop() } }
+            if let playlist { worker.async { playlist.stop() } }
         }
 
         private func finish() {
-            guard let player else { return }
+            guard let player, let playlist else { return }
             player.delegate = nil
             self.player = nil
+            self.playlist = nil
             worker.async {
-                player.drawable = nil
+                withExtendedLifetime(playlist) { player.drawable = nil }
                 DispatchQueue.main.async {
                     self.surface = nil
                     Self.sessions.removeValue(forKey: ObjectIdentifier(self))
@@ -498,16 +530,21 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             }
         }
 
-        private func checkForPicture(_ player: VLCMediaPlayer) {
+        private func checkForPicture(_ media: VLCMedia) {
             worker.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
-                let hasPicture = player.hasVideoOut
+                let stats = media.statistics
+                let received = stats.readBytes > 0 || stats.demuxReadBytes > 0
+                let decoded = stats.decodedVideo > 0
+                let displayed = stats.displayedPictures > 0
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.closing, self.player === player else { return }
-                    if hasPicture {
+                    guard let self, !self.closing else { return }
+                    self.receivedData = self.receivedData || received
+                    self.decodedVideo = self.decodedVideo || decoded
+                    if displayed {
                         self.timeout?.cancel()
                         self.onPlayback(nil)
                     } else {
-                        self.checkForPicture(player)
+                        self.checkForPicture(media)
                     }
                 }
             }
@@ -523,13 +560,8 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                     return
                 }
                 switch state {
-                case .playing:
-                    if !self.waitingForPicture {
-                        self.waitingForPicture = true
-                        self.checkForPicture(changedPlayer)
-                    }
                 case .error:
-                    self.onPlayback("视频播放失败，请重试。若持续失败，请检查摄像头网络或播放格式。")
+                    self.onPlayback(self.playbackFailure)
                     self.stop()
                 case .ended:
                     self.onPlayback("播放已结束，可以重新连接或查询录像。")
