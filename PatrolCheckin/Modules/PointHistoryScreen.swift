@@ -300,7 +300,7 @@ private struct HistoryChart: View {
                 let top = min(max(y - height - 8, plot.minY), max(plot.minY, plot.maxY - height))
                 let box = CGRect(x: offset, y: top, width: width, height: height)
                 context.fill(Path(roundedRect: box, cornerRadius: 6), with: .color(.black.opacity(0.75)))
-                context.draw(Text(String(format: "%.10g", sample.value)).font(.system(size: 14)).foregroundColor(.white),
+                context.draw(Text(PlantReadingValue.displayValue(String(sample.value))).font(.system(size: 14)).foregroundColor(.white),
                              at: CGPoint(x: box.midX, y: box.minY + 12))
                 context.draw(Text(Self.readingDate.string(from: sample.time)).font(.system(size: 11)).foregroundColor(.white),
                              at: CGPoint(x: box.midX, y: box.minY + 31))
@@ -333,6 +333,6 @@ private struct HistoryChart: View {
             return "\(samples.count) 条历史读数"
         }
         let sample = samples[selected]
-        return String(format: "%.10g", sample.value) + "，" + Self.readingDate.string(from: sample.time)
+        return PlantReadingValue.displayValue(String(sample.value)) + "，" + Self.readingDate.string(from: sample.time)
     }
 }

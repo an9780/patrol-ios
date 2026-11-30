@@ -61,7 +61,7 @@ struct EquipmentCardScreen: View {
                 let unit = value(property, "propUnit")
                 if !name.isEmpty {
                     readingRow(name) {
-                        Text(reading.isEmpty || unit.isEmpty ? reading + unit : reading + " " + unit)
+                        Text(reading.isEmpty ? unit : PlantReadingValue.displayValue(PlantReadingValue.withUnit(reading, unit: unit)))
                             .foregroundColor(.secondary)
                     }
                 }

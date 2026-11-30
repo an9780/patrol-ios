@@ -200,6 +200,24 @@ struct PlantReadingValue: View {
         return value + " " + unit
     }
 
+    nonisolated static func displayValue(_ value: String) -> String {
+        let numberPattern = #"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"#
+        guard let digits = value.range(of: numberPattern, options: .regularExpression) else { return value }
+        let number = String(value[digits])
+        guard number.contains(".") || number.localizedCaseInsensitiveContains("e") else { return value }
+        let suffix = String(value[digits.upperBound...])
+        if let first = suffix.trimmingCharacters(in: .whitespaces).first,
+           first.isNumber || ["-", "+", ":", "."].contains(first) { return value }
+        let locale = Locale(identifier: "en_US_POSIX")
+        guard var decimal = Decimal(string: number, locale: locale), !decimal.isNaN else { return value }
+        var rounded = Decimal()
+        NSDecimalRound(&rounded, &decimal, 4, .plain)
+        if rounded == 0, decimal != 0, let tiny = Double(number), tiny.isFinite, tiny != 0 {
+            return String(format: "%.4g", locale: locale, tiny) + suffix
+        }
+        return NSDecimalNumber(decimal: rounded).stringValue + suffix
+    }
+
     private var lamp: Color {
         let alarm = ["故障", "警告", "需维护", "过载", "超时"].contains { name.contains($0) }
         let code = Double(value)
@@ -213,7 +231,8 @@ struct PlantReadingValue: View {
             Circle().fill(lamp).frame(width: 22, height: 22)
                 .accessibilityLabel(Text(value.isEmpty ? "无状态" : "状态 " + value))
         } else {
-            Text(value.isEmpty ? "—" : value).monospacedDigit().foregroundColor(valueColor)
+            Text(value.isEmpty ? "—" : Self.displayValue(value))
+                .monospacedDigit().foregroundColor(valueColor)
         }
     }
 }

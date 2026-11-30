@@ -106,6 +106,28 @@ struct VideoCatalogScreen: View {
     }
 }
 
+enum CameraPlaybackOption: String, CaseIterable, Identifiable {
+    case automatic = "自动"
+    case rtsp = "RTSP 默认"
+    case tcp = "RTSP TCP"
+    case software = "RTSP TCP · 软件解码"
+    case hls = "HLS · 系统播放器"
+    case hlsVLC = "HLS · 内置 VLC"
+    case direct = "摄像头目录地址"
+
+    var id: Self { self }
+    var requestsHLS: Bool { self == .hls || self == .hlsVLC }
+    var usesTCP: Bool { self == .tcp || self == .software }
+    var previewType: String { requestsHLS ? "hls" : "rtsp" }
+
+    func accepts(_ url: URL) -> Bool {
+        let scheme = url.scheme?.lowercased() ?? ""
+        if requestsHLS { return scheme == "https" }
+        if self == .automatic || self == .direct { return ["https", "rtsp", "rtsps"].contains(scheme) }
+        return ["rtsp", "rtsps"].contains(scheme)
+    }
+}
+
 private struct CameraDetail: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -120,6 +142,9 @@ private struct CameraDetail: View {
     @State private var connecting = false
     @State private var error: String?
     @State private var playbackStopped = false
+    @State private var option: CameraPlaybackOption = .automatic
+    @State private var results: [CameraPlaybackOption: String] = [:]
+    @State private var showingResults = false
 
     private enum Mode: String, Hashable {
         case live = "实时预览"
@@ -130,7 +155,7 @@ private struct CameraDetail: View {
         let mode: Mode
         let start: Date
         let end: Date
-        let compatibilityMode: Bool
+        let option: CameraPlaybackOption
         let revision = UUID()
     }
 
@@ -144,8 +169,12 @@ private struct CameraDetail: View {
         .onAppear { if mode == .live, request == nil { startRequest() } }
         .onChange(of: mode) { newMode in
             reset()
+            results.removeAll()
+            if option == .direct { option = .automatic }
             if newMode == .live { startRequest() }
         }
+        .onChange(of: start) { _ in resetReplayRange() }
+        .onChange(of: end) { _ in resetReplayRange() }
         .task(id: request) {
             if let request { await load(request) }
         }
@@ -171,7 +200,7 @@ private struct CameraDetail: View {
                 .pickerStyle(.segmented)
                 videoSurface
                 if stream != nil, !connecting, error == nil {
-                    Label("正在播放", systemImage: "play.fill")
+                    Label("正在播放 · \(protocolLabel)", systemImage: "play.fill")
                         .font(.footnote).foregroundStyle(.secondary)
                         .accessibilityIdentifier("camera-playing")
                 }
@@ -187,6 +216,7 @@ private struct CameraDetail: View {
                     .padding(14)
                     .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
                 }
+                playbackOptions
                 Button { startRequest() } label: {
                     Label(mode == .live ? "重新连接" : "查询录像", systemImage: mode == .live ? "arrow.clockwise" : "magnifyingglass")
                         .frame(maxWidth: .infinity, minHeight: 30)
@@ -197,10 +227,7 @@ private struct CameraDetail: View {
                 if request != nil && error == nil {
                     Button("停止播放", action: stopPlayback)
                 }
-                if error != nil, let stream, Self.isRTSP(stream), let request {
-                    if !request.compatibilityMode {
-                        Button("用兼容模式重试") { startRequest(compatibilityMode: true) }
-                    }
+                if error != nil, let stream, Self.isRTSP(stream) {
                     Button("用 VLC 打开") { openInVLC(stream) }
                     Button("打开系统设置") {
                         if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
@@ -213,6 +240,56 @@ private struct CameraDetail: View {
         }
     }
 
+    private var playbackOptions: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Menu {
+                ForEach(availableOptions) { choice in
+                    Button {
+                        option = choice
+                        if mode == .live || (request != nil && start < end) { startRequest() }
+                    } label: {
+                        if choice == option { Label(choice.rawValue, systemImage: "checkmark") }
+                        else { Text(choice.rawValue) }
+                    }
+                }
+            } label: {
+                HStack {
+                    Label("播放方案", systemImage: "slider.horizontal.3")
+                    Spacer(minLength: 8)
+                    Text(option.rawValue).multilineTextAlignment(.trailing)
+                    Image(systemName: "chevron.up.chevron.down").font(.caption2)
+                }
+                .frame(minHeight: 44)
+            }
+            .accessibilityIdentifier("camera-playback-option")
+            if !results.isEmpty {
+                DisclosureGroup("本次测试结果", isExpanded: $showingResults) {
+                    ForEach(availableOptions.filter { results[$0] != nil }) { choice in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(choice.rawValue).fontWeight(.medium)
+                            Text(results[choice] ?? "").foregroundStyle(.secondary)
+                        }
+                        .font(.footnote)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 6)
+                    }
+                }
+                .font(.subheadline)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 10)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var availableOptions: [CameraPlaybackOption] {
+        CameraPlaybackOption.allCases.filter { $0 != .direct || mode == .live }
+    }
+
+    private var protocolLabel: String {
+        stream?.scheme?.uppercased() ?? ""
+    }
+
     private var videoSurface: some View {
         Color.black
             .aspectRatio(16 / 9, contentMode: .fit)
@@ -223,15 +300,14 @@ private struct CameraDetail: View {
                             if status == .failed { useFallback(for: player) }
                         }
                         .onReceive(player.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main)) { status in
-                            if status == .playing, self.player === player { connecting = false }
+                            if status == .playing, self.player === player { reportPlayback(nil) }
                         }
                 } else if let stream, error == nil {
                     let currentRequest = request
                     GeometryReader { geometry in
-                        CameraStreamPlayer(url: stream, compatibilityMode: currentRequest?.compatibilityMode ?? false) { failure in
+                        CameraStreamPlayer(url: stream, option: currentRequest?.option ?? .automatic) { failure in
                             guard request == currentRequest else { return }
-                            connecting = false
-                            if let failure { error = failure }
+                            reportPlayback(failure)
                         }
                         .frame(width: geometry.size.width, height: geometry.size.height)
                         .id(currentRequest?.revision)
@@ -268,9 +344,22 @@ private struct CameraDetail: View {
         playbackStopped = false
     }
 
-    private func startRequest(compatibilityMode: Bool = false) {
+    private func startRequest() {
         reset()
-        request = Request(mode: mode, start: start, end: end, compatibilityMode: compatibilityMode)
+        request = Request(mode: mode, start: start, end: end, option: option)
+    }
+
+    private func resetReplayRange() {
+        guard mode == .replay else { return }
+        reset()
+        results.removeAll()
+    }
+
+    private func reportPlayback(_ failure: String?) {
+        guard let request else { return }
+        connecting = false
+        error = failure
+        results[request.option] = failure ?? "播放成功（\(protocolLabel)）"
     }
 
     private func stopPlayback() {
@@ -281,6 +370,11 @@ private struct CameraDetail: View {
     private func useFallback(for playback: AVPlayer) {
         guard player === playback else { return }
         playback.pause()
+        if request?.option == .hls {
+            player = nil
+            reportPlayback("系统播放器未能打开 HTTPS 流，可试 HLS · 内置 VLC。")
+            return
+        }
         connecting = true
         player = nil
     }
@@ -302,10 +396,16 @@ private struct CameraDetail: View {
         do {
             let directURL = CameraStreamAddress.parse(Net.str(row.raw, "url"))
             let url: URL
-            if request.mode == .live, let directURL, Self.nativeStream(directURL) {
+            if request.option == .direct {
+                guard let directURL, request.option.accepts(directURL) else {
+                    throw APIError.message("摄像头目录未提供可播放的地址。")
+                }
+                url = directURL
+            } else if request.mode == .live, request.option == .automatic,
+                      let directURL, Self.nativeStream(directURL) {
                 url = directURL
             } else if !camera.isEmpty {
-                var fields = ["indexCode": camera, "type": "hikvision", "previewType": "rtsp"]
+                var fields = ["indexCode": camera, "type": "hikvision", "previewType": request.option.previewType]
                 let endpoint: String
                 if request.mode == .live {
                     endpoint = "getCameraPreview"
@@ -316,29 +416,30 @@ private struct CameraDetail: View {
                     fields["recordLocation"] = "1"
                 }
                 let raw = try await Net.shared.queryJSON("SIPAIIS_Visual/work/camera/\(endpoint).do", fields)
-                url = try CameraStreamAddress.fromResponse(raw, liveFallback: request.mode == .live ? directURL : nil)
-            } else if let directURL, request.mode == .live, directURL.host != nil {
+                let fallback = request.mode == .live && request.option == .automatic ? directURL : nil
+                url = try CameraStreamAddress.fromResponse(raw, liveFallback: fallback)
+            } else if let directURL, request.mode == .live, !request.option.requestsHLS {
                 url = directURL
+            } else if request.option.requestsHLS {
+                throw APIError.message("摄像头缺少预览编号，无法向后台请求 HLS。")
             } else {
                 throw APIError.message("此摄像头缺少预览编号")
             }
             try Task.checkCancellation()
             guard self.request == request else { return }
-            switch url.scheme?.lowercased() {
-            case "https":
+            guard request.option.accepts(url) else {
+                let scheme = Self.isRTSP(url) ? "RTSP" : (url.scheme?.lowercased() == "https" ? "HTTPS" : "其他协议")
+                throw APIError.message("后台返回\(scheme)，当前方案无法使用。")
+            }
+            stream = url
+            connecting = true
+            if url.scheme?.lowercased() == "https", request.option != .hlsVLC {
                 let playback = AVPlayer(url: url)
                 player = playback
-                stream = url
-                connecting = true
                 playback.play()
-            case "rtsp", "rtsps":
-                stream = url
-                connecting = true
-            default:
-                throw APIError.message("该摄像头未提供 iPhone 可播放的 HTTPS 或 RTSP 视频流，请联系监控平台管理员。")
             }
         } catch {
-            if !Task.isCancelled, self.request == request { self.error = error.localizedDescription }
+            if !Task.isCancelled, self.request == request { reportPlayback(error.localizedDescription) }
         }
     }
 
@@ -408,7 +509,7 @@ struct CameraPlaybackPreview: View {
 
 private struct CameraStreamPlayer: UIViewRepresentable {
     let url: URL
-    let compatibilityMode: Bool
+    let option: CameraPlaybackOption
     let onPlayback: (String?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onPlayback: onPlayback) }
@@ -418,7 +519,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         surface.backgroundColor = .black
         surface.clipsToBounds = true
         surface.onReady = { [weak coordinator = context.coordinator] view in
-            coordinator?.play(url, compatibilityMode: compatibilityMode, in: view)
+            coordinator?.play(url, option: option, in: view)
         }
         return surface
     }
@@ -462,7 +563,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
 
         init(onPlayback: @escaping (String?) -> Void) { self.onPlayback = onPlayback }
 
-        func play(_ url: URL, compatibilityMode: Bool, in surface: UIView) {
+        func play(_ url: URL, option: CameraPlaybackOption, in surface: UIView) {
             guard Self.sessions.count < 2 else {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.closing else { return }
@@ -474,10 +575,11 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             self.surface = surface
             let isRTSP = ["rtsp", "rtsps"].contains(url.scheme?.lowercased() ?? "")
             worker.async {
-                let options = compatibilityMode ? ["--avcodec-hw=none", "--codec=avcodec,all"] : ["--network-caching=1500"]
+                var options = ["--network-caching=1500"]
+                if option == .software { options += ["--avcodec-hw=none", "--codec=avcodec,all"] }
                 let playlist = VLCMediaListPlayer(options: options)
                 let media = VLCMedia(url: url)
-                if isRTSP && compatibilityMode { media.addOption(":rtsp-tcp") }
+                if isRTSP && option.usesTCP { media.addOption(":rtsp-tcp") }
                 playlist.mediaPlayer.drawable = surface
                 playlist.rootMedia = media
                 DispatchQueue.main.async { self.install(playlist, media: media) }

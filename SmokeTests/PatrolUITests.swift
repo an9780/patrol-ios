@@ -17,9 +17,13 @@ final class PatrolUITests: XCTestCase {
         XCTAssertTrue(camera.waitForExistence(timeout: 10))
 
         camera.tap()
-        let compatibility = app.buttons["用兼容模式重试"]
-        XCTAssertTrue(compatibility.waitForExistence(timeout: 18))
-        compatibility.tap()
+        let options = app.buttons["camera-playback-option"]
+        XCTAssertTrue(options.waitForExistence(timeout: 10))
+        options.tap()
+        app.buttons["HLS · 系统播放器"].tap()
+        XCTAssertTrue(app.staticTexts["摄像头缺少预览编号，无法向后台请求 HLS。"].waitForExistence(timeout: 10))
+        options.tap()
+        app.buttons["RTSP TCP · 软件解码"].tap()
         XCTAssertTrue(retry.isHittable)
         back.tap()
         XCTAssertTrue(camera.waitForExistence(timeout: 10))
@@ -81,7 +85,7 @@ final class PatrolUITests: XCTestCase {
         XCTAssertTrue(settings.waitForExistence(timeout: 15))
         settings.tap()
         app.buttons["关于软件"].tap()
-        XCTAssertTrue(app.staticTexts["版本 1.02"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["版本 1.03"].waitForExistence(timeout: 10))
         app.buttons["版本信息"].tap()
         XCTAssertTrue(app.staticTexts["omp.gdgyep.com"].waitForExistence(timeout: 5))
         let shot = XCTAttachment(screenshot: app.screenshot())

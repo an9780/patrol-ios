@@ -3,6 +3,30 @@ import XCTest
 @testable import PatrolCheckin
 
 final class PatrolAndSessionTests: XCTestCase {
+    func testCameraPlaybackOptionsMatchReturnedTransport() throws {
+        let https = try XCTUnwrap(URL(string: "https://example.invalid/stream.m3u8"))
+        let rtsp = try XCTUnwrap(URL(string: "rtsps://example.invalid/stream"))
+
+        XCTAssertTrue(CameraPlaybackOption.hls.accepts(https))
+        XCTAssertFalse(CameraPlaybackOption.hlsVLC.accepts(rtsp))
+        XCTAssertEqual(CameraPlaybackOption.hlsVLC.previewType, "hls")
+        XCTAssertTrue(CameraPlaybackOption.software.accepts(rtsp))
+        XCTAssertFalse(CameraPlaybackOption.tcp.accepts(https))
+        XCTAssertTrue(CameraPlaybackOption.tcp.usesTCP)
+        XCTAssertFalse(CameraPlaybackOption.rtsp.usesTCP)
+        XCTAssertTrue(CameraPlaybackOption.direct.accepts(rtsp))
+    }
+    func testReadingDisplayDropsFloatingPointNoiseAndPreservesUnits() {
+        XCTAssertEqual(PlantReadingValue.displayValue("8.409700000000001"), "8.4097")
+        XCTAssertEqual(PlantReadingValue.displayValue("7.0"), "7")
+        XCTAssertEqual(PlantReadingValue.displayValue("43.900000000000001 m³/h"), "43.9 m³/h")
+        XCTAssertEqual(PlantReadingValue.displayValue("1.86340000001mg/l"), "1.8634mg/l")
+        XCTAssertEqual(PlantReadingValue.displayValue("1682216m³"), "1682216m³")
+        let tinyReading = PlantReadingValue.displayValue("0.000008")
+        XCTAssertTrue(tinyReading.localizedCaseInsensitiveContains("e"))
+        XCTAssertEqual(Double(tinyReading), 0.000008)
+    }
+
     func testReportedVolumeAndInstantaneousFlowKeepTheirOriginalValues() {
         XCTAssertEqual(PlantReadingValue.withUnit("57.86", unit: "m3/h"), "57.86 m³/h")
         XCTAssertEqual(PlantReadingValue.withUnit("517m3", unit: "m3"), "517m³")
