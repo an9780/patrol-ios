@@ -48,6 +48,17 @@ final class PatrolUITests: XCTestCase {
         shot.name = "camera-picture-output"
         shot.lifetime = .keepAlways
         add(shot)
+        let options = app.buttons["camera-playback-option"]
+        XCTAssertTrue(options.waitForExistence(timeout: 5))
+        for (choice, recording) in [("RTSP TCP", "tcp"), ("RTSP TCP · 软件解码", "software")] {
+            options.tap()
+            app.buttons[choice].tap()
+            XCTAssertTrue(playback.waitForExistence(timeout: 20), "切换到 \(choice) 后未能输出画面")
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "camera-picture-\(recording)"
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
         app.buttons["返回"].tap()
         XCTAssertTrue(camera.waitForExistence(timeout: 10))
     }
@@ -85,7 +96,7 @@ final class PatrolUITests: XCTestCase {
         XCTAssertTrue(settings.waitForExistence(timeout: 15))
         settings.tap()
         app.buttons["关于软件"].tap()
-        XCTAssertTrue(app.staticTexts["版本 1.04"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["版本 1.05"].waitForExistence(timeout: 10))
         app.buttons["版本信息"].tap()
         XCTAssertTrue(app.staticTexts["omp.gdgyep.com"].waitForExistence(timeout: 5))
         let shot = XCTAttachment(screenshot: app.screenshot())

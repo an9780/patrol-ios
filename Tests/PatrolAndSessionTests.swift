@@ -3,6 +3,27 @@ import XCTest
 @testable import PatrolCheckin
 
 final class PatrolAndSessionTests: XCTestCase {
+    func testWorkOrderHistoryKeepsFlowAndStepAttachments() throws {
+        let response: [String: Any] = ["result": [
+            "maintenanceDetail": ["id": "fixture-order"],
+            "businessUnitRecords": [[
+                "id": "fixture-step", "taskName": "任务确认", "record": "通过", "insdt": "2026-11-15 13:29:00",
+                "user": ["caption": "测试处理人"], "files": [
+                    ["filename": "现场.jpg", "filepath": "fixture/onsite.jpg"],
+                    ["filename": "重复.jpg", "filepath": "fixture/onsite.jpg"]
+                ]
+            ]]
+        ]]
+        let detail = HistoryDetailScreen.detailResponse(response)
+        XCTAssertEqual(Net.str(Net.dict(detail["maintenanceDetail"]), "id"), "fixture-order")
+        let entry = try XCTUnwrap(WorkOrderFlowEntry.decode(detail).first)
+        XCTAssertEqual(entry.node, "任务确认")
+        XCTAssertEqual(entry.record, "通过")
+        XCTAssertEqual(entry.user, "测试处理人")
+        XCTAssertEqual(entry.time, "2026-11-15 13:29:00")
+        XCTAssertEqual(entry.files.map(\.filename), ["现场.jpg"])
+    }
+
     func testOrdinaryWorkOrderNodesAreRecognizedWithoutTransfer() throws {
         let handle = try XCTUnwrap(WorkOrderNode(rawValue: "handle"))
         let audit = try XCTUnwrap(WorkOrderNode(rawValue: "audit"))

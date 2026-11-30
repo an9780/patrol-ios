@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 import UIKit
 
@@ -161,6 +162,80 @@ final class DetailStore: ObservableObject {
 
 // MARK: - 历史任务详情
 
+struct WorkOrderFlowEntry: Identifiable {
+    let id: Int
+    let node: String
+    let record: String
+    let user: String
+    let time: String
+    let files: [FlowFileItem]
+
+    static func decode(_ response: [String: Any]) -> [Self] {
+        Net.array(response, key: "businessUnitRecords").enumerated().map { index, row in
+            var paths = Set<String>()
+            let files = Net.array(row, key: "files").compactMap { file -> FlowFileItem? in
+                let path = Net.str(file, "filepath")
+                guard !path.isEmpty, paths.insert(path).inserted else { return nil }
+                let name = Net.str(file, "filename")
+                return FlowFileItem(id: path, filename: name.isEmpty ? String(path.split(separator: "/").last ?? "附件") : name,
+                                    filepath: path)
+            }
+            return Self(id: index, node: Net.str(row, "taskName"), record: Net.str(row, "record"),
+                        user: Net.str(Net.dict(row["user"]), "caption"), time: Net.str(row, "insdt"), files: files)
+        }
+    }
+}
+
+struct WorkOrderFlowSection: View {
+    let flow: [WorkOrderFlowEntry]
+    @State private var openingFile: String?
+    @State private var previewFile: URL?
+    @State private var attachmentError: String?
+
+    var body: some View {
+        Section("流程记录") {
+            if flow.isEmpty {
+                Text("暂无流程记录").foregroundStyle(.secondary)
+            }
+            ForEach(flow) { entry in
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "circle.fill").font(.system(size: 8))
+                        .foregroundStyle(C.bar).padding(.top, 6).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(entry.node.isEmpty ? "流程节点" : entry.node).font(.subheadline.weight(.semibold))
+                        if !entry.record.isEmpty { Text(entry.record).font(.subheadline).textSelection(.enabled) }
+                        let metadata = [entry.user, String(entry.time.replacingOccurrences(of: "T", with: " ").prefix(16))].filter { !$0.isEmpty }.joined(separator: "  ")
+                        if !metadata.isEmpty { Text(metadata).font(.footnote).foregroundStyle(.secondary) }
+                        ForEach(entry.files) { file in
+                            Button { Task { await openFlowFile(file) } } label: {
+                                Label(file.filename, systemImage: "paperclip")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(openingFile != nil)
+                            if openingFile == file.id { ProgressView("正在下载附件") }
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            if let attachmentError { Text(attachmentError).font(.footnote).foregroundStyle(.red) }
+        }
+        .quickLookPreview($previewFile)
+    }
+
+    private func openFlowFile(_ file: FlowFileItem) async {
+        guard openingFile == nil else { return }
+        openingFile = file.id
+        attachmentError = nil
+        defer { openingFile = nil }
+        do {
+            previewFile = try await Net.shared.downloadTaskAttachment(path: file.filepath, displayName: file.filename)
+        } catch {
+            attachmentError = error.localizedDescription
+        }
+    }
+}
+
 struct HistoryDetailScreen: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var app: AppState
@@ -169,6 +244,7 @@ struct HistoryDetailScreen: View {
     @State private var detail: [String: Any] = [:]
     @State private var loading = true
     @State private var error: String?
+    @State private var flow: [WorkOrderFlowEntry] = []
 
     private var recordID: String { Net.str(record, "id") }
 
@@ -228,8 +304,11 @@ struct HistoryDetailScreen: View {
                     if !money.isEmpty { workOrderValue("实际费用", money + " 元") }
                     let remark = Net.str(record, "remark")
                     if !remark.isEmpty { workOrderValue("备注", remark) }
+                    let materials = first(Net.str(detail, "materialOpinion"), Net.str(record, "materialOpinion"))
+                    if !materials.isEmpty { workOrderValue("材料使用", materials) }
                 }
                 if abnormal && !recordID.isEmpty { WorkOrderAttachments(masterID: recordID, abnormal: true) }
+                if (!abnormal && !loading && error == nil) || !flow.isEmpty { WorkOrderFlowSection(flow: flow) }
             }
         }
         .background(C.bg)
@@ -246,18 +325,21 @@ struct HistoryDetailScreen: View {
             let path = abnormal ? "getMaintenanceDetailsByAbnormal" : "showMaintenanceDetailView"
             let raw = try await Net.shared.query("SIPAIIS_Equipment/maintenance/\(path).do",
                 [abnormal ? "abnormalId" : "id": recordID])
-            let root = Net.dict(raw)
-            if let rows = Net.objectRows(root["result"]) ?? Net.objectRows(raw) {
-                detail = rows.first ?? [:]
-            } else {
-                let result = Net.dict(root["result"])
-                let data = Net.dict(root["data"])
-                let resolved = !result.isEmpty ? result : (!data.isEmpty ? data : root)
-                let maintenance = Net.dict(resolved["maintenanceDetail"])
-                detail = maintenance.isEmpty ? resolved : maintenance
-            }
+            try Task.checkCancellation()
+            let resolved = Self.detailResponse(raw)
+            let maintenance = Net.dict(resolved["maintenanceDetail"])
+            detail = maintenance.isEmpty ? resolved : maintenance
+            flow = WorkOrderFlowEntry.decode(resolved)
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
         }
+    }
+
+    nonisolated static func detailResponse(_ raw: Any) -> [String: Any] {
+        let root = Net.dict(raw)
+        if let rows = Net.objectRows(root["result"]) ?? Net.objectRows(raw) { return rows.first ?? [:] }
+        let result = Net.dict(root["result"])
+        let data = Net.dict(root["data"])
+        return !result.isEmpty ? result : (!data.isEmpty ? data : root)
     }
 }

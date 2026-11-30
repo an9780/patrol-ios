@@ -1,5 +1,6 @@
 import QuickLook
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct FaultDetailScreen: View {
@@ -127,6 +128,8 @@ struct FaultAuditScreen: View {
     @State private var routeDecision: Bool?
     @State private var passed = true
     @State private var outcome = ""
+    @State private var materials = ""
+    @State private var serviceDate = Date()
     @State private var opinion = ""
     @State private var actualCost = ""
     @State private var fieldValues: [Int: String] = [:]
@@ -134,12 +137,33 @@ struct FaultAuditScreen: View {
     @State private var choosingHandler = false
     @State private var importingAttachments = false
     @State private var attachments: [PendingAttachment] = []
+    @State private var photos: [PendingPhoto] = []
+    @State private var photoSource: PhotoSource?
+    @State private var photoPreview: PendingPhoto?
     @State private var uploadedCount = 0
     @State private var choosingParts = false
+    @State private var flow: [WorkOrderFlowEntry] = []
+    @State private var flowError: String?
 
     private struct PendingAttachment: Identifiable {
         let id = UUID()
         let url: URL
+    }
+
+    private struct PendingPhoto: Identifiable {
+        let id = UUID()
+        let image: UIImage
+    }
+
+    private enum PhotoSource: String, Identifiable {
+        case camera, library
+        var id: Self { self }
+    }
+
+    private var selectedImages: Binding<[UIImage]> {
+        Binding(get: { photos.map(\.image) }, set: { images in
+            photos.append(contentsOf: images.dropFirst(photos.count).map { PendingPhoto(image: $0) })
+        })
     }
 
     private var task: [String: Any] { Net.dict(order.raw["task"]) }
@@ -154,6 +178,7 @@ struct FaultAuditScreen: View {
     private var isMine: Bool { claimed || (!Net.shared.userid.isEmpty && assignment == Net.shared.userid) }
     private var canClaim: Bool { supportsWorkflow && !audit && isUnassigned && !isMine && !Net.shared.userid.isEmpty }
     private var workflow: [String: Any] { Net.dict(detail[audit ? "businessUnitAudit" : "businessUnitHandle"]) }
+    private var recordID: String { Net.str(Net.dict(detail["maintenanceDetail"]), "id") }
     private var workflowFields: [[String: Any]] { Net.array(workflow, key: "details") }
     private var handler: FormOption? { selectedHandler ?? app.currentUserOption }
     private var availableRoutes: [[String: Any]] {
@@ -191,16 +216,36 @@ struct FaultAuditScreen: View {
                 }
                 workOrderActions
                 handledHistory
+                if !flow.isEmpty { WorkOrderFlowSection(flow: flow) }
+                if let flowError {
+                    Section("流程记录") {
+                        Text(flowError).foregroundStyle(.secondary)
+                        Button("重试") { Task { await loadFlow() } }
+                    }
+                }
             }
         }
         .navigationBarHidden(true)
         .task(id: order.id) { await load() }
+        .task(id: recordID) {
+            if node == .audit, flow.isEmpty { await loadFlow() }
+        }
         .sheet(isPresented: $chooseTransfer) {
             UserPickerScreen(multiple: false) { transfer = $0.first }
         }
         .sheet(isPresented: $choosingHandler) {
             UserPickerScreen(multiple: false, preselected: handler.map { [$0] } ?? []) {
                 selectedHandler = $0.first
+            }
+        }
+        .sheet(item: $photoSource) { source in
+            CameraPicker(images: selectedImages, useCamera: source == .camera)
+        }
+        .fullScreenCover(item: $photoPreview) { photo in
+            VStack(spacing: 0) {
+                BlueHeader(title: "附件预览", back: { photoPreview = nil })
+                Image(uiImage: photo.image).resizable().scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .push(isPresented: $choosingParts) {
@@ -249,7 +294,8 @@ struct FaultAuditScreen: View {
 
     @ViewBuilder
     private var handledHistory: some View {
-        let history = Net.array(detail, key: "businessUnitHandleDetailsList")
+        let entries = Net.array(detail, key: "businessUnitHandleDetails")
+        let history = entries.isEmpty ? Net.array(detail, key: "businessUnitHandleDetailsList") : entries
         if !history.isEmpty {
             Section("处理记录") {
                 ForEach(history.indices, id: \.self) { index in
@@ -277,8 +323,11 @@ struct FaultAuditScreen: View {
                 }
                 if !passed { TextField("驳回意见", text: $opinion) }
             } else {
-                TextField("处理结果", text: $outcome)
+                TextField("维修内容", text: $outcome)
+                TextField("使用材料", text: $materials)
                 TextField("实际费用（元）", text: $actualCost).keyboardType(.decimalPad)
+                DatePicker("维修日期", selection: $serviceDate, displayedComponents: .date)
+                    .environment(\.locale, Locale(identifier: "zh_CN"))
             }
             ForEach(workflowFields.indices, id: \.self) { index in
                 let row = workflowFields[index]
@@ -302,6 +351,9 @@ struct FaultAuditScreen: View {
             }
             if requiresHandler {
                 Button { choosingHandler = true } label: { workOrderValue("接收人", handler?.name ?? "选择人员") }
+                if selectedHandler != nil, app.currentUserOption != nil {
+                    Button("选本人") { selectedHandler = nil }
+                }
             }
             ForEach(attachments) { item in
                 HStack {
@@ -311,8 +363,30 @@ struct FaultAuditScreen: View {
                         .buttonStyle(.borderless)
                 }
             }
+            ForEach(photos) { photo in
+                HStack {
+                    Button { photoPreview = photo } label: {
+                        HStack {
+                            Image(uiImage: photo.image).resizable().scaledToFill()
+                                .frame(width: 38, height: 38).clipped().cornerRadius(5)
+                            Text("查看照片")
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    Spacer()
+                    Button("移除", role: .destructive) { photos.removeAll { $0.id == photo.id } }
+                        .buttonStyle(.borderless)
+                }
+            }
             if uploadedCount > 0 { Text("已上传 \(uploadedCount) 个附件").foregroundStyle(.secondary) }
-            Button { importingAttachments = true } label: { Label("添加附件", systemImage: "plus.circle") }
+            Menu {
+                Button { photoSource = .library } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
+                Button { photoSource = .camera } label: { Label("拍照", systemImage: "camera") }
+                    .disabled(!UIImagePickerController.isSourceTypeAvailable(.camera))
+                Button { importingAttachments = true } label: { Label("从文件选择", systemImage: "folder") }
+            } label: {
+                Label("添加附件", systemImage: "plus.circle")
+            }
             Button(audit ? "提交审核" : "提交处理结果") { Task { await submitWorkflow() } }
                 .disabled(readingRoutes || destination == nil || (requiresHandler && handler == nil))
         }
@@ -333,6 +407,8 @@ struct FaultAuditScreen: View {
             workOrderValue("设备名称", Net.str(record, "equipmentNames"))
             workOrderValue("计划完成时间", Net.str(record, "plannedenddt"))
             workOrderValue("处理人", Net.str(detail, "targetUsersName"))
+            let plan = Net.str(record, "planMoney")
+            if !plan.isEmpty { workOrderValue("计划费用", "\(plan) 元") }
             Text(contents.isEmpty ? order.title : contents).textSelection(.enabled)
         }
     }
@@ -357,8 +433,24 @@ struct FaultAuditScreen: View {
             }
             try Task.checkCancellation()
             detail = loaded
+            flow = WorkOrderFlowEntry.decode(loaded)
+            flowError = nil
         } catch {
             if !Task.isCancelled { loadError = error.localizedDescription }
+        }
+    }
+
+    private func loadFlow() async {
+        let id = recordID
+        guard !id.isEmpty else { return }
+        flowError = nil
+        do {
+            let raw = try await Net.shared.query("SIPAIIS_Equipment/maintenance/showMaintenanceDetailView.do", ["id": id])
+            try Task.checkCancellation()
+            guard recordID == id else { return }
+            flow = WorkOrderFlowEntry.decode(HistoryDetailScreen.detailResponse(raw))
+        } catch {
+            if !Task.isCancelled { flowError = error.localizedDescription }
         }
     }
 
@@ -427,6 +519,11 @@ struct FaultAuditScreen: View {
                 attachments.removeFirst()
                 uploadedCount += 1
             }
+            while let photo = photos.first {
+                try await uploadPhoto(photo, taskID: taskID)
+                photos.removeFirst()
+                uploadedCount += 1
+            }
             let extra = workflowFields.enumerated().map { index, row in
                 ["fieldName": Net.str(row, "fieldName"), "formKey": Net.str(row, "formKey"),
                  "formId": Net.str(row, "formId"), "formDesc": Net.str(row, "formDesc"),
@@ -442,13 +539,15 @@ struct FaultAuditScreen: View {
                 if !passed { fields["auditopinion"] = reason }
             } else {
                 let format = DateFormatter()
+                format.locale = Locale(identifier: "en_US_POSIX")
                 format.timeZone = TimeZone(identifier: "Asia/Shanghai")
                 format.dateFormat = "yyyy-MM-dd HH:mm:ss"
                 fields["actualMoney"] = cost.isEmpty ? "0" : cost
                 fields["fieldName"] = "maintenanceMan"
                 fields["fieldValue"] = ""
                 fields["details"] = try jsonString([["id": "", "handledetail": result,
-                    "detailsupplement": "", "handledt": format.string(from: Date())]])
+                    "detailsupplement": materials.trimmingCharacters(in: .whitespacesAndNewlines),
+                    "handledt": format.string(from: serviceDate)]])
             }
             let endpoint = audit ? "SIPAIIS_Equipment/maintenance/doAuditDetail.do"
                 : "SIPAIIS_Equipment/maintenance/doHandleDetail.do"
@@ -462,6 +561,15 @@ struct FaultAuditScreen: View {
 
     private func jsonString(_ value: Any) throws -> String {
         String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)
+    }
+
+    private func uploadPhoto(_ photo: PendingPhoto, taskID: String) async throws {
+        let data = try await UIImage.uploadJPEGs([photo.image], quality: 0.75)
+        guard let image = data.first else { throw APIError.message("无法读取所选照片") }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("工单照片-\(photo.id.uuidString).jpg")
+        try image.write(to: url, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await Net.shared.uploadWorkOrderAttachment(url, identifier: photo.id, taskID: taskID)
     }
 
     private func act(receiver: FormOption?) async {
