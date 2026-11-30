@@ -47,18 +47,6 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertEqual(flow.first?.rows.first?.value, "0")
     }
 
-    func testAutomaticCameraFallbackTriesSeparateLiveProtocolsOnce() throws {
-        XCTAssertTrue(CameraPlaybackOption.automatic.usesTCP)
-        XCTAssertFalse(CameraPlaybackOption.rtsp.usesTCP)
-        XCTAssertEqual(CameraPlaybackOption.automatic.nextAutomaticLiveOption, .hls)
-        XCTAssertEqual(CameraPlaybackOption.hls.nextAutomaticLiveOption, .rtmp)
-        XCTAssertNil(CameraPlaybackOption.rtmp.nextAutomaticLiveOption)
-        XCTAssertEqual(CameraPlaybackOption.rtmp.previewType, "rtmp")
-        let rtmp = try XCTUnwrap(URL(string: "rtmps://example.invalid/live"))
-        XCTAssertTrue(CameraPlaybackOption.rtmp.accepts(rtmp))
-        XCTAssertFalse(CameraPlaybackOption.hls.accepts(rtmp))
-    }
-
     func testWorkOrderDetailUsesOriginalWorkflowParameters() {
         let order: [String: Any] = [
             "processInstanceId": "order-process",
@@ -96,17 +84,6 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertTrue(WorkOrderNode.isAssigned(to: "current-user", assignee: "", claimedBy: "current-user"))
     }
 
-    func testCameraUsesHTTPHLSOnlyWithVLCAndIdentifiesVendorProtocol() throws {
-        let source = "http://example.invalid/stream.m3u8?session=test"
-        let httpHLS = try CameraStreamAddress.fromResponse(["code": "0", "data": ["url": source]], liveFallback: nil)
-        XCTAssertTrue(CameraPlaybackOption.hlsVLC.accepts(httpHLS))
-        XCTAssertFalse(CameraPlaybackOption.hls.accepts(httpHLS))
-        XCTAssertTrue(CameraStreamAddress.incompatibleMessage(for: httpHLS).contains("HTTP HLS"))
-        let vendor = try XCTUnwrap(URL(string: "hik://example.invalid/stream"))
-        XCTAssertFalse(CameraPlaybackOption.automatic.accepts(vendor))
-        XCTAssertTrue(CameraStreamAddress.incompatibleMessage(for: vendor).contains("海康 iOS"))
-    }
-
     func testWorkOrderHistoryKeepsFlowAndStepAttachments() throws {
         let response: [String: Any] = ["result": [
             "maintenanceDetail": ["id": "fixture-order"],
@@ -139,19 +116,6 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertTrue(WorkOrderNode.commonAudit.supportsHandoff)
         XCTAssertNil(WorkOrderNode(rawValue: "closed"))
     }
-    func testCameraPlaybackOptionsMatchReturnedTransport() throws {
-        let https = try XCTUnwrap(URL(string: "https://example.invalid/stream.m3u8"))
-        let rtsp = try XCTUnwrap(URL(string: "rtsps://example.invalid/stream"))
-
-        XCTAssertTrue(CameraPlaybackOption.hls.accepts(https))
-        XCTAssertFalse(CameraPlaybackOption.hlsVLC.accepts(rtsp))
-        XCTAssertEqual(CameraPlaybackOption.hlsVLC.previewType, "hls")
-        XCTAssertTrue(CameraPlaybackOption.software.accepts(rtsp))
-        XCTAssertFalse(CameraPlaybackOption.tcp.accepts(https))
-        XCTAssertTrue(CameraPlaybackOption.tcp.usesTCP)
-        XCTAssertFalse(CameraPlaybackOption.rtsp.usesTCP)
-        XCTAssertTrue(CameraPlaybackOption.direct.accepts(rtsp))
-    }
     func testReadingDisplayDropsFloatingPointNoiseAndPreservesUnits() {
         XCTAssertEqual(PlantReadingValue.displayValue("8.409700000000001"), "8.4097")
         XCTAssertEqual(PlantReadingValue.displayValue("7.0"), "7")
@@ -169,6 +133,16 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertEqual(PlantReadingValue.withUnit("1570650", unit: "m3"), "1570650 m³")
     }
 
+    func testCameraAcceptsOnlyRTSPForSoftwarePlayback() throws {
+        let address = try XCTUnwrap(URL(string: "rtsps://example.invalid/camera"))
+        let hls = try XCTUnwrap(URL(string: "https://example.invalid/stream.m3u8"))
+        let vendor = try XCTUnwrap(URL(string: "hik://example.invalid/camera"))
+        XCTAssertTrue(CameraStreamAddress.isRTSP(address))
+        XCTAssertFalse(CameraStreamAddress.isRTSP(hls))
+        XCTAssertFalse(CameraStreamAddress.isRTSP(vendor))
+        XCTAssertThrowsError(try CameraStreamAddress.fromResponse([:], liveFallback: hls))
+    }
+
     func testCameraResponseDecodesSignedAddressesAndKeepsReplaySeparate() throws {
         let address = "rtsp://stream.example/recording?token=sample%2Btoken"
         let data = ["url": address]
@@ -178,7 +152,7 @@ final class PatrolAndSessionTests: XCTestCase {
             let url = try CameraStreamAddress.fromResponse(["code": 1, "result": result], liveFallback: nil)
             XCTAssertEqual(url.absoluteString, address)
         }
-        let catalogURL = URL(string: "https://stream.example/preview")!
+        let catalogURL = URL(string: "rtsp://stream.example/preview")!
         XCTAssertEqual(try CameraStreamAddress.fromResponse(["code": 1], liveFallback: catalogURL), catalogURL)
         XCTAssertThrowsError(try CameraStreamAddress.fromResponse(["code": 1], liveFallback: nil))
         XCTAssertThrowsError(try CameraStreamAddress.fromResponse(["code": 0], liveFallback: catalogURL))

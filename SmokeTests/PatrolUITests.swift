@@ -9,21 +9,23 @@ final class PatrolUITests: XCTestCase {
         let camera = app.buttons["连接测试"]
         XCTAssertTrue(camera.waitForExistence(timeout: 15))
         camera.tap()
-        let retry = app.buttons["重新连接"]
+        let retry = app.buttons["camera-start"]
         XCTAssertTrue(retry.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["RTSP TCP · 软件解码"].exists)
+        retry.tap()
+        let failure = app.staticTexts.matching(NSPredicate(format: "label IN %@",
+            ["内置播放器未收到视频数据。", "播放已停止，请重新连接。"]))
+        XCTAssertTrue(failure.firstMatch.waitForExistence(timeout: 36))
+        XCTAssertTrue(retry.isHittable)
         let back = app.buttons["返回"]
         XCTAssertTrue(back.isHittable)
         back.tap()
         XCTAssertTrue(camera.waitForExistence(timeout: 10))
 
         camera.tap()
-        let options = app.buttons["camera-playback-option"]
-        XCTAssertTrue(options.waitForExistence(timeout: 10))
-        options.tap()
-        app.buttons["HLS · 系统播放器"].tap()
-        XCTAssertTrue(app.staticTexts["摄像头缺少预览编号，无法向后台请求 HLS。"].waitForExistence(timeout: 10))
-        options.tap()
-        app.buttons["RTSP TCP · 软件解码"].tap()
+        XCTAssertTrue(retry.waitForExistence(timeout: 10))
+        retry.tap()
+        XCTAssertTrue(failure.firstMatch.waitForExistence(timeout: 36))
         XCTAssertTrue(retry.isHittable)
         back.tap()
         XCTAssertTrue(camera.waitForExistence(timeout: 10))
@@ -36,6 +38,7 @@ final class PatrolUITests: XCTestCase {
         let camera = app.buttons["画面测试"]
         XCTAssertTrue(camera.waitForExistence(timeout: 15))
         camera.tap()
+        app.buttons["camera-start"].tap()
         let playback = app.descendants(matching: .any)["camera-playing"].firstMatch
         guard playback.waitForExistence(timeout: 20) else {
             let shot = XCTAttachment(screenshot: app.screenshot())
@@ -48,22 +51,14 @@ final class PatrolUITests: XCTestCase {
         shot.name = "camera-picture-output"
         shot.lifetime = .keepAlways
         add(shot)
-        let options = app.buttons["camera-playback-option"]
-        XCTAssertTrue(options.waitForExistence(timeout: 5))
-        for (choice, recording) in [("RTSP TCP", "tcp"), ("RTSP TCP · 软件解码", "software")] {
-            options.tap()
-            app.buttons[choice].tap()
-            XCTAssertTrue(playback.waitForExistence(timeout: 20), "切换到 \(choice) 后未能输出画面")
-            let shot = XCTAttachment(screenshot: app.screenshot())
-            shot.name = "camera-picture-\(recording)"
-            shot.lifetime = .keepAlways
-            add(shot)
-        }
+        XCTAssertTrue(app.staticTexts["RTSP TCP · 软件解码"].exists)
+        XCTAssertTrue(app.buttons["停止播放"].isHittable)
         app.buttons["返回"].tap()
         XCTAssertTrue(camera.waitForExistence(timeout: 10))
         camera.tap()
+        app.buttons["camera-start"].tap()
         XCTAssertTrue(playback.waitForExistence(timeout: 20), "退出后重新打开时未显示 RTSP 画面")
-        app.buttons["重新连接"].tap()
+        app.buttons["camera-start"].tap()
         XCTAssertTrue(playback.waitForExistence(timeout: 20), "重新连接后未恢复 RTSP 画面")
     }
 
@@ -100,7 +95,7 @@ final class PatrolUITests: XCTestCase {
         XCTAssertTrue(settings.waitForExistence(timeout: 15))
         settings.tap()
         app.buttons["关于软件"].tap()
-        XCTAssertTrue(app.staticTexts["版本 1.09"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["版本 1.10"].waitForExistence(timeout: 10))
         app.buttons["版本信息"].tap()
         XCTAssertTrue(app.staticTexts["omp.gdgyep.com"].waitForExistence(timeout: 5))
         let shot = XCTAttachment(screenshot: app.screenshot())
