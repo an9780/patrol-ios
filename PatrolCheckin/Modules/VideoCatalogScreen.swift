@@ -146,16 +146,36 @@ struct VideoCatalogScreen: View {
     }
 }
 
+private enum StreamProfile: Equatable {
+    case rtspTCPSoftware
+    case rtspDefaultAuto
+
+    var label: String {
+        switch self {
+        case .rtspTCPSoftware: return "RTSP TCP · 软件解码"
+        case .rtspDefaultAuto: return "RTSP 默认 · 自动解码"
+        }
+    }
+}
+
+private struct StreamSession: Equatable {
+    let url: URL
+    let profile: StreamProfile
+    let revision: UUID
+}
+
 private struct CameraDetail: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     let row: GenericRow
 
     @State private var mode: Mode = .live
     @State private var start = Date().addingTimeInterval(-3600)
     @State private var end = Date()
     @State private var request: Request?
-    @State private var stream: URL?
+    @State private var session: StreamSession?
+    @State private var lastStreamURL: URL?
     @State private var playing = false
     @State private var error: String?
     @State private var diagnostic: String?
@@ -169,6 +189,8 @@ private struct CameraDetail: View {
         let mode: Mode
         let start: Date
         let end: Date
+        let profile: StreamProfile
+        let allowFallback: Bool
         let revision = UUID()
     }
 
@@ -192,7 +214,7 @@ private struct CameraDetail: View {
                     if mode == .replay {
                         DateRangeBar(start: $start, end: $end, includesTime: true)
                     }
-                    Label("RTSP TCP · 软件解码", systemImage: "video")
+                    Label(request?.profile.label ?? StreamProfile.rtspTCPSoftware.label, systemImage: "video")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     Button { startPlayback() } label: {
@@ -205,6 +227,10 @@ private struct CameraDetail: View {
                     .disabled(mode == .replay && start >= end)
                     if request != nil && error == nil {
                         Button("停止播放") { reset() }
+                    }
+                    if error != nil, let url = lastStreamURL, let vlcURL = externalVLCURL(for: url) {
+                        Button("用外部 VLC 打开") { openURL(vlcURL) }
+                            .font(.subheadline)
                     }
                 }
                 .padding(16)
@@ -230,24 +256,44 @@ private struct CameraDetail: View {
         Color.black
             .aspectRatio(16 / 9, contentMode: .fit)
             .overlay {
-                if let stream, error == nil, let request {
-                    GeometryReader { geometry in
-                        CameraStreamPlayer(url: stream) { failure, detail in
-                            guard self.request == request else { return }
-                            playing = failure == nil
+                // Keep the surface stably mounted so SwiftUI never tears down the UIView mid-stop on error.
+                GeometryReader { geometry in
+                    CameraStreamPlayer(session: session) { revision, failure, detail in
+                        guard let current = request, current.revision == revision else { return }
+                        if let failure {
+                            if current.allowFallback,
+                               current.profile == .rtspTCPSoftware,
+                               let host = lastStreamURL?.host,
+                               host != "127.0.0.1", host != "localhost" {
+                                // Automatically retry once with external VLC's default negotiation/decoder.
+                                session = nil
+                                playing = false
+                                error = nil
+                                diagnostic = nil
+                                request = Request(mode: current.mode, start: current.start, end: current.end,
+                                                  profile: .rtspDefaultAuto, allowFallback: false)
+                                return
+                            }
+                            session = nil
+                            playing = false
                             error = failure
                             diagnostic = detail
+                        } else {
+                            playing = true
+                            error = nil
+                            diagnostic = nil
                         }
-                        .frame(width: geometry.size.width, height: geometry.size.height)
-                        .id(request.revision)
                     }
+                    .frame(width: geometry.size.width, height: geometry.size.height)
                 }
                 if let error {
                     videoStatus(error, detail: diagnostic, icon: "exclamationmark.circle")
                 } else if request == nil {
                     videoStatus(mode == .live ? "点播放查看监控" : "选择时段后查询录像", detail: nil, icon: "play.rectangle")
                 } else if !playing {
-                    ProgressView(stream == nil ? "正在获取视频…" : "正在连接视频…")
+                    let hint = session == nil ? "正在获取视频…"
+                        : (request?.profile == .rtspDefaultAuto ? "正在切换默认方式连接…" : "正在连接视频…")
+                    ProgressView(hint)
                         .tint(.white).foregroundStyle(.white)
                 }
             }
@@ -271,7 +317,7 @@ private struct CameraDetail: View {
 
     private func reset() {
         request = nil
-        stream = nil
+        session = nil
         playing = false
         error = nil
         diagnostic = nil
@@ -279,7 +325,13 @@ private struct CameraDetail: View {
 
     private func startPlayback() {
         reset()
-        request = Request(mode: mode, start: start, end: end)
+        request = Request(mode: mode, start: start, end: end, profile: .rtspTCPSoftware, allowFallback: true)
+    }
+
+    private func externalVLCURL(for streamURL: URL) -> URL? {
+        var components = URLComponents(string: "vlc-x-callback://x-callback-url/stream")
+        components?.queryItems = [URLQueryItem(name: "url", value: streamURL.absoluteString)]
+        return components?.url
     }
 
     private func load(_ request: Request) async {
@@ -306,7 +358,8 @@ private struct CameraDetail: View {
             guard CameraStreamAddress.isRTSP(address) else {
                 throw APIError.message(CameraStreamAddress.incompatibleMessage(for: address))
             }
-            stream = address
+            lastStreamURL = address
+            session = StreamSession(url: address, profile: request.profile, revision: request.revision)
         } catch {
             if !Task.isCancelled, self.request == request { self.error = error.localizedDescription }
         }
@@ -383,8 +436,8 @@ struct CameraPlaybackPreview: View {
 #endif
 
 private struct CameraStreamPlayer: UIViewRepresentable {
-    let url: URL
-    let onPlayback: (String?, String?) -> Void
+    let session: StreamSession?
+    let onPlayback: (UUID, String?, String?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onPlayback: onPlayback) }
 
@@ -393,16 +446,18 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         surface.backgroundColor = .black
         surface.clipsToBounds = true
         surface.onReady = { [weak coordinator = context.coordinator] view in
-            coordinator?.play(url, in: view)
+            coordinator?.attachSurface(view)
         }
         return surface
     }
 
-    func updateUIView(_ uiView: PlaybackSurface, context: Context) {}
+    func updateUIView(_ uiView: PlaybackSurface, context: Context) {
+        context.coordinator.update(session: session, surface: uiView)
+    }
 
     static func dismantleUIView(_ uiView: PlaybackSurface, coordinator: Coordinator) {
         uiView.onReady = nil
-        coordinator.stop()
+        coordinator.teardown()
     }
 
     final class PlaybackSurface: UIView {
@@ -421,66 +476,203 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         }
     }
 
+    /// Thread-safe stop flag so background polling never touches `VLCMediaPlayer` once stopping begins.
+    private final class StopFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stopped = false
+
+        var isStopped: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return stopped
+        }
+
+        func markStopped() {
+            lock.lock()
+            stopped = true
+            lock.unlock()
+        }
+    }
+
     @MainActor
     final class Coordinator: NSObject, VLCMediaPlayerDelegate {
-        // Serialize normal stream teardown while never letting a stalled stop block the UI or future streams.
-        private static var active: Coordinator?
-        private static weak var waiting: Coordinator?
         private static let setupQueue = DispatchQueue(label: "com.patrol.checkin.camera-player.setup", qos: .userInitiated)
         private static let stopQueue = DispatchQueue(label: "com.patrol.checkin.camera-player.stop", qos: .userInitiated, attributes: .concurrent)
 
-        private var player: VLCMediaPlayer?
-        private var surface: UIView?
-        private var pending: (URL, UIView)?
-        private let onPlayback: (String?, String?) -> Void
-        private var pollTask: Task<Void, Never>?
-        private var timeout: Task<Void, Never>?
-        private var waitingTimeout: Task<Void, Never>?
-        private var stopReleaseTask: Task<Void, Never>?
-        private var closing = false
-        private var finished = false
+        private let onPlayback: (UUID, String?, String?) -> Void
+        private weak var containerSurface: UIView?
+        private var surfaceReady = false
+        private var currentSession: StreamSession?
+
+        // Active playback run state (each playback attempt gets its own isolated subview + player).
+        private var activeRevision: UUID?
+        private var activePlayer: VLCMediaPlayer?
+        private var activeRenderView: UIView?
+        private var activeStopFlag: StopFlag?
+        private var activeQueue: DispatchQueue?
+        private var timeoutTask: Task<Void, Never>?
         private var receivedBytes = 0
         private var decodedFrames = 0
+        private var trackCount = 0
         private var lastState: VLCMediaPlayerState?
 
-        init(onPlayback: @escaping (String?, String?) -> Void) { self.onPlayback = onPlayback }
+        init(onPlayback: @escaping (UUID, String?, String?) -> Void) { self.onPlayback = onPlayback }
 
-        func play(_ url: URL, in surface: UIView) {
-            guard !closing else { return }
-            pending = (url, surface)
-            if Self.active == nil {
-                beginPendingPlayback()
-            } else {
-                Self.waiting?.stop()
-                Self.waiting = self
-                waitingTimeout = Task { @MainActor [weak self] in
-                    do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
-                    guard let self, Self.waiting === self else { return }
-                    self.stop()
-                    self.onPlayback("上一条视频还在断开，尚未打开新视频。", nil)
+        func attachSurface(_ view: UIView) {
+            containerSurface = view
+            surfaceReady = true
+            if let session = currentSession, activeRevision != session.revision {
+                start(session)
+            }
+        }
+
+        func update(session: StreamSession?, surface: UIView) {
+            containerSurface = surface
+            if surface.window != nil && !surface.bounds.isEmpty {
+                surfaceReady = true
+            }
+            guard session != currentSession else { return }
+            currentSession = session
+            stopActivePlayback()
+            if let session, surfaceReady {
+                start(session)
+            }
+        }
+
+        func teardown() {
+            currentSession = nil
+            stopActivePlayback()
+            containerSurface = nil
+            surfaceReady = false
+        }
+
+        private func start(_ session: StreamSession) {
+            guard let container = containerSurface else { return }
+            stopActivePlayback()
+
+            let revision = session.revision
+            activeRevision = revision
+            receivedBytes = 0
+            decodedFrames = 0
+            trackCount = 0
+            lastState = nil
+
+            // Give each playback attempt its own child UIView so teardown never collides with the next stream.
+            let renderView = UIView(frame: container.bounds)
+            renderView.backgroundColor = .black
+            renderView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            container.addSubview(renderView)
+            activeRenderView = renderView
+
+            let stopFlag = StopFlag()
+            activeStopFlag = stopFlag
+            let playerQueue = DispatchQueue(label: "com.patrol.checkin.camera-player.run.\(revision.uuidString.prefix(8))", qos: .userInitiated)
+            activeQueue = playerQueue
+
+            Self.setupQueue.async {
+                // Always use VLCLibrary.shared() via VLCMediaPlayer() so libvlc_release() is never called!
+                let player = VLCMediaPlayer()
+                let media = VLCMedia(url: session.url)
+                media.addOption(":network-caching=1500")
+                media.addOption(":rtsp-frame-buffer-size=1000000")
+                if session.profile == .rtspTCPSoftware {
+                    media.addOption(":rtsp-tcp")
+                    media.addOption(":avcodec-hw=none")
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.activeRevision == revision, !stopFlag.isStopped else {
+                        // Never deallocate VLCMediaPlayer on the main thread.
+                        playerQueue.async { withExtendedLifetime(player) {} }
+                        return
+                    }
+                    self.activePlayer = player
+                    // Attach drawable/media/delegate on main thread BEFORE play() starts any VLC threads.
+                    player.drawable = renderView
+                    player.media = media
+                    player.delegate = self
+                    // Start playback and poll statistics strictly off the main thread on this player's serial queue.
+                    playerQueue.async {
+                        guard !stopFlag.isStopped else { return }
+                        player.play()
+                    }
+                    self.scheduleStatsPoll(player: player, media: media, queue: playerQueue, stopFlag: stopFlag, revision: revision)
+                }
+            }
+
+            let timeoutSeconds: UInt64 = session.profile == .rtspTCPSoftware ? 15 : 18
+            timeoutTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000) } catch { return }
+                guard let self, self.activeRevision == revision else { return }
+                self.failPlayback(revision: revision, message: self.playbackFailure)
+            }
+        }
+
+        private func scheduleStatsPoll(player: VLCMediaPlayer, media: VLCMedia, queue: DispatchQueue, stopFlag: StopFlag, revision: UUID) {
+            queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+                guard !stopFlag.isStopped else { return }
+                let stats = media.statistics
+                let received = max(Int(stats.readBytes), Int(stats.demuxReadBytes))
+                let decoded = Int(stats.decodedVideo)
+                let displayed = stats.displayedPictures > 0
+                let hasVideoOut = player.hasVideoOut
+                let videoSize = hasVideoOut ? player.videoSize : .zero
+                let tracks = media.tracksInformation.count
+                let pictureReady = displayed || (hasVideoOut && videoSize.width > 0 && videoSize.height > 0)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.activeRevision == revision, !stopFlag.isStopped else { return }
+                    self.receivedBytes = max(self.receivedBytes, received)
+                    self.decodedFrames = max(self.decodedFrames, decoded)
+                    self.trackCount = max(self.trackCount, tracks)
+                    if pictureReady {
+                        self.timeoutTask?.cancel()
+                        self.timeoutTask = nil
+                        self.onPlayback(revision, nil, nil)
+                    } else {
+                        self.scheduleStatsPoll(player: player, media: media, queue: queue, stopFlag: stopFlag, revision: revision)
+                    }
                 }
             }
         }
 
-        private func beginPendingPlayback() {
-            guard !closing, Self.active == nil, let (url, surface) = pending else { return }
-            if Self.waiting === self { Self.waiting = nil }
-            waitingTimeout?.cancel()
-            waitingTimeout = nil
-            pending = nil
-            Self.active = self
-            Self.setupQueue.async {
-                let player = VLCMediaPlayer(options: ["--network-caching=1500", "--avcodec-hw=none", "--rtsp-tcp"])
-                let media = VLCMedia(url: url)
-                media.addOption(":rtsp-tcp")
-                media.addOption(":network-caching=1500")
-                DispatchQueue.main.async { self.install(player, media: media, surface: surface) }
+        private func stopActivePlayback() {
+            timeoutTask?.cancel()
+            timeoutTask = nil
+            activeRevision = nil
+            activeStopFlag?.markStopped()
+            activeStopFlag = nil
+            let stoppingPlayer = activePlayer
+            let renderView = activeRenderView
+            let teardownQueue = activeQueue ?? Self.stopQueue
+            activePlayer = nil
+            activeRenderView = nil
+            activeQueue = nil
+
+            // Detach delegate immediately on main thread (pure ObjC ivar, zero libvlc lock).
+            stoppingPlayer?.delegate = nil
+            // Hide the old renderView immediately, but keep it alive until VLC finishes stop().
+            renderView?.isHidden = true
+
+            if let stoppingPlayer {
+                // Stop and deallocate VLCMediaPlayer strictly on its own serial background queue!
+                // Because it uses VLCLibrary.shared(), dealloc never calls libvlc_release().
+                teardownQueue.async {
+                    stoppingPlayer.stop()
+                    if let renderView {
+                        DispatchQueue.main.async {
+                            renderView.removeFromSuperview()
+                        }
+                    }
+                }
+            } else {
+                renderView?.removeFromSuperview()
             }
-            timeout = Task { @MainActor [weak self] in
-                do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
-                guard let self, !self.closing else { return }
-                self.failPlayback(self.playbackFailure)
-            }
+        }
+
+        private func failPlayback(revision: UUID, message: String) {
+            guard activeRevision == revision else { return }
+            let detail = diagnosticSummary
+            stopActivePlayback()
+            onPlayback(revision, message, detail)
         }
 
         private var playbackFailure: String {
@@ -490,7 +682,8 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         }
 
         private var diagnosticSummary: String {
-            "状态：\(Self.stateLabel(lastState)) · 收包 \(receivedBytes) B · 解码 \(decodedFrames) 帧"
+            let profile = currentSession?.profile == .rtspDefaultAuto ? "默认" : "TCP软解"
+            return "\(profile) · 状态：\(Self.stateLabel(lastState)) · 轨道 \(trackCount) · 收包 \(receivedBytes) B · 解码 \(decodedFrames) 帧"
         }
 
         private static func stateLabel(_ state: VLCMediaPlayerState?) -> String {
@@ -508,128 +701,23 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             }
         }
 
-        private func install(_ player: VLCMediaPlayer, media: VLCMedia, surface: UIView) {
-            self.player = player
-            self.surface = surface
-            if closing {
-                finish()
-                return
-            }
-            player.drawable = surface
-            player.media = media
-            player.delegate = self
-            player.play()
-            startPicturePolling()
-        }
-
-        func stop() {
-            guard !closing else { return }
-            closing = true
-            pending = nil
-            pollTask?.cancel()
-            pollTask = nil
-            waitingTimeout?.cancel()
-            waitingTimeout = nil
-            if Self.waiting === self { Self.waiting = nil }
-            timeout?.cancel()
-            timeout = nil
-            guard let stoppingPlayer = player else { return }
-            let retainedSurface = surface
-            self.player = nil
-            self.surface = nil
-            stoppingPlayer.delegate = nil
-            // Release the active slot after a short grace period even if libVLC's stop() stalls on a dead TCP socket.
-            stopReleaseTask = Task { @MainActor [weak self] in
-                do { try await Task.sleep(nanoseconds: 2_500_000_000) } catch { return }
-                self?.releaseActiveSlot()
-            }
-            Self.stopQueue.async {
-                stoppingPlayer.stop()
-                DispatchQueue.main.async { [weak self] in
-                    stoppingPlayer.drawable = nil
-                    withExtendedLifetime(retainedSurface) {}
-                    withExtendedLifetime(stoppingPlayer) {}
-                    self?.finish()
-                }
-            }
-        }
-
-        private func failPlayback(_ message: String) {
-            guard !closing else { return }
-            let detail = diagnosticSummary
-            stop()
-            onPlayback(message, detail)
-        }
-
-        private func releaseActiveSlot() {
-            stopReleaseTask?.cancel()
-            stopReleaseTask = nil
-            guard Self.active === self else { return }
-            Self.active = nil
-            Self.waiting?.beginPendingPlayback()
-        }
-
-        private func finish() {
-            guard !finished else { return }
-            finished = true
-            pollTask?.cancel()
-            pollTask = nil
-            timeout?.cancel()
-            timeout = nil
-            waitingTimeout?.cancel()
-            waitingTimeout = nil
-            player?.delegate = nil
-            player?.drawable = nil
-            player = nil
-            surface = nil
-            releaseActiveSlot()
-        }
-
-        private func startPicturePolling() {
-            pollTask?.cancel()
-            pollTask = Task { @MainActor [weak self] in
-                while !Task.isCancelled {
-                    do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
-                    guard let self, !self.closing, let player = self.player else { return }
-                    if let media = player.media {
-                        let stats = media.statistics
-                        let received = max(Int(stats.readBytes), Int(stats.demuxReadBytes))
-                        let decoded = Int(stats.decodedVideo)
-                        self.receivedBytes = max(self.receivedBytes, received)
-                        self.decodedFrames = max(self.decodedFrames, decoded)
-                        let hasVideoSize = player.hasVideoOut && player.videoSize.width > 0 && player.videoSize.height > 0
-                        if stats.displayedPictures > 0 || hasVideoSize {
-                            self.timeout?.cancel()
-                            self.timeout = nil
-                            self.onPlayback(nil, nil)
-                            return
-                        }
-                    }
-                }
-            }
-        }
-
         nonisolated func mediaPlayerStateChanged(_ notification: Notification) {
             guard let changedPlayer = notification.object as? VLCMediaPlayer else { return }
             let state = changedPlayer.state
             let playerID = ObjectIdentifier(changedPlayer)
             DispatchQueue.main.async { [weak self] in
-                guard let self, let player = self.player, ObjectIdentifier(player) == playerID else { return }
+                guard let self,
+                      let revision = self.activeRevision,
+                      let player = self.activePlayer,
+                      ObjectIdentifier(player) == playerID else { return }
                 self.lastState = state
-                if self.closing {
-                    if state == .stopped { self.finish() }
-                    return
-                }
                 switch state {
                 case .error:
-                    self.failPlayback(self.playbackFailure)
+                    self.failPlayback(revision: revision, message: self.playbackFailure)
                 case .ended:
-                    self.failPlayback("播放已结束，可以重新连接或查询录像。")
+                    self.failPlayback(revision: revision, message: "播放已结束，可以重新连接或查询录像。")
                 case .stopped:
-                    let detail = self.diagnosticSummary
-                    self.closing = true
-                    self.finish()
-                    self.onPlayback("播放已停止，请重新连接。", detail)
+                    self.failPlayback(revision: revision, message: "播放已停止，请重新连接。")
                 default:
                     break
                 }
