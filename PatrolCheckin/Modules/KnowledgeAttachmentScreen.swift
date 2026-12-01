@@ -2,6 +2,7 @@ import QuickLook
 import SwiftUI
 
 struct KnowledgeAttachmentScreen: View {
+    @Environment(\.dismiss) private var dismiss
     let documentID: String
     let title: String
     @State private var attachments: [Attachment] = []
@@ -17,26 +18,28 @@ struct KnowledgeAttachmentScreen: View {
     }
 
     var body: some View {
-        List {
-            if loading { ProgressView("正在读取附件") }
-            if let error = error { Text(error).foregroundColor(.red) }
-            if !loading && error == nil && attachments.isEmpty {
-                Text("暂无附件").foregroundColor(.secondary)
-            }
-            ForEach(attachments) { file in
-                Button {
-                    Task { await open(file) }
-                } label: {
-                    Label(file.name, systemImage: "doc")
+        VStack(spacing: 0) {
+            BlueHeader(title: title, back: { dismiss() })
+            List {
+                if loading { ProgressView("正在读取附件") }
+                if let error = error { Text(error).foregroundColor(.red) }
+                if !loading && error == nil && attachments.isEmpty {
+                    Text("暂无附件").foregroundColor(.secondary)
                 }
-                .disabled(downloading)
+                ForEach(attachments) { file in
+                    Button {
+                        Task { await open(file) }
+                    } label: {
+                        Label(file.name, systemImage: "doc")
+                    }
+                    .disabled(downloading)
+                }
+                if downloading { ProgressView("正在下载") }
             }
-            if downloading { ProgressView("正在下载") }
+            .refreshable { await load() }
         }
-        .navigationTitle(title)
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarHidden(true)
         .task { await load() }
-        .refreshable { await load() }
         .quickLookPreview($preview)
     }
 

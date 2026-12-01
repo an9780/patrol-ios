@@ -93,7 +93,10 @@ struct ProductionBoardGroup: Identifiable {
                 var result = metric
                 let key = fields[metric.id].0
                 if key != "yesterdayFlow" {
-                    let id = PlantReadingValue.clean(Net.str(row, key + "Id"))
+                    let candidates = [key + "Id", key + "ID", key + "MPointId", key + "MpointId"]
+                    let id = candidates.lazy
+                        .map { PlantReadingValue.clean(Net.str(row, $0)) }
+                        .first { !$0.isEmpty } ?? ""
                     if !id.isEmpty { result.pointID = id }
                 }
                 return result
@@ -132,15 +135,67 @@ struct ProductionBoardGroup: Identifiable {
         }
         return values.enumerated().compactMap { index, entry in
             let rows = entry.1.filter { !$0.value.isEmpty }.enumerated().map { offset, reading in
-                Row(id: offset, label: reading.name, value: PlantReadingValue.displayValue(reading.value))
+                let pointID = PlantReadingValue.clean(reading.pointId)
+                return Row(id: offset,
+                           label: reading.name,
+                           value: PlantReadingValue.displayValue(reading.value),
+                           pointID: pointID.isEmpty ? nil : pointID)
             }
             guard !rows.isEmpty else { return nil }
             return Self(id: index, title: entry.0, rows: rows)
         }
     }
+
+    static func enrichFlowGroups(_ groups: [Self], with flowReadings: [HomePlantReadings.Reading]) -> [Self] {
+        let validFlows = flowReadings.filter { !PlantReadingValue.clean($0.pointId).isEmpty || !$0.value.isEmpty }
+        guard !validFlows.isEmpty else { return groups }
+
+        func matchedPointID(for label: String) -> String? {
+            let candidates = validFlows.filter { !PlantReadingValue.clean($0.pointId).isEmpty }
+            if label.contains("累计") {
+                return candidates.first(where: { $0.name.contains("出水") && $0.name.contains("累计") })?.pointId
+                    ?? candidates.first(where: { $0.name.contains("累计") })?.pointId
+            }
+            if label.contains("瞬时") || label.contains("实时") {
+                return candidates.first(where: { $0.name.contains("出水") && $0.name.contains("瞬时") })?.pointId
+                    ?? candidates.first(where: { $0.name.contains("瞬时") })?.pointId
+                    ?? candidates.first(where: { $0.name.contains("流量") })?.pointId
+            }
+            return nil
+        }
+
+        var enriched = groups.map { group in
+            let updatedRows = group.rows.map { row -> Row in
+                guard row.pointID == nil, let matched = matchedPointID(for: row.label) else { return row }
+                var copy = row
+                copy.pointID = matched
+                return copy
+            }
+            return Self(id: group.id, title: group.title, rows: updatedRows)
+        }
+
+        let pointRows = validFlows.enumerated().map { offset, reading in
+            let pid = PlantReadingValue.clean(reading.pointId)
+            return Row(id: offset,
+                       label: reading.name,
+                       value: reading.value.isEmpty ? "—" : PlantReadingValue.displayValue(reading.value),
+                       pointID: pid.isEmpty ? nil : pid)
+        }
+        if !pointRows.isEmpty && !enriched.contains(where: { $0.title == "当前水量" || $0.title == "厂区水量测点" }) {
+            enriched.append(Self(id: (enriched.map(\.id).max() ?? 0) + 1, title: "厂区水量测点", rows: pointRows))
+        }
+        return enriched
+    }
 }
 
 struct ProductionBoardScreen: View {
+    private struct HistoryTarget: Identifiable {
+        let id = UUID()
+        let pointID: String
+        let label: String
+        let interval: DateInterval?
+    }
+
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var kind = ProductionBoardKind.overview
@@ -151,6 +206,7 @@ struct ProductionBoardScreen: View {
     @State private var message: String?
     @State private var snapshot = false
     @State private var loadID = UUID()
+    @State private var selectedHistory: HistoryTarget?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -161,7 +217,7 @@ struct ProductionBoardScreen: View {
             .pickerStyle(.segmented)
             .padding()
             if kind == .flow {
-                Text("历史曲线时段").font(.footnote).foregroundStyle(.secondary)
+                Text("历史曲线与累计差值查询时段").font(.footnote).foregroundStyle(.secondary)
                 DateRangeBar(start: $start, end: $end, includesTime: false)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 10)
@@ -179,26 +235,49 @@ struct ProductionBoardScreen: View {
                         .foregroundStyle(.secondary)
                     Button("重试") { Task { await load() } }
                 }
-                if snapshot && kind == .flow {
-                    Text("下方为当前厂区读数。").font(.footnote).foregroundStyle(.secondary)
+                if kind == .flow && !loading && !groups.isEmpty {
+                    Text(snapshot
+                         ? "下方为当前厂区实时水量测点，点击可查上方所选时段的历史曲线与累计差值。"
+                         : "「水量概况」为后台当前汇总（不随上方日期变化）；点击任意带箭头的测点可查所选时段历史曲线与累计差值。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
                 ForEach(groups) { group in
                     Section(group.title) {
-                        ForEach(group.rows) { row in workOrderValue(row.label, row.value) }
+                        ForEach(group.rows) { row in
+                            if let pointID = row.pointID {
+                                Button {
+                                    selectedHistory = HistoryTarget(
+                                        pointID: pointID,
+                                        label: row.label,
+                                        interval: kind == .flow ? historyInterval : nil
+                                    )
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text(row.label).foregroundStyle(.primary)
+                                        Spacer(minLength: 12)
+                                        Text(row.value)
+                                            .monospacedDigit()
+                                            .foregroundStyle(.secondary)
+                                            .multilineTextAlignment(.trailing)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                workOrderValue(row.label, row.value)
+                            }
+                        }
                     }
                 }
                 if kind == .flow && !loading && !groups.isEmpty {
-                    Section("历史曲线") {
-                        let readings = groups.flatMap(\.rows).filter { $0.pointID != nil }
-                        if readings.isEmpty {
+                    let hasHistoryPoints = groups.flatMap(\.rows).contains { $0.pointID != nil }
+                    if !hasHistoryPoints {
+                        Section("历史曲线") {
                             Text("后台未提供水量历史曲线的测点。").font(.footnote).foregroundStyle(.secondary)
-                        }
-                        ForEach(readings) { row in
-                            if let point = row.pointID {
-                                NavigationLink {
-                                    PointHistoryScreen(pointId: point, pointName: row.label, initialInterval: historyInterval)
-                                } label: { Text(row.label) }
-                            }
                         }
                     }
                 }
@@ -208,6 +287,9 @@ struct ProductionBoardScreen: View {
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationBarHidden(true)
+        .push(item: $selectedHistory) { target in
+            PointHistoryScreen(pointId: target.pointID, pointName: target.label, initialInterval: target.interval)
+        }
         .task(id: [app.unit, kind.rawValue, fromDay, throughDay]) { await load() }
     }
 
@@ -249,6 +331,38 @@ struct ProductionBoardScreen: View {
                 try Task.checkCancellation()
                 guard loadID == id, groups.isEmpty else { return }
             }
+            if selectedKind == .flow {
+                async let plantReadingsTask: [HomePlantReadings.Category: [HomePlantReadings.Reading]]? = {
+                    try? await HomePlantReadings.fetch(unit: unit)
+                }()
+                var visualGroups: [ProductionBoardGroup] = []
+                var visualError: Error?
+                do {
+                    visualGroups = try await selectedKind.fetch(unit: unit, from: from, through: through)
+                } catch {
+                    visualError = error
+                }
+                let plantReadings = await plantReadingsTask
+                try Task.checkCancellation()
+                guard loadID == id else { return }
+                let flowReadings = plantReadings?[.flow] ?? []
+                if !visualGroups.isEmpty {
+                    groups = ProductionBoardGroup.enrichFlowGroups(visualGroups, with: flowReadings)
+                    return
+                }
+                if let readings = plantReadings {
+                    let fallback = ProductionBoardGroup.snapshot(readings, kind: .flow)
+                    if !fallback.isEmpty {
+                        groups = fallback
+                        snapshot = true
+                        return
+                    }
+                }
+                if let visualError {
+                    throw visualError
+                }
+                return
+            }
             let result: [ProductionBoardGroup]
             do {
                 result = try await selectedKind.fetch(unit: unit, from: from, through: through)
@@ -256,7 +370,7 @@ struct ProductionBoardScreen: View {
                 if selectedKind != .quality {
                     try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
                 }
-                if loadID == id { message = error.localizedDescription }
+                if loadID == id && groups.isEmpty { message = error.localizedDescription }
                 return
             }
             try Task.checkCancellation()

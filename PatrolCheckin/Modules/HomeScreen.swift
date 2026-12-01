@@ -11,6 +11,14 @@ final class HomeStore: ObservableObject {
     @Published var currentTask = ""
     @Published var duration = ""
 
+    private static let clockFormatter: DateFormatter = {
+        let clock = DateFormatter()
+        clock.locale = Locale(identifier: "en_US_POSIX")
+        clock.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        clock.dateFormat = "yyyy-MM-dd HH:mm"
+        return clock
+    }()
+
     func load(unit: String, date: String) async {
         do {
             let raw = try await Net.shared.query(
@@ -33,11 +41,7 @@ final class HomeStore: ObservableObject {
             loadError = nil
             currentTask = ""
             duration = ""
-            let clock = DateFormatter()
-            clock.locale = Locale(identifier: "en_US_POSIX")
-            clock.timeZone = TimeZone(identifier: "Asia/Shanghai")
-            clock.dateFormat = "yyyy-MM-dd HH:mm"
-            let now = clock.string(from: Date())
+            let now = Self.clockFormatter.string(from: Date())
             if let cur = arr.first(where: {
                 let start = Net.str($0, "startTime").replacingOccurrences(of: "T", with: " ")
                 let end = Net.str($0, "endTime").replacingOccurrences(of: "T", with: " ")

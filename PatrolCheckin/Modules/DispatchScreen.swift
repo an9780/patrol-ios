@@ -516,11 +516,19 @@ struct CameraPicker: UIViewControllerRepresentable {
 
         func imagePickerController(_ picker: UIImagePickerController,
                                    didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            let parent = self.parent
             if let img = info[.originalImage] as? UIImage {
-                // 压到最长边 1600，避免上传过大
-                parent.images.append(img.resized(maxSide: 1600))
+                Task { @MainActor in
+                    // 在后台线程缩放，避免大图阻塞主线程
+                    let resized = await Task.detached(priority: .userInitiated) {
+                        img.resized(maxSide: 1600)
+                    }.value
+                    parent.images.append(resized)
+                    parent.presentation.wrappedValue.dismiss()
+                }
+            } else {
+                parent.presentation.wrappedValue.dismiss()
             }
-            parent.presentation.wrappedValue.dismiss()
         }
 
         func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {

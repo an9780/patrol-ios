@@ -265,57 +265,128 @@ struct WebView: UIViewRepresentable {
 // MARK: - 知识库分类树
 
 struct KnowledgeTreeScreen: View {
+    private struct CategoryNode: Identifiable {
+        let id: String
+        let name: String
+        let depth: Int
+    }
+
     @EnvironmentObject var app: AppState
-    @State private var types: [FormOption] = []
+    @Environment(\.dismiss) private var dismiss
+    @State private var types: [CategoryNode] = []
+    @State private var selectedType: CategoryNode?
     @State private var loading = false
     @State private var error: String?
 
     var body: some View {
-        Group {
-            if loading {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if types.isEmpty {
-                EmptyHint(text: error ?? "暂无知识分类")
-            } else {
-                List(types) { t in
-                    NavigationLink {
-                        KnowledgeDocScreen(typeId: t.id, typeName: t.name)
-                    } label: {
-                        Label(t.name, systemImage: "folder")
+        VStack(spacing: 0) {
+            BlueHeader(title: "知识库", back: { dismiss() })
+            Group {
+                if loading {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if types.isEmpty {
+                    VStack(spacing: 12) {
+                        EmptyHint(text: error ?? "暂无知识分类")
+                        Button("重试") { Task { await load() } }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        Button {
+                            selectedType = CategoryNode(id: "", name: "全部文档", depth: 0)
+                        } label: {
+                            HStack {
+                                Label("全部文档", systemImage: "doc.text.magnifyingglass")
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        ForEach(types) { t in
+                            Button {
+                                selectedType = t
+                            } label: {
+                                HStack {
+                                    Label(t.name, systemImage: t.depth == 0 ? "folder" : "folder.fill")
+                                        .foregroundStyle(.primary)
+                                        .padding(.leading, CGFloat(min(t.depth, 4)) * 16)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                    .refreshable { await load() }
                 }
-                .listStyle(.insetGrouped)
             }
         }
         .background(C.bg)
-        .navigationTitle("知识库")
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarHidden(true)
+        .push(item: $selectedType) { t in
+            KnowledgeDocScreen(typeId: t.id, typeName: t.name)
+        }
         .task { await load() }
     }
 
     private func load() async {
         loading = true
+        error = nil
+        defer { loading = false }
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.getQuery(
                 "SIPAIIS_LIBRARY/knowledgeType/tree", ["active": "1"])
-            var arr: [[String: Any]] = []
-            if let a = raw as? [[String: Any]] {
-                arr = a
-            } else if let d = raw as? [String: Any] {
-                for k in ["result", "rows", "data", "list"] {
-                    if let a = d[k] as? [[String: Any]] { arr = a; break }
+            let roots = Self.extractNodes(raw)
+            var flattened: [CategoryNode] = []
+            var seen = Set<String>()
+            func walk(_ nodes: [[String: Any]], depth: Int) {
+                for node in nodes {
+                    let id = Net.str(node, "id")
+                    let rawName = Net.str(node, "name")
+                    let label = rawName.isEmpty ? Net.str(node, "label") : rawName
+                    let text = label.isEmpty ? Net.str(node, "text") : label
+                    if !id.isEmpty && seen.insert(id).inserted {
+                        flattened.append(CategoryNode(id: id, name: text.isEmpty ? id : text, depth: depth))
+                    }
+                    let children = Self.extractNodes(node["children"] as Any)
+                    if !children.isEmpty {
+                        walk(children, depth: depth + 1)
+                    }
                 }
             }
-            types = arr.compactMap {
-                let id = Net.str($0, "id")
-                let name = Net.str($0, "name")
-                if id.isEmpty { return nil }
-                return FormOption(id: id, name: name.isEmpty ? id : name)
-            }
+            walk(roots, depth: 0)
+            types = flattened
         } catch {
-            self.error = error.localizedDescription
+            if !Task.isCancelled { self.error = error.localizedDescription }
         }
-        loading = false
+    }
+
+    private static func extractNodes(_ value: Any) -> [[String: Any]] {
+        if let arr = value as? [[String: Any]] { return arr }
+        if let str = value as? String,
+           let data = str.data(using: .utf8),
+           let decoded = try? JSONSerialization.jsonObject(with: data) {
+            return extractNodes(decoded)
+        }
+        if let dict = value as? [String: Any] {
+            for key in ["result", "rows", "data", "list"] {
+                if let nested = dict[key] {
+                    let parsed = extractNodes(nested)
+                    if !parsed.isEmpty { return parsed }
+                }
+            }
+            if !Net.str(dict, "id").isEmpty { return [dict] }
+        }
+        return []
     }
 }
 
@@ -323,59 +394,85 @@ struct KnowledgeTreeScreen: View {
 
 struct KnowledgeDocScreen: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.dismiss) private var dismiss
     let typeId: String
     let typeName: String
 
     @State private var rows: [GenericRow] = []
+    @State private var selectedDoc: GenericRow?
     @State private var query = ""
     @State private var loading = false
     @State private var error: String?
 
     var body: some View {
-        Group {
-            if loading {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if rows.isEmpty {
-                EmptyHint(text: error ?? "该分类下暂无文档")
-            } else {
-                LoadableList(items: rows, empty: "暂无文档") { r in
-                    NavigationLink {
-                        KnowledgeAttachmentScreen(documentID: Net.str(r.raw, "id"), title: r.title)
+        VStack(spacing: 0) {
+            BlueHeader(title: typeName, back: { dismiss() })
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("搜索文档", text: $query)
+                    .submitLabel(.search)
+                    .disableAutocorrection(true)
+                    .onSubmit { Task { await load() } }
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        Task { await load() }
                     } label: {
-                    VStack(alignment: .leading, spacing: 0) {
-                        HStack(spacing: 0) {
-                            Image("icon_statement")
-                                .resizable().scaledToFit()
-                                .padding(2).frame(width: 20, height: 20)
-                            Text(r.status)
-                                .font(.system(size: 12))
-                                .foregroundColor(Color(hex: 0x9A9B9C))
-                                .frame(height: 20, alignment: .center)
-                            Spacer()
-                        }
-                        .frame(height: 20)
-                        Text(r.title)
-                            .font(.system(size: 16)).foregroundColor(.black)
-                            .lineLimit(2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(r.subtitle)
-                            .font(.system(size: 13)).foregroundColor(C.grayText)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(5)
-                    .background(RoundedRectangle(cornerRadius: 3).fill(Color.white))
-                    .padding(.horizontal, 8).padding(.vertical, 3)
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .disabled(Net.str(r.raw, "id").isEmpty)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 10))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            Group {
+                if loading {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if rows.isEmpty {
+                    EmptyHint(text: error ?? "该分类下暂无文档")
+                } else {
+                    LoadableList(items: rows, empty: "暂无文档") { r in
+                        Button {
+                            selectedDoc = r
+                        } label: {
+                            VStack(alignment: .leading, spacing: 0) {
+                                HStack(spacing: 0) {
+                                    Image("icon_statement")
+                                        .resizable().scaledToFit()
+                                        .padding(2).frame(width: 20, height: 20)
+                                    Text(r.status)
+                                        .font(.system(size: 12))
+                                        .foregroundColor(Color(hex: 0x9A9B9C))
+                                        .frame(height: 20, alignment: .center)
+                                    Spacer()
+                                }
+                                .frame(height: 20)
+                                Text(r.title)
+                                    .font(.system(size: 16)).foregroundColor(.black)
+                                    .lineLimit(2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Text(r.subtitle)
+                                    .font(.system(size: 13)).foregroundColor(C.grayText)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(5)
+                            .background(RoundedRectangle(cornerRadius: 3).fill(Color.white))
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(Net.str(r.raw, "id").isEmpty)
+                    }
                 }
             }
         }
         .background(C.bg)
-        .navigationTitle(typeName)
-        .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: "搜索文档")
-        .onSubmit(of: .search) { Task { await load() } }
+        .navigationBarHidden(true)
+        .push(item: $selectedDoc) { doc in
+            KnowledgeAttachmentScreen(documentID: Net.str(doc.raw, "id"), title: doc.title)
+        }
         .task { await load() }
     }
 
@@ -384,25 +481,35 @@ struct KnowledgeDocScreen: View {
         error = nil
         rows = []
         do {
-            let raw = try await Net.shared.get(
+            let raw = try await Net.shared.getQuery(
                 "SIPAIIS_LIBRARY/knowledge/searchDocument",
                 ["typeId": typeId, "page": "1", "rows": "100", "status": "1",
                  "roleIds": Net.shared.roleIDs.joined(separator: ","),
                  "versiontag": "latest", "comment": query, "sort": "insdt", "isAsc": "false"])
-            var arr: [[String: Any]] = []
-            if let d = raw as? [String: Any] {
-                for k in ["rows", "result", "list", "data"] {
-                    if let a = d[k] as? [[String: Any]] { arr = a; break }
-                    if let sub = d[k] as? [String: Any], let a = sub["rows"] as? [[String: Any]] {
-                        arr = a; break
-                    }
-                }
-            }
+            let arr = Self.extractRows(raw)
             rows = arr.enumerated().map { GenericRow.from($0.element, index: $0.offset) }
         } catch {
             self.error = error.localizedDescription
         }
         loading = false
+    }
+
+    private static func extractRows(_ value: Any) -> [[String: Any]] {
+        if let arr = value as? [[String: Any]] { return arr }
+        if let str = value as? String,
+           let data = str.data(using: .utf8),
+           let decoded = try? JSONSerialization.jsonObject(with: data) {
+            return extractRows(decoded)
+        }
+        if let d = value as? [String: Any] {
+            for k in ["rows", "result", "list", "data"] {
+                if let nested = d[k] {
+                    let parsed = extractRows(nested)
+                    if !parsed.isEmpty { return parsed }
+                }
+            }
+        }
+        return []
     }
 }
 
@@ -594,7 +701,7 @@ struct EquipmentSearchScreen: View {
         error = nil
         defer { loading = false }
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_Equipment/equipment/getList.do",
                 ["unitId": app.unit, "search_name": query, "page": String(requestedPage),
                  "rows": String(pageSize), "pSectionId": sectionId, "equipmentCardClass": equipmentClass,

@@ -1,3 +1,4 @@
+import AudioToolbox
 import SwiftUI
 
 // MARK: - 报警列表（严格照 res/layout/item_alarm.xml 还原）
@@ -10,7 +11,17 @@ final class AlarmStore: ObservableObject {
     @Published private(set) var hasMore = false
     private var page = 0
     private var filters: [String: String] = [:]
+    private var knownAlarmKeys: Set<String> = []
+    private var seeded = false
     private let pageSize = 50
+
+    private static let dateTimeFormatter: DateFormatter = {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        format.dateFormat = "yyyy-MM-dd HH:mm"
+        return format
+    }()
 
     func load(unit: String, start: Date, end: Date, query: String, level: String, category: String) async {
         guard !loading else { return }
@@ -18,10 +29,7 @@ final class AlarmStore: ObservableObject {
             error = "开始时间应早于结束时间"
             return
         }
-        let format = DateFormatter()
-        format.locale = Locale(identifier: "en_US_POSIX")
-        format.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        format.dateFormat = "yyyy-MM-dd HH:mm"
+        let format = Self.dateTimeFormatter
         let nextFilters = ["unitId": unit, "rows": String(pageSize), "sort": "insdt", "order": "desc",
                            "stdt": format.string(from: start) + ":00", "eddt": format.string(from: end) + ":59",
                            "alarmLevel": level, "alarmType": category, "subscription": "",
@@ -31,6 +39,8 @@ final class AlarmStore: ObservableObject {
             page = 0
             rows = []
             hasMore = false
+            knownAlarmKeys = []
+            seeded = false
         }
         await loadPage(1)
     }
@@ -57,7 +67,10 @@ final class AlarmStore: ObservableObject {
             guard let received = Net.objectRows(payload) else {
                 throw APIError.message("后台未返回报警记录列表")
             }
-            if nextPage == 1 { rows = received }
+            if nextPage == 1 {
+                rows = received
+                notifyIfNewAlarms(received)
+            }
             else { rows.append(contentsOf: received) }
             page = nextPage
             let total = result["total"] ?? root["total"]
@@ -65,6 +78,30 @@ final class AlarmStore: ObservableObject {
             hasMore = !received.isEmpty && (count.map { nextPage * pageSize < $0 } ?? (received.count == pageSize))
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
+        }
+    }
+
+    private func notifyIfNewAlarms(_ received: [[String: Any]]) {
+        let keys = Set(received.compactMap { row -> String? in
+            let id = Net.str(row, "id")
+            if !id.isEmpty { return id }
+            let fallback = Net.str(row, "alarmTime") + "|" + Net.str(row, "describe")
+            return fallback == "|" ? nil : fallback
+        })
+        defer {
+            knownAlarmKeys.formUnion(keys)
+            seeded = true
+        }
+        guard seeded else { return }
+        let hasNewUnconfirmed = received.contains { row in
+            guard Net.str(row, "status") == "0" else { return false }
+            let id = Net.str(row, "id")
+            let key = id.isEmpty ? (Net.str(row, "alarmTime") + "|" + Net.str(row, "describe")) : id
+            return !key.isEmpty && !knownAlarmKeys.contains(key)
+        }
+        let soundEnabled = UserDefaults.standard.object(forKey: "alarmSoundEnabled") as? Bool ?? true
+        if hasNewUnconfirmed && soundEnabled {
+            AudioServicesPlaySystemSound(1007)
         }
     }
 }
@@ -184,7 +221,9 @@ struct AlarmScreen: View {
         }
         .background(C.bg)
         .navigationBarHidden(true)
-        .task { await reload() }
+        .task(id: [app.unit, String(app.foregroundRefresh)]) { await reload() }
+        .onChange(of: start) { _ in Task { await reload() } }
+        .onChange(of: end) { _ in Task { await reload() } }
         .confirmationDialog("确认这条报警？", isPresented: $showConfirmation, titleVisibility: .visible) {
             Button("确认报警") {
                 if let id = alarmToConfirm { Task { await confirmAlarm(id) } }

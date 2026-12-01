@@ -68,9 +68,11 @@ final class Net {
 
     func endSession() {
         guard !token.isEmpty else { clear(); return }
-        let request = formRequest("SIPAIIS_Base/Login/logout.do", [:])
+        let request = try? formRequest("SIPAIIS_Base/Login/logout.do", [:])
         clear()
-        Task { _ = try? await session.data(for: request) }
+        if let request {
+            Task { _ = try? await session.data(for: request) }
+        }
     }
 
     func updateSessionPassword(_ password: String, for user: String) {
@@ -166,7 +168,8 @@ final class Net {
         }.value
         try Task.checkCancellation()
         guard sessionID == identity else { throw APIError.authenticationRequired }
-        var req = URLRequest(url: URL(string: base + "/" + path)!)
+        guard let url = URL(string: base + "/" + path) else { throw APIError.message("服务地址无效") }
+        var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         if !token.isEmpty { req.setValue(token, forHTTPHeaderField: "token") }
@@ -210,8 +213,9 @@ final class Net {
         .data(using: .utf8) ?? Data()
     }
 
-    private func formRequest(_ path: String, _ form: [String: String]) -> URLRequest {
-        var req = URLRequest(url: URL(string: base + "/" + path)!)
+    private func formRequest(_ path: String, _ form: [String: String]) throws -> URLRequest {
+        guard let url = URL(string: base + "/" + path) else { throw APIError.message("服务地址无效") }
+        var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         if !token.isEmpty { req.setValue(token, forHTTPHeaderField: "token") }
@@ -220,16 +224,17 @@ final class Net {
     }
 
     func post(_ path: String, _ form: [String: String] = [:]) async throws -> Any {
-        try await send(formRequest(path, form))
+        try await send(try formRequest(path, form))
     }
 
     // 只有调用方明确标记为查询的请求可以在会话恢复后重试。
     func query(_ path: String, _ form: [String: String] = [:]) async throws -> Any {
-        try await sendQuery(formRequest(path, form))
+        try await sendQuery(try formRequest(path, form))
     }
 
     private func jsonRequest(_ path: String, _ json: Any, includeToken: Bool) throws -> URLRequest {
-        var req = URLRequest(url: URL(string: base + "/" + path)!)
+        guard let url = URL(string: base + "/" + path) else { throw APIError.message("服务地址无效") }
+        var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         if includeToken && !token.isEmpty { req.setValue(token, forHTTPHeaderField: "token") }
@@ -308,11 +313,43 @@ final class Net {
     }
 
     private func downloadAttachment(_ request: URLRequest, displayName: String) async throws -> URL {
+        let identity = sessionID
+        let revision = tokenRevision
         let (temporary, response) = try await session.download(for: request, delegate: AttachmentDownloadDelegate())
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              http.mimeType != "application/json", http.mimeType != "text/html" else {
-            throw APIError.message("服务器未返回可下载的附件")
+        if let http = response as? HTTPURLResponse, http.statusCode == 200,
+           http.mimeType != "application/json", http.mimeType != "text/html" {
+            return try Self.moveDownloadedAttachment(temporary, displayName: displayName)
         }
+        try? FileManager.default.removeItem(at: temporary)
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let mimeType = (response as? HTTPURLResponse)?.mimeType ?? ""
+        let maybeExpired = statusCode == 401
+            || (statusCode == 200 && (mimeType == "application/json" || mimeType == "text/html"))
+        if maybeExpired {
+            try Task.checkCancellation()
+            let recovered = (try? await restoreSession(identity: identity, revision: revision)) ?? false
+            try Task.checkCancellation()
+            guard identity == sessionID else { throw CancellationError() }
+            if recovered {
+                var retry = request
+                retry.setValue(token, forHTTPHeaderField: "token")
+                let (retryTemp, retryResp) = try await session.download(for: retry, delegate: AttachmentDownloadDelegate())
+                if let retryHTTP = retryResp as? HTTPURLResponse, retryHTTP.statusCode == 200,
+                   retryHTTP.mimeType != "application/json", retryHTTP.mimeType != "text/html" {
+                    return try Self.moveDownloadedAttachment(retryTemp, displayName: displayName)
+                }
+                try? FileManager.default.removeItem(at: retryTemp)
+                if (retryResp as? HTTPURLResponse)?.statusCode == 401 {
+                    throw APIError.authenticationRequired
+                }
+            } else if statusCode == 401 {
+                throw APIError.authenticationRequired
+            }
+        }
+        throw APIError.message("服务器未返回可下载的附件")
+    }
+
+    private static func moveDownloadedAttachment(_ temporary: URL, displayName: String) throws -> URL {
         let name = displayName.split(whereSeparator: { $0 == "/" || $0.asciiValue == 92 }).last.map(String.init)
         let safeName = name.flatMap { $0.isEmpty || $0 == "." || $0 == ".." ? nil : $0 } ?? "附件"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -331,6 +368,12 @@ final class Net {
         guard http.statusCode == 200 else {
             throw APIError.message("HTTP \(http.statusCode)")
         }
+        return try await Task.detached(priority: .userInitiated) {
+            try Self.decodeResponse(data, acceptsPlainSuccess: acceptsPlainSuccess)
+        }.value
+    }
+
+    nonisolated private static func decodeResponse(_ data: Data, acceptsPlainSuccess: Bool) throws -> Any {
         // 有些接口返回 GBK，先试 UTF-8 再退 GB18030
         var text = String(data: data, encoding: .utf8)
         if text == nil {

@@ -104,8 +104,12 @@ struct FormView: View {
     var allowPhotos: Bool = true
     var onSubmit: () async -> Bool
 
-    @State private var showCamera = false
-    @State private var showLibrary = false
+    private enum PhotoSource: Identifiable {
+        case camera, library
+        var id: Self { self }
+    }
+
+    @State private var photoSource: PhotoSource?
 
     var body: some View {
         ScrollView {
@@ -148,8 +152,10 @@ struct FormView: View {
             .padding(12)
         }
         .background(C.bg)
-        .sheet(isPresented: $showCamera) { CameraPicker(images: $store.photos, useCamera: true) }
-        .sheet(isPresented: $showLibrary) { CameraPicker(images: $store.photos, useCamera: false) }
+        .keyboardDoneToolbar()
+        .sheet(item: $photoSource) { source in
+            CameraPicker(images: $store.photos, useCamera: source == .camera)
+        }
     }
 
     @ViewBuilder
@@ -173,15 +179,16 @@ struct FormView: View {
 
             case .multiline:
                 ZStack(alignment: .topLeading) {
-                    if store.value(f.key).isEmpty {
-                        Text(f.placeholder).font(.system(size: 15))
-                            .foregroundColor(C.sub.opacity(0.6))
-                            .padding(.horizontal, 14).padding(.vertical, 12)
-                    }
                     TextEditor(text: Binding(get: { store.value(f.key) },
                                              set: { store.set(f.key, $0) }))
                         .font(.system(size: 15)).frame(minHeight: 92)
-                        .padding(8).background(Color.clear)
+                        .padding(8)
+                    if store.value(f.key).isEmpty {
+                        Text(f.placeholder).font(.system(size: 15))
+                            .foregroundColor(C.sub.opacity(0.6))
+                            .padding(.horizontal, 14).padding(.vertical, 14)
+                            .allowsHitTesting(false)
+                    }
                 }
                 .background(Color(red: 0.97, green: 0.98, blue: 0.99))
                 .overlay(RoundedRectangle(cornerRadius: 7)
@@ -226,7 +233,7 @@ struct FormView: View {
             Text("现场照片").font(.system(size: 12)).foregroundColor(C.sub)
             if store.photos.isEmpty {
                 HStack(spacing: 10) {
-                    Button { showCamera = true } label: {
+                    Button { photoSource = .camera } label: {
                         VStack(spacing: 4) {
                             Image(systemName: "camera.fill").font(.system(size: 20))
                             Text("拍照").font(.system(size: 11))
@@ -238,7 +245,7 @@ struct FormView: View {
                     }
                     .buttonStyle(.plain)
 
-                    Button { showLibrary = true } label: {
+                    Button { photoSource = .library } label: {
                         VStack(spacing: 4) {
                             Image(systemName: "photo.on.rectangle").font(.system(size: 20))
                             Text("相册").font(.system(size: 11))
@@ -265,7 +272,7 @@ struct FormView: View {
                                 .offset(x: 4, y: -4)
                             }
                         }
-                        Button { showCamera = true } label: {
+                        Button { photoSource = .camera } label: {
                             Image(systemName: "camera.fill")
                                 .font(.system(size: 20)).foregroundColor(C.blue)
                                 .frame(width: 84, height: 84)

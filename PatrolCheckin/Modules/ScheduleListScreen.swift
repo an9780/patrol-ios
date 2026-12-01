@@ -9,34 +9,35 @@ final class ScheduleListStore: ObservableObject {
     @Published var error: String?
     @Published private(set) var hasMore = false
     private var page = 0
+    private var requestNumber = 0
     private var filters: [String: String] = [:]
     private let pageSize = 50
 
     func load(unit: String, keyword: String) async {
-        guard !loading else { return }
         filters = ["targetCompanyId": unit, "rows": String(pageSize), "sort": "insdt", "order": "desc",
                    "searchName": keyword.trimmingCharacters(in: .whitespacesAndNewlines)]
         page = 0
-        await loadPage()
+        await loadPage(requestedPage: 1)
     }
 
     func loadMore() async {
-        guard page > 0, hasMore else { return }
-        await loadPage()
+        guard page > 0, hasMore, !loading else { return }
+        await loadPage(requestedPage: page + 1)
     }
 
-    private func loadPage() async {
-        guard !loading else { return }
+    private func loadPage(requestedPage: Int) async {
+        requestNumber += 1
+        let request = requestNumber
         loading = true
         error = nil
-        defer { loading = false }
-        let requestedPage = page + 1
+        defer { if requestNumber == request { loading = false } }
         var parameters = filters
         parameters["page"] = String(requestedPage)
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/processAdjustment/getlist.do", parameters)
             try Task.checkCancellation()
+            guard requestNumber == request else { return }
             let root = Net.dict(raw)
             let result = Net.dict(root["result"])
             let payload: Any = root["rows"] ?? result["rows"] ?? result["list"] ?? raw
@@ -54,7 +55,7 @@ final class ScheduleListStore: ObservableObject {
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
             hasMore = !incoming.isEmpty && (total > 0 ? page * pageSize < total : incoming.count == pageSize)
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            if !Task.isCancelled && requestNumber == request { self.error = error.localizedDescription }
         }
     }
 }
@@ -141,7 +142,9 @@ struct ScheduleListScreen: View {
         .onChange(of: creating) { showing in
             if !showing { Task { await store.load(unit: app.unit, keyword: keyword) } }
         }
-        .task { await store.load(unit: app.unit, keyword: keyword) }
+        .task(id: [app.unit, String(app.foregroundRefresh)]) {
+            await store.load(unit: app.unit, keyword: keyword)
+        }
     }
 
     /// item_schedule_sheet.xml

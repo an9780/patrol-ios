@@ -11,7 +11,6 @@ final class PatrolUITests: XCTestCase {
         camera.tap()
         let retry = app.buttons["camera-start"]
         XCTAssertTrue(retry.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["RTSP TCP · 软件解码"].exists)
         retry.tap()
         let failure = app.staticTexts.matching(NSPredicate(format: "label IN %@",
             ["内置播放器未收到视频数据。", "播放已停止，请重新连接。"]))
@@ -51,7 +50,6 @@ final class PatrolUITests: XCTestCase {
         shot.name = "camera-picture-output"
         shot.lifetime = .keepAlways
         add(shot)
-        XCTAssertTrue(app.staticTexts["RTSP TCP · 软件解码"].exists)
         XCTAssertTrue(app.buttons["停止播放"].isHittable)
         app.buttons["返回"].tap()
         XCTAssertTrue(camera.waitForExistence(timeout: 10))
@@ -95,7 +93,7 @@ final class PatrolUITests: XCTestCase {
         XCTAssertTrue(settings.waitForExistence(timeout: 15))
         settings.tap()
         app.buttons["关于软件"].tap()
-        XCTAssertTrue(app.staticTexts["版本 1.13"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["版本 1.14"].waitForExistence(timeout: 10))
         app.buttons["版本信息"].tap()
         XCTAssertTrue(app.staticTexts["omp.gdgyep.com"].waitForExistence(timeout: 5))
         let shot = XCTAttachment(screenshot: app.screenshot())

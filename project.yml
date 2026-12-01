@@ -9,8 +9,8 @@ options:
 
 settings:
   base:
-    MARKETING_VERSION: "1.13"
-    CURRENT_PROJECT_VERSION: "28"
+    MARKETING_VERSION: "1.14"
+    CURRENT_PROJECT_VERSION: "29"
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
     ENABLE_BITCODE: "NO"
@@ -36,6 +36,8 @@ targets:
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         UIUserInterfaceStyle: Light
         NSCameraUsageDescription: 用于拍摄巡检现场照片并上传
         NSPhotoLibraryUsageDescription: 用于从相册选择巡检照片

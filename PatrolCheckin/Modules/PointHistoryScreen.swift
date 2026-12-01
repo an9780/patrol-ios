@@ -22,6 +22,8 @@ struct PointHistoryScreen: View {
 
     private static let zone = TimeZone(identifier: "Asia/Shanghai") ?? .current
     private static let timestamp = formatter("yyyy-MM-dd HH:mm:ss")
+    private static let minuteTimestamp = formatter("yyyy-MM-dd HH:mm")
+    private static let dayTimestamp = formatter("yyyy-MM-dd")
 
     init(pointId: String, pointName: String, initialInterval: DateInterval? = nil) {
         self.pointId = pointId
@@ -48,6 +50,10 @@ struct PointHistoryScreen: View {
                 action("下一天") { shift(1) }
             }
             .padding(.horizontal, 8)
+            if !loading && error == nil && !samples.isEmpty {
+                HistorySummaryBar(samples: samples, pointName: pointName)
+                    .padding(.horizontal, 8)
+            }
             Group {
                 if loading {
                     ProgressView()
@@ -90,6 +96,7 @@ struct PointHistoryScreen: View {
                 .frame(maxWidth: .infinity, minHeight: 34)
                 .padding(.horizontal, 5)
                 .overlay(Capsule().stroke(Color.gray.opacity(0.22), lineWidth: 0.6))
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(boundary.rawValue)
@@ -141,17 +148,16 @@ struct PointHistoryScreen: View {
             return
         }
         do {
-            let raw = try await Net.shared.query(
-                "SIPAIIS_DataCenter/work/mpoint/getHistory.do",
-                ["bizId": bizID, "ids": id, "sort": "insdt", "order": "desc",
-                 "sdt": Self.timestamp.string(from: window.start), "edt": Self.timestamp.string(from: window.end)])
-            try Task.checkCancellation()
-            guard let records = Self.historyRows(raw) else {
-                throw APIError.message(Net.message(raw, fallback: "历史数据查询失败，请重试"))
+            var records = try await fetchRecords(bizID: bizID, pointID: id, window: window)
+            if records.isEmpty && !app.unit.isEmpty && app.unit != bizID {
+                if let unitRecords = try? await fetchRecords(bizID: app.unit, pointID: id, window: window),
+                   !unitRecords.isEmpty {
+                    records = unitRecords
+                }
             }
+            try Task.checkCancellation()
             samples = records.compactMap { record in
-                let time = Net.str(record, "measuredt").replacingOccurrences(of: "T", with: " ")
-                guard let date = Self.timestamp.date(from: String(time.prefix(19))),
+                guard let date = Self.parseDate(record),
                       let value = Double(Net.str(record, "parmvalue")), value.isFinite else { return nil }
                 return HistorySample(time: date, value: value)
             }.sorted { $0.time < $1.time }
@@ -161,6 +167,40 @@ struct PointHistoryScreen: View {
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
         }
+    }
+
+    private func fetchRecords(bizID: String, pointID: String, window: DateInterval) async throws -> [[String: Any]] {
+        let raw = try await Net.shared.query(
+            "SIPAIIS_DataCenter/work/mpoint/getHistory.do",
+            ["bizId": bizID, "ids": pointID, "sort": "insdt", "order": "desc",
+             "sdt": Self.timestamp.string(from: window.start), "edt": Self.timestamp.string(from: window.end)])
+        try Task.checkCancellation()
+        guard let records = Self.historyRows(raw) else {
+            throw APIError.message(Net.message(raw, fallback: "历史数据查询失败，请重试"))
+        }
+        return records
+    }
+
+    private static func parseDate(_ record: [String: Any]) -> Date? {
+        for key in ["measuredt", "insdt"] {
+            let raw = Net.str(record, key).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { continue }
+            if let numeric = Double(raw), numeric.isFinite, numeric > 1_000_000_000 {
+                let seconds = numeric > 10_000_000_000 ? numeric / 1000.0 : numeric
+                return Date(timeIntervalSince1970: seconds)
+            }
+            let normalized = raw.replacingOccurrences(of: "T", with: " ")
+            if normalized.count >= 19, let date = timestamp.date(from: String(normalized.prefix(19))) {
+                return date
+            }
+            if normalized.count >= 16, let date = minuteTimestamp.date(from: String(normalized.prefix(16))) {
+                return date
+            }
+            if normalized.count >= 10, let date = dayTimestamp.date(from: String(normalized.prefix(10))) {
+                return date
+            }
+        }
+        return nil
     }
 
     private static func historyRows(_ value: Any) -> [[String: Any]]? {
@@ -192,6 +232,59 @@ struct PointHistoryScreen: View {
 private struct HistorySample {
     let time: Date
     let value: Double
+}
+
+private struct HistorySummaryBar: View {
+    let samples: [HistorySample]
+    let pointName: String
+
+    private var isCumulative: Bool {
+        pointName.contains("累计")
+    }
+
+    private func formatted(_ value: Double) -> String {
+        PlantReadingValue.displayValue(String(value))
+    }
+
+    var body: some View {
+        let first = samples.first?.value ?? 0
+        let last = samples.last?.value ?? 0
+        let minVal = samples.map(\.value).min() ?? 0
+        let maxVal = samples.map(\.value).max() ?? 0
+        HStack(spacing: 0) {
+            if isCumulative && samples.count >= 2 {
+                let delta = last - first
+                metric("起始", formatted(first))
+                Divider().frame(height: 26)
+                metric("结束", formatted(last))
+                Divider().frame(height: 26)
+                metric("时段累计", delta >= 0 ? formatted(delta) : "表计重置", highlight: delta >= 0)
+            } else {
+                metric("最新", formatted(last), highlight: true)
+                Divider().frame(height: 26)
+                metric("最大", formatted(maxVal))
+                Divider().frame(height: 26)
+                metric("最小", formatted(minVal))
+            }
+        }
+        .padding(.vertical, 6)
+        .background(Color.white)
+        .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.gray.opacity(0.24), lineWidth: 0.5))
+    }
+
+    private func metric(_ title: String, _ value: String, highlight: Bool = false) -> some View {
+        VStack(spacing: 2) {
+            Text(title).font(.caption2).foregroundColor(C.sub)
+            Text(value)
+                .font(.system(size: 13, weight: highlight ? .semibold : .regular))
+                .monospacedDigit()
+                .foregroundColor(highlight ? C.blue : C.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 4)
+    }
 }
 
 private struct HistoryChart: View {

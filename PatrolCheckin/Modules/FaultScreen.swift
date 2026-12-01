@@ -22,22 +22,24 @@ enum FaultTab: String, CaseIterable, Identifiable {
     }
 
     /// 照 j5/a.smali 里的真实参数
-    func params(unit: String, search: String) -> [String: String] {
+    func params(unit: String, search: String, page: Int = 1, pageSize: Int = 20) -> [String: String] {
+        let p = String(page)
+        let r = String(pageSize)
         switch self {
         case .abnormity:
-            return ["unitId": unit, "page": "1", "rows": "20", "status": "2",
+            return ["unitId": unit, "page": p, "rows": r, "status": "2",
                     "pSectionId": "", "search_name": search, "sort": "insdt", "order": "desc"]
         case .repairTask:
-            return ["page": "1", "rows": "20", "searchName": search,
+            return ["page": p, "rows": r, "searchName": search,
                     "sort": "insdt", "order": "desc", "searchType": "0"]
         case .maintainTask:
-            return ["page": "1", "rows": "20", "searchName": search,
+            return ["page": p, "rows": r, "searchName": search,
                     "sort": "insdt", "order": "desc", "searchType": "2"]
         case .dispose:
-            return ["page": "1", "rows": "20", "searchName": search,
+            return ["page": p, "rows": r, "searchName": search,
                     "sort": "insdt", "order": "desc", "searchType": "3"]
         case .dispatch:
-            return ["page": "1", "rows": "20", "sort": "insdt",
+            return ["page": p, "rows": r, "sort": "insdt",
                     "order": "desc", "taskIds": ""]
         }
     }
@@ -48,7 +50,10 @@ final class FaultStore: ObservableObject {
     @Published var rows: [GenericRow] = []
     @Published var loading = false
     @Published var error: String?
+    @Published private(set) var hasMore = false
     @Published private(set) var updatedAt: Date?
+    private var page = 0
+    private let pageSize = 20
     private var requestNumber = 0
     private var filter: Filter?
 
@@ -58,29 +63,46 @@ final class FaultStore: ObservableObject {
         let search: String
     }
 
-    func load(tab: FaultTab, unit: String, search: String) async {
+    func load(tab: FaultTab, unit: String, search: String, nextPage: Bool = false) async {
         let next = Filter(tab: tab, unit: unit, search: search)
         let sameFilter = filter == next
-        guard !loading || !sameFilter else { return }
+        if nextPage {
+            guard sameFilter, !loading, hasMore else { return }
+        } else {
+            guard !loading || !sameFilter else { return }
+        }
         if !sameFilter {
             filter = next
             rows = []
+            page = 0
+            hasMore = false
             updatedAt = nil
         }
+        let requestedPage = nextPage ? page + 1 : 1
         requestNumber += 1
         let request = requestNumber
         loading = true
         error = nil
         defer { if requestNumber == request { loading = false } }
         do {
-            let raw = try await Net.shared.query(tab.path, tab.params(unit: unit, search: search))
+            let raw = try await Net.shared.query(tab.path, tab.params(unit: unit, search: search, page: requestedPage, pageSize: pageSize))
             try Task.checkCancellation()
             guard requestNumber == request else { return }
             guard let decoded = FaultStore.rows(from: raw, tab: tab) else {
                 throw APIError.message(Net.message(raw, fallback: "工单列表刷新失败"))
             }
-            rows = decoded
-            updatedAt = Date()
+            if nextPage {
+                var seen = Set(rows.map(\.id))
+                rows.append(contentsOf: decoded.filter { seen.insert($0.id).inserted })
+            } else {
+                rows = decoded
+                updatedAt = Date()
+            }
+            page = requestedPage
+            let root = Net.dict(raw)
+            let result = Net.dict(root["result"])
+            let total = max(Net.int(root, "total"), Net.int(result, "total"))
+            hasMore = !decoded.isEmpty && (total > 0 ? page * pageSize < total : decoded.count == pageSize)
         } catch {
             if requestNumber == request && !Task.isCancelled { self.error = error.localizedDescription }
         }
@@ -145,11 +167,23 @@ struct FaultScreen: View {
                             .resizable().scaledToFit()
                             .padding(8)
                             .frame(width: 36, height: 36)
-                        TextField("", text: $search)
+                        TextField("搜索异常或工单", text: $search)
                             .font(.system(size: 14))
+                            .submitLabel(.search)
                             .padding(.leading, 9)
                             .padding(.trailing, 8)
                             .onSubmit { Task { await reload() } }
+                        if !search.isEmpty {
+                            Button {
+                                search = ""
+                                Task { await reload() }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                                    .padding(.trailing, 8)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
                 .frame(height: 36)
@@ -200,7 +234,7 @@ struct FaultScreen: View {
         .push(isPresented: $showHistory) {
             HistoryListScreen(abnormal: tab == .abnormity).environmentObject(app)
         }
-        .task(id: app.foregroundRefresh) { await reload() }
+        .task(id: [app.unit, String(app.foregroundRefresh)]) { await reload() }
     }
 
     private var faultList: some View {
@@ -224,6 +258,12 @@ struct FaultScreen: View {
                             faultRow(row)
                         }
                         .buttonStyle(.plain)
+                    }
+                    if store.loading {
+                        ProgressView().padding()
+                    } else if store.hasMore {
+                        Button("加载更多") { Task { await reload(nextPage: true) } }
+                            .frame(minHeight: 44)
                     }
                 }
                 .padding(.horizontal, 9)
@@ -277,8 +317,8 @@ struct FaultScreen: View {
         }
     }
 
-    private func reload() async {
+    private func reload(nextPage: Bool = false) async {
         guard tab != .dispatch else { return }
-        await store.load(tab: tab, unit: app.unit, search: search)
+        await store.load(tab: tab, unit: app.unit, search: search, nextPage: nextPage)
     }
 }

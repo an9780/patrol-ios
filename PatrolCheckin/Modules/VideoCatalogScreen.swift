@@ -1,4 +1,5 @@
 import MobileVLCKit
+import Photos
 import SwiftUI
 import UIKit
 
@@ -73,6 +74,9 @@ struct VideoCatalogScreen: View {
                 guard !Task.isCancelled else { return }
             }
             await load(first: true)
+        }
+        .onAppear {
+            CameraStreamPlayer.prewarm()
         }
     }
 
@@ -162,6 +166,7 @@ private enum StreamProfile: Equatable {
 private struct StreamSession: Equatable {
     let url: URL
     let profile: StreamProfile
+    let isLive: Bool
     let revision: UUID
 }
 
@@ -179,7 +184,7 @@ private final class CameraVLCLogStore: NSObject, VLCLibraryLogReceiverProtocol {
         guard shouldInstall else { return }
         let library = VLCLibrary.shared()
         library.debugLogging = true
-        library.debugLoggingLevel = 3
+        library.debugLoggingLevel = 2
         library.debugLoggingTarget = self
     }
 
@@ -198,7 +203,7 @@ private final class CameraVLCLogStore: NSObject, VLCLibraryLogReceiverProtocol {
             return low.contains("live555") || low.contains("rtsp") || low.contains("avcodec")
                 || low.contains("videotoolbox") || low.contains("vout") || low.contains("error")
                 || low.contains("fail") || low.contains("cannot") || low.contains("unable")
-                || low.contains("demux") || low.contains("es ") || low.contains("tcp") || low.contains("udp")
+                || low.contains("demux") || low.contains("tcp") || low.contains("udp")
         }
         let chosen = (interesting.isEmpty ? snapshot : interesting).suffix(maxLines)
         return chosen.joined(separator: "\n")
@@ -209,8 +214,69 @@ private final class CameraVLCLogStore: NSObject, VLCLibraryLogReceiverProtocol {
         guard !trimmed.isEmpty else { return }
         lock.lock()
         lines.append("[\(level)] \(trimmed)")
-        if lines.count > 160 { lines.removeFirst(lines.count - 160) }
+        if lines.count > 120 { lines.removeFirst(lines.count - 120) }
         lock.unlock()
+    }
+}
+
+@MainActor
+private final class CameraPlaybackController: ObservableObject {
+    @Published var isPaused = false
+    @Published var isMuted = false
+    @Published var rate: Float = 1.0
+    @Published var isSeekable = false
+    @Published var position: Float = 0
+    @Published var timeMs: Int32 = 0
+    @Published var lengthMs: Int32 = 0
+
+    weak var coordinator: CameraStreamPlayer.Coordinator?
+
+    func resetForNewStream() {
+        isPaused = false
+        rate = 1.0
+        isSeekable = false
+        position = 0
+        timeMs = 0
+        lengthMs = 0
+    }
+
+    func togglePause() {
+        let next = !isPaused
+        isPaused = next
+        coordinator?.setPaused(next)
+    }
+
+    func toggleMute() {
+        let next = !isMuted
+        isMuted = next
+        coordinator?.setMuted(next)
+    }
+
+    func setRate(_ newRate: Float) {
+        rate = newRate
+        coordinator?.setRate(newRate)
+    }
+
+    func seekInStream(to fraction: Float) -> Bool {
+        guard isSeekable else { return false }
+        let clamped = min(1, max(0, fraction))
+        position = clamped
+        coordinator?.seek(to: clamped)
+        return true
+    }
+
+    func jumpInStream(by seconds: Int32) -> Bool {
+        guard isSeekable else { return false }
+        coordinator?.jump(by: seconds)
+        return true
+    }
+
+    func captureSnapshot(completion: @escaping (Result<UIImage, Error>) -> Void) {
+        guard let coordinator else {
+            completion(.failure(APIError.message("当前未在播放画面")))
+            return
+        }
+        coordinator.captureSnapshot(completion: completion)
     }
 }
 
@@ -220,17 +286,33 @@ private struct CameraDetail: View {
     @Environment(\.openURL) private var openURL
     let row: GenericRow
 
+    @StateObject private var controller = CameraPlaybackController()
     @State private var mode: Mode = .live
     @State private var start = Date().addingTimeInterval(-3600)
     @State private var end = Date()
+    @State private var replayAnchor = Date().addingTimeInterval(-3600)
     @State private var request: Request?
     @State private var session: StreamSession?
     @State private var lastStreamURL: URL?
+    @State private var prefetchedLiveURL: URL?
+    @State private var prefetchedLiveAt: Date?
     @State private var playing = false
     @State private var error: String?
     @State private var diagnostic: String?
     @State private var vlcLogs = ""
     @State private var copiedLogs = false
+
+    @State private var isFullscreen = false
+    @State private var showHUD = true
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var baseZoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var basePanOffset: CGSize = .zero
+    @State private var isScrubbing = false
+    @State private var scrubFraction: Double = 0
+    @State private var statusBanner: String?
+
+    private static let speeds: [Float] = [0.5, 1.0, 1.5, 2.0, 4.0]
 
     private enum Mode: String, Hashable {
         case live = "实时预览"
@@ -246,137 +328,565 @@ private struct CameraDetail: View {
         let revision = UUID()
     }
 
+    private var replaySpan: TimeInterval {
+        max(1, end.timeIntervalSince(start))
+    }
+
+    private var currentReplayDate: Date {
+        if isScrubbing {
+            return start.addingTimeInterval(replaySpan * scrubFraction)
+        }
+        if controller.lengthMs > 0 && controller.position > 0 && abs(replayAnchor.timeIntervalSince(start)) < 2 {
+            return start.addingTimeInterval(replaySpan * Double(controller.position))
+        }
+        let elapsed = max(0, Double(controller.timeMs) / 1000.0)
+        return min(end, max(start, replayAnchor.addingTimeInterval(elapsed)))
+    }
+
+    private var currentReplayFraction: Double {
+        if isScrubbing { return scrubFraction }
+        return min(1, max(0, currentReplayDate.timeIntervalSince(start) / replaySpan))
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            BlueHeader(title: row.title, back: { dismiss() })
-            ScrollView {
-                VStack(spacing: 16) {
+        ZStack {
+            (isFullscreen ? Color.black : Color(uiColor: .systemGroupedBackground))
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                if !isFullscreen {
+                    BlueHeader(title: row.title, back: { exitAndDismiss() })
                     Picker("播放方式", selection: $mode) {
                         Text(Mode.live.rawValue).tag(Mode.live)
                         Text(Mode.replay.rawValue).tag(Mode.replay)
                     }
                     .pickerStyle(.segmented)
-                    videoSurface
-                    if playing {
-                        Label("正在播放 · RTSP", systemImage: "play.fill")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .accessibilityIdentifier("camera-playing")
-                    }
-                    if mode == .replay {
-                        DateRangeBar(start: $start, end: $end, includesTime: true)
-                    }
-                    Label(request?.profile.label ?? StreamProfile.rtspTCPSoftware.label, systemImage: "video")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Button { startPlayback() } label: {
-                        Text(mode == .live ? (request == nil ? "播放监控" : "重新连接") : "查询录像")
-                            .frame(maxWidth: .infinity, minHeight: 30)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                    .accessibilityIdentifier("camera-start")
-                    .disabled(mode == .replay && start >= end)
-                    if request != nil && error == nil {
-                        Button("停止播放") { reset() }
-                    }
-                    if error != nil, let url = lastStreamURL, let vlcURL = externalVLCURL(for: url) {
-                        Button("用外部 VLC 打开") { openURL(vlcURL) }
-                            .font(.subheadline)
-                    }
-                    if error != nil, !vlcLogs.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("播放器内核日志")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Button(copiedLogs ? "已复制" : "复制日志") {
-                                    UIPasteboard.general.string = "\(diagnostic ?? "")\n\(vlcLogs)"
-                                    copiedLogs = true
-                                }
-                                .font(.caption)
-                            }
-                            Text(vlcLogs)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-                        }
-                        .padding(12)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 10)
+                    .frame(maxWidth: 640)
+                }
+
+                // Single stably-mounted player view across portrait & fullscreen (zero reconnect / zero teardown).
+                videoStage
+                    .frame(maxWidth: isFullscreen ? .infinity : 640)
+                    .frame(maxHeight: isFullscreen ? .infinity : nil)
+                    .padding(.horizontal, isFullscreen ? 0 : 16)
+
+                if !isFullscreen {
+                    ScrollView {
+                        portraitControls
+                            .padding(.horizontal, 16)
+                            .padding(.top, 12)
+                            .padding(.bottom, 20)
+                            .frame(maxWidth: 640)
+                            .frame(maxWidth: .infinity)
                     }
                 }
-                .padding(16)
-                .frame(maxWidth: 640)
-                .frame(maxWidth: .infinity)
+            }
+            .ignoresSafeArea(isFullscreen ? .all : [])
+
+            if let statusBanner {
+                VStack {
+                    Spacer()
+                    Text(statusBanner)
+                        .font(.subheadline)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Color.black.opacity(0.82), in: Capsule())
+                        .padding(.bottom, isFullscreen ? 76 : 28)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
         }
-        .background(Color(uiColor: .systemGroupedBackground))
         .navigationBarHidden(true)
-        .onChange(of: mode) { _ in reset() }
+        .statusBar(hidden: isFullscreen)
+        .onChange(of: mode) { _ in
+            exitFullscreenIfNeeded()
+            reset()
+        }
         .onChange(of: start) { _ in if mode == .replay { reset() } }
         .onChange(of: end) { _ in if mode == .replay { reset() } }
         .task(id: request) {
             if let request { await load(request) }
         }
+        .task(id: row.id) {
+            CameraStreamPlayer.prewarm()
+            await prefetchLiveURL()
+        }
         .onChange(of: scenePhase) { phase in
             if phase == .background && (session != nil || playing) {
+                exitFullscreenIfNeeded()
                 reset()
             }
         }
-        .onDisappear { reset() }
+        .onDisappear {
+            exitFullscreenIfNeeded()
+            reset()
+        }
     }
 
-    private var videoSurface: some View {
-        Color.black
-            .aspectRatio(16 / 9, contentMode: .fit)
-            .overlay {
-                // Keep the surface stably mounted so SwiftUI never tears down the UIView mid-stop on error.
-                GeometryReader { geometry in
-                    CameraStreamPlayer(session: session) { revision, failure, detail, logs in
-                        guard let current = request, current.revision == revision else { return }
-                        if let failure {
-                            if current.allowFallback,
-                               current.profile == .rtspTCPSoftware,
-                               let host = lastStreamURL?.host,
-                               host != "127.0.0.1", host != "localhost" {
-                                // Automatically retry once with RTSP TCP + hardware/auto decoding.
-                                session = nil
-                                playing = false
-                                error = nil
-                                diagnostic = nil
-                                request = Request(mode: current.mode, start: current.start, end: current.end,
-                                                  profile: .rtspTCPHardware, allowFallback: false)
-                                return
-                            }
+    private var videoStage: some View {
+        GeometryReader { stage in
+            ZStack {
+                Color.black
+
+                // Stably mounted VLC surface with pinch-to-zoom & pan.
+                CameraStreamPlayer(session: session, controller: controller) { revision, failure, detail, logs in
+                    guard let current = request, current.revision == revision else { return }
+                    if let failure {
+                        if current.allowFallback,
+                           current.profile == .rtspTCPSoftware,
+                           let host = lastStreamURL?.host,
+                           host != "127.0.0.1", host != "localhost" {
                             session = nil
                             playing = false
-                            error = failure
-                            diagnostic = detail
-                            vlcLogs = logs
-                            copiedLogs = false
-                        } else {
-                            playing = true
                             error = nil
                             diagnostic = nil
-                            vlcLogs = ""
+                            request = Request(mode: current.mode, start: current.start, end: current.end,
+                                              profile: .rtspTCPHardware, allowFallback: false)
+                            return
                         }
+                        session = nil
+                        playing = false
+                        error = failure
+                        diagnostic = detail
+                        vlcLogs = logs
+                        copiedLogs = false
+                    } else {
+                        playing = true
+                        error = nil
+                        diagnostic = nil
+                        vlcLogs = ""
+                        controller.coordinator?.setMuted(controller.isMuted)
                     }
-                    .frame(width: geometry.size.width, height: geometry.size.height)
                 }
+                .frame(width: stage.size.width, height: stage.size.height)
+                .scaleEffect(zoomScale)
+                .offset(panOffset)
+
+                // Transparent interaction layer for tap, double-tap zoom, pinch zoom, and pan when zoomed.
+                if playing {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                if zoomScale > 1.05 {
+                                    resetZoom()
+                                } else {
+                                    zoomScale = 2.5
+                                    baseZoomScale = 2.5
+                                }
+                            }
+                        }
+                        .onTapGesture(count: 1) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                showHUD.toggle()
+                            }
+                        }
+                        .simultaneousGesture(
+                            MagnificationGesture()
+                                .onChanged { value in
+                                    let next = min(4.0, max(1.0, baseZoomScale * value))
+                                    zoomScale = next
+                                    panOffset = clampedPan(panOffset, scale: next, size: stage.size)
+                                }
+                                .onEnded { _ in
+                                    baseZoomScale = zoomScale
+                                    if zoomScale <= 1.02 {
+                                        withAnimation(.easeOut(duration: 0.15)) { resetZoom() }
+                                    } else {
+                                        basePanOffset = panOffset
+                                    }
+                                }
+                        )
+                        .gesture(
+                            DragGesture(minimumDistance: zoomScale > 1.01 ? 2 : 10_000)
+                                .onChanged { value in
+                                    guard zoomScale > 1.01 else { return }
+                                    let next = CGSize(
+                                        width: basePanOffset.width + value.translation.width,
+                                        height: basePanOffset.height + value.translation.height
+                                    )
+                                    panOffset = clampedPan(next, scale: zoomScale, size: stage.size)
+                                }
+                                .onEnded { _ in
+                                    basePanOffset = panOffset
+                                }
+                        )
+                }
+
                 if let error {
-                    videoStatus(error, detail: diagnostic, icon: "exclamationmark.circle")
+                    Button { startPlayback() } label: {
+                        videoStatus(error, detail: diagnostic, icon: "arrow.clockwise.circle")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("camera-start")
                 } else if request == nil {
-                    videoStatus(mode == .live ? "点播放查看监控" : "选择时段后查询录像", detail: nil, icon: "play.rectangle")
+                    Button { startPlayback() } label: {
+                        VStack(spacing: 10) {
+                            Image(systemName: "play.circle.fill")
+                                .font(.system(size: 52))
+                                .foregroundStyle(.white.opacity(0.92))
+                            Text(mode == .live ? "点击画面播放监控" : "选好时段后点此播放录像")
+                                .font(.subheadline)
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("camera-start")
+                    .disabled(mode == .replay && start >= end)
                 } else if !playing {
                     let hint = session == nil ? "正在获取视频…"
                         : (request?.profile == .rtspTCPHardware ? "正在切换自动解码连接…" : "正在连接视频…")
                     ProgressView(hint)
                         .tint(.white).foregroundStyle(.white)
                 }
+
+                if playing && showHUD {
+                    if isFullscreen {
+                        fullscreenHUD
+                    } else {
+                        portraitHUD
+                    }
+                }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .clipped()
+        }
+        .modifier(VideoStageAspectModifier(isFullscreen: isFullscreen))
+        .clipShape(RoundedRectangle(cornerRadius: isFullscreen ? 0 : 16))
+    }
+
+    private var portraitHUD: some View {
+        VStack {
+            HStack {
+                if zoomScale > 1.05 {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) { resetZoom() }
+                    } label: {
+                        Text(String(format: "%.1f× 还原", zoomScale))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.black.opacity(0.62), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer()
+                if controller.isPaused {
+                    Text("已暂停")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.62), in: Capsule())
+                }
+            }
+            .padding(10)
+            Spacer()
+            HStack(spacing: 14) {
+                hudButton(controller.isPaused ? "play.fill" : "pause.fill", label: controller.isPaused ? "继续播放" : "暂停") {
+                    controller.togglePause()
+                }
+                hudButton(controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", label: controller.isMuted ? "取消静音" : "静音") {
+                    controller.toggleMute()
+                }
+                hudButton("camera.fill", label: "截图") {
+                    takeSnapshot()
+                }
+                hudButton(zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放") {
+                    cycleZoom()
+                }
+                Spacer()
+                hudButton("arrow.up.left.and.arrow.down.right", label: "全屏播放") {
+                    enterFullscreen()
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                LinearGradient(colors: [.clear, .black.opacity(0.72)], startPoint: .top, endPoint: .bottom)
+            )
+        }
+    }
+
+    private var fullscreenHUD: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Button { exitFullscreen() } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("退出全屏")
+
+                Text(row.title)
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+
+                Text(mode == .live ? "实时" : "回放")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(mode == .live ? Color.green.opacity(0.75) : Color.blue.opacity(0.8), in: Capsule())
+
+                Spacer()
+
+                if zoomScale > 1.05 {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) { resetZoom() }
+                    } label: {
+                        Text(String(format: "%.1f× 还原", zoomScale))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.22), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 14)
+            .padding(.bottom, 12)
+            .background(
+                LinearGradient(colors: [.black.opacity(0.72), .clear], startPoint: .top, endPoint: .bottom)
+            )
+
+            Spacer()
+
+            VStack(spacing: 10) {
+                if mode == .replay {
+                    replayTimelineBar(darkBackground: true)
+                }
+                HStack(spacing: 18) {
+                    hudButton(controller.isPaused ? "play.fill" : "pause.fill", label: controller.isPaused ? "继续播放" : "暂停") {
+                        controller.togglePause()
+                    }
+                    if mode == .replay {
+                        hudButton("gobackward.15", label: "快退15秒") { jumpReplay(by: -15) }
+                        hudButton("goforward.15", label: "快进15秒") { jumpReplay(by: 15) }
+                        speedMenu(lightText: true)
+                    }
+                    hudButton(controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", label: controller.isMuted ? "取消静音" : "静音") {
+                        controller.toggleMute()
+                    }
+                    hudButton("camera.fill", label: "截图") {
+                        takeSnapshot()
+                    }
+                    hudButton(zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放") {
+                        cycleZoom()
+                    }
+                    Spacer()
+                    hudButton("arrow.down.right.and.arrow.up.left", label: "退出全屏") {
+                        exitFullscreen()
+                    }
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 10)
+            .padding(.bottom, 18)
+            .background(
+                LinearGradient(colors: [.clear, .black.opacity(0.78)], startPoint: .top, endPoint: .bottom)
+            )
+        }
+    }
+
+    private func hudButton(_ systemName: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 32)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    private func speedMenu(lightText: Bool) -> some View {
+        Menu {
+            ForEach(Self.speeds, id: \.self) { speed in
+                Button {
+                    controller.setRate(speed)
+                } label: {
+                    if abs(controller.rate - speed) < 0.01 {
+                        Label(Self.speedLabel(speed), systemImage: "checkmark")
+                    } else {
+                        Text(Self.speedLabel(speed))
+                    }
+                }
+            }
+        } label: {
+            Text(Self.speedLabel(controller.rate))
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(lightText ? .white : Color.accentColor)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(lightText ? Color.white.opacity(0.20) : Color.accentColor.opacity(0.12), in: Capsule())
+        }
+    }
+
+    private static func speedLabel(_ rate: Float) -> String {
+        rate == floor(rate) ? "\(Int(rate))×" : String(format: "%.1f×", rate)
+    }
+
+    private func replayTimelineBar(darkBackground: Bool) -> some View {
+        VStack(spacing: 4) {
+            HStack {
+                Text(Self.clockFormat.string(from: currentReplayDate))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(darkBackground ? .white : .primary)
+                Spacer()
+                if isScrubbing {
+                    Text("松手跳转至 " + Self.clockFormat.string(from: currentReplayDate))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(darkBackground ? .yellow : Color.accentColor)
+                    Spacer()
+                }
+                Text(Self.clockFormat.string(from: end))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(darkBackground ? .white.opacity(0.75) : .secondary)
+            }
+            Slider(
+                value: Binding(
+                    get: { currentReplayFraction },
+                    set: { scrubFraction = $0 }
+                ),
+                in: 0...1,
+                onEditingChanged: { editing in
+                    isScrubbing = editing
+                    if !editing {
+                        commitReplaySeek(fraction: scrubFraction)
+                    }
+                }
+            )
+            .tint(darkBackground ? .white : C.bar)
+        }
+    }
+
+    private var portraitControls: some View {
+        VStack(spacing: 12) {
+            if playing {
+                HStack(spacing: 12) {
+                    HStack(spacing: 6) {
+                        Circle().fill(.green).frame(width: 7, height: 7)
+                        Text(controller.isPaused ? "已暂停" : "正在播放")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier("camera-playing")
+                    Spacer()
+                    Button("重连") { startPlayback() }
+                        .font(.footnote)
+                        .accessibilityIdentifier("camera-start")
+                    Button("停止播放") { reset() }
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+
+                if mode == .replay {
+                    VStack(spacing: 10) {
+                        replayTimelineBar(darkBackground: false)
+                        HStack(spacing: 10) {
+                            Button { jumpReplay(by: -15) } label: {
+                                Label("-15秒", systemImage: "gobackward.15").font(.footnote)
+                            }
+                            .buttonStyle(.bordered)
+                            Button { controller.togglePause() } label: {
+                                Label(controller.isPaused ? "继续" : "暂停",
+                                      systemImage: controller.isPaused ? "play.fill" : "pause.fill")
+                                    .font(.footnote)
+                            }
+                            .buttonStyle(.bordered)
+                            Button { jumpReplay(by: 15) } label: {
+                                Label("+15秒", systemImage: "goforward.15").font(.footnote)
+                            }
+                            .buttonStyle(.bordered)
+                            Spacer()
+                            speedMenu(lightText: false)
+                        }
+                    }
+                    .padding(12)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                }
+            } else if request != nil && error == nil {
+                HStack {
+                    Spacer()
+                    Button("停止播放") { reset() }
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if mode == .replay {
+                DateRangeBar(start: $start, end: $end, includesTime: true)
+                Button { startPlayback() } label: {
+                    Text("查询录像")
+                        .frame(maxWidth: .infinity, minHeight: 30)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(C.bar)
+                .controlSize(.large)
+                .disabled(start >= end)
+            }
+
+            if error != nil {
+                HStack(spacing: 16) {
+                    Button("重新连接") { startPlayback() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(C.bar)
+                    if let url = lastStreamURL, let vlcURL = externalVLCURL(for: url) {
+                        Button("用外部 VLC 打开") { openURL(vlcURL) }
+                            .buttonStyle(.bordered)
+                    }
+                }
+            }
+
+            if error != nil, let diagnostic, diagnostic.contains("收包 0 B") {
+                Text("提示：外网看厂区监控时，若开启了「系统设置 → 运营管理 → 本地网络」可能导致收不到数据，请关闭「本地网络」权限（弹窗选「不允许」）后重试。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 8)
+            }
+
+            if error != nil, !vlcLogs.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("播放器内核日志")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(copiedLogs ? "已复制" : "复制日志") {
+                            UIPasteboard.general.string = "\(diagnostic ?? "")\n\(vlcLogs)"
+                            copiedLogs = true
+                        }
+                        .font(.caption)
+                    }
+                    Text(vlcLogs)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .padding(12)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
     }
 
     private func videoStatus(_ message: String, detail: String?, icon: String) -> some View {
@@ -394,6 +904,143 @@ private struct CameraDetail: View {
         .padding(16)
     }
 
+    private func enterFullscreen() {
+        showHUD = true
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isFullscreen = true
+        }
+        AppOrientationDelegate.setOrientation(.landscape, rotateTo: .landscapeRight)
+    }
+
+    private func exitFullscreen() {
+        AppOrientationDelegate.setOrientation(.portrait, rotateTo: .portrait)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isFullscreen = false
+            showHUD = true
+        }
+    }
+
+    private func exitFullscreenIfNeeded() {
+        guard isFullscreen else { return }
+        AppOrientationDelegate.setOrientation(.portrait, rotateTo: .portrait)
+        isFullscreen = false
+    }
+
+    private func exitAndDismiss() {
+        exitFullscreenIfNeeded()
+        dismiss()
+    }
+
+    private func resetZoom() {
+        zoomScale = 1.0
+        baseZoomScale = 1.0
+        panOffset = .zero
+        basePanOffset = .zero
+    }
+
+    private func cycleZoom() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            if zoomScale < 1.8 {
+                zoomScale = 2.0
+            } else if zoomScale < 2.8 {
+                zoomScale = 3.0
+            } else if zoomScale < 3.8 {
+                zoomScale = 4.0
+            } else {
+                resetZoom()
+                return
+            }
+            baseZoomScale = zoomScale
+        }
+    }
+
+    private func clampedPan(_ proposed: CGSize, scale: CGFloat, size: CGSize) -> CGSize {
+        guard scale > 1.01 else { return .zero }
+        let maxX = size.width * (scale - 1) / 2
+        let maxY = size.height * (scale - 1) / 2
+        return CGSize(
+            width: min(maxX, max(-maxX, proposed.width)),
+            height: min(maxY, max(-maxY, proposed.height))
+        )
+    }
+
+    private func commitReplaySeek(fraction: Double) {
+        let clamped = min(0.995, max(0, fraction))
+        let targetDate = start.addingTimeInterval(replaySpan * clamped)
+        if controller.isSeekable && controller.lengthMs > 0 && abs(replayAnchor.timeIntervalSince(start)) < 2 {
+            if controller.seekInStream(to: Float(clamped)) {
+                showBanner("已跳转至 " + Self.clockFormat.string(from: targetDate))
+                return
+            }
+        }
+        seekReplayByReload(to: targetDate)
+    }
+
+    private func jumpReplay(by seconds: Int32) {
+        if controller.isSeekable && controller.lengthMs > 0 {
+            if controller.jumpInStream(by: seconds) {
+                showBanner(seconds > 0 ? "快进 \(seconds) 秒" : "快退 \(-seconds) 秒")
+                return
+            }
+        }
+        let targetDate = min(end.addingTimeInterval(-5), max(start, currentReplayDate.addingTimeInterval(TimeInterval(seconds))))
+        seekReplayByReload(to: targetDate)
+    }
+
+    private func seekReplayByReload(to targetDate: Date) {
+        guard mode == .replay, targetDate < end else { return }
+        let profile = request?.profile ?? .rtspTCPSoftware
+        replayAnchor = targetDate
+        session = nil
+        playing = false
+        error = nil
+        diagnostic = nil
+        controller.resetForNewStream()
+        showBanner("正在跳转至 " + Self.clockFormat.string(from: targetDate))
+        request = Request(mode: .replay, start: targetDate, end: end, profile: profile, allowFallback: true)
+    }
+
+    private func takeSnapshot() {
+        controller.captureSnapshot { result in
+            switch result {
+            case .success(let image):
+                saveImageToPhotoLibrary(image)
+            case .failure(let err):
+                showBanner(err.localizedDescription)
+            }
+        }
+    }
+
+    private func saveImageToPhotoLibrary(_ image: UIImage) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                Task { @MainActor in showBanner("请在系统设置中允许保存照片到相册") }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAsset(from: image)
+            }) { success, err in
+                Task { @MainActor in
+                    if success {
+                        showBanner("截图已保存到相册")
+                    } else {
+                        showBanner(err?.localizedDescription ?? "截图保存失败")
+                    }
+                }
+            }
+        }
+    }
+
+    private func showBanner(_ text: String) {
+        withAnimation { statusBanner = text }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if statusBanner == text {
+                withAnimation { statusBanner = nil }
+            }
+        }
+    }
+
     private func reset() {
         request = nil
         session = nil
@@ -402,10 +1049,14 @@ private struct CameraDetail: View {
         diagnostic = nil
         vlcLogs = ""
         copiedLogs = false
+        isScrubbing = false
+        resetZoom()
+        controller.resetForNewStream()
     }
 
     private func startPlayback() {
         reset()
+        replayAnchor = start
         CameraVLCLogStore.shared.reset()
         request = Request(mode: mode, start: start, end: end, profile: .rtspTCPSoftware, allowFallback: true)
     }
@@ -416,12 +1067,39 @@ private struct CameraDetail: View {
         return components?.url
     }
 
+    private func prefetchLiveURL() async {
+        let cameraID = Net.str(row.raw, "cameraIndexCode")
+        guard !cameraID.isEmpty else { return }
+        let liveFallback = CameraStreamAddress.parse(Net.str(row.raw, "url"))
+        do {
+            let response = try await Net.shared.queryJSON(
+                "SIPAIIS_Visual/work/camera/getCameraPreview.do",
+                ["indexCode": cameraID, "type": "hikvision", "previewType": "rtsp"]
+            )
+            try Task.checkCancellation()
+            let address = try CameraStreamAddress.fromResponse(response, liveFallback: liveFallback)
+            if CameraStreamAddress.isRTSP(address) {
+                prefetchedLiveURL = address
+                prefetchedLiveAt = Date()
+            }
+        } catch {
+            // Silent prefetch; explicit play will fetch and display any real error.
+        }
+    }
+
     private func load(_ request: Request) async {
         let cameraID = Net.str(row.raw, "cameraIndexCode")
         let liveFallback = request.mode == .live ? CameraStreamAddress.parse(Net.str(row.raw, "url")) : nil
         do {
             let address: URL
-            if cameraID.isEmpty {
+            if request.mode == .live,
+               let cached = prefetchedLiveURL,
+               let cachedAt = prefetchedLiveAt,
+               Date().timeIntervalSince(cachedAt) < 25 {
+                prefetchedLiveURL = nil
+                prefetchedLiveAt = nil
+                address = cached
+            } else if cameraID.isEmpty {
                 guard let liveFallback else { throw APIError.message("此摄像头缺少预览编号") }
                 address = liveFallback
             } else {
@@ -441,7 +1119,7 @@ private struct CameraDetail: View {
                 throw APIError.message(CameraStreamAddress.incompatibleMessage(for: address))
             }
             lastStreamURL = address
-            session = StreamSession(url: address, profile: request.profile, revision: request.revision)
+            session = StreamSession(url: address, profile: request.profile, isLive: request.mode == .live, revision: request.revision)
         } catch {
             if !Task.isCancelled, self.request == request { self.error = error.localizedDescription }
         }
@@ -454,6 +1132,26 @@ private struct CameraDetail: View {
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return formatter
     }()
+
+    private static let clockFormat: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = DateRangeBar.zone
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+}
+
+private struct VideoStageAspectModifier: ViewModifier {
+    let isFullscreen: Bool
+
+    func body(content: Content) -> some View {
+        if isFullscreen {
+            content
+        } else {
+            content.aspectRatio(16 / 9, contentMode: .fit)
+        }
+    }
 }
 
 enum CameraStreamAddress {
@@ -519,9 +1217,19 @@ struct CameraPlaybackPreview: View {
 
 private struct CameraStreamPlayer: UIViewRepresentable {
     let session: StreamSession?
+    let controller: CameraPlaybackController
     let onPlayback: (UUID, String?, String?, String) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(onPlayback: onPlayback) }
+    @MainActor
+    static func prewarm() {
+        Coordinator.prewarmLibrary()
+    }
+
+    func makeCoordinator() -> Coordinator {
+        let coordinator = Coordinator(controller: controller, onPlayback: onPlayback)
+        controller.coordinator = coordinator
+        return coordinator
+    }
 
     func makeUIView(context: Context) -> PlaybackSurface {
         let surface = PlaybackSurface()
@@ -534,6 +1242,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PlaybackSurface, context: Context) {
+        controller.coordinator = context.coordinator
         context.coordinator.update(session: session, surface: uiView)
     }
 
@@ -581,6 +1290,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         private static let setupQueue = DispatchQueue(label: "com.patrol.checkin.camera-player.setup", qos: .userInitiated)
         private static let stopQueue = DispatchQueue(label: "com.patrol.checkin.camera-player.stop", qos: .userInitiated, attributes: .concurrent)
 
+        private weak var controller: CameraPlaybackController?
         private let onPlayback: (UUID, String?, String?, String) -> Void
         private weak var containerSurface: UIView?
         private var surfaceReady = false
@@ -592,12 +1302,16 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         private var activeStopFlag: StopFlag?
         private var activeQueue: DispatchQueue?
         private var timeoutTask: Task<Void, Never>?
+        private var pictureConfirmed = false
         private var receivedBytes = 0
         private var decodedFrames = 0
         private var trackCount = 0
         private var lastState: VLCMediaPlayerState?
 
-        init(onPlayback: @escaping (UUID, String?, String?, String) -> Void) { self.onPlayback = onPlayback }
+        init(controller: CameraPlaybackController, onPlayback: @escaping (UUID, String?, String?, String) -> Void) {
+            self.controller = controller
+            self.onPlayback = onPlayback
+        }
 
         func attachSurface(_ view: UIView) {
             containerSurface = view
@@ -627,12 +1341,100 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             surfaceReady = false
         }
 
+        func setPaused(_ paused: Bool) {
+            guard let player = activePlayer, let queue = activeQueue, let stopFlag = activeStopFlag else { return }
+            queue.async {
+                guard !stopFlag.isStopped else { return }
+                if paused { player.pause() } else { player.play() }
+            }
+        }
+
+        func setMuted(_ muted: Bool) {
+            guard let player = activePlayer, let queue = activeQueue, let stopFlag = activeStopFlag else { return }
+            queue.async {
+                guard !stopFlag.isStopped else { return }
+                player.audio?.isMuted = muted
+            }
+        }
+
+        func setRate(_ rate: Float) {
+            guard let player = activePlayer, let queue = activeQueue, let stopFlag = activeStopFlag else { return }
+            queue.async {
+                guard !stopFlag.isStopped else { return }
+                player.rate = rate
+            }
+        }
+
+        func seek(to fraction: Float) {
+            guard let player = activePlayer, let queue = activeQueue, let stopFlag = activeStopFlag else { return }
+            queue.async {
+                guard !stopFlag.isStopped else { return }
+                player.position = fraction
+            }
+        }
+
+        func jump(by seconds: Int32) {
+            guard let player = activePlayer, let queue = activeQueue, let stopFlag = activeStopFlag else { return }
+            queue.async {
+                guard !stopFlag.isStopped else { return }
+                if seconds >= 0 {
+                    player.jumpForward(seconds)
+                } else {
+                    player.jumpBackward(-seconds)
+                }
+            }
+        }
+
+        func captureSnapshot(completion: @escaping (Result<UIImage, Error>) -> Void) {
+            guard let player = activePlayer, let queue = activeQueue, let stopFlag = activeStopFlag else {
+                completion(.failure(APIError.message("当前未在播放画面")))
+                return
+            }
+            let renderView = activeRenderView
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("camera-snap-\(UUID().uuidString).png")
+            queue.async {
+                guard !stopFlag.isStopped else {
+                    DispatchQueue.main.async { completion(.failure(APIError.message("播放已停止"))) }
+                    return
+                }
+                player.saveVideoSnapshot(at: tempURL.path, withWidth: 0, andHeight: 0)
+                queue.asyncAfter(deadline: .now() + .milliseconds(220)) {
+                    let vlcImage = UIImage(contentsOfFile: tempURL.path)
+                    try? FileManager.default.removeItem(at: tempURL)
+                    DispatchQueue.main.async {
+                        if let vlcImage {
+                            completion(.success(vlcImage))
+                            return
+                        }
+                        if let view = renderView, !view.bounds.isEmpty {
+                            let renderer = UIGraphicsImageRenderer(bounds: view.bounds)
+                            let fallback = renderer.image { _ in
+                                view.drawHierarchy(in: view.bounds, afterScreenUpdates: false)
+                            }
+                            completion(.success(fallback))
+                        } else {
+                            completion(.failure(APIError.message("截图失败，请稍后重试")))
+                        }
+                    }
+                }
+            }
+        }
+
+        static func prewarmLibrary() {
+            setupQueue.async {
+                CameraVLCLogStore.shared.installIfNeeded()
+                _ = VLCLibrary.shared()
+            }
+        }
+
         private func start(_ session: StreamSession) {
             guard let container = containerSurface else { return }
             stopActivePlayback()
 
             let revision = session.revision
             activeRevision = revision
+            pictureConfirmed = false
             receivedBytes = 0
             decodedFrames = 0
             trackCount = 0
@@ -654,7 +1456,13 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 let player = VLCMediaPlayer()
                 let media = VLCMedia(url: session.url)
                 media.addOption(":rtsp-tcp")
-                media.addOption(":network-caching=1500")
+                media.addOption(":no-rtsp-mcast")
+                media.addOption(":network-caching=\(session.isLive ? 350 : 500)")
+                media.addOption(":rtsp-frame-buffer-size=1000000")
+                if session.isLive {
+                    media.addOption(":clock-jitter=0")
+                    media.addOption(":clock-synchro=0")
+                }
                 if session.profile == .rtspTCPSoftware {
                     media.addOption(":avcodec-hw=none")
                 }
@@ -676,7 +1484,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 }
             }
 
-            let timeoutSeconds: UInt64 = session.profile == .rtspTCPSoftware ? 12 : 15
+            let timeoutSeconds: UInt64 = session.profile == .rtspTCPSoftware ? 18 : 15
             timeoutTask = Task { @MainActor [weak self] in
                 do { try await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000) } catch { return }
                 guard let self, self.activeRevision == revision else { return }
@@ -685,7 +1493,8 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         }
 
         private func scheduleStatsPoll(player: VLCMediaPlayer, media: VLCMedia, queue: DispatchQueue, stopFlag: StopFlag, revision: UUID) {
-            queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+            let interval: DispatchTimeInterval = pictureConfirmed ? .milliseconds(500) : .milliseconds(80)
+            queue.asyncAfter(deadline: .now() + interval) { [weak self] in
                 guard !stopFlag.isStopped else { return }
                 let stats = media.statistics
                 let received = max(Int(stats.readBytes), Int(stats.demuxReadBytes))
@@ -695,18 +1504,30 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 let videoSize = hasVideoOut ? player.videoSize : .zero
                 let tracks = media.tracksInformation.count
                 let pictureReady = displayed || (hasVideoOut && videoSize.width > 0 && videoSize.height > 0)
+                let seekable = player.isSeekable
+                let pos = player.position
+                let timeMs = player.time.intValue
+                let lengthMs = media.length.intValue
+                let paused = player.state == .paused
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.activeRevision == revision, !stopFlag.isStopped else { return }
                     self.receivedBytes = max(self.receivedBytes, received)
                     self.decodedFrames = max(self.decodedFrames, decoded)
                     self.trackCount = max(self.trackCount, tracks)
-                    if pictureReady {
+                    if pictureReady && !self.pictureConfirmed {
+                        self.pictureConfirmed = true
                         self.timeoutTask?.cancel()
                         self.timeoutTask = nil
                         self.onPlayback(revision, nil, nil, "")
-                    } else {
-                        self.scheduleStatsPoll(player: player, media: media, queue: queue, stopFlag: stopFlag, revision: revision)
                     }
+                    if self.pictureConfirmed, let ctrl = self.controller {
+                        if ctrl.isSeekable != seekable { ctrl.isSeekable = seekable }
+                        if abs(ctrl.position - pos) > 0.001 { ctrl.position = pos }
+                        if ctrl.timeMs != timeMs { ctrl.timeMs = timeMs }
+                        if ctrl.lengthMs != lengthMs { ctrl.lengthMs = lengthMs }
+                        if ctrl.isPaused != paused { ctrl.isPaused = paused }
+                    }
+                    self.scheduleStatsPoll(player: player, media: media, queue: queue, stopFlag: stopFlag, revision: revision)
                 }
             }
         }
@@ -715,6 +1536,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             timeoutTask?.cancel()
             timeoutTask = nil
             activeRevision = nil
+            pictureConfirmed = false
             activeStopFlag?.markStopped()
             activeStopFlag = nil
 

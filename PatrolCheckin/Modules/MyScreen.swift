@@ -7,6 +7,7 @@ struct MyScreen: View {
     @AppStorage("alarmSoundEnabled") private var voiceOn = true
     @State private var showAbout = false
     @State private var showKnowledge = false
+    @State private var showChangePwd = false
     @State private var confirmExit = false
 
     private let titleColor = Color(hex: 0x373A3D)
@@ -49,6 +50,8 @@ struct MyScreen: View {
                         divider
                         menuRow("知识库", "moudle_doc", showArrow: true) { showKnowledge = true }
                         divider
+                        menuRow("修改密码", "moudle_switch", showArrow: true) { showChangePwd = true }
+                        divider
 
                         HStack(spacing: 0) {
                             Image("moudle_ic_voice")
@@ -86,7 +89,10 @@ struct MyScreen: View {
             AboutScreen().navigationBarHidden(true)
         }
         .push(isPresented: $showKnowledge) {
-            KnowledgeTreeScreen().environmentObject(app).navigationBarHidden(false)
+            KnowledgeTreeScreen().environmentObject(app).navigationBarHidden(true)
+        }
+        .sheet(isPresented: $showChangePwd) {
+            ChangePasswordScreen().environmentObject(app)
         }
     }
 
@@ -111,6 +117,7 @@ struct MyScreen: View {
                 }
             }
             .frame(height: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

@@ -97,7 +97,7 @@ struct RoutePickerSheet: View {
     private func loadRoutes() async {
         loading = true
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_Base/activiti/workflow/getRoutesForSelect2.do",
                 ["id": businessId, "taskId": taskId, "passFlag": pass ? "true" : "false"])
             var arr: [[String: Any]] = []
@@ -123,7 +123,7 @@ struct RoutePickerSheet: View {
 
     private func loadUsers(route: RouteOption) async {
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_Base/user/getUnitForTree_User.do",
                 ["taskId": taskId, "processInstanceId": "", "unitId": ""])
             var arr: [[String: Any]] = []
@@ -250,6 +250,7 @@ struct ScheduleCreateScreen: View {
         }
         .background(C.bg)
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
         .interactiveDismissDisabled(busy)
         .task { await loadOptions() }
     }
@@ -293,8 +294,8 @@ struct ScheduleCreateScreen: View {
         defer { loadingOptions = false }
         do {
             async let plantData = Net.shared.getQuery("SIPAIIS_Base/user/getUnitForTree_Workshop.do", [:])
-            async let reviewerData = try? Net.shared.post("SIPAIIS_Base/user/getUnitForTree_User.do", [:])
-            async let typeData = Net.shared.post("SIPAIIS_Base/base/dict/data.do",
+            async let reviewerData = try? Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do", [:])
+            async let typeData = Net.shared.query("SIPAIIS_Base/base/dict/data.do",
                                                 ["dictType": "Business_ProcessAdjustment", "unitId": app.unit])
             plants = try FormOption.treeOptions(from: await plantData, users: false)
             if let directory = await reviewerData {

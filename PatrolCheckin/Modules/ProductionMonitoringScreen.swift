@@ -345,6 +345,7 @@ struct MonitoringTabs: View {
                             .fill(index == selection ? C.blue : Color.clear)
                             .frame(height: 3)
                     }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(index == selection ? .isSelected : [])

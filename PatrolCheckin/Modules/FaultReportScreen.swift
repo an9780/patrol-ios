@@ -15,9 +15,14 @@ struct FaultReportScreen: View {
     @State private var equipmentCode = ""
     @State private var reportId = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(16))
     @State private var saved = false
+    private enum PhotoSource: Identifiable {
+        case camera, library
+        var id: Self { self }
+    }
+
     @State private var preview: UIImage?
     @State private var showPreview = false
-    @State private var showPhotoLibrary = false
+    @State private var photoSource: PhotoSource?
     @State private var sectionsError: String?
     @State private var loadingSections = true
     @State private var description = ""
@@ -36,6 +41,7 @@ struct FaultReportScreen: View {
             reportForm
         }
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
         .interactiveDismissDisabled(busy)
         .push(isPresented: $showSectionPicker) {
             OptionPicker(title: "选择工艺段", options: sections, selectedID: sectionId) { o in
@@ -56,11 +62,8 @@ struct FaultReportScreen: View {
             )
             .environmentObject(app)
         }
-        .sheet(isPresented: $showPickerCamera) {
-            CameraPicker(images: $photos, useCamera: true)
-        }
-        .sheet(isPresented: $showPhotoLibrary) {
-            CameraPicker(images: $photos, useCamera: false)
+        .sheet(item: $photoSource) { source in
+            CameraPicker(images: $photos, useCamera: source == .camera)
         }
         .fullScreenCover(isPresented: $showPreview) {
             VStack {
@@ -73,8 +76,6 @@ struct FaultReportScreen: View {
         }
         .task { await loadSections() }
     }
-
-    @State private var showPickerCamera = false
 
     private var reportForm: some View {
         VStack(spacing: 0) {
@@ -145,11 +146,11 @@ struct FaultReportScreen: View {
                         }
                     }
                     Menu {
-                        Button { showPhotoLibrary = true } label: {
+                        Button { photoSource = .library } label: {
                             Label("从相册选择", systemImage: "photo.on.rectangle")
                         }
                         if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                            Button { showPickerCamera = true } label: { Label("拍照", systemImage: "camera") }
+                            Button { photoSource = .camera } label: { Label("拍照", systemImage: "camera") }
                         }
                     } label: {
                         Label("添加附件", systemImage: "plus.circle")

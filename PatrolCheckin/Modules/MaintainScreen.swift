@@ -7,34 +7,66 @@ final class MaintainStore: ObservableObject {
     @Published var rows: [GenericRow] = []
     @Published var loading = false
     @Published var error: String?
+    @Published private(set) var hasMore = false
+    private var page = 0
+    private let pageSize = 20
     private var requestNumber = 0
+    private var lastFilter = ""
 
-    func load(unit: String, start: Date, end: Date, status: String) async {
-        requestNumber += 1
-        let request = requestNumber
+    private static let dateFormatter: DateFormatter = {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        format.dateFormat = "yyyy-MM-dd"
+        return format
+    }()
+
+    func load(unit: String, start: Date, end: Date, status: String, nextPage: Bool = false) async {
         guard DateRangeBar.calendar.compare(start, to: end, toGranularity: .day) != .orderedDescending else {
             error = "开始日期应早于结束日期"
             loading = false
             return
         }
-        let format = DateFormatter()
-        format.locale = Locale(identifier: "en_US_POSIX")
-        format.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        format.dateFormat = "yyyy-MM-dd"
+        let format = Self.dateFormatter
+        let from = format.string(from: start)
+        let through = format.string(from: end)
+        let filterKey = "\(unit)|\(from)|\(through)|\(status)"
+        if nextPage {
+            guard filterKey == lastFilter, !loading, hasMore else { return }
+        }
+        if filterKey != lastFilter {
+            lastFilter = filterKey
+            rows = []
+            page = 0
+            hasMore = false
+        }
+        let requestedPage = nextPage ? page + 1 : 1
+        requestNumber += 1
+        let request = requestNumber
         loading = true
         error = nil
         defer { if requestNumber == request { loading = false } }
         do {
-            var fields = ["page": "1", "rows": "20", "sort": "insdt", "order": "desc",
-                          "companyid": unit, "begin_time": format.string(from: start),
-                          "end_time": format.string(from: end)]
+            var fields = ["page": String(requestedPage), "rows": String(pageSize), "sort": "insdt", "order": "desc",
+                          "companyid": unit, "begin_time": from,
+                          "end_time": through]
             if !status.isEmpty { fields["status"] = status }
             let raw = try await Net.shared.getQuery("SIPAIIS_Equipment/maintenance/getListMaintenance.do", fields)
             try Task.checkCancellation()
             guard requestNumber == request else { return }
             let root = Net.dict(raw)
-            let records = root["rows"] ?? Net.dict(root["result"])["rows"] ?? raw
-            rows = Net.array(records).enumerated().map { GenericRow.from($0.element, index: $0.offset) }
+            let result = Net.dict(root["result"])
+            let records = root["rows"] ?? result["rows"] ?? raw
+            let incoming = Net.array(records).enumerated().map { GenericRow.from($0.element, index: $0.offset) }
+            if nextPage {
+                var seen = Set(rows.map(\.id))
+                rows.append(contentsOf: incoming.filter { seen.insert($0.id).inserted })
+            } else {
+                rows = incoming
+            }
+            page = requestedPage
+            let total = max(Net.int(root, "total"), Net.int(result, "total"))
+            hasMore = !incoming.isEmpty && (total > 0 ? page * pageSize < total : incoming.count == pageSize)
         } catch {
             if requestNumber == request && !Task.isCancelled { self.error = error.localizedDescription }
         }
@@ -49,8 +81,8 @@ struct MaintainScreen: View {
     @State private var start = DateRangeBar.calendar.dateInterval(of: .month, for: Date())?.start ?? Date()
     @State private var end = Date()
 
-    private func reload() async {
-        await store.load(unit: app.unit, start: start, end: end, status: status)
+    private func reload(nextPage: Bool = false) async {
+        await store.load(unit: app.unit, start: start, end: end, status: status, nextPage: nextPage)
     }
 
     var body: some View {
@@ -93,13 +125,19 @@ struct MaintainScreen: View {
                             }
                             .buttonStyle(.plain)
                         }
+                        if store.loading {
+                            ProgressView().padding()
+                        } else if store.hasMore {
+                            Button("加载更多") { Task { await reload(nextPage: true) } }
+                                .frame(minHeight: 44)
+                        }
                     }
                 }
             }
         }
         .background(C.bg)
         .navigationBarHidden(true)
-        .task(id: "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)") {
+        .task(id: "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)") {
             await reload()
         }
     }

@@ -977,6 +977,7 @@ private struct MaintainResultScreen: View {
                 .disabled(busy || result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
     }
 
     private func submit() async {
@@ -1056,6 +1057,7 @@ struct MaintainFillScreen: View {
                 .disabled(busy || !ready)
         }
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
         .onChange(of: start) { value in if end < value { end = value } }
         .push(isPresented: $chooseEquipment) {
             EquipmentSearchScreen(onSelect: { row in

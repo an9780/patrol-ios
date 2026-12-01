@@ -62,7 +62,7 @@ struct GoodsPickerScreen: View {
         loading = true
         error = nil
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_Equipment/sparepart/goodsClass/search.do",
                 ["unit_id": app.unit, "name": keyword, "page": "1", "rows": "100"])
             var arr: [[String: Any]] = []
@@ -182,7 +182,7 @@ struct UserPickerScreen: View {
     private func load() async {
         loading = true
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_Base/user/getUsers.do", ["unitId": app.unit])
             var arr: [[String: Any]] = []
             if let a = raw as? [[String: Any]] {
@@ -246,7 +246,7 @@ struct SectionTreeScreen: View {
     private func load() async {
         loading = true
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/processSection/getlist.do",
                 ["unitId": app.unit, "page": "1", "rows": "200"])
             let arr = Net.array(raw, key: "rows")
@@ -298,7 +298,7 @@ struct PointListBySection: View {
     private func load() async {
         loading = true
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/processSection/getMPointByProcessSection4APP.do",
                 ["pSectionId": sectionId])
             var arr: [[String: Any]] = []

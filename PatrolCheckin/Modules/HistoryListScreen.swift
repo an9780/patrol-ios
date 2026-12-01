@@ -145,7 +145,7 @@ struct HistoryListScreen: View {
         }
         .background(C.bg)
         .navigationBarHidden(true)
-        .task(id: status) { await reload() }
+        .task(id: "\(app.unit)|\(status.rawValue)|\(app.foregroundRefresh)") { await reload() }
     }
 
     private var records: some View {

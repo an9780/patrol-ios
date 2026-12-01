@@ -14,7 +14,22 @@ final class PatrolAndSessionTests: XCTestCase {
         let overview = ProductionBoardGroup.snapshot(readings, kind: .overview)
         XCTAssertEqual(overview.map(\.title), ["当前水量", "当前出水水质"])
         XCTAssertEqual(overview.last?.rows.map(\.label), ["出水 PH"])
-        XCTAssertEqual(ProductionBoardGroup.snapshot(readings, kind: .flow).first?.rows.first?.value, "12.3 m³/h")
+        XCTAssertEqual(overview.last?.rows.first?.pointID, "out")
+        let flowSnap = ProductionBoardGroup.snapshot(readings, kind: .flow)
+        XCTAssertEqual(flowSnap.first?.rows.first?.value, "12.3 m³/h")
+        XCTAssertEqual(flowSnap.first?.rows.first?.pointID, "flow")
+
+        let rawSummary = [ProductionBoardGroup(id: 0, title: "水量概况", rows: [
+            .init(id: 0, label: "瞬时流量", value: "70.8"),
+            .init(id: 1, label: "本月累计水量", value: "28460")
+        ])]
+        let enriched = ProductionBoardGroup.enrichFlowGroups(rawSummary, with: [
+            .init(pointId: "p-inst", name: "出水瞬时流量", value: "70.8 m³/h", digital: false),
+            .init(pointId: "p-cum", name: "出水累计水量", value: "28460 m³", digital: false)
+        ])
+        XCTAssertEqual(enriched.first?.rows.compactMap(\.pointID), ["p-inst", "p-cum"])
+        XCTAssertEqual(enriched.count, 2)
+        XCTAssertEqual(enriched.last?.title, "厂区水量测点")
     }
 
     func testProductionBoardDecodesTheThreeAndroidResponseShapes() throws {

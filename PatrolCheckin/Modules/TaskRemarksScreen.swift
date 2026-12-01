@@ -24,60 +24,56 @@ struct TaskRemarksScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // ActionBar 50dp
-            ZStack {
-                Color(hex: 0x2748F1)
-                Text("巡检备注").font(.system(size: 15)).foregroundColor(.white)
-            }
-            .frame(height: 50)
+            BlueHeader(title: "巡检备注", back: { presentation.wrappedValue.dismiss() })
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 10) {
                     Text("任务备注（本机草稿）")
-                        .font(.system(size: 20)).foregroundColor(.black)
-                        .padding(.top, 10)
+                        .font(.system(size: 16, weight: .medium)).foregroundColor(.black)
+                        .padding(.top, 14)
 
                     ZStack(alignment: .topLeading) {
-                        if remarks.isEmpty {
-                            Text("请输入巡检备注")
-                                .font(.system(size: 15))
-                                .foregroundColor(Color(hex: 0xC7C7CD))
-                                .padding(10)
-                        }
                         TextEditor(text: $remarks)
                             .font(.system(size: 15))
                             .padding(6)
                             .frame(height: 200)
+                        if remarks.isEmpty {
+                            Text("请输入巡检备注")
+                                .font(.system(size: 15))
+                                .foregroundColor(Color(hex: 0xC7C7CD))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 14)
+                                .allowsHitTesting(false)
+                        }
                     }
-                    .overlay(RoundedRectangle(cornerRadius: 4)
+                    .overlay(RoundedRectangle(cornerRadius: 6)
                         .stroke(Color(hex: 0xDADDE2), lineWidth: 1))
-
-
                 }
                 .padding(.horizontal, 16)
             }
 
-            // 底部 50dp：提交 / 取消
-            HStack(spacing: 0) {
+            // 底部操作栏：保存草稿 / 取消
+            HStack(spacing: 12) {
                 Button { save() } label: {
-                    HStack(spacing: 6) {
-                        Text("保存草稿")
-                            .font(.system(size: 18)).foregroundColor(.white)
-                    }
-                    .frame(maxWidth: .infinity).frame(height: 40)
-                    .background(Color(hex: 0x2748F1))
+                    Text("保存草稿")
+                        .font(.system(size: 16, weight: .medium)).foregroundColor(.white)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color(hex: 0x2748F1), in: RoundedRectangle(cornerRadius: 8))
                 }
                 Button { presentation.wrappedValue.dismiss() } label: {
                     Text("取消")
-                        .font(.system(size: 18)).foregroundColor(.white)
-                        .frame(maxWidth: .infinity).frame(height: 40)
-                        .background(Color(hex: 0x9FA2A3))
+                        .font(.system(size: 16, weight: .medium)).foregroundColor(.white)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color(hex: 0x9FA2A3), in: RoundedRectangle(cornerRadius: 8))
                 }
             }
-            .frame(height: 50)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(Color.white, ignoresSafeAreaEdges: .bottom)
         }
         .background(Color.white)
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
         .onAppear { remarks = UserDefaults.standard.string(forKey: key) ?? "" }
     }
 

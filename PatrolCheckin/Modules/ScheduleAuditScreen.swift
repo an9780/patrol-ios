@@ -53,8 +53,12 @@ struct ScheduleAuditScreen: View {
     @State private var busy = false
     @State private var loadError: String?
     @State private var submitError: String?
-    @State private var showLibrary = false
-    @State private var showCamera = false
+    private enum PhotoSource: Identifiable {
+        case library, camera
+        var id: Self { self }
+    }
+
+    @State private var photoSource: PhotoSource?
     @State private var selecting: UserSelection?
     @State private var preview: AttachmentPreview?
 
@@ -122,14 +126,17 @@ struct ScheduleAuditScreen: View {
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
         .interactiveDismissDisabled(busy)
         .task {
             if previewOnly { loading = false }
             else { await load() }
         }
         .task(id: app.unit) { if !previewOnly { await loadTypeNames() } }
-        .sheet(isPresented: $showLibrary) { DispatchPhotoLibrary(images: $photos) }
-        .sheet(isPresented: $showCamera) { CameraPicker(images: $photos, useCamera: true) }
+        .sheet(item: $photoSource) { source in
+            if source == .library { DispatchPhotoLibrary(images: $photos) }
+            else { CameraPicker(images: $photos, useCamera: true) }
+        }
         .fullScreenCover(item: $preview) { item in
             VStack(spacing: 0) {
                 BlueHeader(title: "附件预览", back: { preview = nil })
@@ -223,9 +230,28 @@ struct ScheduleAuditScreen: View {
                 detailRow("当前审核人", app.currentUserName)
             }
             personRow("抄送人", .copies, copies)
-            if !pass {
-                TextField("填写驳回意见", text: $opinion)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(pass ? "处理备注（选填）" : "驳回意见（必填）")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                ZStack(alignment: .topLeading) {
+                    TextEditor(text: $opinion)
+                        .frame(minHeight: 72)
+                        .padding(4)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
+                    if opinion.isEmpty {
+                        Text(pass ? "无照片时可在此打字说明处理情况…" : "请输入驳回原因…")
+                            .font(.body)
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 12)
+                            .allowsHitTesting(false)
+                    }
+                }
             }
+            .padding(.vertical, 4)
         }
         .listRowSeparatorTint(Color(uiColor: .separator))
         .onChange(of: pass) { _ in route = routes.first?.id ?? "" }
@@ -259,9 +285,9 @@ struct ScheduleAuditScreen: View {
                 Label("附件已上传", systemImage: "checkmark.circle").foregroundStyle(.secondary)
             } else {
                 Menu {
-                    Button { showLibrary = true } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
+                    Button { photoSource = .library } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
                     if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                        Button { showCamera = true } label: { Label("拍照", systemImage: "camera") }
+                        Button { photoSource = .camera } label: { Label("拍照", systemImage: "camera") }
                     }
                 } label: {
                     Label("添加附件", systemImage: "plus.circle")
@@ -445,7 +471,7 @@ struct ScheduleAuditScreen: View {
                 "passstatus": pass, "businessid": businessId,
                 "fieldList": "[]", "fieldName": "", "fieldValue": ""
             ]
-            if !pass { fields["auditopinion"] = reason }
+            if !reason.isEmpty { fields["auditopinion"] = reason }
             let response = try await Net.shared.postJSON(
                 "SIPAIIS_DataCenter/work/processAdjustment/doAuditDetail.do",
                 fields, acceptsPlainSuccess: true)
@@ -490,7 +516,12 @@ private struct DispatchPhotoLibrary: UIViewControllerRepresentable {
                             continuation.resume(returning: object as? UIImage)
                         }
                     }
-                    if let image = image { parent.images.append(image.resized(maxSide: 1600)) }
+                    if let image = image {
+                        let resized = await Task.detached(priority: .userInitiated) {
+                            image.resized(maxSide: 1600)
+                        }.value
+                        parent.images.append(resized)
+                    }
                 }
                 parent.dismiss()
             }

@@ -54,7 +54,7 @@ final class SparePartStore: ObservableObject {
     func load(unit: String) async {
         loading = true
         do {
-            let raw = try await Net.shared.post(
+            let raw = try await Net.shared.query(
                 "SIPAIIS_Equipment/sparepart/goodsClass/search.do",
                 ["unit_id": unit, "name": "", "pid": "", "page": "1",
                  "rows": "50", "order": "asc", "sort": ""])

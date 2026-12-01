@@ -443,11 +443,13 @@ struct PatrolScreen: View {
                         Text("日   常").font(.system(size: 15))
                             .foregroundColor(tabIndex == 0 ? C.tabSel : C.tabUnsel)
                             .frame(maxWidth: .infinity).frame(height: 35)
+                            .contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityIdentifier("dailyTab")
                     Button { tabIndex = 1 } label: {
                         Text("临   时").font(.system(size: 15))
                             .foregroundColor(tabIndex == 1 ? C.tabSel : C.tabUnsel)
                             .frame(maxWidth: .infinity).frame(height: 35)
+                            .contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityIdentifier("temporaryTab")
                 }
                 .padding(.leading, 50).padding(.trailing, 50)

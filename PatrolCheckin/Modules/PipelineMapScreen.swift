@@ -339,6 +339,10 @@ private struct PipelineMap: UIViewRepresentable {
         return view
     }
 
+    static func dismantleUIView(_ uiView: MKMapView, coordinator: Coordinator) {
+        uiView.delegate = nil
+    }
+
     func updateUIView(_ map: MKMapView, context: Context) {
         let coordinator = context.coordinator
         let initial = coordinator.lastID != data.id

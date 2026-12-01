@@ -81,9 +81,16 @@ final class AppState: ObservableObject {
         autoLogin = remember && d.bool(forKey: "autoLogin")
     }
 
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
     static func today() -> String {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: Date())
+        dayFormatter.string(from: Date())
     }
 
     func show(_ m: String) {
@@ -205,10 +212,39 @@ final class AppState: ObservableObject {
     }
 }
 
+// MARK: - 屏幕方向控制（默认全 App 竖屏，仅监控全屏允许横屏）
+
+final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
+    static var orientationMask: UIInterfaceOrientationMask = .portrait
+
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        Self.orientationMask
+    }
+
+    @MainActor
+    static func setOrientation(_ mask: UIInterfaceOrientationMask, rotateTo target: UIInterfaceOrientation) {
+        orientationMask = mask
+        if #available(iOS 16.0, *) {
+            for scene in UIApplication.shared.connectedScenes {
+                if let windowScene = scene as? UIWindowScene {
+                    windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+                    windowScene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                }
+            }
+        } else {
+            UIDevice.current.setValue(target.rawValue, forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
+        }
+    }
+}
+
 // MARK: - 入口
 
 @main
 struct PatrolCheckinApp: App {
+    @UIApplicationDelegateAdaptor(AppOrientationDelegate.self) private var appDelegate
+
     var body: some Scene {
         WindowGroup {
             #if DEBUG
@@ -585,6 +621,7 @@ struct MainTabView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(2)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(app.tab == i ? .isSelected : [])
@@ -641,6 +678,20 @@ extension View {
                                        @ViewBuilder destination: @escaping (Item) -> Destination) -> some View {
         background {
             RetainedNavigationLink(item: item, destination: destination)
+        }
+    }
+
+    func keyboardDoneToolbar() -> some View {
+        toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") {
+                    UIApplication.shared.sendAction(
+                        #selector(UIResponder.resignFirstResponder),
+                        to: nil, from: nil, for: nil
+                    )
+                }
+            }
         }
     }
 }
