@@ -3,8 +3,10 @@ import SwiftUI
 
 struct VideoCatalogScreen: View {
     @EnvironmentObject private var app: AppState
+    @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var rows: [GenericRow] = []
+    @State private var selectedCamera: GenericRow?
     @State private var page = 0
     @State private var hasMore = true
     @State private var busy = false
@@ -14,41 +16,56 @@ struct VideoCatalogScreen: View {
     @State private var loadID = UUID()
 
     var body: some View {
-        List {
-            ForEach(rows) { camera in
-                NavigationLink {
-                    CameraDetail(row: camera)
-                } label: {
-                    Label {
-                        Text(camera.title).font(.body.weight(.medium))
-                    } icon: {
-                        Image(systemName: "video.fill")
-                            .foregroundStyle(Color.accentColor)
-                            .frame(width: 34, height: 34)
-                            .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+        VStack(spacing: 0) {
+            BlueHeader(title: "视频监控", back: { dismiss() })
+            searchBar
+            List {
+                ForEach(rows) { camera in
+                    Button {
+                        selectedCamera = camera
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "video.fill")
+                                .foregroundStyle(Color.accentColor)
+                                .frame(width: 34, height: 34)
+                                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+                            Text(camera.title)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
                     }
-                    .padding(.vertical, 4)
+                    .buttonStyle(.plain)
+                }
+                if busy {
+                    ProgressView().frame(maxWidth: .infinity).accessibilityLabel("正在加载摄像头")
+                } else if let error {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
+                        Button("重试") { Task { await load(first: true) } }
+                    }
+                } else if rows.isEmpty {
+                    Label(query.isEmpty ? "暂无摄像头" : "未找到匹配的摄像头", systemImage: "video.slash")
+                        .foregroundStyle(.secondary)
+                }
+                if hasMore && !rows.isEmpty {
+                    Button("加载更多") { Task { await load(first: false) } }.disabled(busy)
                 }
             }
-            if busy {
-                ProgressView().frame(maxWidth: .infinity).accessibilityLabel("正在加载摄像头")
-            } else if let error {
-                VStack(alignment: .leading, spacing: 10) {
-                    Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
-                    Button("重试") { Task { await load(first: true) } }
-                }
-            } else if rows.isEmpty {
-                Label(query.isEmpty ? "暂无摄像头" : "未找到匹配的摄像头", systemImage: "video.slash")
-                    .foregroundStyle(.secondary)
-            }
-            if hasMore && !rows.isEmpty {
-                Button("加载更多") { Task { await load(first: false) } }.disabled(busy)
-            }
+            .listStyle(.insetGrouped)
+            .refreshable { await load(first: true) }
         }
-        .listStyle(.insetGrouped)
-        .navigationTitle("视频监控")
-        .navigationBarHidden(false)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索摄像头")
+        .background(Color(uiColor: .systemGroupedBackground))
+        .navigationBarHidden(true)
+        .push(item: $selectedCamera) { camera in
+            CameraDetail(row: camera)
+        }
         .task(id: Search(unit: app.unit, query: query)) {
             if !query.isEmpty {
                 try? await Task.sleep(nanoseconds: 300_000_000)
@@ -56,7 +73,32 @@ struct VideoCatalogScreen: View {
             }
             await load(first: true)
         }
-        .refreshable { await load(first: true) }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField("搜索摄像头", text: $query)
+                .submitLabel(.search)
+                .disableAutocorrection(true)
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color(uiColor: .systemGroupedBackground))
     }
 
     private struct Search: Equatable {
@@ -116,6 +158,7 @@ private struct CameraDetail: View {
     @State private var stream: URL?
     @State private var playing = false
     @State private var error: String?
+    @State private var diagnostic: String?
 
     private enum Mode: String, Hashable {
         case live = "实时预览"
@@ -189,19 +232,20 @@ private struct CameraDetail: View {
             .overlay {
                 if let stream, error == nil, let request {
                     GeometryReader { geometry in
-                        CameraStreamPlayer(url: stream) { failure in
+                        CameraStreamPlayer(url: stream) { failure, detail in
                             guard self.request == request else { return }
                             playing = failure == nil
                             error = failure
+                            diagnostic = detail
                         }
                         .frame(width: geometry.size.width, height: geometry.size.height)
                         .id(request.revision)
                     }
                 }
                 if let error {
-                    videoStatus(error, icon: "exclamationmark.circle")
+                    videoStatus(error, detail: diagnostic, icon: "exclamationmark.circle")
                 } else if request == nil {
-                    videoStatus(mode == .live ? "点播放查看监控" : "选择时段后查询录像", icon: "play.rectangle")
+                    videoStatus(mode == .live ? "点播放查看监控" : "选择时段后查询录像", detail: nil, icon: "play.rectangle")
                 } else if !playing {
                     ProgressView(stream == nil ? "正在获取视频…" : "正在连接视频…")
                         .tint(.white).foregroundStyle(.white)
@@ -210,10 +254,16 @@ private struct CameraDetail: View {
             .clipShape(RoundedRectangle(cornerRadius: 16))
     }
 
-    private func videoStatus(_ message: String, icon: String) -> some View {
-        VStack(spacing: 10) {
+    private func videoStatus(_ message: String, detail: String?, icon: String) -> some View {
+        VStack(spacing: 8) {
             Image(systemName: icon).font(.title2).accessibilityHidden(true)
             Text(message).font(.footnote).multilineTextAlignment(.center)
+            if let detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.65))
+                    .multilineTextAlignment(.center)
+            }
         }
         .foregroundStyle(.white.opacity(0.85))
         .padding(16)
@@ -224,6 +274,7 @@ private struct CameraDetail: View {
         stream = nil
         playing = false
         error = nil
+        diagnostic = nil
     }
 
     private func startPlayback() {
@@ -333,7 +384,7 @@ struct CameraPlaybackPreview: View {
 
 private struct CameraStreamPlayer: UIViewRepresentable {
     let url: URL
-    let onPlayback: (String?) -> Void
+    let onPlayback: (String?, String?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onPlayback: onPlayback) }
 
@@ -372,20 +423,27 @@ private struct CameraStreamPlayer: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, VLCMediaPlayerDelegate {
-        // Keep one active stream until VLC reports it stopped.
+        // Serialize normal stream teardown while never letting a stalled stop block the UI or future streams.
         private static var active: Coordinator?
         private static weak var waiting: Coordinator?
-        private static let worker = DispatchQueue(label: "com.patrol.checkin.camera-player", qos: .userInitiated)
+        private static let setupQueue = DispatchQueue(label: "com.patrol.checkin.camera-player.setup", qos: .userInitiated)
+        private static let stopQueue = DispatchQueue(label: "com.patrol.checkin.camera-player.stop", qos: .userInitiated, attributes: .concurrent)
+
         private var player: VLCMediaPlayer?
+        private var surface: UIView?
         private var pending: (URL, UIView)?
-        private let onPlayback: (String?) -> Void
+        private let onPlayback: (String?, String?) -> Void
+        private var pollTask: Task<Void, Never>?
         private var timeout: Task<Void, Never>?
         private var waitingTimeout: Task<Void, Never>?
+        private var stopReleaseTask: Task<Void, Never>?
         private var closing = false
+        private var finished = false
         private var receivedBytes = 0
         private var decodedFrames = 0
+        private var lastState: VLCMediaPlayerState?
 
-        init(onPlayback: @escaping (String?) -> Void) { self.onPlayback = onPlayback }
+        init(onPlayback: @escaping (String?, String?) -> Void) { self.onPlayback = onPlayback }
 
         func play(_ url: URL, in surface: UIView) {
             guard !closing else { return }
@@ -399,7 +457,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                     do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
                     guard let self, Self.waiting === self else { return }
                     self.stop()
-                    self.onPlayback("上一条视频还在断开，尚未打开新视频。")
+                    self.onPlayback("上一条视频还在断开，尚未打开新视频。", nil)
                 }
             }
         }
@@ -408,15 +466,15 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             guard !closing, Self.active == nil, let (url, surface) = pending else { return }
             if Self.waiting === self { Self.waiting = nil }
             waitingTimeout?.cancel()
+            waitingTimeout = nil
             pending = nil
             Self.active = self
-            Self.worker.async {
-                let player = VLCMediaPlayer(options: ["--network-caching=1500", "--avcodec-hw=none"])
+            Self.setupQueue.async {
+                let player = VLCMediaPlayer(options: ["--network-caching=1500", "--avcodec-hw=none", "--rtsp-tcp"])
                 let media = VLCMedia(url: url)
                 media.addOption(":rtsp-tcp")
-                player.drawable = surface
-                player.media = media
-                DispatchQueue.main.async { self.install(player) }
+                media.addOption(":network-caching=1500")
+                DispatchQueue.main.async { self.install(player, media: media, surface: surface) }
             }
             timeout = Task { @MainActor [weak self] in
                 do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
@@ -431,66 +489,121 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             return "内置播放器未收到视频数据。"
         }
 
-        private func install(_ player: VLCMediaPlayer) {
+        private var diagnosticSummary: String {
+            "状态：\(Self.stateLabel(lastState)) · 收包 \(receivedBytes) B · 解码 \(decodedFrames) 帧"
+        }
+
+        private static func stateLabel(_ state: VLCMediaPlayerState?) -> String {
+            guard let state else { return "idle" }
+            switch state {
+            case .stopped: return "stopped"
+            case .opening: return "opening"
+            case .buffering: return "buffering"
+            case .ended: return "ended"
+            case .error: return "error"
+            case .playing: return "playing"
+            case .paused: return "paused"
+            case .esAdded: return "esAdded"
+            @unknown default: return "unknown"
+            }
+        }
+
+        private func install(_ player: VLCMediaPlayer, media: VLCMedia, surface: UIView) {
             self.player = player
+            self.surface = surface
             if closing {
                 finish()
                 return
             }
+            player.drawable = surface
+            player.media = media
             player.delegate = self
-            Self.worker.async { player.play() }
-            checkForPicture(player)
+            player.play()
+            startPicturePolling()
         }
 
         func stop() {
             guard !closing else { return }
             closing = true
             pending = nil
+            pollTask?.cancel()
+            pollTask = nil
             waitingTimeout?.cancel()
+            waitingTimeout = nil
             if Self.waiting === self { Self.waiting = nil }
             timeout?.cancel()
-            if let player { Self.worker.async { player.stop() } }
-        }
-
-        private func failPlayback(_ message: String) {
-            guard !closing else { return }
-            stop()
-            onPlayback(message)
-        }
-
-        private func finish() {
-            guard let player else { return }
-            player.delegate = nil
+            timeout = nil
+            guard let stoppingPlayer = player else { return }
+            let retainedSurface = surface
             self.player = nil
-            Self.worker.async {
-                // The stopped player detaches its drawable on deallocation.
-                withExtendedLifetime(player) {}
+            self.surface = nil
+            stoppingPlayer.delegate = nil
+            // Release the active slot after a short grace period even if libVLC's stop() stalls on a dead TCP socket.
+            stopReleaseTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(nanoseconds: 2_500_000_000) } catch { return }
+                self?.releaseActiveSlot()
             }
-            Self.worker.async {
-                DispatchQueue.main.async {
-                    guard Self.active === self else { return }
-                    Self.active = nil
-                    Self.waiting?.beginPendingPlayback()
+            Self.stopQueue.async {
+                stoppingPlayer.stop()
+                DispatchQueue.main.async { [weak self] in
+                    stoppingPlayer.drawable = nil
+                    withExtendedLifetime(retainedSurface) {}
+                    withExtendedLifetime(stoppingPlayer) {}
+                    self?.finish()
                 }
             }
         }
 
-        private func checkForPicture(_ player: VLCMediaPlayer) {
-            guard let media = player.media else { return }
-            Self.worker.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
-                let stats = media.statistics
-                let received = max(Int(stats.readBytes), Int(stats.demuxReadBytes))
-                let decoded = Int(stats.decodedVideo)
-                let displayed = stats.displayedPictures > 0
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.closing else { return }
-                    self.receivedBytes = max(self.receivedBytes, received)
-                    self.decodedFrames = max(self.decodedFrames, decoded)
-                    if displayed {
-                        self.timeout?.cancel()
-                        self.onPlayback(nil)
-                    } else {
-                        self.checkForPicture(player)
+        private func failPlayback(_ message: String) {
+            guard !closing else { return }
+            let detail = diagnosticSummary
+            stop()
+            onPlayback(message, detail)
+        }
+
+        private func releaseActiveSlot() {
+            stopReleaseTask?.cancel()
+            stopReleaseTask = nil
+            guard Self.active === self else { return }
+            Self.active = nil
+            Self.waiting?.beginPendingPlayback()
+        }
+
+        private func finish() {
+            guard !finished else { return }
+            finished = true
+            pollTask?.cancel()
+            pollTask = nil
+            timeout?.cancel()
+            timeout = nil
+            waitingTimeout?.cancel()
+            waitingTimeout = nil
+            player?.delegate = nil
+            player?.drawable = nil
+            player = nil
+            surface = nil
+            releaseActiveSlot()
+        }
+
+        private func startPicturePolling() {
+            pollTask?.cancel()
+            pollTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
+                    guard let self, !self.closing, let player = self.player else { return }
+                    if let media = player.media {
+                        let stats = media.statistics
+                        let received = max(Int(stats.readBytes), Int(stats.demuxReadBytes))
+                        let decoded = Int(stats.decodedVideo)
+                        self.receivedBytes = max(self.receivedBytes, received)
+                        self.decodedFrames = max(self.decodedFrames, decoded)
+                        let hasVideoSize = player.hasVideoOut && player.videoSize.width > 0 && player.videoSize.height > 0
+                        if stats.displayedPictures > 0 || hasVideoSize {
+                            self.timeout?.cancel()
+                            self.timeout = nil
+                            self.onPlayback(nil, nil)
+                            return
+                        }
                     }
                 }
             }
@@ -502,6 +615,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             let playerID = ObjectIdentifier(changedPlayer)
             DispatchQueue.main.async { [weak self] in
                 guard let self, let player = self.player, ObjectIdentifier(player) == playerID else { return }
+                self.lastState = state
                 if self.closing {
                     if state == .stopped { self.finish() }
                     return
@@ -512,10 +626,10 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 case .ended:
                     self.failPlayback("播放已结束，可以重新连接或查询录像。")
                 case .stopped:
+                    let detail = self.diagnosticSummary
                     self.closing = true
-                    self.timeout?.cancel()
                     self.finish()
-                    self.onPlayback("播放已停止，请重新连接。")
+                    self.onPlayback("播放已停止，请重新连接。", detail)
                 default:
                     break
                 }
