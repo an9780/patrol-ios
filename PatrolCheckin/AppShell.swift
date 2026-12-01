@@ -47,7 +47,13 @@ final class AppState: ObservableObject {
     @Published var caption = ""
     @Published private(set) var totalLoginHours = ""
     @Published private(set) var lastLogin = ""
-    @Published var unit: String
+    @Published var unit: String {
+        didSet {
+            if loggedIn && !unit.isEmpty {
+                PersistedSession.updateUnit(unit)
+            }
+        }
+    }
     @Published private(set) var plants: [FormOption] = []
     @Published private(set) var plantError: String?
     @Published private(set) var loadingPlants = false
@@ -79,6 +85,19 @@ final class AppState: ObservableObject {
         let remember = d.bool(forKey: "rememberPassword")
         rememberPassword = remember
         autoLogin = remember && d.bool(forKey: "autoLogin")
+
+        let isUITest = ProcessInfo.processInfo.arguments.contains("--patrol-ui-test")
+            || ProcessInfo.processInfo.arguments.contains("--camera-playback-test")
+        if !isUITest, let saved = PersistedSession.load() {
+            Net.shared.restorePersistedSession(saved)
+            user = saved.user
+            unit = saved.unit
+            caption = saved.caption
+            totalLoginHours = saved.totalLoginHours
+            lastLogin = saved.lastLogin
+            attemptedAutoLogin = true
+            loggedIn = true
+        }
     }
 
     private static let dayFormatter: DateFormatter = {
@@ -136,6 +155,7 @@ final class AppState: ObservableObject {
 
     func passwordDidChange(_ password: String) {
         Net.shared.updateSessionPassword(password, for: user)
+        PersistedSession.updatePassword(password, for: user)
         if rememberPassword && !RememberedLogin.save(user: user, password: password) {
             RememberedLogin.clear(user: user)
             setAutoLogin(false)
@@ -180,6 +200,19 @@ final class AppState: ObservableObject {
             UserDefaults.standard.set(recentAccounts, forKey: "recentAccounts")
             UserDefaults.standard.set(rememberPassword, forKey: "rememberPassword")
             UserDefaults.standard.set(account, forKey: "user")
+            PersistedSession.save(PersistedSession(
+                server: Net.server,
+                user: account,
+                password: password,
+                token: r.token,
+                userid: r.userid,
+                caption: r.caption,
+                bizid: r.bizid,
+                roleIDs: r.roleIDs,
+                unit: initialUnit.id,
+                totalLoginHours: r.totalLoginHours,
+                lastLogin: r.lastLogin
+            ))
             loggedIn = true
         } catch {
             show("登录失败：\(error.localizedDescription)")
@@ -203,6 +236,7 @@ final class AppState: ObservableObject {
     func logout() {
         attemptedAutoLogin = true
         setAutoLogin(false)
+        PersistedSession.clear()
         tab = 0
         plants = []
         totalLoginHours = ""
@@ -581,6 +615,9 @@ struct MainTabView: View {
                     .background(NavigationTransitionBackground())
             }
             .navigationViewStyle(.stack)
+        }
+        .task {
+            if app.plants.isEmpty { await app.loadPlants() }
         }
     }
 

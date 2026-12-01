@@ -53,6 +53,22 @@ final class Net {
         bizid = session.bizid
         roleIDs = session.roleIDs
         tokenRevision += 1
+        PersistedSession.updateToken(session.token, userid: session.userid)
+    }
+
+    func restorePersistedSession(_ persisted: PersistedSession) {
+        sessionID = UUID()
+        refreshTask?.cancel()
+        refreshTask = nil
+        lastRefreshAttempt = nil
+        token = persisted.token
+        userid = persisted.userid
+        caption = persisted.caption
+        bizid = persisted.bizid
+        roleIDs = persisted.roleIDs
+        account = persisted.user
+        sessionPassword = persisted.password.isEmpty ? nil : persisted.password
+        tokenRevision += 1
     }
 
     func clear() {

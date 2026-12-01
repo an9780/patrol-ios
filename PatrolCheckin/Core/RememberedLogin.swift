@@ -1,6 +1,119 @@
 import Foundation
 import Security
 
+struct PersistedSession: Codable {
+    let server: String
+    let user: String
+    let password: String
+    let token: String
+    let userid: String
+    let caption: String
+    let bizid: String
+    let roleIDs: [String]
+    let unit: String
+    let totalLoginHours: String
+    let lastLogin: String
+
+    private static let service = "com.patrol.checkin.session"
+    private static let account = "active"
+    private static let fallbackDefaultsKey = "com.patrol.checkin.session.fallback"
+
+    private static var baseQuery: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+    }
+
+    static func load() -> PersistedSession? {
+        var request = baseQuery
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        if SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess,
+           let data = result as? Data,
+           let session = try? JSONDecoder().decode(PersistedSession.self, from: data),
+           session.server == Net.server,
+           !session.token.isEmpty,
+           !session.userid.isEmpty {
+            return session
+        }
+        if let data = UserDefaults.standard.data(forKey: fallbackDefaultsKey),
+           let session = try? JSONDecoder().decode(PersistedSession.self, from: data),
+           session.server == Net.server,
+           !session.token.isEmpty,
+           !session.userid.isEmpty {
+            return session
+        }
+        return nil
+    }
+
+    @discardableResult
+    static func save(_ session: PersistedSession) -> Bool {
+        guard let data = try? JSONEncoder().encode(session) else { return false }
+        let status = SecItemUpdate(baseQuery as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        var keychainOK = (status == errSecSuccess)
+        if status == errSecItemNotFound {
+            var item = baseQuery
+            item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            keychainOK = (SecItemAdd(item as CFDictionary, nil) == errSecSuccess)
+        }
+        if keychainOK {
+            UserDefaults.standard.removeObject(forKey: fallbackDefaultsKey)
+            return true
+        }
+        // Fallback when a re-signed IPA lacks Keychain entitlements: keep active session token without plaintext password.
+        let tokenOnly = PersistedSession(
+            server: session.server, user: session.user, password: "",
+            token: session.token, userid: session.userid, caption: session.caption,
+            bizid: session.bizid, roleIDs: session.roleIDs, unit: session.unit,
+            totalLoginHours: session.totalLoginHours, lastLogin: session.lastLogin
+        )
+        if let fallbackData = try? JSONEncoder().encode(tokenOnly) {
+            UserDefaults.standard.set(fallbackData, forKey: fallbackDefaultsKey)
+            return true
+        }
+        return false
+    }
+
+    static func updateToken(_ token: String, userid: String) {
+        guard let existing = load(), existing.userid == userid else { return }
+        save(PersistedSession(
+            server: existing.server, user: existing.user, password: existing.password,
+            token: token, userid: existing.userid, caption: existing.caption,
+            bizid: existing.bizid, roleIDs: existing.roleIDs, unit: existing.unit,
+            totalLoginHours: existing.totalLoginHours, lastLogin: existing.lastLogin
+        ))
+    }
+
+    static func updateUnit(_ unit: String) {
+        guard !unit.isEmpty, let existing = load(), existing.unit != unit else { return }
+        save(PersistedSession(
+            server: existing.server, user: existing.user, password: existing.password,
+            token: existing.token, userid: existing.userid, caption: existing.caption,
+            bizid: existing.bizid, roleIDs: existing.roleIDs, unit: unit,
+            totalLoginHours: existing.totalLoginHours, lastLogin: existing.lastLogin
+        ))
+    }
+
+    static func updatePassword(_ password: String, for user: String) {
+        guard let existing = load(), existing.user == user else { return }
+        save(PersistedSession(
+            server: existing.server, user: existing.user, password: password,
+            token: existing.token, userid: existing.userid, caption: existing.caption,
+            bizid: existing.bizid, roleIDs: existing.roleIDs, unit: existing.unit,
+            totalLoginHours: existing.totalLoginHours, lastLogin: existing.lastLogin
+        ))
+    }
+
+    static func clear() {
+        SecItemDelete(baseQuery as CFDictionary)
+        UserDefaults.standard.removeObject(forKey: fallbackDefaultsKey)
+    }
+}
+
 enum RememberedLogin {
     private struct Credential: Codable {
         let user: String
@@ -46,7 +159,7 @@ enum RememberedLogin {
         guard status == errSecItemNotFound else { return false }
         var item = request
         item[kSecValueData as String] = data
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
     }
 
