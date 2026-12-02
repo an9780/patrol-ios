@@ -721,8 +721,11 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
             }
         }
 
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let nav = attachedNavigation else { return false }
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let nav = attachedNavigation,
+                  gestureRecognizer === nav.interactivePopGestureRecognizer else {
+                return super.gestureRecognizerShouldBegin(gestureRecognizer)
+            }
             return nav.viewControllers.count > 1
                 && nav.transitionCoordinator == nil
                 && AppOrientationDelegate.orientationMask == .portrait
