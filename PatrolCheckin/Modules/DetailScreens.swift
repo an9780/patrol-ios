@@ -189,6 +189,7 @@ struct WorkOrderFlowEntry: Identifiable {
 struct WorkOrderFlowSection: View {
     let flow: [WorkOrderFlowEntry]
     @State private var openingFile: String?
+    @State private var downloadedCache: [String: URL] = [:]
     @State private var previewFile: URL?
     @State private var attachmentError: String?
 
@@ -208,11 +209,12 @@ struct WorkOrderFlowSection: View {
                         if !metadata.isEmpty { Text(metadata).font(.footnote).foregroundStyle(.secondary) }
                         ForEach(entry.files) { file in
                             Button { Task { await openFlowFile(file) } } label: {
-                                Label(file.filename, systemImage: "paperclip")
+                                HStack(spacing: 6) {
+                                    Label(file.filename, systemImage: "paperclip")
+                                    if openingFile == file.id { ProgressView().scaleEffect(0.8) }
+                                }
                             }
                             .buttonStyle(.borderless)
-                            .disabled(openingFile != nil)
-                            if openingFile == file.id { ProgressView("正在下载附件") }
                         }
                     }
                 }
@@ -224,12 +226,18 @@ struct WorkOrderFlowSection: View {
     }
 
     private func openFlowFile(_ file: FlowFileItem) async {
+        if let cached = downloadedCache[file.filepath], FileManager.default.fileExists(atPath: cached.path) {
+            previewFile = cached
+            return
+        }
         guard openingFile == nil else { return }
         openingFile = file.id
         attachmentError = nil
         defer { openingFile = nil }
         do {
-            previewFile = try await Net.shared.downloadTaskAttachment(path: file.filepath, displayName: file.filename)
+            let url = try await Net.shared.downloadTaskAttachment(path: file.filepath, displayName: file.filename)
+            downloadedCache[file.filepath] = url
+            previewFile = url
         } catch {
             attachmentError = error.localizedDescription
         }

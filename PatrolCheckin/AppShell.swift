@@ -54,10 +54,16 @@ final class AppState: ObservableObject {
             }
         }
     }
+    @Published private(set) var orgUnits: [OrgUnit] = []
     @Published private(set) var plants: [FormOption] = []
     @Published private(set) var plantError: String?
     @Published private(set) var loadingPlants = false
-    var unitName: String { plants.first { $0.id == unit }?.name ?? unit }
+    var currentOrgUnit: OrgUnit? { orgUnits.first { $0.id == unit } }
+    var unitName: String { currentOrgUnit?.name ?? plants.first { $0.id == unit }?.name ?? unit }
+    var isAggregateUnit: Bool { currentOrgUnit?.isAggregate == true }
+    var showsRunOverview: Bool { currentOrgUnit?.showsRunOverview == true }
+    var isGroupCompanyUnit: Bool { currentOrgUnit?.isGroupCompany == true }
+    var hasMultipleUnits: Bool { orgUnits.count > 1 }
     @Published var user: String
     var currentUserName: String { caption.isEmpty ? user : caption }
     var currentUserOption: FormOption? {
@@ -180,12 +186,15 @@ final class AppState: ObservableObject {
         do {
             let r = try await Net.shared.login(user: account, password: password)
             await loadPlants()
-            guard let initialUnit = plants.first(where: { $0.id == r.bizid }) ?? plants.first
-                    ?? (r.bizid.isEmpty ? nil : FormOption(id: r.bizid, name: r.bizid)) else {
+            let initialUnitID = OrgUnit.defaultUnit(in: orgUnits, bizid: r.bizid)?.id
+                ?? plants.first(where: { $0.id == r.bizid })?.id
+                ?? plants.first?.id
+                ?? (r.bizid.isEmpty ? nil : r.bizid)
+            guard let initialUnitID else {
                 Net.shared.clear()
                 throw APIError.message("账号未返回所属单位，请联系管理员核对角色。")
             }
-            unit = initialUnit.id
+            unit = initialUnitID
             date = AppState.today()
             caption = r.caption
             totalLoginHours = r.totalLoginHours
@@ -209,7 +218,7 @@ final class AppState: ObservableObject {
                 caption: r.caption,
                 bizid: r.bizid,
                 roleIDs: r.roleIDs,
-                unit: initialUnit.id,
+                unit: initialUnitID,
                 totalLoginHours: r.totalLoginHours,
                 lastLogin: r.lastLogin
             ))
@@ -226,8 +235,14 @@ final class AppState: ObservableObject {
         defer { loadingPlants = false }
         do {
             let data = try await Net.shared.getQuery("SIPAIIS_Base/user/getUnitForTree_Workshop.do", [:])
-            plants = FormOption.treeOptions(from: data, users: false)
-            if plants.isEmpty { plantError = "暂无可选厂区" }
+            let parsedTree = OrgUnit.parseTree(from: data)
+            orgUnits = parsedTree
+            let leafPlants = FormOption.treeOptions(from: data, users: false)
+            plants = leafPlants.isEmpty ? parsedTree.map { FormOption(id: $0.id, name: $0.name) } : leafPlants
+            if unit.isEmpty, let fallback = OrgUnit.defaultUnit(in: parsedTree, bizid: Net.shared.bizid) {
+                unit = fallback.id
+            }
+            if orgUnits.isEmpty && plants.isEmpty { plantError = "暂无可选厂区" }
         } catch {
             plantError = error.localizedDescription
         }
@@ -238,6 +253,7 @@ final class AppState: ObservableObject {
         setAutoLogin(false)
         PersistedSession.clear()
         tab = 0
+        orgUnits = []
         plants = []
         totalLoginHours = ""
         lastLogin = ""
@@ -310,6 +326,7 @@ struct RootView: View {
                     .padding(.horizontal, 18).padding(.vertical, 12)
                     .background(Color.black.opacity(0.82))
                     .cornerRadius(12)
+                    .allowsHitTesting(false)
             }
         }
         .animation(.easeInOut(duration: 0.18), value: app.toast)
@@ -387,7 +404,7 @@ struct LoginView: View {
             preview = requestedPreview
             requestedPreview = nil
         }) {
-            NavigationView {
+            StackNavigation {
                 List {
                     Section(header: Text("网络")) {
                         Text(Net.shared.base)
@@ -414,7 +431,6 @@ struct LoginView: View {
                     }
                 }
             }
-            .navigationViewStyle(.stack)
             .environmentObject(app)
             .fullScreenCover(isPresented: $showAbout) { AboutScreen() }
         }
@@ -610,11 +626,10 @@ struct MainTabView: View {
         ZStack(alignment: .top) {
             Color.white.ignoresSafeArea()
             C.bar.frame(height: 1).background(C.bar, ignoresSafeAreaEdges: .top)
-            NavigationView {
+            StackNavigation {
                 tabContent.navigationBarHidden(true)
                     .background(NavigationTransitionBackground())
             }
-            .navigationViewStyle(.stack)
         }
         .task {
             if app.plants.isEmpty { await app.loadPlants() }
@@ -641,6 +656,7 @@ struct MainTabView: View {
                 ForEach(0..<4) { i in
                     Button {
                         guard app.tab != i else { return }
+                        Haptics.selection()
                         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                                          to: nil, from: nil, for: nil)
                         visitedTabs.insert(app.tab)
@@ -686,7 +702,9 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
     func makeUIView(context: Context) -> Probe { Probe() }
     func updateUIView(_ view: Probe, context: Context) {}
 
-    final class Probe: UIView {
+    final class Probe: UIView, UIGestureRecognizerDelegate {
+        private weak var attachedNavigation: UINavigationController?
+
         override func didMoveToWindow() {
             super.didMoveToWindow()
             guard window != nil else { return }
@@ -694,27 +712,78 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
             while let current = responder {
                 if let navigation = (current as? UINavigationController) ?? (current as? UIViewController)?.navigationController {
                     navigation.view.backgroundColor = UIColor(C.bar)
+                    attachedNavigation = navigation
+                    navigation.interactivePopGestureRecognizer?.isEnabled = true
+                    navigation.interactivePopGestureRecognizer?.delegate = self
                     return
                 }
                 responder = current.next
             }
         }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let nav = attachedNavigation else { return false }
+            return nav.viewControllers.count > 1
+                && nav.transitionCoordinator == nil
+                && AppOrientationDelegate.orientationMask == .portrait
+        }
+    }
+}
+
+@MainActor
+enum Haptics {
+    static func selection() {
+        let gen = UISelectionFeedbackGenerator()
+        gen.selectionChanged()
+    }
+
+    static func light() {
+        let gen = UIImpactFeedbackGenerator(style: .light)
+        gen.impactOccurred()
+    }
+
+    static func success() {
+        let gen = UINotificationFeedbackGenerator()
+        gen.notificationOccurred(.success)
+    }
+}
+
+struct StackNavigation<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if #available(iOS 16.0, *) {
+            NavigationStack(root: content)
+        } else {
+            NavigationView(content: content)
+                .navigationViewStyle(.stack)
+        }
     }
 }
 
 extension View {
+    @ViewBuilder
     func push<Destination: View>(isPresented: Binding<Bool>,
                                  @ViewBuilder destination: @escaping () -> Destination) -> some View {
-        background {
-            NavigationLink(isActive: isPresented) { destination() } label: { EmptyView() }
-                .accessibilityHidden(true)
+        if #available(iOS 16.0, *) {
+            navigationDestination(isPresented: isPresented, destination: destination)
+        } else {
+            background {
+                NavigationLink(isActive: isPresented) { destination() } label: { EmptyView() }
+                    .accessibilityHidden(true)
+            }
         }
     }
 
+    @ViewBuilder
     func push<Item, Destination: View>(item: Binding<Item?>,
                                        @ViewBuilder destination: @escaping (Item) -> Destination) -> some View {
-        background {
-            RetainedNavigationLink(item: item, destination: destination)
+        if #available(iOS 16.0, *) {
+            modifier(NavigationDestinationItemModifier(item: item, destination: destination))
+        } else {
+            background {
+                RetainedNavigationLink(item: item, destination: destination)
+            }
         }
     }
 
@@ -730,6 +799,46 @@ extension View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    func dismissKeyboardOnDrag() -> some View {
+        if #available(iOS 16.0, *) {
+            scrollDismissesKeyboard(.interactively)
+        } else {
+            self
+        }
+    }
+}
+
+@available(iOS 16.0, *)
+private struct NavigationDestinationItemModifier<Item, Destination: View>: ViewModifier {
+    @Binding var item: Item?
+    let destination: (Item) -> Destination
+    @State private var lastItem: Item?
+
+    private var isPresented: Binding<Bool> {
+        Binding(
+            get: { item != nil },
+            set: { active in
+                if !active, let selected = item {
+                    lastItem = selected
+                    item = nil
+                }
+            }
+        )
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .navigationDestination(isPresented: isPresented) {
+                if let selected = item ?? lastItem {
+                    destination(selected)
+                }
+            }
+            .onChange(of: item != nil) { active in
+                if active { lastItem = item }
+            }
     }
 }
 
@@ -792,13 +901,18 @@ struct BlueHeader: View {
         ZStack {
             C.bar
             Text(title)
-                .font(.system(size: 15)).foregroundColor(.white)
+                .font(.system(size: 16, weight: .medium)).foregroundColor(.white)
+                .lineLimit(1)
+                .padding(.horizontal, 52)
             HStack {
                 if let back = back {
                     Button(action: back) {
                         Image(systemName: "arrow.left").foregroundColor(.white)
                             .frame(width: 44, height: 44)
-                    }.accessibilityLabel("返回")
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("返回")
                 }
                 Spacer()
                 if let t = trailing { t }

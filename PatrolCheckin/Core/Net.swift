@@ -382,6 +382,12 @@ final class Net {
         }
         if http.statusCode == 401 { throw APIError.authenticationRequired }
         guard http.statusCode == 200 else {
+            if let decoded = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
+                let serverMsg = Self.message(decoded, fallback: "")
+                if !serverMsg.isEmpty {
+                    throw APIError.message("HTTP \(http.statusCode)：\(serverMsg)")
+                }
+            }
             throw APIError.message("HTTP \(http.statusCode)")
         }
         return try await Task.detached(priority: .userInitiated) {

@@ -93,9 +93,9 @@ final class PatrolUITests: XCTestCase {
         XCTAssertTrue(settings.waitForExistence(timeout: 15))
         settings.tap()
         app.buttons["关于软件"].tap()
-        XCTAssertTrue(app.staticTexts["版本 1.14"].waitForExistence(timeout: 10))
-        app.buttons["版本信息"].tap()
-        XCTAssertTrue(app.staticTexts["omp.gdgyep.com"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["核心功能"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["视频监控"].exists)
+        XCTAssertFalse(app.buttons["版本信息"].exists)
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = "04-about"
         shot.lifetime = .keepAlways

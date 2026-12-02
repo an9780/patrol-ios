@@ -47,8 +47,10 @@ struct WorkOrderPartsScreen: View {
                 if let error { Text(error).foregroundStyle(.red) }
             }
             .refreshable { if let equipment { await load(equipment.id) } }
+            .dismissKeyboardOnDrag()
         }
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
         .push(isPresented: $choosingEquipment) {
             EquipmentSearchScreen(onSelect: { row in
                 let id = Net.str(row, "id")

@@ -189,7 +189,13 @@ struct FaultScreen: View {
                 .frame(height: 36)
                 .padding(.trailing, 28)
 
-                Button("异常上报") { showReport = true }
+                Button("异常上报") {
+                    if app.isAggregateUnit {
+                        app.show("非厂级单位，请先在顶部切换至具体厂区后再上报异常")
+                    } else {
+                        showReport = true
+                    }
+                }
                     .font(.system(size: 12)).foregroundColor(C.bar)
                     .frame(width: 90, height: 32)
                     .background(Color(hex: 0xEBF5FE))
@@ -228,6 +234,8 @@ struct FaultScreen: View {
             }
         }
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
+        .dismissKeyboardOnDrag()
         .push(isPresented: $showReport) {
             FaultReportScreen().environmentObject(app)
         }

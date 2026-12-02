@@ -7,6 +7,7 @@ struct VideoCatalogScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
+    @State private var selectedUnitID: String?
     @State private var rows: [GenericRow] = []
     @State private var selectedCamera: GenericRow?
     @State private var page = 0
@@ -17,10 +18,21 @@ struct VideoCatalogScreen: View {
     @State private var loadedUnit = ""
     @State private var loadID = UUID()
 
+    private var activeUnitID: String {
+        selectedUnitID ?? app.unit
+    }
+
+    private var activeOrgUnit: OrgUnit? {
+        app.orgUnits.first { $0.id == activeUnitID }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: "视频监控", back: { dismiss() })
             searchBar
+            if app.orgUnits.count > 1 {
+                unitFilterBar
+            }
             List {
                 ForEach(rows) { camera in
                     Button {
@@ -31,10 +43,17 @@ struct VideoCatalogScreen: View {
                                 .foregroundStyle(Color.accentColor)
                                 .frame(width: 34, height: 34)
                                 .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
-                            Text(camera.title)
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .multilineTextAlignment(.leading)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(camera.title)
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .multilineTextAlignment(.leading)
+                                if let plantLabel = cameraPlantName(camera), activeOrgUnit?.isAggregate == true {
+                                    Text(plantLabel)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                             Spacer(minLength: 8)
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
@@ -62,13 +81,15 @@ struct VideoCatalogScreen: View {
             }
             .listStyle(.insetGrouped)
             .refreshable { await load(first: true) }
+            .dismissKeyboardOnDrag()
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
         .push(item: $selectedCamera) { camera in
             CameraDetail(row: camera)
         }
-        .task(id: Search(unit: app.unit, query: query)) {
+        .task(id: Search(unit: activeUnitID, query: query)) {
             if !query.isEmpty {
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 guard !Task.isCancelled else { return }
@@ -78,6 +99,53 @@ struct VideoCatalogScreen: View {
         .onAppear {
             CameraStreamPlayer.prewarm()
         }
+    }
+
+    private var unitFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(app.orgUnits) { node in
+                    let isSelected = activeUnitID == node.id
+                    Button {
+                        guard activeUnitID != node.id else { return }
+                        Haptics.selection()
+                        selectedUnitID = node.id
+                    } label: {
+                        HStack(spacing: 4) {
+                            if node.isAggregate {
+                                Text("全部·")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            Text(node.name)
+                                .font(.caption.weight(isSelected ? .semibold : .regular))
+                        }
+                        .foregroundStyle(isSelected ? .white : .primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            isSelected ? C.bar : Color(uiColor: .secondarySystemGroupedBackground),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+    }
+
+    private func cameraPlantName(_ camera: GenericRow) -> String? {
+        let direct = Net.str(camera.raw, "unitName")
+        if !direct.isEmpty { return direct }
+        let company = Net.str(camera.raw, "companyName")
+        if !company.isEmpty { return company }
+        let unitId = Net.str(camera.raw, "unitId")
+        if !unitId.isEmpty, let matched = app.orgUnits.first(where: { $0.id == unitId }) {
+            return matched.name
+        }
+        return nil
     }
 
     private var searchBar: some View {
@@ -119,7 +187,7 @@ struct VideoCatalogScreen: View {
         defer { if loadID == id { busy = false } }
         error = nil
         let next = first ? 1 : page + 1
-        let unit = app.unit
+        let unit = activeUnitID
         let search = first ? query.trimmingCharacters(in: .whitespacesAndNewlines) : loadedQuery
         if first && (unit != loadedUnit || search != loadedQuery) {
             rows = []
@@ -228,6 +296,7 @@ private final class CameraPlaybackController: ObservableObject {
     @Published var position: Float = 0
     @Published var timeMs: Int32 = 0
     @Published var lengthMs: Int32 = 0
+    @Published var zoomScale: CGFloat = 1.0
 
     weak var coordinator: CameraStreamPlayer.Coordinator?
 
@@ -238,6 +307,12 @@ private final class CameraPlaybackController: ObservableObject {
         position = 0
         timeMs = 0
         lengthMs = 0
+        zoomScale = 1.0
+        coordinator?.setZoomScale(1.0, animated: false)
+    }
+
+    func setZoomScale(_ scale: CGFloat, animated: Bool = true) {
+        coordinator?.setZoomScale(scale, animated: animated)
     }
 
     func togglePause() {
@@ -304,10 +379,7 @@ private struct CameraDetail: View {
 
     @State private var isFullscreen = false
     @State private var showHUD = true
-    @State private var zoomScale: CGFloat = 1.0
-    @State private var baseZoomScale: CGFloat = 1.0
-    @State private var panOffset: CGSize = .zero
-    @State private var basePanOffset: CGSize = .zero
+    @State private var hudHideTask: Task<Void, Never>?
     @State private var isScrubbing = false
     @State private var scrubFraction: Double = 0
     @State private var statusBanner: String?
@@ -429,136 +501,95 @@ private struct CameraDetail: View {
     }
 
     private var videoStage: some View {
-        GeometryReader { stage in
-            ZStack {
-                Color.black
+        ZStack {
+            Color.black
 
-                // Stably mounted VLC surface with pinch-to-zoom & pan.
-                CameraStreamPlayer(session: session, controller: controller) { revision, failure, detail, logs in
-                    guard let current = request, current.revision == revision else { return }
-                    if let failure {
-                        if current.allowFallback,
-                           current.profile == .rtspTCPSoftware,
-                           let host = lastStreamURL?.host,
-                           host != "127.0.0.1", host != "localhost" {
-                            session = nil
-                            playing = false
-                            error = nil
-                            diagnostic = nil
-                            request = Request(mode: current.mode, start: current.start, end: current.end,
-                                              profile: .rtspTCPHardware, allowFallback: false)
-                            return
+            // Native UIKit UIScrollView zoom/pan inside CameraStreamPlayer: 120Hz hardware-accelerated, zero SwiftUI re-renders.
+            CameraStreamPlayer(
+                session: session,
+                controller: controller,
+                onSingleTap: {
+                    if playing {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showHUD.toggle()
                         }
+                        if showHUD && isFullscreen {
+                            scheduleHUDHide()
+                        } else {
+                            hudHideTask?.cancel()
+                        }
+                    }
+                }
+            ) { revision, failure, detail, logs in
+                guard let current = request, current.revision == revision else { return }
+                if let failure {
+                    if current.allowFallback,
+                       current.profile == .rtspTCPSoftware,
+                       let host = lastStreamURL?.host,
+                       host != "127.0.0.1", host != "localhost" {
                         session = nil
                         playing = false
-                        error = failure
-                        diagnostic = detail
-                        vlcLogs = logs
-                        copiedLogs = false
-                    } else {
-                        playing = true
                         error = nil
                         diagnostic = nil
-                        vlcLogs = ""
-                        controller.coordinator?.setMuted(controller.isMuted)
+                        request = Request(mode: current.mode, start: current.start, end: current.end,
+                                          profile: .rtspTCPHardware, allowFallback: false)
+                        return
                     }
-                }
-                .frame(width: stage.size.width, height: stage.size.height)
-                .scaleEffect(zoomScale)
-                .offset(panOffset)
-
-                // Transparent interaction layer for tap, double-tap zoom, pinch zoom, and pan when zoomed.
-                if playing {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture(count: 2) {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                if zoomScale > 1.05 {
-                                    resetZoom()
-                                } else {
-                                    zoomScale = 2.5
-                                    baseZoomScale = 2.5
-                                }
-                            }
-                        }
-                        .onTapGesture(count: 1) {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                showHUD.toggle()
-                            }
-                        }
-                        .simultaneousGesture(
-                            MagnificationGesture()
-                                .onChanged { value in
-                                    let next = min(4.0, max(1.0, baseZoomScale * value))
-                                    zoomScale = next
-                                    panOffset = clampedPan(panOffset, scale: next, size: stage.size)
-                                }
-                                .onEnded { _ in
-                                    baseZoomScale = zoomScale
-                                    if zoomScale <= 1.02 {
-                                        withAnimation(.easeOut(duration: 0.15)) { resetZoom() }
-                                    } else {
-                                        basePanOffset = panOffset
-                                    }
-                                }
-                        )
-                        .gesture(
-                            DragGesture(minimumDistance: zoomScale > 1.01 ? 2 : 10_000)
-                                .onChanged { value in
-                                    guard zoomScale > 1.01 else { return }
-                                    let next = CGSize(
-                                        width: basePanOffset.width + value.translation.width,
-                                        height: basePanOffset.height + value.translation.height
-                                    )
-                                    panOffset = clampedPan(next, scale: zoomScale, size: stage.size)
-                                }
-                                .onEnded { _ in
-                                    basePanOffset = panOffset
-                                }
-                        )
-                }
-
-                if let error {
-                    Button { startPlayback() } label: {
-                        videoStatus(error, detail: diagnostic, icon: "arrow.clockwise.circle")
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("camera-start")
-                } else if request == nil {
-                    Button { startPlayback() } label: {
-                        VStack(spacing: 10) {
-                            Image(systemName: "play.circle.fill")
-                                .font(.system(size: 52))
-                                .foregroundStyle(.white.opacity(0.92))
-                            Text(mode == .live ? "点击画面播放监控" : "选好时段后点此播放录像")
-                                .font(.subheadline)
-                                .foregroundStyle(.white.opacity(0.85))
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("camera-start")
-                    .disabled(mode == .replay && start >= end)
-                } else if !playing {
-                    let hint = session == nil ? "正在获取视频…"
-                        : (request?.profile == .rtspTCPHardware ? "正在切换自动解码连接…" : "正在连接视频…")
-                    ProgressView(hint)
-                        .tint(.white).foregroundStyle(.white)
-                }
-
-                if playing && showHUD {
-                    if isFullscreen {
-                        fullscreenHUD
-                    } else {
-                        portraitHUD
-                    }
+                    session = nil
+                    playing = false
+                    error = failure
+                    diagnostic = detail
+                    vlcLogs = logs
+                    copiedLogs = false
+                } else {
+                    playing = true
+                    error = nil
+                    diagnostic = nil
+                    vlcLogs = ""
+                    controller.coordinator?.setMuted(controller.isMuted)
                 }
             }
-            .clipped()
+
+            if let error {
+                Button { startPlayback() } label: {
+                    videoStatus(error, detail: diagnostic, icon: "arrow.clockwise.circle")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("camera-start")
+            } else if request == nil {
+                Button { startPlayback() } label: {
+                    VStack(spacing: 10) {
+                        Image(systemName: "play.circle.fill")
+                            .font(.system(size: 52))
+                            .foregroundStyle(.white.opacity(0.92))
+                        Text(mode == .live ? "点击画面播放监控" : "选好时段后点此播放录像")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("camera-start")
+                .disabled(mode == .replay && start >= end)
+            } else if !playing {
+                let hint = session == nil ? "正在获取视频…"
+                    : (request?.profile == .rtspTCPHardware ? "正在切换自动解码连接…" : "正在连接视频…")
+                ProgressView(hint)
+                    .tint(.white).foregroundStyle(.white)
+            }
+
+            if playing && showHUD {
+                if isFullscreen {
+                    fullscreenHUD
+                } else {
+                    portraitHUD
+                }
+            }
         }
+        .clipped()
         .modifier(VideoStageAspectModifier(isFullscreen: isFullscreen))
         .clipShape(RoundedRectangle(cornerRadius: isFullscreen ? 0 : 16))
     }
@@ -566,11 +597,11 @@ private struct CameraDetail: View {
     private var portraitHUD: some View {
         VStack {
             HStack {
-                if zoomScale > 1.05 {
+                if controller.zoomScale > 1.05 {
                     Button {
-                        withAnimation(.easeOut(duration: 0.18)) { resetZoom() }
+                        resetZoom()
                     } label: {
-                        Text(String(format: "%.1f× 还原", zoomScale))
+                        Text(String(format: "%.1f× 还原", controller.zoomScale))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 10)
@@ -601,7 +632,7 @@ private struct CameraDetail: View {
                 hudButton("camera.fill", label: "截图") {
                     takeSnapshot()
                 }
-                hudButton(zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放") {
+                hudButton(controller.zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放") {
                     cycleZoom()
                 }
                 Spacer()
@@ -644,11 +675,11 @@ private struct CameraDetail: View {
 
                 Spacer()
 
-                if zoomScale > 1.05 {
+                if controller.zoomScale > 1.05 {
                     Button {
-                        withAnimation(.easeOut(duration: 0.18)) { resetZoom() }
+                        resetZoom()
                     } label: {
-                        Text(String(format: "%.1f× 还原", zoomScale))
+                        Text(String(format: "%.1f× 还原", controller.zoomScale))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 10)
@@ -686,7 +717,7 @@ private struct CameraDetail: View {
                     hudButton("camera.fill", label: "截图") {
                         takeSnapshot()
                     }
-                    hudButton(zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放") {
+                    hudButton(controller.zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放") {
                         cycleZoom()
                     }
                     Spacer()
@@ -904,15 +935,31 @@ private struct CameraDetail: View {
         .padding(16)
     }
 
+    private func scheduleHUDHide() {
+        hudHideTask?.cancel()
+        guard isFullscreen, playing, !controller.isPaused, !isScrubbing else { return }
+        hudHideTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 4_000_000_000) } catch { return }
+            guard isFullscreen, playing, !controller.isPaused, !isScrubbing else { return }
+            withAnimation(.easeInOut(duration: 0.22)) {
+                showHUD = false
+            }
+        }
+    }
+
     private func enterFullscreen() {
+        Haptics.light()
         showHUD = true
         withAnimation(.easeInOut(duration: 0.2)) {
             isFullscreen = true
         }
         AppOrientationDelegate.setOrientation(.landscape, rotateTo: .landscapeRight)
+        scheduleHUDHide()
     }
 
     private func exitFullscreen() {
+        Haptics.light()
+        hudHideTask?.cancel()
         AppOrientationDelegate.setOrientation(.portrait, rotateTo: .portrait)
         withAnimation(.easeInOut(duration: 0.2)) {
             isFullscreen = false
@@ -921,6 +968,7 @@ private struct CameraDetail: View {
     }
 
     private func exitFullscreenIfNeeded() {
+        hudHideTask?.cancel()
         guard isFullscreen else { return }
         AppOrientationDelegate.setOrientation(.portrait, rotateTo: .portrait)
         isFullscreen = false
@@ -932,36 +980,22 @@ private struct CameraDetail: View {
     }
 
     private func resetZoom() {
-        zoomScale = 1.0
-        baseZoomScale = 1.0
-        panOffset = .zero
-        basePanOffset = .zero
+        Haptics.light()
+        controller.setZoomScale(1.0, animated: true)
     }
 
     private func cycleZoom() {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            if zoomScale < 1.8 {
-                zoomScale = 2.0
-            } else if zoomScale < 2.8 {
-                zoomScale = 3.0
-            } else if zoomScale < 3.8 {
-                zoomScale = 4.0
-            } else {
-                resetZoom()
-                return
-            }
-            baseZoomScale = zoomScale
+        Haptics.light()
+        let current = controller.zoomScale
+        if current < 1.8 {
+            controller.setZoomScale(2.0, animated: true)
+        } else if current < 2.8 {
+            controller.setZoomScale(3.0, animated: true)
+        } else if current < 3.8 {
+            controller.setZoomScale(4.0, animated: true)
+        } else {
+            controller.setZoomScale(1.0, animated: true)
         }
-    }
-
-    private func clampedPan(_ proposed: CGSize, scale: CGFloat, size: CGSize) -> CGSize {
-        guard scale > 1.01 else { return .zero }
-        let maxX = size.width * (scale - 1) / 2
-        let maxY = size.height * (scale - 1) / 2
-        return CGSize(
-            width: min(maxX, max(-maxX, proposed.width)),
-            height: min(maxY, max(-maxY, proposed.height))
-        )
     }
 
     private func commitReplaySeek(fraction: Double) {
@@ -1022,6 +1056,7 @@ private struct CameraDetail: View {
             }) { success, err in
                 Task { @MainActor in
                     if success {
+                        Haptics.success()
                         showBanner("截图已保存到相册")
                     } else {
                         showBanner(err?.localizedDescription ?? "截图保存失败")
@@ -1199,7 +1234,7 @@ enum CameraStreamAddress {
 #if DEBUG
 struct CameraPlaybackPreview: View {
     var body: some View {
-        NavigationView {
+        StackNavigation {
             List {
                 NavigationLink("连接测试") {
                     CameraDetail(row: GenericRow.from(["name": "连接测试", "url": "rtsp://127.0.0.1:1/fixture"], index: 0))
@@ -1210,7 +1245,6 @@ struct CameraPlaybackPreview: View {
             }
             .navigationTitle("测试摄像头")
         }
-        .navigationViewStyle(.stack)
     }
 }
 #endif
@@ -1218,6 +1252,7 @@ struct CameraPlaybackPreview: View {
 private struct CameraStreamPlayer: UIViewRepresentable {
     let session: StreamSession?
     let controller: CameraPlaybackController
+    let onSingleTap: () -> Void
     let onPlayback: (UUID, String?, String?, String) -> Void
 
     @MainActor
@@ -1238,24 +1273,92 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         surface.onReady = { [weak coordinator = context.coordinator] view in
             coordinator?.attachSurface(view)
         }
+        surface.onSingleTap = onSingleTap
+        surface.onZoomScaleChanged = { [weak controller] scale in
+            Task { @MainActor in
+                if let controller, abs(controller.zoomScale - scale) > 0.02 {
+                    controller.zoomScale = scale
+                }
+            }
+        }
         return surface
     }
 
     func updateUIView(_ uiView: PlaybackSurface, context: Context) {
         controller.coordinator = context.coordinator
+        uiView.onSingleTap = onSingleTap
         context.coordinator.update(session: session, surface: uiView)
     }
 
     static func dismantleUIView(_ uiView: PlaybackSurface, coordinator: Coordinator) {
         uiView.onReady = nil
+        uiView.onSingleTap = nil
+        uiView.onZoomScaleChanged = nil
         coordinator.teardown()
     }
 
-    final class PlaybackSurface: UIView {
-        var onReady: ((UIView) -> Void)?
+    final class PlaybackSurface: UIView, UIScrollViewDelegate {
+        var onReady: ((PlaybackSurface) -> Void)?
+        var onSingleTap: (() -> Void)?
+        var onZoomScaleChanged: ((CGFloat) -> Void)?
+
+        let scrollView = UIScrollView()
+        let zoomContainer = UIView()
+        private var lastBoundsSize: CGSize = .zero
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            setupScrollView()
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            setupScrollView()
+        }
+
+        private func setupScrollView() {
+            backgroundColor = .black
+            clipsToBounds = true
+
+            scrollView.delegate = self
+            scrollView.minimumZoomScale = 1.0
+            scrollView.maximumZoomScale = 4.0
+            scrollView.bouncesZoom = true
+            scrollView.showsHorizontalScrollIndicator = false
+            scrollView.showsVerticalScrollIndicator = false
+            scrollView.contentInsetAdjustmentBehavior = .never
+            scrollView.backgroundColor = .black
+            scrollView.isScrollEnabled = false
+            addSubview(scrollView)
+
+            zoomContainer.backgroundColor = .black
+            zoomContainer.clipsToBounds = true
+            scrollView.addSubview(zoomContainer)
+
+            let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+            doubleTap.numberOfTapsRequired = 2
+            scrollView.addGestureRecognizer(doubleTap)
+
+            let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap))
+            singleTap.numberOfTapsRequired = 1
+            singleTap.require(toFail: doubleTap)
+            scrollView.addGestureRecognizer(singleTap)
+        }
 
         override func layoutSubviews() {
             super.layoutSubviews()
+            if bounds.size != lastBoundsSize && !bounds.isEmpty {
+                lastBoundsSize = bounds.size
+                scrollView.frame = bounds
+                if scrollView.zoomScale != 1.0 {
+                    scrollView.setZoomScale(1.0, animated: false)
+                    onZoomScaleChanged?(1.0)
+                }
+                zoomContainer.frame = bounds
+                scrollView.contentSize = bounds.size
+                scrollView.contentOffset = .zero
+                scrollView.isScrollEnabled = false
+            }
             guard window != nil, !bounds.isEmpty, let onReady else { return }
             self.onReady = nil
             onReady(self)
@@ -1264,6 +1367,53 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         override func didMoveToWindow() {
             super.didMoveToWindow()
             if window != nil { setNeedsLayout() }
+        }
+
+        func setZoom(_ scale: CGFloat, animated: Bool) {
+            let clamped = min(scrollView.maximumZoomScale, max(scrollView.minimumZoomScale, scale))
+            scrollView.setZoomScale(clamped, animated: animated)
+            scrollView.isScrollEnabled = clamped > 1.01
+            onZoomScaleChanged?(clamped)
+        }
+
+        @objc private func handleSingleTap() {
+            onSingleTap?()
+        }
+
+        @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+            if scrollView.zoomScale > 1.05 {
+                setZoom(1.0, animated: true)
+            } else {
+                let targetScale: CGFloat = 2.5
+                let point = recognizer.location(in: zoomContainer)
+                let size = CGSize(
+                    width: scrollView.bounds.width / targetScale,
+                    height: scrollView.bounds.height / targetScale
+                )
+                let origin = CGPoint(x: point.x - size.width / 2, y: point.y - size.height / 2)
+                scrollView.zoom(to: CGRect(origin: origin, size: size), animated: true)
+                scrollView.isScrollEnabled = true
+                onZoomScaleChanged?(targetScale)
+            }
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            zoomContainer
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            scrollView.isScrollEnabled = scrollView.zoomScale > 1.01
+            let offsetX = max((scrollView.bounds.width - scrollView.contentSize.width) * 0.5, 0)
+            let offsetY = max((scrollView.bounds.height - scrollView.contentSize.height) * 0.5, 0)
+            zoomContainer.center = CGPoint(
+                x: scrollView.contentSize.width * 0.5 + offsetX,
+                y: scrollView.contentSize.height * 0.5 + offsetY
+            )
+        }
+
+        func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+            scrollView.isScrollEnabled = scale > 1.01
+            onZoomScaleChanged?(scale)
         }
     }
 
@@ -1292,7 +1442,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
 
         private weak var controller: CameraPlaybackController?
         private let onPlayback: (UUID, String?, String?, String) -> Void
-        private weak var containerSurface: UIView?
+        private weak var containerSurface: PlaybackSurface?
         private var surfaceReady = false
         private var currentSession: StreamSession?
 
@@ -1313,7 +1463,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             self.onPlayback = onPlayback
         }
 
-        func attachSurface(_ view: UIView) {
+        func attachSurface(_ view: PlaybackSurface) {
             containerSurface = view
             surfaceReady = true
             if let session = currentSession, activeRevision != session.revision {
@@ -1321,7 +1471,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             }
         }
 
-        func update(session: StreamSession?, surface: UIView) {
+        func update(session: StreamSession?, surface: PlaybackSurface) {
             containerSurface = surface
             if surface.window != nil && !surface.bounds.isEmpty {
                 surfaceReady = true
@@ -1339,6 +1489,10 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             stopActivePlayback()
             containerSurface = nil
             surfaceReady = false
+        }
+
+        func setZoomScale(_ scale: CGFloat, animated: Bool) {
+            containerSurface?.setZoom(scale, animated: animated)
         }
 
         func setPaused(_ paused: Bool) {
@@ -1429,7 +1583,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         }
 
         private func start(_ session: StreamSession) {
-            guard let container = containerSurface else { return }
+            guard let surface = containerSurface else { return }
             stopActivePlayback()
 
             let revision = session.revision
@@ -1440,6 +1594,8 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             trackCount = 0
             lastState = nil
 
+            surface.setZoom(1.0, animated: false)
+            let container = surface.zoomContainer
             let renderView = UIView(frame: container.bounds)
             renderView.backgroundColor = .black
             renderView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -1521,14 +1677,27 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                         self.onPlayback(revision, nil, nil, "")
                     }
                     if self.pictureConfirmed, let ctrl = self.controller {
-                        if ctrl.isSeekable != seekable { ctrl.isSeekable = seekable }
-                        if abs(ctrl.position - pos) > 0.001 { ctrl.position = pos }
-                        if ctrl.timeMs != timeMs { ctrl.timeMs = timeMs }
-                        if ctrl.lengthMs != lengthMs { ctrl.lengthMs = lengthMs }
                         if ctrl.isPaused != paused { ctrl.isPaused = paused }
+                        if self.currentSession?.isLive == false {
+                            if ctrl.isSeekable != seekable { ctrl.isSeekable = seekable }
+                            if abs(ctrl.position - pos) > 0.001 { ctrl.position = pos }
+                            if ctrl.timeMs != timeMs { ctrl.timeMs = timeMs }
+                            if ctrl.lengthMs != lengthMs { ctrl.lengthMs = lengthMs }
+                        }
+                    }
+                    // Stop polling once live picture is confirmed (zero idle CPU / zero periodic redraws).
+                    if self.pictureConfirmed && self.currentSession?.isLive == true {
+                        return
                     }
                     self.scheduleStatsPoll(player: player, media: media, queue: queue, stopFlag: stopFlag, revision: revision)
                 }
+            }
+        }
+
+        private static func removeObserversRecursively(from view: UIView) {
+            NotificationCenter.default.removeObserver(view)
+            for subview in view.subviews {
+                removeObserversRecursively(from: subview)
             }
         }
 
@@ -1547,25 +1716,29 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             activeRenderView = nil
             activeQueue = nil
 
-            // Detach delegate and NotificationCenter observers immediately so AVAudioSession route changes
-            // (e.g. switching to/from external VLC) can never deadlock on a stopping player on the main thread.
+            // Detach delegate, NotificationCenter observers (including VLCOpenGLES2VideoView subviews),
+            // and superview BEFORE stopping on teardownQueue so UIKit layout/window/lifecycle callbacks
+            // on the main thread can never AB-BA deadlock with libvlc's vout teardown.
             if let stoppingPlayer {
                 stoppingPlayer.delegate = nil
                 NotificationCenter.default.removeObserver(stoppingPlayer)
             }
-            renderView?.isHidden = true
+            if let renderView {
+                Self.removeObserversRecursively(from: renderView)
+                renderView.isHidden = true
+                renderView.removeFromSuperview()
+            }
 
             if let stoppingPlayer {
                 teardownQueue.async {
                     stoppingPlayer.stop()
+                    withExtendedLifetime(stoppingPlayer) {}
                     if let renderView {
                         DispatchQueue.main.async {
-                            renderView.removeFromSuperview()
+                            withExtendedLifetime(renderView) {}
                         }
                     }
                 }
-            } else {
-                renderView?.removeFromSuperview()
             }
         }
 

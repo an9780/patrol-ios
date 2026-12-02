@@ -7,7 +7,8 @@ struct KnowledgeAttachmentScreen: View {
     let title: String
     @State private var attachments: [Attachment] = []
     @State private var loading = true
-    @State private var downloading = false
+    @State private var downloadingPath: String?
+    @State private var downloadedCache: [String: URL] = [:]
     @State private var error: String?
     @State private var preview: URL?
 
@@ -30,11 +31,17 @@ struct KnowledgeAttachmentScreen: View {
                     Button {
                         Task { await open(file) }
                     } label: {
-                        Label(file.name, systemImage: "doc")
+                        HStack {
+                            Label(file.name, systemImage: "doc")
+                            Spacer()
+                            if downloadingPath == file.path {
+                                ProgressView()
+                            }
+                        }
+                        .contentShape(Rectangle())
                     }
-                    .disabled(downloading)
+                    .buttonStyle(.plain)
                 }
-                if downloading { ProgressView("正在下载") }
             }
             .refreshable { await load() }
         }
@@ -70,16 +77,21 @@ struct KnowledgeAttachmentScreen: View {
     }
 
     private func open(_ file: Attachment) async {
-        guard !downloading else { return }
-        downloading = true
+        if let cached = downloadedCache[file.path], FileManager.default.fileExists(atPath: cached.path) {
+            preview = cached
+            return
+        }
+        guard downloadingPath == nil else { return }
+        downloadingPath = file.path
         error = nil
-        defer { downloading = false }
+        defer { if downloadingPath == file.path { downloadingPath = nil } }
         do {
             let url = try await Net.shared.downloadKnowledgeFile(path: file.path, displayName: file.name)
             guard QLPreviewController.canPreview(url as NSURL) else {
                 try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
                 throw APIError.message("此附件格式无法在 iPhone 预览")
             }
+            downloadedCache[file.path] = url
             preview = url
         } catch {
             self.error = error.localizedDescription

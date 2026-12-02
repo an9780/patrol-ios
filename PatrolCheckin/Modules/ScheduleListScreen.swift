@@ -136,6 +136,8 @@ struct ScheduleListScreen: View {
             .background(C.bg)
         }
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
+        .dismissKeyboardOnDrag()
         .push(isPresented: $creating) {
             ScheduleCreateScreen().environmentObject(app)
         }

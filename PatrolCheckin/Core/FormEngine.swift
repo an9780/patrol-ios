@@ -48,6 +48,82 @@ struct FormOption: Identifiable, Hashable {
     }
 }
 
+/// 完整组织架构节点（保留集团/公司 C、板块 B、区域中心 CE 与单厂 W），用于高权限多厂区排版与切换。
+struct OrgUnit: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let type: String
+    let depth: Int
+    let hasChildren: Bool
+
+    var normalizedType: String {
+        type.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    }
+
+    var isPlant: Bool {
+        if normalizedType == "W" { return true }
+        if normalizedType.isEmpty { return !hasChildren }
+        return false
+    }
+
+    var isAggregate: Bool { !isPlant }
+
+    var showsRunOverview: Bool {
+        normalizedType == "C" || normalizedType == "B" || isGroupCompany
+    }
+
+    var isGroupCompany: Bool {
+        name.contains("集团") && (normalizedType == "C" || hasChildren)
+    }
+
+    var levelBadge: String {
+        if isGroupCompany { return "集团" }
+        switch normalizedType {
+        case "C": return "公司"
+        case "B": return "板块"
+        case let value where value.contains("CE"): return "片区"
+        case "W": return "厂区"
+        default: return hasChildren ? "汇总" : "厂区"
+        }
+    }
+
+    static func parseTree(from data: Any) -> [OrgUnit] {
+        let roots = Net.array(data, key: "result")
+        let source = roots.isEmpty ? Net.array(data) : roots
+        var seen = Set<String>()
+        var result: [OrgUnit] = []
+
+        func walk(_ nodes: [[String: Any]], depth: Int) {
+            for node in nodes {
+                let children = Net.array(node, key: "children")
+                let id = Net.str(node, "id").trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = Net.str(node, "label").trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = label.isEmpty ? Net.str(node, "name").trimmingCharacters(in: .whitespacesAndNewlines) : label
+                var type = Net.str(node, "type").trimmingCharacters(in: .whitespacesAndNewlines)
+                if type.isEmpty && name.contains("集团") && !children.isEmpty {
+                    type = "C"
+                }
+                if !id.isEmpty && !name.isEmpty && seen.insert(id).inserted {
+                    result.append(OrgUnit(id: id, name: name, type: type, depth: depth, hasChildren: !children.isEmpty))
+                }
+                if !children.isEmpty {
+                    walk(children, depth: depth + 1)
+                }
+            }
+        }
+
+        walk(source, depth: 0)
+        return result
+    }
+
+    static func defaultUnit(in units: [OrgUnit], bizid: String) -> OrgUnit? {
+        if !bizid.isEmpty, let matched = units.first(where: { $0.id == bizid }) {
+            return matched
+        }
+        return units.first
+    }
+}
+
 @MainActor
 final class FormStore: ObservableObject {
     @Published var values: [String: String] = [:]

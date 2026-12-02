@@ -289,14 +289,10 @@ struct DispatchDetailScreen: View {
     var previewOrder: [String: Any] = [:]
     var previewStatus = ""
     @StateObject private var store = DispatchStore()
-    @State private var attachmentRequest: AttachmentRequest?
+    @State private var downloadingPath: String?
+    @State private var downloadedCache: [String: URL] = [:]
     @State private var attachmentFailure: AttachmentFailure?
     @State private var attachmentPreview: URL?
-
-    private struct AttachmentRequest: Identifiable {
-        let id = UUID()
-        let file: FlowFileItem
-    }
 
     private struct AttachmentFailure: Identifiable {
         let id = UUID()
@@ -332,15 +328,12 @@ struct DispatchDetailScreen: View {
         .background(C.bg)
         .navigationBarHidden(true)
         .task(id: orderId) { await store.loadDetail(orderId) }
-        .task(id: attachmentRequest?.id) {
-            if let request = attachmentRequest { await openAttachment(request.file) }
-        }
         .quickLookPreview($attachmentPreview)
         .alert(item: $attachmentFailure) { failure in
             if failure.canRetry {
                 return Alert(title: Text("附件无法打开"), message: Text(failure.message),
                              primaryButton: .default(Text("重试")) {
-                                 attachmentRequest = AttachmentRequest(file: failure.file)
+                                 Task { await openAttachment(failure.file) }
                              }, secondaryButton: .cancel())
             }
             return Alert(title: Text("附件无法打开"), message: Text(failure.message),
@@ -439,10 +432,11 @@ struct DispatchDetailScreen: View {
 
     private func attachmentRow(_ file: FlowFileItem, number: Int) -> some View {
         let hasPath = !file.filepath.isEmpty
-        let downloading = attachmentRequest?.file.filepath == file.filepath
+        let downloading = downloadingPath == file.filepath
         let title = file.filename.isEmpty ? "附件 \(number)" : file.filename
         return Button {
-            attachmentRequest = AttachmentRequest(file: file)
+            guard hasPath, downloadingPath == nil else { return }
+            Task { await openAttachment(file) }
         } label: {
             HStack(spacing: 8) {
                 Label(title, systemImage: "paperclip")
@@ -463,11 +457,17 @@ struct DispatchDetailScreen: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!hasPath || attachmentRequest != nil)
+        .disabled(!hasPath)
     }
 
     private func openAttachment(_ file: FlowFileItem) async {
-        defer { attachmentRequest = nil }
+        if let cached = downloadedCache[file.filepath], FileManager.default.fileExists(atPath: cached.path) {
+            attachmentPreview = cached
+            return
+        }
+        guard downloadingPath == nil else { return }
+        downloadingPath = file.filepath
+        defer { if downloadingPath == file.filepath { downloadingPath = nil } }
         do {
             let url = try await Net.shared.downloadTaskAttachment(path: file.filepath, displayName: file.filename)
             if Task.isCancelled {
@@ -479,6 +479,7 @@ struct DispatchDetailScreen: View {
                 attachmentFailure = AttachmentFailure(file: file, message: "iPhone 无法预览此文件格式", canRetry: false)
                 return
             }
+            downloadedCache[file.filepath] = url
             attachmentPreview = url
         } catch {
             if !Task.isCancelled {

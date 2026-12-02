@@ -189,6 +189,8 @@ struct ProductionBoardGroup: Identifiable {
 }
 
 struct ProductionBoardScreen: View {
+    var embedded = false
+
     private struct HistoryTarget: Identifiable {
         let id = UUID()
         let pointID: String
@@ -210,7 +212,11 @@ struct ProductionBoardScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "生产看板", back: { dismiss() })
+            if embedded {
+                BlueHeader(title: "生产监视", trailing: AnyView(unitSwitchMenu))
+            } else {
+                BlueHeader(title: "生产看板", back: { dismiss() })
+            }
             Picker("看板", selection: $kind) {
                 ForEach(ProductionBoardKind.allCases) { item in Text(item.rawValue).tag(item) }
             }
@@ -224,7 +230,8 @@ struct ProductionBoardScreen: View {
             }
             List {
                 if !app.unit.isEmpty {
-                    Text("当前厂区 · " + app.unitName).font(.footnote).foregroundStyle(.secondary)
+                    Text((app.isAggregateUnit ? "当前单位 · " : "当前厂区 · ") + app.unitName)
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 if loading { ProgressView("正在读取看板数据") }
                 else if let message {
@@ -291,6 +298,32 @@ struct ProductionBoardScreen: View {
             PointHistoryScreen(pointId: target.pointID, pointName: target.label, initialInterval: target.interval)
         }
         .task(id: [app.unit, kind.rawValue, fromDay, throughDay]) { await load() }
+    }
+
+    private var unitSwitchMenu: some View {
+        Menu {
+            ForEach(app.orgUnits) { node in
+                Button {
+                    if app.unit != node.id {
+                        Haptics.selection()
+                        app.unit = node.id
+                    }
+                } label: {
+                    let indent = String(repeating: "　", count: min(node.depth, 3))
+                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                    let label = "\(indent)\(prefix)\(node.name)"
+                    if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                    else { Text(label) }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text("切换单位").font(.subheadline)
+                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+            }
+            .foregroundColor(.white)
+            .frame(minHeight: 44)
+        }
     }
 
     private var fromDay: String { Self.dateFormat.string(from: start) }

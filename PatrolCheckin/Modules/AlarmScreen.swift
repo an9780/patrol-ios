@@ -130,7 +130,7 @@ struct AlarmScreen: View {
     @State private var end = Date()
     @State private var alarmToConfirm: String?
     @State private var showConfirmation = false
-    @State private var confirming = false
+    @State private var confirmingID: String?
     @State private var confirmationError: String?
 
     private func categoryName(_ row: [String: Any]) -> String {
@@ -221,6 +221,8 @@ struct AlarmScreen: View {
         }
         .background(C.bg)
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
+        .dismissKeyboardOnDrag()
         .task(id: [app.unit, String(app.foregroundRefresh)]) { await reload() }
         .onChange(of: start) { _ in Task { await reload() } }
         .onChange(of: end) { _ in Task { await reload() } }
@@ -233,18 +235,19 @@ struct AlarmScreen: View {
     }
 
     private func confirmAlarm(_ id: String) async {
-        guard !confirming, !id.isEmpty else { return }
-        confirming = true
+        guard confirmingID == nil, !id.isEmpty else { return }
+        confirmingID = id
         confirmationError = nil
-        defer { confirming = false }
+        defer { confirmingID = nil }
         do {
-            let raw = try await Net.shared.post("SIPAIIS_DataCenter/work/scadaAlarm/confirm.do", ["alarmId": id])
-            guard Net.str(Net.dict(raw), "code") == "1" else {
+            let raw = try await Net.shared.getQuery("SIPAIIS_DataCenter/work/scadaAlarm/confirm.do", ["alarmId": id])
+            guard Net.isOK(raw) || Net.str(Net.dict(raw), "code") == "1" else {
                 throw APIError.message(Net.message(raw, fallback: "后台未确认报警操作"))
             }
             if let index = store.rows.firstIndex(where: { Net.str($0, "id") == id && Net.str($0, "status") == "0" }) {
                 store.rows[index]["status"] = "1"
             }
+            Haptics.success()
             app.show("报警已确认")
             await reload()
         } catch {
@@ -301,10 +304,18 @@ struct AlarmScreen: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 let id = Net.str(d, "id")
                 if Net.str(d, "status") == "0", !id.isEmpty {
-                    Button("确认报警") { alarmToConfirm = id; showConfirmation = true }
-                        .buttonStyle(.bordered)
-                        .disabled(confirming)
-                        .padding([.horizontal, .bottom], 8)
+                    Button {
+                        guard confirmingID == nil else { return }
+                        alarmToConfirm = id
+                        showConfirmation = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(confirmingID == id ? "正在确认…" : "确认报警")
+                            if confirmingID == id { ProgressView().scaleEffect(0.8) }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .padding([.horizontal, .bottom], 8)
                 }
             }
         }

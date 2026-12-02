@@ -1,3 +1,4 @@
+import CommonCrypto
 import SwiftUI
 import WebKit
 
@@ -55,13 +56,13 @@ struct ChangePasswordScreen: View {
     @State private var ok = false
 
     var body: some View {
-        NavigationView {
+        StackNavigation {
             Form {
                 Section(header: Text("原密码")) {
                     SecureField("原密码", text: $oldPwd)
                 }
-                Section(header: Text("新密码")) {
-                    SecureField("新密码（8-20位，含字母数字符号）", text: $newPwd)
+                Section(header: Text("新密码"), footer: Text("8-20 位，须同时包含大写字母、小写字母、数字和特殊符号。")) {
+                    SecureField("新密码（8-20位，含大小写/数字/符号）", text: $newPwd)
                     SecureField("确认新密码", text: $confirmPwd)
                 }
                 Section {
@@ -79,8 +80,10 @@ struct ChangePasswordScreen: View {
                     }
                 }
             }
+            .dismissKeyboardOnDrag()
             .navigationTitle("修改密码")
             .navigationBarTitleDisplayMode(.inline)
+            .keyboardDoneToolbar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { presentation.wrappedValue.dismiss() }
@@ -89,22 +92,64 @@ struct ChangePasswordScreen: View {
         }
     }
 
+    private static func isValidPassword(_ password: String) -> Bool {
+        let pattern = #"^(?![A-Za-z0-9]+$)(?![a-z0-9\W]+$)(?![A-Za-z\W]+$)(?![A-Z0-9\W]+$)[a-zA-Z0-9\W]{8,20}$"#
+        return password.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    private static func encryptPassword(_ plaintext: String) -> String? {
+        let keyData = Data("#.?698m9TnCb1*aZ".utf8)
+        let inputData = Data(plaintext.utf8)
+        let bufferSize = inputData.count + kCCBlockSizeAES128
+        var buffer = Data(count: bufferSize)
+        var numBytesEncrypted: size_t = 0
+        let status = buffer.withUnsafeMutableBytes { outPtr in
+            inputData.withUnsafeBytes { inPtr in
+                keyData.withUnsafeBytes { keyPtr in
+                    CCCrypt(
+                        CCOperation(kCCEncrypt),
+                        CCAlgorithm(kCCAlgorithmAES),
+                        CCOptions(kCCOptionECBMode | kCCOptionPKCS7Padding),
+                        keyPtr.baseAddress, kCCKeySizeAES128,
+                        nil,
+                        inPtr.baseAddress, inputData.count,
+                        outPtr.baseAddress, bufferSize,
+                        &numBytesEncrypted
+                    )
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        buffer.removeSubrange(numBytesEncrypted..<buffer.count)
+        return buffer.base64EncodedString()
+    }
+
     private func submit() async {
         guard newPwd == confirmPwd else { message = "两次密码不一致"; return }
+        guard Self.isValidPassword(newPwd) else {
+            message = "新密码须为 8-20 位，且同时包含大写字母、小写字母、数字和符号"
+            return
+        }
+        guard let encOld = Self.encryptPassword(oldPwd),
+              let encNew = Self.encryptPassword(newPwd),
+              let encConfirm = Self.encryptPassword(confirmPwd) else {
+            message = "密码加密失败"
+            return
+        }
         let replacement = newPwd
         busy = true
         message = nil
         do {
             let raw = try await Net.shared.post(
                 "SIPAIIS_Base/user/saveChangePassword.do",
-                ["oldPassword": oldPwd, "newPassword": replacement, "userid": Net.shared.userid])
-            let d = Net.dict(raw)
+                ["oldPassword": encOld, "newPassword": encNew, "comfirmPassword": encConfirm])
             let success = Net.isOK(raw)
             ok = success
-            if success { app.passwordDidChange(replacement) }
-            message = success ? "密码已修改" : (Net.str(d, "msg").isEmpty
-                                              ? String(describing: raw).prefix(120).description
-                                              : Net.str(d, "msg"))
+            if success {
+                Haptics.success()
+                app.passwordDidChange(replacement)
+            }
+            message = success ? "密码已修改" : Net.message(raw, fallback: "密码修改失败")
         } catch {
             message = error.localizedDescription
         }
@@ -115,15 +160,43 @@ struct ChangePasswordScreen: View {
 struct AboutScreen: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-    private let revision = Bundle.main.object(forInfoDictionaryKey: "PatrolBuildRevision") as? String
     private let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "运营管理"
-    private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
-    private let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
 
-    private var buildLabel: String {
-        guard let revision, !revision.isEmpty else { return build }
-        return "\(build) · \(revision.prefix(7))"
+    private struct FeatureItem: Identifiable {
+        let id = UUID()
+        let icon: String
+        let color: Color
+        let title: String
+        let detail: String
     }
+
+    private struct TipItem: Identifiable {
+        let id = UUID()
+        let icon: String
+        let title: String
+        let detail: String
+    }
+
+    private let features: [FeatureItem] = [
+        FeatureItem(icon: "checkmark.seal.fill", color: Color(hex: 0x2748F1),
+                    title: "巡检打卡", detail: "查看日常与临时巡检任务，支持现场定位打卡、设备巡检记录、图片补充及任务备注。"),
+        FeatureItem(icon: "video.fill", color: Color(hex: 0x1E88E5),
+                    title: "视频监控", detail: "支持厂区摄像头实时预览与历史录像回放，内置横屏全屏、双指缩放平移、快进倍速与一键截图。"),
+        FeatureItem(icon: "waveform.path.ecg", color: Color(hex: 0x00897B),
+                    title: "生产监视", detail: "实时查看各厂区水质、水量、仪表与设备运行指标，点击测点可追溯历史趋势曲线。"),
+        FeatureItem(icon: "wrench.and.screwdriver.fill", color: Color(hex: 0xFB8C00),
+                    title: "异常与工单", detail: "现场异常一键上报并生成缺陷，支持维修/保养工单审批、备件登记与附件即时预览。"),
+        FeatureItem(icon: "arrow.triangle.branch", color: Color(hex: 0x5E35B1),
+                    title: "调度管理", detail: "随时发起和审核生产调度申请，完整记录审批节点与现场照片凭证。"),
+        FeatureItem(icon: "bell.badge.fill", color: Color(hex: 0xE53935),
+                    title: "报警与知识库", detail: "按时段与级别检索、确认历史报警，随时查阅工艺文档、操作规程与设备档案。")
+    ]
+
+    private let tips: [TipItem] = [
+        TipItem(icon: "hand.draw", title: "流畅手势", detail: "任意子页面均支持从屏幕左边缘右滑返回；监控画面支持双指捏合、双击放大与单指拖动。"),
+        TipItem(icon: "arrow.clockwise", title: "下拉刷新", detail: "首页、巡检任务、工单、报警与监控列表均支持下拉获取最新厂区数据。"),
+        TipItem(icon: "lock.shield", title: "状态保持", detail: "切换后台后自动保持登录与当前厂区状态，并在返回前台时自动同步最新任务。")
+    ]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -136,25 +209,27 @@ struct AboutScreen: View {
                     closeButton.padding(.leading, 16)
                 }
             ScrollView {
-                VStack(spacing: 20) {
+                VStack(spacing: 18) {
                     VStack(spacing: 10) {
                         Image("moudle_ipatrol_logo")
                             .resizable()
                             .scaledToFit()
-                            .frame(width: 76, height: 76)
+                            .frame(width: 78, height: 78)
                             .padding(12)
                             .background(.background, in: RoundedRectangle(cornerRadius: 24))
+                            .shadow(color: .black.opacity(0.06), radius: 10, y: 4)
                             .accessibilityHidden(true)
                         Text(displayName)
                             .font(.title2.weight(.semibold))
                             .accessibilityAddTraits(.isHeader)
-                        Text("版本 \(version)")
-                            .font(.subheadline.monospacedDigit())
+                        Text("智慧水务 · 厂区运营与巡检移动平台")
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, verticalSizeClass == .compact ? 12 : 28)
+                    .padding(.vertical, verticalSizeClass == .compact ? 14 : 26)
+                    .padding(.horizontal, 16)
                     .background {
                         RoundedRectangle(cornerRadius: 22)
                             .fill(LinearGradient(
@@ -163,51 +238,81 @@ struct AboutScreen: View {
                             ))
                     }
 
-                    VStack(spacing: 0) {
-                        DisclosureGroup {
-                            Text("查看每日巡检任务、完成点位打卡，查询设备、历史报警和监测曲线，以及上报异常、处理工单。")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.top, 4)
-                                .padding(.bottom, 12)
-                        } label: {
-                            Label("功能介绍", systemImage: "list.bullet.rectangle")
-                                .frame(minHeight: 48)
-                                .foregroundStyle(.primary)
-                        }
-                        Divider()
-                        DisclosureGroup {
-                            VStack(alignment: .leading, spacing: 10) {
-                                info("构建版本", value: buildLabel)
-                                info("服务端", value: "omp.gdgyep.com")
+                    VStack(alignment: .leading, spacing: 14) {
+                        Label("核心功能", systemImage: "sparkles")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        ForEach(Array(features.enumerated()), id: \.element.id) { index, item in
+                            HStack(alignment: .top, spacing: 12) {
+                                Image(systemName: item.icon)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(item.color)
+                                    .frame(width: 34, height: 34)
+                                    .background(item.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text(item.detail)
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
-                            .padding(.top, 4)
-                            .padding(.bottom, 12)
-                        } label: {
-                            Label("版本信息", systemImage: "info.circle")
-                                .frame(minHeight: 48)
-                                .foregroundStyle(.primary)
+                            if index < features.count - 1 {
+                                Divider().padding(.leading, 46)
+                            }
                         }
-                        Divider()
                     }
-                    .padding(.horizontal, 4)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label("使用技巧", systemImage: "lightbulb.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        ForEach(Array(tips.enumerated()), id: \.element.id) { index, tip in
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: tip.icon)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(C.bar)
+                                    .frame(width: 24, height: 24)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(tip.title)
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text(tip.detail)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            if index < tips.count - 1 {
+                                Divider().padding(.leading, 34)
+                            }
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+
+                    Text("专注一线水务运维，让巡检、监控与工单协同更高效")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 4)
                 }
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 18)
                 .padding(.top, 8)
-                .padding(.bottom, 24)
+                .padding(.bottom, 28)
                 .frame(maxWidth: 540)
                 .frame(maxWidth: .infinity)
             }
         }
-        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
-    }
-
-    private func info(_ title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.footnote).foregroundStyle(.secondary)
-            Text(value).font(.subheadline.monospacedDigit()).textSelection(.enabled)
-        }
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
     }
 
     @ViewBuilder private var closeButton: some View {
@@ -344,7 +449,7 @@ struct KnowledgeTreeScreen: View {
         defer { loading = false }
         do {
             let raw = try await Net.shared.getQuery(
-                "SIPAIIS_LIBRARY/knowledgeType/tree", ["active": "1"])
+                "SIPAIIS_LIBRARY/knowledgeType/tree", ["type": "active"])
             let roots = Self.extractNodes(raw)
             var flattened: [CategoryNode] = []
             var seen = Set<String>()
@@ -432,7 +537,14 @@ struct KnowledgeDocScreen: View {
                 if loading {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if rows.isEmpty {
-                    EmptyHint(text: error ?? "该分类下暂无文档")
+                    VStack(spacing: 10) {
+                        EmptyHint(text: error ?? "该分类下暂无文档")
+                        if error != nil {
+                            Button("重试") { Task { await load() } }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     LoadableList(items: rows, empty: "暂无文档") { r in
                         Button {
@@ -465,11 +577,14 @@ struct KnowledgeDocScreen: View {
                         .buttonStyle(.plain)
                         .disabled(Net.str(r.raw, "id").isEmpty)
                     }
+                    .refreshable { await load() }
+                    .dismissKeyboardOnDrag()
                 }
             }
         }
         .background(C.bg)
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
         .push(item: $selectedDoc) { doc in
             KnowledgeAttachmentScreen(documentID: Net.str(doc.raw, "id"), title: doc.title)
         }
@@ -618,6 +733,8 @@ struct EquipmentSearchScreen: View {
         }
         .background(C.bg)
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
+        .dismissKeyboardOnDrag()
         .task(id: app.unit) {
             async let list: Void = search()
             async let filters: Void = loadClasses()

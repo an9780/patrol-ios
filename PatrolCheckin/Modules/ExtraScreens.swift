@@ -24,7 +24,7 @@ struct RoutePickerSheet: View {
     @State private var error: String?
 
     var body: some View {
-        NavigationView {
+        StackNavigation {
             VStack(spacing: 0) {
                 if loading {
                     ProgressView().padding(.top, 50); Spacer()

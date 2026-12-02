@@ -259,6 +259,40 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertEqual(SessionStub.fixture.counts, [2, 3, 0])
     }
 
+    func testOrgUnitTreePreservesAggregateCompanyAndPlantHierarchy() {
+        let payload: [String: Any] = [
+            "result": [[
+                "id": "corp-1",
+                "label": "广业环保集团",
+                "type": "C",
+                "children": [[
+                    "id": "area-1",
+                    "label": "电白片区",
+                    "type": "CE",
+                    "children": [
+                        ["id": "plant-1", "label": "那霍镇水质净化厂", "type": "W"],
+                        ["id": "plant-2", "label": "霞洞镇水质净化厂", "type": "W"]
+                    ]
+                ]]
+            ]]
+        ]
+
+        let units = OrgUnit.parseTree(from: payload)
+        XCTAssertEqual(units.map(\.id), ["corp-1", "area-1", "plant-1", "plant-2"])
+        XCTAssertEqual(units.map(\.depth), [0, 1, 2, 2])
+        XCTAssertTrue(units[0].isAggregate)
+        XCTAssertTrue(units[0].showsRunOverview)
+        XCTAssertTrue(units[0].isGroupCompany)
+        XCTAssertTrue(units[1].isAggregate)
+        XCTAssertFalse(units[1].showsRunOverview)
+        XCTAssertTrue(units[2].isPlant)
+        XCTAssertFalse(units[2].isAggregate)
+
+        XCTAssertEqual(OrgUnit.defaultUnit(in: units, bizid: "corp-1")?.id, "corp-1")
+        XCTAssertEqual(OrgUnit.defaultUnit(in: units, bizid: "unknown")?.id, "corp-1")
+        XCTAssertEqual(OrgUnit.defaultUnit(in: units, bizid: "plant-2")?.id, "plant-2")
+    }
+
     @MainActor
     private func makeNetwork() -> (Net, URLSession) {
         SessionStub.fixture = SessionFixture()

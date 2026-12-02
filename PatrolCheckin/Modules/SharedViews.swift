@@ -4,17 +4,23 @@ import UIKit
 // MARK: - 照片条（多处复用）
 
 struct PhotoStrip: View {
+    private enum Source: String, Identifiable {
+        case camera, library
+        var id: String { rawValue }
+    }
+
     @Binding var photos: [UIImage]
-    @State private var showCamera = false
-    @State private var showLibrary = false
+    @State private var photoSource: Source?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("现场照片").font(.system(size: 12)).foregroundColor(C.sub)
             if photos.isEmpty {
                 HStack(spacing: 10) {
-                    btn("拍照", "camera.fill") { showCamera = true }
-                    btn("相册", "photo.on.rectangle") { showLibrary = true }
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                        btn("拍照", "camera.fill") { photoSource = .camera }
+                    }
+                    btn("相册", "photo.on.rectangle") { photoSource = .library }
                 }
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -28,10 +34,13 @@ struct PhotoStrip: View {
                                         .foregroundColor(.white)
                                         .background(Circle().fill(Color.black.opacity(0.5)))
                                 }
+                                .buttonStyle(.plain)
                                 .offset(x: 4, y: -4)
                             }
                         }
-                        Button { showCamera = true } label: {
+                        Button {
+                            photoSource = UIImagePickerController.isSourceTypeAvailable(.camera) ? .camera : .library
+                        } label: {
                             Image(systemName: "camera.fill")
                                 .font(.system(size: 20)).foregroundColor(C.blue)
                                 .frame(width: 86, height: 86)
@@ -46,8 +55,9 @@ struct PhotoStrip: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14).background(Color.white).cornerRadius(10)
-        .sheet(isPresented: $showCamera) { CameraPicker(images: $photos, useCamera: true) }
-        .sheet(isPresented: $showLibrary) { CameraPicker(images: $photos, useCamera: false) }
+        .sheet(item: $photoSource) { source in
+            CameraPicker(images: $photos, useCamera: source == .camera)
+        }
     }
 
     private func btn(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {

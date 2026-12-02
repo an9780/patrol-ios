@@ -1,16 +1,15 @@
 import SwiftUI
 
-// MARK: - 任务备注（照 res/layout/activity_task_datail.xml 还原）
+// MARK: - 任务备注（照原版任务详情弹窗样式还原）
 
-struct TaskRemarksScreen: View {
-    @EnvironmentObject var app: AppState
-    let recordId: String
-    private var key: String {
-        Self.key(userID: Net.shared.userid, unit: app.unit, recordID: recordId)
-    }
-
+enum TaskRemarksScreen {
     static func draft(userID: String, unit: String, recordID: String) -> String {
         UserDefaults.standard.string(forKey: key(userID: userID, unit: unit, recordID: recordID)) ?? ""
+    }
+
+    static func saveDraft(_ text: String, userID: String, unit: String, recordID: String) {
+        guard !recordID.isEmpty else { return }
+        UserDefaults.standard.set(text, forKey: key(userID: userID, unit: unit, recordID: recordID))
     }
 
     private static func key(userID: String, unit: String, recordID: String) -> String {
@@ -18,69 +17,116 @@ struct TaskRemarksScreen: View {
         let data = (try? JSONEncoder().encode(identity)) ?? Data()
         return "taskRemark." + data.base64EncodedString()
     }
+}
+
+struct TaskRemarksDialog: View {
+    @EnvironmentObject var app: AppState
+    let recordId: String
+    @Binding var isPresented: Bool
+    var onSaved: () -> Void = {}
 
     @State private var remarks = ""
-    @Environment(\.presentationMode) private var presentation
 
     var body: some View {
-        VStack(spacing: 0) {
-            BlueHeader(title: "巡检备注", back: { presentation.wrappedValue.dismiss() })
+        ZStack {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+                .onTapGesture { dismissDialog() }
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("任务备注（本机草稿）")
-                        .font(.system(size: 16, weight: .medium)).foregroundColor(.black)
-                        .padding(.top, 14)
-
-                    ZStack(alignment: .topLeading) {
-                        TextEditor(text: $remarks)
-                            .font(.system(size: 15))
-                            .padding(6)
-                            .frame(height: 200)
-                        if remarks.isEmpty {
-                            Text("请输入巡检备注")
-                                .font(.system(size: 15))
-                                .foregroundColor(Color(hex: 0xC7C7CD))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 14)
-                                .allowsHitTesting(false)
-                        }
-                    }
-                    .overlay(RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color(hex: 0xDADDE2), lineWidth: 1))
+            VStack(spacing: 0) {
+                HStack {
+                    Text("备注")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.black)
+                    Spacer()
                 }
                 .padding(.horizontal, 16)
-            }
+                .frame(height: 44)
+                .background(Color(hex: 0xF2F3F5))
 
-            // 底部操作栏：保存草稿 / 取消
-            HStack(spacing: 12) {
-                Button { save() } label: {
-                    Text("保存草稿")
-                        .font(.system(size: 16, weight: .medium)).foregroundColor(.white)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(Color(hex: 0x2748F1), in: RoundedRectangle(cornerRadius: 8))
+                ZStack(alignment: .topLeading) {
+                    remarksEditor
+                        .font(.system(size: 15))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .frame(minHeight: 156, maxHeight: 196)
+                    if remarks.isEmpty {
+                        Text("填写内容")
+                            .font(.system(size: 15))
+                            .foregroundColor(Color(hex: 0xC7C7CD))
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 16)
+                            .allowsHitTesting(false)
+                    }
                 }
-                Button { presentation.wrappedValue.dismiss() } label: {
-                    Text("取消")
-                        .font(.system(size: 16, weight: .medium)).foregroundColor(.white)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(Color(hex: 0x9FA2A3), in: RoundedRectangle(cornerRadius: 8))
+                .background(Color.white)
+
+                HStack(spacing: 12) {
+                    Spacer()
+                    Button {
+                        dismissDialog()
+                    } label: {
+                        Text("关闭")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(.white)
+                            .frame(width: 72, height: 36)
+                            .background(Color(hex: 0xE6786D), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        save()
+                    } label: {
+                        Text("确定")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(.white)
+                            .frame(width: 72, height: 36)
+                            .background(C.bar, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                .padding(.bottom, 14)
+                .background(Color.white)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(Color.white, ignoresSafeAreaEdges: .bottom)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .shadow(color: .black.opacity(0.22), radius: 20, y: 8)
+            .padding(.horizontal, 28)
+            .frame(maxWidth: 380)
         }
-        .background(Color.white)
-        .navigationBarHidden(true)
         .keyboardDoneToolbar()
-        .onAppear { remarks = UserDefaults.standard.string(forKey: key) ?? "" }
+        .onAppear {
+            remarks = TaskRemarksScreen.draft(userID: Net.shared.userid, unit: app.unit, recordID: recordId)
+        }
+    }
+
+    @ViewBuilder
+    private var remarksEditor: some View {
+        if #available(iOS 16.0, *) {
+            TextEditor(text: $remarks)
+                .scrollContentBackground(.hidden)
+        } else {
+            TextEditor(text: $remarks)
+        }
+    }
+
+    private func dismissDialog() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        withAnimation(.easeInOut(duration: 0.18)) {
+            isPresented = false
+        }
     }
 
     private func save() {
-        guard !recordId.isEmpty else { return }
-        UserDefaults.standard.set(remarks, forKey: key)
-        app.show("草稿已保存到本机")
-        presentation.wrappedValue.dismiss()
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        TaskRemarksScreen.saveDraft(remarks, userID: Net.shared.userid, unit: app.unit, recordID: recordId)
+        Haptics.success()
+        onSaved()
+        app.show(remarks.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "备注已清空" : "备注已保存")
+        withAnimation(.easeInOut(duration: 0.18)) {
+            isPresented = false
+        }
     }
 }

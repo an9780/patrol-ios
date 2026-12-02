@@ -19,17 +19,21 @@ final class HomeStore: ObservableObject {
         return clock
     }()
 
-    func load(unit: String, date: String) async {
+    func load(unit: String, date: String, isAggregate: Bool = false) async {
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Patrol/timeEfficiency/patrolRecord/getPatrolRecord4APP.do",
                 ["unitId": unit, "userid": Net.shared.userid, "type": "P",
                  "patrolDate": date, "page": "1", "rows": "100"])
             try Task.checkCancellation()
-            guard let tasks = Net.dict(raw)["content1"], !(tasks is NSNull) else {
+            let arr: [[String: Any]]
+            if let tasks = Net.dict(raw)["content1"], !(tasks is NSNull) {
+                arr = Net.array(tasks)
+            } else if isAggregate {
+                arr = []
+            } else {
                 throw APIError.message("服务未返回今日任务")
             }
-            let arr = Net.array(tasks)
             total = arr.count
             var done = 0
             for t in arr {
@@ -60,9 +64,31 @@ final class HomeStore: ObservableObject {
 }
 
 struct HomeScreen: View {
+    private enum ModuleDestination: Identifiable {
+        case patrol, faultReport, schedule, equipment, alarm, maintain, pipeline, pipelineLocation, video
+        case pointHistory(id: String, name: String)
+
+        var id: String {
+            switch self {
+            case .patrol: return "patrol"
+            case .faultReport: return "faultReport"
+            case .schedule: return "schedule"
+            case .equipment: return "equipment"
+            case .alarm: return "alarm"
+            case .maintain: return "maintain"
+            case .pipeline: return "pipeline"
+            case .pipelineLocation: return "pipelineLocation"
+            case .video: return "video"
+            case let .pointHistory(id, name): return "pointHistory:\(id):\(name)"
+            }
+        }
+    }
+
     @EnvironmentObject var app: AppState
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @StateObject private var store = HomeStore()
+    @State private var destination: ModuleDestination?
+    @State private var pullRefreshTick = 0
 
     var body: some View {
         ScrollView {
@@ -96,48 +122,117 @@ struct HomeScreen: View {
                     repeating: GridItem(.flexible(), spacing: 6),
                     count: dynamicTypeSize.isAccessibilitySize ? 2 : 4
                 ), spacing: 10) {
-                    module("巡检任务", "moudle_fg_main_patrol") { PatrolScreen() }
-                    module("异常上报", "moudle_fg_main_fault") { FaultReportScreen() }
-                    module("调度申请", "moudle_fg_main_data") { ScheduleListScreen() }
-                    module("设备查询", "moudle_fg_main_equ") { EquipmentSearchScreen() }
-                    module("历史报警", "moudle_fg_main_alarm") { AlarmScreen() }
-                    module("保养工单", "moudle_fg_main_com_adj") { MaintainScreen() }
-                    module("管网巡检", "moudle_fg_main_file") {
-                        PipelineMapScreen(unit: app.unit, plant: app.unitName, date: app.date)
-                    }
-                    module("视频监控", "moudle_fg_main_video") { VideoCatalogScreen() }
+                    module("巡检任务", "moudle_fg_main_patrol", target: .patrol)
+                    module("异常上报", "moudle_fg_main_fault", target: .faultReport)
+                    module("调度申请", "moudle_fg_main_data", target: .schedule)
+                    module("设备查询", "moudle_fg_main_equ", target: .equipment)
+                    module("历史报警", "moudle_fg_main_alarm", target: .alarm)
+                    module("保养工单", "moudle_fg_main_com_adj", target: .maintain)
+                    module("管网巡检", "moudle_fg_main_file", target: .pipeline)
+                    module("视频监控", "moudle_fg_main_video", target: .video)
                 }
                 .padding(.vertical, 10)
                 .frame(maxWidth: .infinity)
                 .background(Color.white)
 
-                HomePlantReadings(unit: app.unit)
+                if app.isAggregateUnit {
+                    HomeAggregateOverview(
+                        unit: app.unit,
+                        showsRunOverview: app.showsRunOverview,
+                        refreshTrigger: pullRefreshTick,
+                        selectablePlantIDs: Set(app.orgUnits.map(\.id))
+                    ) { plantID in
+                        Haptics.selection()
+                        app.unit = plantID
+                    }
+                } else {
+                    HomePlantReadings(unit: app.unit, refreshTrigger: pullRefreshTick) { row in
+                        destination = .pointHistory(id: row.pointId, name: row.name)
+                    }
+                }
             }
+        }
+        .refreshable {
+            pullRefreshTick += 1
+            await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit)
         }
         .background(Color.white, ignoresSafeAreaEdges: [])
         .navigationBarHidden(true)
+        .push(item: $destination) { target in
+            moduleView(for: target)
+        }
         .task(id: [app.unit, String(app.foregroundRefresh)]) {
-            await store.load(unit: app.unit, date: app.date)
+            await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit)
+        }
+    }
+
+    @ViewBuilder
+    private func moduleView(for target: ModuleDestination) -> some View {
+        switch target {
+        case .patrol: PatrolScreen()
+        case .faultReport: FaultReportScreen()
+        case .schedule: ScheduleListScreen()
+        case .equipment: EquipmentSearchScreen()
+        case .alarm: AlarmScreen()
+        case .maintain: MaintainScreen()
+        case .pipeline: PipelineMapScreen(unit: app.unit, plant: app.unitName, date: app.date)
+        case .pipelineLocation: PipelineMapScreen(unit: app.unit, plant: app.unitName, date: app.date, locationOnly: true)
+        case .video: VideoCatalogScreen()
+        case let .pointHistory(id, name): PointHistoryScreen(pointId: id, pointName: name)
         }
     }
 
     private var plantHeader: some View {
         HStack(spacing: 6) {
             Menu {
-                ForEach(app.plants) { plant in
-                    Button { app.unit = plant.id } label: {
-                        if app.unit == plant.id { Label(plant.name, systemImage: "checkmark") }
-                        else { Text(plant.name) }
+                if !app.orgUnits.isEmpty {
+                    ForEach(app.orgUnits) { node in
+                        Button {
+                            if app.unit != node.id {
+                                Haptics.selection()
+                                app.unit = node.id
+                            }
+                        } label: {
+                            let indent = String(repeating: "　", count: min(node.depth, 3))
+                            let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                            let title = "\(indent)\(prefix)\(node.name)"
+                            if app.unit == node.id { Label(title, systemImage: "checkmark") }
+                            else { Text(title) }
+                        }
+                    }
+                } else {
+                    ForEach(app.plants) { plant in
+                        Button {
+                            if app.unit != plant.id {
+                                Haptics.selection()
+                                app.unit = plant.id
+                            }
+                        } label: {
+                            if app.unit == plant.id { Label(plant.name, systemImage: "checkmark") }
+                            else { Text(plant.name) }
+                        }
                     }
                 }
-                if app.plants.isEmpty {
+                if app.orgUnits.isEmpty && app.plants.isEmpty {
                     Text(app.loadingPlants ? "正在读取厂区" : app.plantError ?? "暂无可选厂区")
                     if !app.loadingPlants { Button("重新读取") { Task { await app.loadPlants() } } }
                 }
             } label: {
                 HStack(spacing: 6) {
-                    Text("当前厂区").font(.subheadline).foregroundStyle(.white.opacity(0.75))
-                    Text(app.unitName).foregroundStyle(.white).lineLimit(1)
+                    Text(app.isAggregateUnit ? "当前单位" : "当前厂区")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.75))
+                    Text(app.unitName)
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
+                        Text(badge)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.22), in: Capsule())
+                    }
                     Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.85))
                 }
@@ -147,8 +242,8 @@ struct HomeScreen: View {
             .accessibilityLabel("切换厂区")
             .accessibilityValue(app.unitName)
             Spacer(minLength: 0)
-            NavigationLink {
-                PipelineMapScreen(unit: app.unit, plant: app.unitName, date: app.date, locationOnly: true)
+            Button {
+                destination = .pipelineLocation
             } label: {
                 Image("moudle_location").resizable().scaledToFit().frame(width: 22, height: 22)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
@@ -209,9 +304,14 @@ struct HomeScreen: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func module<Destination: View>(_ title: String, _ icon: String,
-                                          @ViewBuilder destination: () -> Destination) -> some View {
-        NavigationLink(destination: destination()) {
+    private func module(_ title: String, _ icon: String, target: ModuleDestination) -> some View {
+        Button {
+            if case .faultReport = target, app.isAggregateUnit {
+                app.show("非厂级单位，请先在顶部切换至具体厂区后再上报异常")
+                return
+            }
+            destination = target
+        } label: {
             VStack(spacing: 4) {
                 Image(icon).resizable().scaledToFit()
                     .frame(width: 38, height: 38)
@@ -227,4 +327,302 @@ struct HomeScreen: View {
         }
         .buttonStyle(.plain)
     }
+}
+
+// MARK: - 高权限多厂区首页总览（对照原版 MainFragment C/B/CE 布局）
+
+private struct HomeAggregateOverview: View {
+    @EnvironmentObject private var app: AppState
+    let unit: String
+    let showsRunOverview: Bool
+    let refreshTrigger: Int
+    let selectablePlantIDs: Set<String>
+    let onSelectPlant: (String) -> Void
+
+    struct RunOverview {
+        let currentFlow: String
+        let yesterdayTenThousand: String
+        let monthTenThousand: String
+    }
+
+    struct PlantSummary: Identifiable {
+        let id: String
+        let name: String
+        let flow: String
+        let yesterdayFlow: String
+        let designScale: String
+        let loadRate: Double
+        let loadRateText: String
+    }
+
+    @State private var runOverview: RunOverview?
+    @State private var plants: [PlantSummary] = []
+    @State private var loading = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if showsRunOverview {
+                runOverviewCard
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("各厂区运行总览", systemImage: "building.2.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(C.text)
+                    Spacer()
+                    if !plants.isEmpty {
+                        Text("共 \(plants.count) 座厂区")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 14)
+
+                if loading && plants.isEmpty {
+                    ProgressView("正在读取各厂区运行数据")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 28)
+                } else if let error, plants.isEmpty {
+                    VStack(spacing: 8) {
+                        Text(error).font(.footnote).foregroundStyle(.secondary)
+                        Button("重试") { Task { await load() } }
+                            .buttonStyle(.bordered)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
+                } else if plants.isEmpty {
+                    Text("暂无下属厂区运行数据")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                } else {
+                    LazyVStack(spacing: 10) {
+                        ForEach(plants) { item in
+                            plantCard(item)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                }
+            }
+            .padding(.bottom, 16)
+        }
+        .padding(.top, 6)
+        .background(Color(uiColor: .systemGroupedBackground))
+        .task(id: [unit, String(showsRunOverview), String(app.foregroundRefresh), String(refreshTrigger)]) {
+            await load()
+        }
+    }
+
+    private var runOverviewCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("运行一览", systemImage: "drop.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(C.text)
+
+            HStack(spacing: 8) {
+                kpiTile(
+                    icon: "iv_n_water",
+                    value: runOverview?.currentFlow ?? "—",
+                    title: "当前流量",
+                    unit: "m³/h",
+                    accent: C.bar
+                )
+                kpiTile(
+                    icon: "iv_y_water",
+                    value: runOverview?.yesterdayTenThousand ?? "—",
+                    title: "昨日处理量",
+                    unit: "万吨",
+                    accent: Color(hex: 0x00897B)
+                )
+                kpiTile(
+                    icon: "iv_y_water",
+                    value: runOverview?.monthTenThousand ?? "—",
+                    title: "本月处理量",
+                    unit: "万吨",
+                    accent: Color(hex: 0x5E35B1)
+                )
+            }
+        }
+        .padding(14)
+        .background(Color.white)
+    }
+
+    private func kpiTile(icon: String, value: String, title: String, unit: String, accent: Color) -> some View {
+        VStack(spacing: 5) {
+            Image(icon)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 24, height: 24)
+                .accessibilityHidden(true)
+            Text(value)
+                .font(.system(size: 16, weight: .bold))
+                .monospacedDigit()
+                .foregroundStyle(accent)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            Text("\(title)(\(unit))")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 10)
+        .padding(.horizontal, 4)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func plantCard(_ item: PlantSummary) -> some View {
+        let canOpen = !item.id.isEmpty && selectablePlantIDs.contains(item.id)
+        let rateColor: Color = item.loadRate > 100 ? .red : (item.loadRate >= 90 ? .orange : C.bar)
+        let content = VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(item.name)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("\(item.flow) m³/h")
+                    .font(.caption.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(C.bar)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(C.bar.opacity(0.10), in: Capsule())
+                if canOpen {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color(uiColor: .systemGray5))
+                    Capsule()
+                        .fill(rateColor)
+                        .frame(width: geo.size.width * CGFloat(min(max(item.loadRate, 0), 100) / 100.0))
+                }
+            }
+            .frame(height: 5)
+
+            HStack(spacing: 0) {
+                metricCell("昨日水量", value: "\(item.yesterdayFlow) m³")
+                metricCell("设计规模", value: "\(item.designScale) m³/h")
+                metricCell("负荷率", value: "\(item.loadRateText)%", valueColor: rateColor)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
+        .shadow(color: .black.opacity(0.04), radius: 4, y: 1)
+
+        return Group {
+            if canOpen {
+                Button { onSelectPlant(item.id) } label: {
+                    content.contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                content
+            }
+        }
+    }
+
+    private func metricCell(_ title: String, value: String, valueColor: Color = .primary) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.caption.weight(.medium))
+                .monospacedDigit()
+                .foregroundStyle(valueColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func load() async {
+        guard !unit.isEmpty else { return }
+        loading = true
+        error = nil
+        defer { loading = false }
+
+        async let monitorTask: [PlantSummary] = fetchMonitorList()
+        async let runTask: RunOverview? = showsRunOverview ? fetchRunOverview() : nil
+
+        do {
+            let (list, overview) = try await (monitorTask, runTask)
+            try Task.checkCancellation()
+            plants = list
+            if let overview { runOverview = overview }
+        } catch {
+            if !Task.isCancelled {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func fetchMonitorList() async throws -> [PlantSummary] {
+        let raw = try await Net.shared.getQuery(
+            "SIPAIIS_DataCenter/zone/monitorInfo4Visual.do",
+            ["unitId": unit]
+        )
+        let root = Net.dict(raw)
+        let rows = Net.objectRows(root["result"] ?? root["data"] ?? raw) ?? []
+        return rows.enumerated().compactMap { index, row in
+            let name = Net.str(row, "name")
+            guard !name.isEmpty else { return nil }
+            let id = Net.str(row, "id")
+            let flowNum = Double(Net.str(row, "flow"))
+            let yestNum = Double(Net.str(row, "yesterdayFlow"))
+            let rateNum = Double(Net.str(row, "rate")) ?? 0
+            let dsnum = PlantReadingValue.clean(Net.str(row, "dsnum"))
+            return PlantSummary(
+                id: id.isEmpty ? "\(index)-\(name)" : id,
+                name: name,
+                flow: flowNum.map { String(Int($0.rounded())) } ?? "—",
+                yesterdayFlow: yestNum.map { String(Int($0.rounded())) } ?? "—",
+                designScale: dsnum.isEmpty ? "—" : PlantReadingValue.displayValue(dsnum),
+                loadRate: rateNum,
+                loadRateText: String(Int(rateNum.rounded()))
+            )
+        }
+    }
+
+    private func fetchRunOverview() async -> RunOverview? {
+        let now = Date()
+        let formatter = Self.dayFormatter
+        let todayStr = formatter.string(from: now)
+        let monthStart = String(todayStr.prefix(8)) + "01"
+        let endDate = now.addingTimeInterval(20 * 86400)
+        let endStr = formatter.string(from: endDate)
+        do {
+            let raw = try await Net.shared.getQuery(
+                "SIPAIIS_DataCenter/zone/runInfo4Visual.do",
+                ["unitId": unit, "stdt": monthStart, "eddt": endStr]
+            )
+            let result = Net.dict(Net.dict(raw)["result"])
+            guard !result.isEmpty else { return nil }
+            let inst = Double(Net.str(result, "instantaneousFlow")).map { String(Int($0.rounded())) } ?? "—"
+            let yest = Double(Net.str(result, "yesterdayFlow")).map { String(format: "%.2f", $0 / 10000.0) } ?? "—"
+            let mon = Double(Net.str(result, "monFlow")).map { String(format: "%.2f", $0 / 10000.0) } ?? "—"
+            return RunOverview(currentFlow: inst, yesterdayTenThousand: yest, monthTenThousand: mon)
+        } catch {
+            return nil
+        }
+    }
+
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
 }

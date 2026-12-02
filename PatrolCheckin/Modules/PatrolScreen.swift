@@ -392,7 +392,7 @@ struct PatrolScreen: View {
     var body: some View {
         Group {
             if store.demonstration {
-                NavigationView { taskList }.navigationViewStyle(.stack)
+                StackNavigation { taskList }
             } else {
                 taskList
             }
@@ -760,9 +760,6 @@ struct PatrolDetailScreen: View {
         .push(isPresented: $showImages) {
             RemarkImageScreen(recordId: shiftId).environmentObject(app)
         }
-        .push(isPresented: $showRemarks) {
-            TaskRemarksScreen(recordId: shiftId).environmentObject(app)
-        }
         .push(item: $equipmentPoint) { point in
             if let shift {
                 PatrolEquDetailScreen(point: point, shift: shift, unit: app.unit) {
@@ -771,6 +768,14 @@ struct PatrolDetailScreen: View {
                 }
             }
         }
+        .overlay {
+            if showRemarks {
+                TaskRemarksDialog(recordId: shiftId, isPresented: $showRemarks)
+                    .environmentObject(app)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            }
+        }
+        .animation(.easeInOut(duration: 0.18), value: showRemarks)
     }
 
     private func loadDetails() async {

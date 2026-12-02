@@ -76,10 +76,12 @@ struct WorkOrderRepairItemsScreen: View {
                 }
             }
             .disabled(saving)
+            .dismissKeyboardOnDrag()
             workOrderSubmit("保存登记", busy: saving) { Task { await save() } }
                 .disabled(saving || loading || loadedDeviceID.isEmpty || loadedDeviceID != selectedID)
         }
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
         .task { await loadDevices() }
         .task(id: selectedID) {
             if !selectedID.isEmpty { await loadDetails(selectedID) }

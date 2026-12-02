@@ -4,6 +4,8 @@ struct HomePlantReadings: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.scenePhase) private var scenePhase
     let unit: String
+    var refreshTrigger: Int = 0
+    var onSelectReading: ((Reading) -> Void)? = nil
 
     struct Reading: Identifiable {
         var id: String { pointId + "/" + name }
@@ -26,7 +28,6 @@ struct HomePlantReadings: View {
         }
     }
 
-    @State private var history: Reading?
     @State private var selection = 0
     @State private var readings: [Category: [Reading]] = [:]
     @State private var loading = false
@@ -53,7 +54,9 @@ struct HomePlantReadings: View {
             } else if let rows = readings[Category.allCases[selection]], !rows.isEmpty {
                 LazyVStack(spacing: 0) {
                     ForEach(rows) { row in
-                        Button { history = row } label: {
+                        Button {
+                            onSelectReading?(row)
+                        } label: {
                             HStack(spacing: 9) {
                                 PlantReadingIcon(name: row.name, isWaterVolume: Category.allCases[selection] == .flow)
                                 Text(row.name)
@@ -81,7 +84,7 @@ struct HomePlantReadings: View {
             }
         }
         .background(Color.white)
-        .task(id: [unit, String(app.foregroundRefresh)]) { await load() }
+        .task(id: [unit, String(app.foregroundRefresh), String(refreshTrigger)]) { await load(quiet: refreshTrigger > 0 && displayedUnit == unit) }
         .task(id: [unit, String(refreshWaterVolume)]) {
             guard refreshWaterVolume, !unit.isEmpty else { return }
             if displayedUnit == unit && !loading { await load(quiet: true) }
@@ -89,9 +92,6 @@ struct HomePlantReadings: View {
                 do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
                 if !loading { await load(quiet: true) }
             }
-        }
-        .push(item: $history) { row in
-            PointHistoryScreen(pointId: row.pointId, pointName: row.name)
         }
     }
 

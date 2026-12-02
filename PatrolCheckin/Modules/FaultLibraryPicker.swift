@@ -24,7 +24,7 @@ struct FaultLibraryPicker: View {
     }
 
     var body: some View {
-        NavigationView {
+        StackNavigation {
             List {
                 if !categories.isEmpty {
                     Picker("设备分类", selection: $categoryID) {
@@ -72,8 +72,10 @@ struct FaultLibraryPicker: View {
                     .disabled(loading)
                 }
             }
+            .dismissKeyboardOnDrag()
             .navigationTitle("故障库")
             .navigationBarTitleDisplayMode(.inline)
+            .keyboardDoneToolbar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
             }
@@ -86,7 +88,6 @@ struct FaultLibraryPicker: View {
                 await readEntries(category: categoryID, search: searchedKeyword, page: 1)
             }
         }
-        .navigationViewStyle(.stack)
     }
 
     private func readCategories() async {

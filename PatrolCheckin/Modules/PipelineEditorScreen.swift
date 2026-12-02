@@ -58,7 +58,7 @@ struct PipelineEditorScreen: View {
     }
 
     var body: some View {
-        NavigationView {
+        StackNavigation {
             VStack(spacing: 0) {
                 Picker("要编辑的设施", selection: $kind) {
                     ForEach(PipelineEditableAsset.Kind.allCases) { Text($0.rawValue).tag($0) }
@@ -81,13 +81,14 @@ struct PipelineEditorScreen: View {
                         }
                     }
                 }
+                .dismissKeyboardOnDrag()
                 .searchable(text: $query, prompt: "搜索名称或编号")
             }
             .navigationTitle("编辑管网")
             .navigationBarTitleDisplayMode(.inline)
+            .keyboardDoneToolbar()
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
         }
-        .navigationViewStyle(.stack)
         .onAppear {
             if !assets.contains(where: { $0.kind == .line }) { kind = .point }
         }

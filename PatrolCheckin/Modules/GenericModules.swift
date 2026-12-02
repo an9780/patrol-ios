@@ -142,7 +142,7 @@ struct MoreScreen: View {
     ]
 
     var body: some View {
-        NavigationView {
+        StackNavigation {
             VStack(spacing: 0) {
                 BlueHeader(title: "更多", subtitle: "\(app.caption) · \(app.unit)")
                 List {

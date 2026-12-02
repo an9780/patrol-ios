@@ -109,6 +109,8 @@ struct SparePartScreen: View {
             }
         }
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
+        .dismissKeyboardOnDrag()
         .task { await store.load(unit: app.unit) }
     }
 }

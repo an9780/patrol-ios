@@ -40,7 +40,8 @@ struct ProductionMonitoringScreen: View {
     }
 
     private var liveFilter: LiveFilter {
-        LiveFilter(active: scenePhase == .active && app.tab == 2, tab: tab, group: group, points: filter)
+        LiveFilter(active: scenePhase == .active && app.tab == 2 && !app.isAggregateUnit,
+                   tab: tab, group: group, points: filter)
     }
 
     private struct Reading: Identifiable {
@@ -51,6 +52,14 @@ struct ProductionMonitoringScreen: View {
     }
 
     var body: some View {
+        if app.isAggregateUnit {
+            ProductionBoardScreen(embedded: true)
+        } else {
+            singlePlantBody
+        }
+    }
+
+    private var singlePlantBody: some View {
         VStack(spacing: 0) {
             BlueHeader(title: "生产监视", trailing: AnyView(
                 NavigationLink {

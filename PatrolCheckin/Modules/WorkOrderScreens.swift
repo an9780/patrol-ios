@@ -9,13 +9,17 @@ struct FaultDetailScreen: View {
     let report: GenericRow
     let onChanged: () -> Void
 
+    private enum ActiveSheet: String, Identifiable {
+        case solver, fault
+        var id: String { rawValue }
+    }
+
     @State private var handling = 0
     @State private var due = Date()
     @State private var cost = ""
     @State private var chosenSolver: FormOption?
-    @State private var choosingSolver = false
     @State private var fault: FormOption?
-    @State private var choosingFault = false
+    @State private var activeSheet: ActiveSheet?
     @State private var busy = false
     @State private var message: String?
 
@@ -45,7 +49,7 @@ struct FaultDetailScreen: View {
                 }
                 WorkOrderAttachments(masterID: report.id, abnormal: true, mayDelete: mayDeleteAttachments)
                 Section("生成缺陷") {
-                    Button { choosingFault = true } label: {
+                    Button { activeSheet = .fault } label: {
                         workOrderValue("故障库", fault?.name ?? "选填")
                     }
                     if fault != nil {
@@ -58,22 +62,26 @@ struct FaultDetailScreen: View {
                         BusinessDateButton(title: "计划完成日期", date: due) { due = $0 }
                     }
                     TextField("计划费用", text: $cost).keyboardType(.decimalPad)
-                    Button(solver?.name ?? "选择接收人") { choosingSolver = true }
+                    Button(solver?.name ?? "选择接收人") { activeSheet = .solver }
                     Button("选本人") { chosenSolver = nil }
                         .disabled(app.currentUserOption == nil)
                 }
                 .disabled(busy)
                 if let message { Text(message).font(.footnote).foregroundStyle(.red) }
             }
+            .dismissKeyboardOnDrag()
             workOrderSubmit("生成缺陷", busy: busy) { Task { await createDefect() } }
                 .disabled(solver == nil || busy)
         }
         .navigationBarHidden(true)
-        .sheet(isPresented: $choosingSolver) {
-            UserPickerScreen(multiple: false, preselected: solver.map { [$0] } ?? []) { chosenSolver = $0.first }
-        }
-        .sheet(isPresented: $choosingFault) {
-            FaultLibraryPicker(selectedID: fault?.id) { fault = $0 }
+        .keyboardDoneToolbar()
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .solver:
+                UserPickerScreen(multiple: false, preselected: solver.map { [$0] } ?? []) { chosenSolver = $0.first }
+            case .fault:
+                FaultLibraryPicker(selectedID: fault?.id) { fault = $0 }
+            }
         }
     }
 
@@ -171,7 +179,6 @@ struct FaultAuditScreen: View {
     @State private var claimedBy = ""
     @State private var loadError: String?
     @State private var actionError: String?
-    @State private var chooseTransfer = false
     @State private var transfer: FormOption?
     @State private var routeOptions: [[String: Any]] = []
     @State private var selectedRoute = ""
@@ -191,11 +198,10 @@ struct FaultAuditScreen: View {
     @State private var actualCost = ""
     @State private var fieldValues: [Int: String] = [:]
     @State private var selectedHandler: FormOption?
-    @State private var choosingHandler = false
+    @State private var activeSheet: ActiveSheet?
     @State private var importingAttachments = false
     @State private var attachments: [PendingAttachment] = []
     @State private var photos: [PendingPhoto] = []
-    @State private var photoSource: PhotoSource?
     @State private var photoPreview: PendingPhoto?
     @State private var uploadedCount = 0
     @State private var choosingParts = false
@@ -212,8 +218,8 @@ struct FaultAuditScreen: View {
         let image: UIImage
     }
 
-    private enum PhotoSource: String, Identifiable {
-        case camera, library
+    private enum ActiveSheet: String, Identifiable {
+        case transfer, handler, camera, library
         var id: Self { self }
     }
 
@@ -297,21 +303,25 @@ struct FaultAuditScreen: View {
             if showsForm { workflowSubmitBar }
         }
         .navigationBarHidden(true)
+        .keyboardDoneToolbar()
         .task(id: order.id) { await load() }
         .task(id: routeRequest) { if routeRequest != nil { await readRoutes() } }
         .task(id: recordID) {
             if node == .audit, flow.isEmpty { await loadFlow() }
         }
-        .sheet(isPresented: $chooseTransfer) {
-            UserPickerScreen(multiple: false) { transfer = $0.first }
-        }
-        .sheet(isPresented: $choosingHandler) {
-            UserPickerScreen(multiple: false, preselected: handler.map { [$0] } ?? []) {
-                selectedHandler = $0.first
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .transfer:
+                UserPickerScreen(multiple: false) { transfer = $0.first }
+            case .handler:
+                UserPickerScreen(multiple: false, preselected: handler.map { [$0] } ?? []) {
+                    selectedHandler = $0.first
+                }
+            case .camera:
+                CameraPicker(images: selectedImages, useCamera: true)
+            case .library:
+                CameraPicker(images: selectedImages, useCamera: false)
             }
-        }
-        .sheet(item: $photoSource) { source in
-            CameraPicker(images: selectedImages, useCamera: source == .camera)
         }
         .fullScreenCover(item: $photoPreview) { photo in
             VStack(spacing: 0) {
@@ -381,7 +391,7 @@ struct FaultAuditScreen: View {
             if canTransfer || (!showsForm && (canClaim || !isMine || workflow.isEmpty)) || actionError != nil {
                 Section("工单操作") {
                     if canTransfer {
-                        Button { chooseTransfer = true } label: { Label("转派工单", systemImage: "person.2") }
+                        Button { activeSheet = .transfer } label: { Label("转派工单", systemImage: "person.2") }
                     } else if !showsForm && canClaim {
                         Button { Task { await act(receiver: nil) } } label: {
                             Label("领取工单", systemImage: "tray.and.arrow.down")
@@ -472,7 +482,7 @@ struct FaultAuditScreen: View {
                 }
             }
             if requiresHandler {
-                Button { choosingHandler = true } label: { workOrderValue("接收人", handler?.name ?? "选择人员") }
+                Button { activeSheet = .handler } label: { workOrderValue("接收人", handler?.name ?? "选择人员") }
                 if selectedHandler != nil, app.currentUserOption != nil {
                     Button("选本人") { selectedHandler = nil }
                 }
@@ -502,8 +512,8 @@ struct FaultAuditScreen: View {
             }
             if uploadedCount > 0 { Text("已上传 \(uploadedCount) 个附件").foregroundStyle(.secondary) }
             Menu {
-                Button { photoSource = .library } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
-                Button { photoSource = .camera } label: { Label("拍照", systemImage: "camera") }
+                Button { activeSheet = .library } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
+                Button { activeSheet = .camera } label: { Label("拍照", systemImage: "camera") }
                     .disabled(!UIImagePickerController.isSourceTypeAvailable(.camera))
                 Button { importingAttachments = true } label: { Label("从文件选择", systemImage: "folder") }
             } label: {
@@ -754,6 +764,7 @@ struct WorkOrderAttachments: View {
     @State private var loadError: String?
     @State private var downloadError: String?
     @State private var opening: String?
+    @State private var downloadedCache: [String: URL] = [:]
     @State private var preview: URL?
     @State private var pendingDeletion: Attachment?
     @State private var deleting = false
@@ -784,8 +795,9 @@ struct WorkOrderAttachments: View {
                         Spacer()
                         if opening == file.id { ProgressView() }
                     }
+                    .contentShape(Rectangle())
                 }
-                .disabled(opening != nil || deleting)
+                .buttonStyle(.plain)
                 .swipeActions(allowsFullSwipe: false) {
                     if abnormal && mayDelete && attachment.serverKey != nil {
                         Button(role: .destructive) { pendingDeletion = attachment } label: {
@@ -836,13 +848,19 @@ struct WorkOrderAttachments: View {
     }
 
     private func open(_ file: FlowFileItem) async {
+        if let cached = downloadedCache[file.filepath], FileManager.default.fileExists(atPath: cached.path) {
+            preview = cached
+            return
+        }
         guard opening == nil, !deleting else { return }
         opening = file.id
         downloadError = nil
         defer { opening = nil }
         do {
-            preview = try await Net.shared.downloadWorkOrderFile(path: file.filepath, namespace: namespace,
+            let url = try await Net.shared.downloadWorkOrderFile(path: file.filepath, namespace: namespace,
                                                                  displayName: file.filename)
+            downloadedCache[file.filepath] = url
+            preview = url
         } catch {
             downloadError = error.localizedDescription
         }

@@ -15,12 +15,13 @@ struct GoodsPickerScreen: View {
     @State private var error: String?
 
     var body: some View {
-        NavigationView {
+        StackNavigation {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundColor(C.sub)
                     TextField("备件名称", text: $keyword)
                         .font(.system(size: 15))
+                        .submitLabel(.search)
                         .onSubmit { Task { await search() } }
                     Button("搜索") { Task { await search() } }
                         .font(.system(size: 13)).foregroundColor(C.blue)
@@ -40,15 +41,18 @@ struct GoodsPickerScreen: View {
                         } label: {
                             SelectableGreenRow(title: o.name, checked: false)
                         }
+                        .buttonStyle(.plain)
                         .listRowInsets(EdgeInsets())
                         .listRowSeparator(.hidden)
                     }
                     .listStyle(.plain)
+                    .dismissKeyboardOnDrag()
                 }
             }
             .background(C.bg)
             .navigationTitle("选择备件")
             .navigationBarTitleDisplayMode(.inline)
+            .keyboardDoneToolbar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { presentation.wrappedValue.dismiss() }
@@ -109,7 +113,7 @@ struct UserPickerScreen: View {
     }
 
     var body: some View {
-        NavigationView {
+        StackNavigation {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundColor(C.sub)
@@ -121,6 +125,7 @@ struct UserPickerScreen: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill").foregroundColor(C.sub)
                         }
+                        .buttonStyle(.plain)
                     }
                 }
                 .padding(10).background(Color.white).cornerRadius(8)
@@ -145,11 +150,13 @@ struct UserPickerScreen: View {
                                 SelectableGreenRow(title: u.name,
                                                    checked: selected.contains(u.id))
                             }
+                            .buttonStyle(.plain)
                             .listRowInsets(EdgeInsets())
                             .listRowSeparator(.hidden)
                         }
                     }
                     .listStyle(.plain)
+                    .dismissKeyboardOnDrag()
                 }
 
                 if multiple {
@@ -166,6 +173,7 @@ struct UserPickerScreen: View {
             .background(C.bg)
             .navigationTitle("选择人员")
             .navigationBarTitleDisplayMode(.inline)
+            .keyboardDoneToolbar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { presentation.wrappedValue.dismiss() }
@@ -403,10 +411,14 @@ struct RemarkImageScreen: View {
 
 /// 120dp 高的图片网格（对应 GridView）
 struct PhotoGrid: View {
+    private enum Source: String, Identifiable {
+        case camera, library
+        var id: String { rawValue }
+    }
+
     @Binding var photos: [UIImage]
     @State private var chooseSource = false
-    @State private var showCamera = false
-    @State private var showLibrary = false
+    @State private var photoSource: Source?
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -420,6 +432,7 @@ struct PhotoGrid: View {
                                 .foregroundColor(.white)
                                 .background(Circle().fill(Color.black.opacity(0.5)))
                         }
+                        .buttonStyle(.plain)
                         .offset(x: 3, y: -3)
                     }
                 }
@@ -437,12 +450,13 @@ struct PhotoGrid: View {
         }
         .confirmationDialog("添加图片", isPresented: $chooseSource) {
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                Button("拍照") { showCamera = true }
+                Button("拍照") { photoSource = .camera }
             }
-            Button("从相册选择") { showLibrary = true }
+            Button("从相册选择") { photoSource = .library }
         }
-        .sheet(isPresented: $showCamera) { CameraPicker(images: $photos, useCamera: true) }
-        .sheet(isPresented: $showLibrary) { CameraPicker(images: $photos, useCamera: false) }
+        .sheet(item: $photoSource) { source in
+            CameraPicker(images: $photos, useCamera: source == .camera)
+        }
     }
 }
 
