@@ -59,7 +59,11 @@ final class AppState: ObservableObject {
     @Published private(set) var plantError: String?
     @Published private(set) var loadingPlants = false
     var currentOrgUnit: OrgUnit? { orgUnits.first { $0.id == unit } }
-    var unitName: String { currentOrgUnit?.name ?? plants.first { $0.id == unit }?.name ?? unit }
+    var unitName: String {
+        if let name = currentOrgUnit?.name, !name.isEmpty { return name }
+        if let name = plants.first(where: { $0.id == unit })?.name, !name.isEmpty { return name }
+        return orgUnits.isEmpty && plants.isEmpty ? "正在加载…" : unit
+    }
     var isAggregateUnit: Bool { currentOrgUnit?.isAggregate == true }
     var showsRunOverview: Bool { currentOrgUnit?.showsRunOverview == true }
     var isGroupCompanyUnit: Bool { currentOrgUnit?.isGroupCompany == true }
@@ -101,9 +105,34 @@ final class AppState: ObservableObject {
             caption = saved.caption
             totalLoginHours = saved.totalLoginHours
             lastLogin = saved.lastLogin
+            let cachedUnits = Self.loadCachedOrgUnits(userid: saved.userid)
+            if !cachedUnits.isEmpty {
+                orgUnits = cachedUnits
+                let leaf = cachedUnits.filter(\.isPlant).map { FormOption(id: $0.id, name: $0.name) }
+                plants = leaf.isEmpty ? cachedUnits.map { FormOption(id: $0.id, name: $0.name) } : leaf
+            }
             attemptedAutoLogin = true
             loggedIn = true
         }
+    }
+
+    private static func orgUnitsCacheKey(userid: String) -> String {
+        "com.patrol.checkin.orgUnits.\(Net.server).\(userid)"
+    }
+
+    private static func loadCachedOrgUnits(userid: String) -> [OrgUnit] {
+        guard !userid.isEmpty,
+              let data = UserDefaults.standard.data(forKey: orgUnitsCacheKey(userid: userid)),
+              let decoded = try? JSONDecoder().decode([OrgUnit].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private static func saveCachedOrgUnits(_ units: [OrgUnit], userid: String) {
+        guard !userid.isEmpty, !units.isEmpty,
+              let data = try? JSONEncoder().encode(units) else { return }
+        UserDefaults.standard.set(data, forKey: orgUnitsCacheKey(userid: userid))
     }
 
     private static let dayFormatter: DateFormatter = {
@@ -237,6 +266,7 @@ final class AppState: ObservableObject {
             let data = try await Net.shared.getQuery("SIPAIIS_Base/user/getUnitForTree_Workshop.do", [:])
             let parsedTree = OrgUnit.parseTree(from: data)
             orgUnits = parsedTree
+            Self.saveCachedOrgUnits(parsedTree, userid: Net.shared.userid)
             let leafPlants = FormOption.treeOptions(from: data, users: false)
             plants = leafPlants.isEmpty ? parsedTree.map { FormOption(id: $0.id, name: $0.name) } : leafPlants
             if unit.isEmpty, let fallback = OrgUnit.defaultUnit(in: parsedTree, bizid: Net.shared.bizid) {
@@ -251,6 +281,9 @@ final class AppState: ObservableObject {
     func logout() {
         attemptedAutoLogin = true
         setAutoLogin(false)
+        if !Net.shared.userid.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.orgUnitsCacheKey(userid: Net.shared.userid))
+        }
         PersistedSession.clear()
         tab = 0
         orgUnits = []
@@ -278,8 +311,8 @@ final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
         if #available(iOS 16.0, *) {
             for scene in UIApplication.shared.connectedScenes {
                 if let windowScene = scene as? UIWindowScene {
-                    windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
                     windowScene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
                 }
             }
         } else {
@@ -632,7 +665,7 @@ struct MainTabView: View {
             }
         }
         .task {
-            if app.plants.isEmpty { await app.loadPlants() }
+            await app.loadPlants()
         }
     }
 

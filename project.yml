@@ -9,8 +9,8 @@ options:
 
 settings:
   base:
-    MARKETING_VERSION: "1.15"
-    CURRENT_PROJECT_VERSION: "30"
+    MARKETING_VERSION: "1.16"
+    CURRENT_PROJECT_VERSION: "31"
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
     ENABLE_BITCODE: "NO"
@@ -43,6 +43,7 @@ targets:
         NSPhotoLibraryUsageDescription: 用于从相册选择巡检照片
         NSPhotoLibraryAddUsageDescription: 用于保存拍摄的巡检照片
         NSLocationWhenInUseUsageDescription: 提交巡检任务时获取并上传现场位置
+        NSLocalNetworkUsageDescription: 外网查看厂区监控请直接点「不允许」即可正常播放；仅在厂区局域网内直连摄像头时才需要允许。
   PatrolCheckinTests:
     type: bundle.unit-test
     platform: iOS

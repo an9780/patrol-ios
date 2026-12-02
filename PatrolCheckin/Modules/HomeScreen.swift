@@ -19,7 +19,31 @@ final class HomeStore: ObservableObject {
         return clock
     }()
 
+    private struct Snapshot: Codable {
+        let total: Int
+        let unsubmitted: Int
+        let submitted: Int
+        let currentTask: String
+        let duration: String
+    }
+
+    private static func cacheKey(unit: String, date: String) -> String {
+        "com.patrol.checkin.homeSummary.\(Net.server).\(Net.shared.userid).\(unit).\(date)"
+    }
+
+    func restoreCached(unit: String, date: String) {
+        guard !unit.isEmpty, !date.isEmpty,
+              let data = UserDefaults.standard.data(forKey: Self.cacheKey(unit: unit, date: date)),
+              let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
+        total = snap.total
+        unsubmitted = snap.unsubmitted
+        submitted = snap.submitted
+        currentTask = snap.currentTask
+        duration = snap.duration
+    }
+
     func load(unit: String, date: String, isAggregate: Bool = false) async {
+        restoreCached(unit: unit, date: date)
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Patrol/timeEfficiency/patrolRecord/getPatrolRecord4APP.do",
@@ -58,6 +82,11 @@ final class HomeStore: ObservableObject {
                 if s.count >= 16 && e.count >= 16 {
                     duration = String(s.dropFirst(11).prefix(5)) + " — " + String(e.dropFirst(11).prefix(5))
                 }
+            }
+            let snap = Snapshot(total: total, unsubmitted: unsubmitted, submitted: submitted,
+                                currentTask: currentTask, duration: duration)
+            if let encoded = try? JSONEncoder().encode(snap) {
+                UserDefaults.standard.set(encoded, forKey: Self.cacheKey(unit: unit, date: date))
             }
         } catch { if !Task.isCancelled { loadError = error.localizedDescription } }
     }

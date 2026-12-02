@@ -7,7 +7,7 @@ struct HomePlantReadings: View {
     var refreshTrigger: Int = 0
     var onSelectReading: ((Reading) -> Void)? = nil
 
-    struct Reading: Identifiable {
+    struct Reading: Identifiable, Codable {
         var id: String { pointId + "/" + name }
         let pointId: String
         let name: String
@@ -15,7 +15,7 @@ struct HomePlantReadings: View {
         let digital: Bool
     }
 
-    enum Category: String, CaseIterable {
+    enum Category: String, CaseIterable, Codable {
         case quality, flow, instrument, equipment
 
         var title: String {
@@ -44,13 +44,16 @@ struct HomePlantReadings: View {
             MonitoringTabs(titles: Category.allCases.map(\.title), selection: $selection)
                 .padding(.horizontal, 18)
             if loading {
-                ProgressView("读取厂区指标").padding(16)
+                ProgressView("读取厂区指标")
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 36)
             } else if let error = error {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(spacing: 8) {
                     Text(error).foregroundColor(.secondary)
                     Button("重试") { Task { await load() } }
                 }
-                .padding(16)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
             } else if let rows = readings[Category.allCases[selection]], !rows.isEmpty {
                 LazyVStack(spacing: 0) {
                     ForEach(rows) { row in
@@ -95,11 +98,44 @@ struct HomePlantReadings: View {
         }
     }
 
+    private static func readingsCacheKey(unit: String) -> String {
+        "com.patrol.checkin.homeReadings.\(Net.server).\(Net.shared.userid).\(unit)"
+    }
+
+    private static func loadCachedReadings(unit: String) -> [Category: [Reading]]? {
+        guard !unit.isEmpty,
+              let data = UserDefaults.standard.data(forKey: readingsCacheKey(unit: unit)),
+              let raw = try? JSONDecoder().decode([String: [Reading]].self, from: data) else {
+            return nil
+        }
+        var mapped: [Category: [Reading]] = [:]
+        for (k, v) in raw {
+            if let cat = Category(rawValue: k) { mapped[cat] = v }
+        }
+        return mapped.isEmpty ? nil : mapped
+    }
+
+    private static func saveCachedReadings(_ map: [Category: [Reading]], unit: String) {
+        guard !unit.isEmpty, !map.isEmpty else { return }
+        var raw: [String: [Reading]] = [:]
+        for (k, v) in map { raw[k.rawValue] = v }
+        if let data = try? JSONEncoder().encode(raw) {
+            UserDefaults.standard.set(data, forKey: readingsCacheKey(unit: unit))
+        }
+    }
+
     private func load(quiet: Bool = false) async {
         guard !unit.isEmpty else { return }
+        var effectiveQuiet = quiet
+        if displayedUnit != unit, let cached = Self.loadCachedReadings(unit: unit) {
+            readings = cached
+            displayedUnit = unit
+            error = nil
+            effectiveQuiet = true
+        }
         let id = UUID()
         loadID = id
-        if !quiet {
+        if !effectiveQuiet {
             loading = true
             error = nil
         }
@@ -111,8 +147,9 @@ struct HomePlantReadings: View {
             readings = next
             displayedUnit = unit
             error = nil
+            Self.saveCachedReadings(next, unit: unit)
         } catch {
-            if !Task.isCancelled, loadID == id, !quiet || displayedUnit != unit { self.error = error.localizedDescription }
+            if !Task.isCancelled, loadID == id, !effectiveQuiet || displayedUnit != unit { self.error = error.localizedDescription }
         }
     }
 

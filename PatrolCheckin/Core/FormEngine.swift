@@ -49,7 +49,7 @@ struct FormOption: Identifiable, Hashable {
 }
 
 /// 完整组织架构节点（保留集团/公司 C、板块 B、区域中心 CE 与单厂 W），用于高权限多厂区排版与切换。
-struct OrgUnit: Identifiable, Hashable {
+struct OrgUnit: Identifiable, Hashable, Codable {
     let id: String
     let name: String
     let type: String

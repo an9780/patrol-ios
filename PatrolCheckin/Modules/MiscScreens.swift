@@ -161,6 +161,7 @@ struct AboutScreen: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     private let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "运营管理"
+    private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
 
     private struct FeatureItem: Identifiable {
         let id = UUID()
@@ -181,7 +182,7 @@ struct AboutScreen: View {
         FeatureItem(icon: "checkmark.seal.fill", color: Color(hex: 0x2748F1),
                     title: "巡检打卡", detail: "查看日常与临时巡检任务，支持现场定位打卡、设备巡检记录、图片补充及任务备注。"),
         FeatureItem(icon: "video.fill", color: Color(hex: 0x1E88E5),
-                    title: "视频监控", detail: "支持厂区摄像头实时预览与历史录像回放，内置横屏全屏、双指缩放平移、快进倍速与一键截图。"),
+                    title: "视频监控", detail: "支持厂区摄像头实时预览与历史录像回放，内置拉伸全屏、双指缩放平移、快进倍速与一键截图。"),
         FeatureItem(icon: "waveform.path.ecg", color: Color(hex: 0x00897B),
                     title: "生产监视", detail: "实时查看各厂区水质、水量、仪表与设备运行指标，点击测点可追溯历史趋势曲线。"),
         FeatureItem(icon: "wrench.and.screwdriver.fill", color: Color(hex: 0xFB8C00),
@@ -299,11 +300,17 @@ struct AboutScreen: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
 
-                    Text("专注一线水务运维，让巡检、监控与工单协同更高效")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .multilineTextAlignment(.center)
-                        .padding(.top, 4)
+                    VStack(spacing: 4) {
+                        Text("专注一线水务运维，让巡检、监控与工单协同更高效")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                        Text("当前版本 \(version)")
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .foregroundStyle(.tertiary)
+                    }
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 4)
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 8)
