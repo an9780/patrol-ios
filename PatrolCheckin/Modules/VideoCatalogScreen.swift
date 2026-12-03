@@ -3,6 +3,48 @@ import Photos
 import SwiftUI
 import UIKit
 
+@MainActor
+private final class CameraLiveURLPrefetcher {
+    static let shared = CameraLiveURLPrefetcher()
+    private var inFlight: [String: Task<URL?, Never>] = [:]
+    private var cached: [String: (url: URL, at: Date)] = [:]
+
+    func prefetch(camera: GenericRow) {
+        let cameraID = Net.str(camera.raw, "cameraIndexCode")
+        guard !cameraID.isEmpty else { return }
+        if let hit = cached[cameraID], Date().timeIntervalSince(hit.at) < 20 { return }
+        if inFlight[cameraID] != nil { return }
+        let liveFallback = CameraStreamAddress.parse(Net.str(camera.raw, "url"))
+        inFlight[cameraID] = Task { [weak self] in
+            defer { self?.inFlight.removeValue(forKey: cameraID) }
+            do {
+                let response = try await Net.shared.queryJSON(
+                    "SIPAIIS_Visual/work/camera/getCameraPreview.do",
+                    ["indexCode": cameraID, "type": "hikvision", "previewType": "rtsp"]
+                )
+                let address = try CameraStreamAddress.fromResponse(response, liveFallback: liveFallback)
+                guard CameraStreamAddress.isRTSP(address) else { return nil }
+                self?.cached[cameraID] = (address, Date())
+                return address
+            } catch {
+                return nil
+            }
+        }
+    }
+
+    func consume(cameraID: String) async -> URL? {
+        guard !cameraID.isEmpty else { return nil }
+        if let hit = cached.removeValue(forKey: cameraID), Date().timeIntervalSince(hit.at) < 25 {
+            return hit.url
+        }
+        if let task = inFlight[cameraID], let url = await task.value {
+            cached.removeValue(forKey: cameraID)
+            return url
+        }
+        return nil
+    }
+}
+
 struct VideoCatalogScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
@@ -17,6 +59,8 @@ struct VideoCatalogScreen: View {
     @State private var loadedQuery = ""
     @State private var loadedUnit = ""
     @State private var loadID = UUID()
+    @State private var favoriteKeys: Set<String> = []
+    @State private var showFavoritesOnly = false
 
     private var activeUnitID: String {
         selectedUnitID ?? app.unit
@@ -24,6 +68,42 @@ struct VideoCatalogScreen: View {
 
     private var activeOrgUnit: OrgUnit? {
         app.orgUnits.first { $0.id == activeUnitID }
+    }
+
+    private var favoriteStorageKey: String {
+        "com.patrol.checkin.favoriteCameras.\(Net.server).\(Net.shared.userid)"
+    }
+
+    private func cameraKey(_ camera: GenericRow) -> String {
+        let code = Net.str(camera.raw, "cameraIndexCode")
+        return code.isEmpty ? camera.id : code
+    }
+
+    private func isFavorite(_ camera: GenericRow) -> Bool {
+        favoriteKeys.contains(cameraKey(camera))
+    }
+
+    private var displayedRows: [GenericRow] {
+        let favs = rows.filter { isFavorite($0) }
+        if showFavoritesOnly { return favs }
+        let rest = rows.filter { !isFavorite($0) }
+        return favs + rest
+    }
+
+    private func loadFavorites() {
+        let saved = UserDefaults.standard.stringArray(forKey: favoriteStorageKey) ?? []
+        favoriteKeys = Set(saved)
+    }
+
+    private func toggleFavorite(_ camera: GenericRow) {
+        Haptics.selection()
+        let key = cameraKey(camera)
+        if favoriteKeys.contains(key) {
+            favoriteKeys.remove(key)
+        } else {
+            favoriteKeys.insert(key)
+        }
+        UserDefaults.standard.set(Array(favoriteKeys), forKey: favoriteStorageKey)
     }
 
     var body: some View {
@@ -34,35 +114,55 @@ struct VideoCatalogScreen: View {
                 unitFilterBar
             }
             List {
-                ForEach(rows) { camera in
-                    Button {
-                        selectedCamera = camera
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "video.fill")
-                                .foregroundStyle(Color.accentColor)
-                                .frame(width: 34, height: 34)
-                                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(camera.title)
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                    .multilineTextAlignment(.leading)
-                                if let plantLabel = cameraPlantName(camera), activeOrgUnit?.isAggregate == true {
-                                    Text(plantLabel)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                ForEach(displayedRows) { camera in
+                    let fav = isFavorite(camera)
+                    HStack(spacing: 10) {
+                        Button {
+                            CameraLiveURLPrefetcher.shared.prefetch(camera: camera)
+                            selectedCamera = camera
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: fav ? "star.circle.fill" : "video.fill")
+                                    .foregroundStyle(fav ? Color.orange : Color.accentColor)
+                                    .frame(width: 34, height: 34)
+                                    .background(
+                                        (fav ? Color.orange : Color.accentColor).opacity(0.11),
+                                        in: RoundedRectangle(cornerRadius: 9)
+                                    )
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(camera.title)
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .multilineTextAlignment(.leading)
+                                    if let plantLabel = cameraPlantName(camera), activeOrgUnit?.isAggregate == true {
+                                        Text(plantLabel)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
+                                Spacer(minLength: 4)
                             }
-                            Spacer(minLength: 8)
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+
+                        Button {
+                            toggleFavorite(camera)
+                        } label: {
+                            Image(systemName: fav ? "star.fill" : "star")
+                                .font(.subheadline)
+                                .foregroundStyle(fav ? Color.orange : Color.secondary.opacity(0.65))
+                                .frame(width: 34, height: 34)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(fav ? "取消收藏" : "收藏置顶")
+
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
                     }
-                    .buttonStyle(.plain)
                 }
                 if busy {
                     ProgressView().frame(maxWidth: .infinity).accessibilityLabel("正在加载摄像头")
@@ -71,11 +171,15 @@ struct VideoCatalogScreen: View {
                         Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
                         Button("重试") { Task { await load(first: true) } }
                     }
-                } else if rows.isEmpty {
-                    Label(query.isEmpty ? "暂无摄像头" : "未找到匹配的摄像头", systemImage: "video.slash")
-                        .foregroundStyle(.secondary)
+                } else if displayedRows.isEmpty {
+                    Label(
+                        showFavoritesOnly ? "暂无收藏的摄像头，点击列表右侧星标即可置顶"
+                            : (query.isEmpty ? "暂无摄像头" : "未找到匹配的摄像头"),
+                        systemImage: showFavoritesOnly ? "star.slash" : "video.slash"
+                    )
+                    .foregroundStyle(.secondary)
                 }
-                if hasMore && !rows.isEmpty {
+                if hasMore && !rows.isEmpty && !showFavoritesOnly {
                     Button("加载更多") { Task { await load(first: false) } }.disabled(busy)
                 }
             }
@@ -87,7 +191,7 @@ struct VideoCatalogScreen: View {
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .push(item: $selectedCamera) { camera in
-            CameraDetail(row: camera, onClose: { selectedCamera = nil })
+            CameraDetail(row: camera, cameras: displayedRows, onClose: { selectedCamera = nil })
         }
         .task(id: Search(unit: activeUnitID, query: query)) {
             if !query.isEmpty {
@@ -97,6 +201,7 @@ struct VideoCatalogScreen: View {
             await load(first: true)
         }
         .onAppear {
+            loadFavorites()
             CameraStreamPlayer.prewarm()
         }
     }
@@ -149,26 +254,49 @@ struct VideoCatalogScreen: View {
     }
 
     private var searchBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-            TextField("搜索摄像头", text: $query)
-                .submitLabel(.search)
-                .disableAutocorrection(true)
-            if !query.isEmpty {
-                Button {
-                    query = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("搜索摄像头", text: $query)
+                    .submitLabel(.search)
+                    .disableAutocorrection(true)
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("清除搜索")
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+
+            Button {
+                Haptics.selection()
+                showFavoritesOnly.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: showFavoritesOnly ? "star.fill" : "star")
+                        .font(.subheadline)
+                    Text("收藏")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(showFavoritesOnly ? .white : .orange)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 9)
+                .background(
+                    showFavoritesOnly ? Color.orange : Color(uiColor: .secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 10)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(showFavoritesOnly ? "显示全部摄像头" : "只看收藏摄像头")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(Color(uiColor: .systemGroupedBackground))
@@ -360,9 +488,12 @@ private struct CameraDetail: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     let row: GenericRow
+    var cameras: [GenericRow] = []
     var onClose: (() -> Void)? = nil
 
     @StateObject private var controller = CameraPlaybackController()
+    @State private var currentRow: GenericRow?
+    @State private var preferredProfile: StreamProfile = .rtspTCPSoftware
     @State private var mode: Mode = .live
     @State private var start = Date().addingTimeInterval(-3600)
     @State private var end = Date()
@@ -386,6 +517,14 @@ private struct CameraDetail: View {
     @State private var scrubFraction: Double = 0
     @State private var statusBanner: String?
     @State private var suppressReplayRangeReset = false
+
+    private var activeRow: GenericRow { currentRow ?? row }
+
+    private var currentCameraIndex: Int? {
+        cameras.firstIndex { $0.id == activeRow.id }
+    }
+
+    private var canSwitchCameras: Bool { cameras.count > 1 && currentCameraIndex != nil }
 
     private static let speeds: [Float] = [0.5, 1.0, 1.5, 2.0, 4.0]
     private static var isCameraUITest: Bool {
@@ -433,7 +572,7 @@ private struct CameraDetail: View {
 
             VStack(spacing: 0) {
                 if !isFullscreen {
-                    BlueHeader(title: row.title, back: { exitAndDismiss() })
+                    BlueHeader(title: activeRow.title, back: { exitAndDismiss() })
                     Picker("播放方式", selection: $mode) {
                         Text(Mode.live.rawValue).tag(Mode.live)
                         Text(Mode.replay.rawValue).tag(Mode.replay)
@@ -509,7 +648,7 @@ private struct CameraDetail: View {
         .task(id: request) {
             if let request { await load(request) }
         }
-        .task(id: row.id) {
+        .task(id: activeRow.id) {
             CameraStreamPlayer.prewarm()
             if !Self.isCameraUITest && mode == .live && request == nil {
                 startPlayback()
@@ -765,10 +904,37 @@ private struct CameraDetail: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("退出全屏")
 
-                Text(row.title)
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
+                if canSwitchCameras {
+                    Menu {
+                        ForEach(cameras) { cam in
+                            Button {
+                                switchCamera(to: cam)
+                            } label: {
+                                if cam.id == activeRow.id {
+                                    Label(cam.title, systemImage: "checkmark")
+                                } else {
+                                    Text(cam.title)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(activeRow.title)
+                                .font(.headline)
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+                    }
+                    .accessibilityLabel("切换摄像头")
+                } else {
+                    Text(activeRow.title)
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
 
                 Text(mode == .live ? "实时" : "回放")
                     .font(.caption2.weight(.semibold))
@@ -778,6 +944,30 @@ private struct CameraDetail: View {
                     .background(mode == .live ? Color.green.opacity(0.75) : Color.blue.opacity(0.8), in: Capsule())
 
                 Spacer()
+
+                if canSwitchCameras {
+                    HStack(spacing: 4) {
+                        Button { stepCamera(by: -1) } label: {
+                            Image(systemName: "backward.end.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 30, height: 28)
+                                .background(Color.white.opacity(0.18), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("上一个摄像头")
+
+                        Button { stepCamera(by: 1) } label: {
+                            Image(systemName: "forward.end.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 30, height: 28)
+                                .background(Color.white.opacity(0.18), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("下一个摄像头")
+                    }
+                }
 
                 if controller.zoomScale > 1.05 {
                     Button {
@@ -850,6 +1040,19 @@ private struct CameraDetail: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(fillFullscreen ? "切换为原始比例" : "切换为拉伸全屏")
+
+                    Button {
+                        toggleDecoderProfile()
+                    } label: {
+                        Text(preferredProfile == .rtspTCPSoftware ? "软解" : "硬解")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.20), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("切换视频解码模式")
 
                     Spacer()
                     hudButton("arrow.down.right.and.arrow.up.left", label: "退出全屏") {
@@ -948,6 +1151,35 @@ private struct CameraDetail: View {
 
     private var portraitControls: some View {
         VStack(spacing: 12) {
+            if canSwitchCameras, let idx = currentCameraIndex {
+                HStack(spacing: 10) {
+                    Button { stepCamera(by: -1) } label: {
+                        Label("上一路", systemImage: "chevron.left")
+                            .font(.footnote.weight(.medium))
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(C.bar)
+
+                    Text("\(idx + 1) / \(cameras.count)")
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 46)
+
+                    Button { stepCamera(by: 1) } label: {
+                        HStack(spacing: 4) {
+                            Text("下一路")
+                            Image(systemName: "chevron.right")
+                        }
+                        .font(.footnote.weight(.medium))
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(C.bar)
+                }
+            }
+
             if playing {
                 HStack(spacing: 12) {
                     HStack(spacing: 6) {
@@ -958,6 +1190,14 @@ private struct CameraDetail: View {
                     }
                     .accessibilityIdentifier("camera-playing")
                     Spacer()
+                    Button(preferredProfile == .rtspTCPSoftware ? "软解" : "硬解") {
+                        toggleDecoderProfile()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(C.bar)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(C.bar.opacity(0.10), in: Capsule())
                     Button("重连") { startPlayback() }
                         .font(.footnote)
                         .accessibilityIdentifier("camera-start")
@@ -1182,8 +1422,11 @@ private struct CameraDetail: View {
     private func exitAndDismiss() {
         exitFullscreenIfNeeded()
         reset()
-        onClose?()
-        dismiss()
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
     }
 
     private func resetZoom() {
@@ -1301,7 +1544,37 @@ private struct CameraDetail: View {
         reset()
         replayAnchor = start
         CameraVLCLogStore.shared.reset()
-        request = Request(mode: mode, start: start, end: end, profile: .rtspTCPSoftware, allowFallback: true)
+        request = Request(mode: mode, start: start, end: end, profile: preferredProfile, allowFallback: preferredProfile == .rtspTCPSoftware)
+    }
+
+    private func toggleDecoderProfile() {
+        Haptics.selection()
+        preferredProfile = (preferredProfile == .rtspTCPSoftware) ? .rtspTCPHardware : .rtspTCPSoftware
+        showBanner(preferredProfile == .rtspTCPSoftware ? "已切换为软件解码" : "已切换为硬件解码")
+        if isFullscreen { scheduleHUDHide() }
+        startPlayback()
+    }
+
+    private func switchCamera(to target: GenericRow) {
+        guard target.id != activeRow.id else { return }
+        Haptics.selection()
+        CameraLiveURLPrefetcher.shared.prefetch(camera: target)
+        reset()
+        prefetchedLiveURL = nil
+        prefetchedLiveAt = nil
+        lastStreamURL = nil
+        currentRow = target
+        showBanner("切换至 \(target.title)")
+        if isFullscreen { scheduleHUDHide() }
+        if mode == .live && !Self.isCameraUITest {
+            startPlayback()
+        }
+    }
+
+    private func stepCamera(by delta: Int) {
+        guard canSwitchCameras, let idx = currentCameraIndex else { return }
+        let nextIndex = (idx + delta + cameras.count) % cameras.count
+        switchCamera(to: cameras[nextIndex])
     }
 
     private func externalVLCURL(for streamURL: URL) -> URL? {
@@ -1311,9 +1584,9 @@ private struct CameraDetail: View {
     }
 
     private func prefetchLiveURL() async {
-        let cameraID = Net.str(row.raw, "cameraIndexCode")
+        let cameraID = Net.str(activeRow.raw, "cameraIndexCode")
         guard !cameraID.isEmpty else { return }
-        let liveFallback = CameraStreamAddress.parse(Net.str(row.raw, "url"))
+        let liveFallback = CameraStreamAddress.parse(Net.str(activeRow.raw, "url"))
         do {
             let response = try await Net.shared.queryJSON(
                 "SIPAIIS_Visual/work/camera/getCameraPreview.do",
@@ -1331,8 +1604,9 @@ private struct CameraDetail: View {
     }
 
     private func load(_ request: Request) async {
-        let cameraID = Net.str(row.raw, "cameraIndexCode")
-        let liveFallback = request.mode == .live ? CameraStreamAddress.parse(Net.str(row.raw, "url")) : nil
+        let targetRow = activeRow
+        let cameraID = Net.str(targetRow.raw, "cameraIndexCode")
+        let liveFallback = request.mode == .live ? CameraStreamAddress.parse(Net.str(targetRow.raw, "url")) : nil
         do {
             let address: URL
             if request.mode == .live,
@@ -1342,6 +1616,9 @@ private struct CameraDetail: View {
                 prefetchedLiveURL = nil
                 prefetchedLiveAt = nil
                 address = cached
+            } else if request.mode == .live,
+                      let prefetched = await CameraLiveURLPrefetcher.shared.consume(cameraID: cameraID) {
+                address = prefetched
             } else if cameraID.isEmpty {
                 guard let liveFallback else { throw APIError.message("此摄像头缺少预览编号") }
                 address = liveFallback
@@ -1526,6 +1803,8 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         private var lastBoundsSize: CGSize = .zero
         private var singleTapRecognizer: UITapGestureRecognizer?
         private var doubleTapRecognizer: UITapGestureRecognizer?
+        private var fillScreenEnabled = false
+        private var naturalVideoSize: CGSize = .zero
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -1593,9 +1872,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 }
                 zoomContainer.transform = .identity
                 zoomContainer.frame = bounds
-                for subview in zoomContainer.subviews {
-                    subview.frame = zoomContainer.bounds
-                }
+                updateVideoStretchTransform()
                 scrollView.contentSize = bounds.size
                 scrollView.contentOffset = .zero
                 scrollView.isScrollEnabled = false
@@ -1604,6 +1881,45 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             guard window != nil, !bounds.isEmpty, let onReady else { return }
             self.onReady = nil
             onReady(self)
+        }
+
+        func setFillScreen(_ enabled: Bool, videoSize: CGSize) {
+            let sizeChanged = videoSize.width > 1 && videoSize.height > 1 && videoSize != naturalVideoSize
+            if sizeChanged { naturalVideoSize = videoSize }
+            let fillChanged = fillScreenEnabled != enabled
+            fillScreenEnabled = enabled
+            if fillChanged || sizeChanged {
+                updateVideoStretchTransform()
+            }
+        }
+
+        /// GPU-level stretch on renderView so entering/exiting fullscreen or toggling stretch is 0ms with zero VLC vout reset.
+        func updateVideoStretchTransform() {
+            let containerSize = zoomContainer.bounds.size
+            guard containerSize.width > 1, containerSize.height > 1 else { return }
+            let containerAspect = containerSize.width / containerSize.height
+            let videoAspect: CGFloat = (naturalVideoSize.width > 1 && naturalVideoSize.height > 1)
+                ? (naturalVideoSize.width / naturalVideoSize.height)
+                : (16.0 / 9.0)
+            let stretchTransform: CGAffineTransform
+            if fillScreenEnabled {
+                if containerAspect > videoAspect * 1.01 {
+                    stretchTransform = CGAffineTransform(scaleX: min(2.0, containerAspect / videoAspect), y: 1.0)
+                } else if videoAspect > containerAspect * 1.01 {
+                    stretchTransform = CGAffineTransform(scaleX: 1.0, y: min(2.0, videoAspect / containerAspect))
+                } else {
+                    stretchTransform = .identity
+                }
+            } else {
+                stretchTransform = .identity
+            }
+            let center = CGPoint(x: containerSize.width * 0.5, y: containerSize.height * 0.5)
+            for subview in zoomContainer.subviews {
+                subview.transform = .identity
+                subview.bounds = CGRect(origin: .zero, size: containerSize)
+                subview.center = center
+                subview.transform = stretchTransform
+            }
         }
 
         override func didMoveToWindow() {
@@ -1701,10 +2017,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         private var trackCount = 0
         private var lastState: VLCMediaPlayerState?
         private var fillScreen = false
-        private var surfaceSize: CGSize = .zero
-        private var lastAppliedAspectRatio: String?
-        private var hasAppliedAspectRatio = false
-        private var aspectSettleTask: Task<Void, Never>?
+        private var naturalVideoSize: CGSize = .zero
 
         init(controller: CameraPlaybackController, onPlayback: @escaping (UUID, String?, String?, String) -> Void) {
             self.controller = controller
@@ -1713,84 +2026,29 @@ private struct CameraStreamPlayer: UIViewRepresentable {
 
         func attachSurface(_ view: PlaybackSurface) {
             containerSurface = view
-            surfaceSize = view.bounds.size
             surfaceReady = true
+            view.setFillScreen(fillScreen, videoSize: naturalVideoSize)
             if let session = currentSession, activeRevision != session.revision {
                 start(session)
-            } else {
-                applyAspectRatioIfNeeded(force: false)
             }
         }
 
         func surfaceBoundsChanged(_ size: CGSize) {
-            surfaceSize = size
-            if let container = containerSurface?.zoomContainer {
-                activeRenderView?.frame = container.bounds
-            }
-            applyAspectRatioIfNeeded(force: false)
-            if fillScreen {
-                scheduleAspectRatioSettle()
-            }
+            containerSurface?.updateVideoStretchTransform()
         }
 
         func update(session: StreamSession?, fillScreen: Bool, surface: PlaybackSurface) {
             containerSurface = surface
-            if !surface.bounds.isEmpty {
-                surfaceSize = surface.bounds.size
-            }
             if surface.window != nil && !surface.bounds.isEmpty {
                 surfaceReady = true
             }
-            let fillChanged = self.fillScreen != fillScreen
             self.fillScreen = fillScreen
+            surface.setFillScreen(fillScreen, videoSize: naturalVideoSize)
             if session != currentSession {
                 currentSession = session
                 stopActivePlayback()
                 if let session, surfaceReady {
                     start(session)
-                }
-            } else if fillChanged {
-                applyAspectRatioIfNeeded(force: true)
-                if fillScreen {
-                    scheduleAspectRatioSettle()
-                } else {
-                    aspectSettleTask?.cancel()
-                    aspectSettleTask = nil
-                }
-            }
-        }
-
-        private func scheduleAspectRatioSettle() {
-            aspectSettleTask?.cancel()
-            aspectSettleTask = Task { @MainActor [weak self] in
-                do { try await Task.sleep(nanoseconds: 280_000_000) } catch { return }
-                guard let self, self.fillScreen, let surface = self.containerSurface, !surface.bounds.isEmpty else { return }
-                self.surfaceSize = surface.bounds.size
-                self.activeRenderView?.frame = surface.zoomContainer.bounds
-                self.applyAspectRatioIfNeeded(force: true)
-            }
-        }
-
-        private func applyAspectRatioIfNeeded(force: Bool) {
-            guard let player = activePlayer, let queue = activeQueue, let stopFlag = activeStopFlag else { return }
-            let target: String?
-            if fillScreen, surfaceSize.width > 1, surfaceSize.height > 1 {
-                target = "\(max(1, Int(round(surfaceSize.width)))):\(max(1, Int(round(surfaceSize.height))))"
-            } else {
-                target = nil
-            }
-            guard force || !hasAppliedAspectRatio || target != lastAppliedAspectRatio else { return }
-            lastAppliedAspectRatio = target
-            hasAppliedAspectRatio = true
-            queue.async {
-                guard !stopFlag.isStopped else { return }
-                player.scaleFactor = 0
-                if let target, !target.isEmpty {
-                    target.withCString { cStr in
-                        player.videoAspectRatio = UnsafeMutablePointer(mutating: cStr)
-                    }
-                } else {
-                    player.videoAspectRatio = nil
                 }
             }
         }
@@ -1910,11 +2168,11 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             let renderView = UIView(frame: container.bounds)
             renderView.backgroundColor = .black
             renderView.isUserInteractionEnabled = false
-            renderView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            renderView.autoresizingMask = []
             container.addSubview(renderView)
             activeRenderView = renderView
-            hasAppliedAspectRatio = false
-            lastAppliedAspectRatio = nil
+            naturalVideoSize = .zero
+            surface.updateVideoStretchTransform()
 
             let stopFlag = StopFlag()
             activeStopFlag = stopFlag
@@ -1927,9 +2185,12 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 let media = VLCMedia(url: session.url)
                 media.addOption(":rtsp-tcp")
                 media.addOption(":no-rtsp-mcast")
-                media.addOption(":network-caching=\(session.isLive ? 350 : 500)")
+                media.addOption(":network-caching=\(session.isLive ? 200 : 500)")
                 media.addOption(":rtsp-frame-buffer-size=1000000")
                 if session.isLive {
+                    media.addOption(":live-caching=200")
+                    media.addOption(":drop-late-frames")
+                    media.addOption(":skip-frames")
                     media.addOption(":clock-jitter=0")
                     media.addOption(":clock-synchro=0")
                 }
@@ -1963,7 +2224,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         }
 
         private func scheduleStatsPoll(player: VLCMediaPlayer, media: VLCMedia, queue: DispatchQueue, stopFlag: StopFlag, revision: UUID) {
-            let interval: DispatchTimeInterval = pictureConfirmed ? .milliseconds(500) : .milliseconds(80)
+            let interval: DispatchTimeInterval = pictureConfirmed ? .milliseconds(500) : .milliseconds(40)
             queue.asyncAfter(deadline: .now() + interval) { [weak self] in
                 guard !stopFlag.isStopped else { return }
                 let stats = media.statistics
@@ -1984,11 +2245,15 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                     self.receivedBytes = max(self.receivedBytes, received)
                     self.decodedFrames = max(self.decodedFrames, decoded)
                     self.trackCount = max(self.trackCount, tracks)
+                    if videoSize.width > 1 && videoSize.height > 1 && self.naturalVideoSize != videoSize {
+                        self.naturalVideoSize = videoSize
+                        self.containerSurface?.setFillScreen(self.fillScreen, videoSize: videoSize)
+                    }
                     if pictureReady && !self.pictureConfirmed {
                         self.pictureConfirmed = true
                         self.timeoutTask?.cancel()
                         self.timeoutTask = nil
-                        self.applyAspectRatioIfNeeded(force: true)
+                        self.containerSurface?.setFillScreen(self.fillScreen, videoSize: self.naturalVideoSize)
                         self.onPlayback(revision, nil, nil, "")
                     }
                     if self.pictureConfirmed, let ctrl = self.controller {
@@ -2019,8 +2284,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         private func stopActivePlayback() {
             timeoutTask?.cancel()
             timeoutTask = nil
-            aspectSettleTask?.cancel()
-            aspectSettleTask = nil
             activeRevision = nil
             pictureConfirmed = false
             activeStopFlag?.markStopped()
@@ -2104,8 +2367,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                       ObjectIdentifier(player) == playerID else { return }
                 self.lastState = state
                 switch state {
-                case .playing:
-                    self.applyAspectRatioIfNeeded(force: true)
                 case .error:
                     self.failPlayback(revision: revision, message: self.playbackFailure)
                 case .ended:

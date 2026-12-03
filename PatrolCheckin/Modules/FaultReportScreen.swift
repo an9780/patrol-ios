@@ -40,6 +40,7 @@ struct FaultReportScreen: View {
 
             reportForm
         }
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .interactiveDismissDisabled(busy)

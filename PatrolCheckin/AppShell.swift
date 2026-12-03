@@ -685,35 +685,40 @@ struct MainTabView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            HStack(spacing: 0) {
-                ForEach(0..<4) { i in
-                    Button {
-                        guard app.tab != i else { return }
-                        Haptics.selection()
-                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
-                                                         to: nil, from: nil, for: nil)
-                        visitedTabs.insert(app.tab)
-                        app.tab = i
-                    } label: {
-                        VStack(spacing: 0) {
-                            Image(app.tab == i ? tabs[i].iconFull : tabs[i].iconEmpty)
-                                .resizable().scaledToFit()
-                                .frame(height: 26)
-                                .padding(.horizontal, 4)
-                            Text(tabs[i].title)
-                                .font(.system(size: 11))
-                                .foregroundColor(app.tab == i ? .black : C.tabTextGray)
-                                .frame(height: 18)
+            VStack(spacing: 0) {
+                Rectangle()
+                    .fill(Color.black.opacity(0.08))
+                    .frame(height: 0.5)
+                HStack(spacing: 0) {
+                    ForEach(0..<4) { i in
+                        Button {
+                            guard app.tab != i else { return }
+                            Haptics.selection()
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                                             to: nil, from: nil, for: nil)
+                            visitedTabs.insert(app.tab)
+                            app.tab = i
+                        } label: {
+                            VStack(spacing: 1) {
+                                Image(app.tab == i ? tabs[i].iconFull : tabs[i].iconEmpty)
+                                    .resizable().scaledToFit()
+                                    .frame(height: 25)
+                                    .padding(.horizontal, 4)
+                                Text(tabs[i].title)
+                                    .font(.system(size: 11, weight: app.tab == i ? .semibold : .regular))
+                                    .foregroundColor(app.tab == i ? C.bar : Color(hex: 0x6E7681))
+                                    .frame(height: 17)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(2)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(app.tab == i ? .isSelected : [])
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(app.tab == i ? .isSelected : [])
                 }
+                .frame(height: 50)
             }
-            .frame(height: 50)
             .background(Color.white, ignoresSafeAreaEdges: .bottom)
         }
         .background(alignment: .top) {
@@ -744,7 +749,7 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
             var responder: UIResponder? = self
             while let current = responder {
                 if let navigation = (current as? UINavigationController) ?? (current as? UIViewController)?.navigationController {
-                    navigation.view.backgroundColor = UIColor(C.bar)
+                    navigation.view.backgroundColor = .systemBackground
                     attachedNavigation = navigation
                     navigation.interactivePopGestureRecognizer?.isEnabled = true
                     navigation.interactivePopGestureRecognizer?.delegate = self

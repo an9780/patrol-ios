@@ -230,8 +230,33 @@ struct ProductionBoardScreen: View {
             }
             List {
                 if !app.unit.isEmpty {
-                    Text((app.isAggregateUnit ? "当前单位 · " : "当前厂区 · ") + app.unitName)
-                        .font(.footnote).foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Image(systemName: app.isAggregateUnit ? "building.2.fill" : "building.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(C.bar)
+                            .frame(width: 32, height: 32)
+                            .background(C.bar.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(app.isAggregateUnit ? "当前管辖单位" : "当前厂区")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                Text(app.unitName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
+                                    Text(badge)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(C.bar)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(C.bar.opacity(0.10), in: Capsule())
+                                }
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 2)
                 }
                 if loading { ProgressView("正在读取看板数据") }
                 else if let message {

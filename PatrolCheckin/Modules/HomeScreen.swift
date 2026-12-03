@@ -122,49 +122,8 @@ struct HomeScreen: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                ZStack(alignment: .top) {
-                    VStack(spacing: 0) {
-                        // 当前厂区 30dp
-                        plantHeader
-                        .padding(.top, 10)
-
-                        // 三个计数 75dp
-                        HStack(spacing: 0) {
-                            stat("今日任务", "moudle_all_count", store.total)
-                            stat("未提交", "moudle_uncom_count", store.unsubmitted)
-                            stat("已提交", "moudle_com_count", store.submitted)
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(height: 70)
-                        .padding(.top, 6)
-                    }
-                }
-                .frame(height: 152, alignment: .top)
-                .background { HeaderArtwork(asset: "moudle_main_title_bg", bottomCornerRadius: 16) }
-
-                currentTaskCard
-                    .padding(.horizontal, 14)
-                    .padding(.top, -20)
-                    .padding(.bottom, 5)
-
-                LazyVGrid(columns: Array(
-                    repeating: GridItem(.flexible(), spacing: 6),
-                    count: dynamicTypeSize.isAccessibilitySize ? 2 : 4
-                ), spacing: 10) {
-                    module("巡检任务", "moudle_fg_main_patrol", target: .patrol)
-                    module("异常上报", "moudle_fg_main_fault", target: .faultReport)
-                    module("调度申请", "moudle_fg_main_data", target: .schedule)
-                    module("设备查询", "moudle_fg_main_equ", target: .equipment)
-                    module("历史报警", "moudle_fg_main_alarm", target: .alarm)
-                    module("保养工单", "moudle_fg_main_com_adj", target: .maintain)
-                    module("管网巡检", "moudle_fg_main_file", target: .pipeline)
-                    module("视频监控", "moudle_fg_main_video", target: .video)
-                }
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity)
-                .background(Color.white)
-
                 if app.isAggregateUnit {
+                    aggregateHeaderAndModules
                     HomeAggregateOverview(
                         unit: app.unit,
                         showsRunOverview: app.showsRunOverview,
@@ -175,6 +134,36 @@ struct HomeScreen: View {
                         app.unit = plantID
                     }
                 } else {
+                    ZStack(alignment: .top) {
+                        VStack(spacing: 0) {
+                            // 当前厂区 30dp
+                            plantHeader
+                            .padding(.top, 10)
+
+                            // 三个计数 75dp
+                            HStack(spacing: 0) {
+                                stat("今日任务", "moudle_all_count", store.total)
+                                stat("未提交", "moudle_uncom_count", store.unsubmitted)
+                                stat("已提交", "moudle_com_count", store.submitted)
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(height: 70)
+                            .padding(.top, 6)
+                        }
+                    }
+                    .frame(height: 152, alignment: .top)
+                    .background { HeaderArtwork(asset: "moudle_main_title_bg", bottomCornerRadius: 16) }
+
+                    currentTaskCard
+                        .padding(.horizontal, 14)
+                        .padding(.top, -20)
+                        .padding(.bottom, 5)
+
+                    moduleGrid
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity)
+                        .background(Color.white)
+
                     HomePlantReadings(unit: app.unit, refreshTrigger: pullRefreshTick) { row in
                         destination = .pointHistory(id: row.pointId, name: row.name)
                     }
@@ -185,13 +174,59 @@ struct HomeScreen: View {
             pullRefreshTick += 1
             await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit)
         }
-        .background(Color.white, ignoresSafeAreaEdges: [])
+        .background(app.isAggregateUnit ? Color(uiColor: .systemGroupedBackground) : Color.white, ignoresSafeAreaEdges: [])
         .navigationBarHidden(true)
         .push(item: $destination) { target in
             moduleView(for: target)
         }
         .task(id: [app.unit, String(app.foregroundRefresh)]) {
             await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit)
+        }
+    }
+
+    private var aggregateHeaderAndModules: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                plantHeader
+                    .padding(.top, 8)
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.caption2)
+                    Text("多厂区运营总览 · 点击下方厂区卡片可直接进入单厂明细")
+                        .font(.caption)
+                }
+                .foregroundStyle(.white.opacity(0.84))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
+            }
+            .frame(height: 118, alignment: .top)
+            .background { HeaderArtwork(asset: "moudle_main_title_bg", bottomCornerRadius: 22) }
+
+            moduleGrid
+                .padding(.vertical, 12)
+                .padding(.horizontal, 6)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
+                .shadow(color: .black.opacity(0.06), radius: 8, y: 3)
+                .padding(.horizontal, 14)
+                .padding(.top, -28)
+                .padding(.bottom, 6)
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+    }
+
+    private var moduleGrid: some View {
+        LazyVGrid(columns: Array(
+            repeating: GridItem(.flexible(), spacing: 6),
+            count: dynamicTypeSize.isAccessibilitySize ? 2 : 4
+        ), spacing: 10) {
+            module("巡检任务", "moudle_fg_main_patrol", target: .patrol)
+            module("异常上报", "moudle_fg_main_fault", target: .faultReport)
+            module("调度申请", "moudle_fg_main_data", target: .schedule)
+            module("设备查询", "moudle_fg_main_equ", target: .equipment)
+            module("历史报警", "moudle_fg_main_alarm", target: .alarm)
+            module("保养工单", "moudle_fg_main_com_adj", target: .maintain)
+            module("管网巡检", "moudle_fg_main_file", target: .pipeline)
+            module("视频监控", "moudle_fg_main_video", target: .video)
         }
     }
 
@@ -325,7 +360,9 @@ struct HomeScreen: View {
             }
             .frame(maxWidth: .infinity)
             Text(store.loadError == nil ? String(value) : "—")
-                .font(.system(size: 26)).foregroundColor(.white)
+                .font(.system(size: 26, weight: .semibold))
+                .monospacedDigit()
+                .foregroundColor(.white)
                 .padding(.leading, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -368,43 +405,95 @@ private struct HomeAggregateOverview: View {
     let selectablePlantIDs: Set<String>
     let onSelectPlant: (String) -> Void
 
-    struct RunOverview {
+    struct RunOverview: Codable {
         let currentFlow: String
         let yesterdayTenThousand: String
         let monthTenThousand: String
     }
 
-    struct PlantSummary: Identifiable {
+    struct PlantSummary: Identifiable, Codable {
         let id: String
         let name: String
         let flow: String
+        let flowValue: Double
         let yesterdayFlow: String
         let designScale: String
         let loadRate: Double
         let loadRateText: String
     }
 
+    private struct CachePayload: Codable {
+        let runOverview: RunOverview?
+        let plants: [PlantSummary]
+    }
+
+    private enum SortOrder: String, CaseIterable {
+        case original = "默认排序"
+        case loadDesc = "负荷率优先"
+        case flowDesc = "流量优先"
+    }
+
     @State private var runOverview: RunOverview?
     @State private var plants: [PlantSummary] = []
+    @State private var sortOrder: SortOrder = .original
     @State private var loading = false
     @State private var error: String?
+
+    private var sortedPlants: [PlantSummary] {
+        switch sortOrder {
+        case .original: return plants
+        case .loadDesc: return plants.sorted { $0.loadRate > $1.loadRate }
+        case .flowDesc: return plants.sorted { $0.flowValue > $1.flowValue }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if showsRunOverview {
                 runOverviewCard
+                    .padding(.horizontal, 14)
             }
 
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label("各厂区运行总览", systemImage: "building.2.fill")
+                HStack(spacing: 8) {
+                    Label("下属厂区运行监测", systemImage: "building.2.fill")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(C.text)
-                    Spacer()
                     if !plants.isEmpty {
-                        Text("共 \(plants.count) 座厂区")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Text("\(plants.count) 座")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(C.bar)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(C.bar.opacity(0.10), in: Capsule())
+                    }
+                    Spacer()
+                    if plants.count > 1 {
+                        Menu {
+                            ForEach(SortOrder.allCases, id: \.self) { option in
+                                Button {
+                                    Haptics.selection()
+                                    sortOrder = option
+                                } label: {
+                                    if sortOrder == option {
+                                        Label(option.rawValue, systemImage: "checkmark")
+                                    } else {
+                                        Text(option.rawValue)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrow.up.arrow.down")
+                                    .font(.caption2)
+                                Text(sortOrder.rawValue)
+                                    .font(.caption.weight(.medium))
+                            }
+                            .foregroundStyle(C.bar)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.white, in: Capsule())
+                        }
                     }
                 }
                 .padding(.horizontal, 14)
@@ -412,7 +501,7 @@ private struct HomeAggregateOverview: View {
                 if loading && plants.isEmpty {
                     ProgressView("正在读取各厂区运行数据")
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 28)
+                        .padding(.vertical, 32)
                 } else if let error, plants.isEmpty {
                     VStack(spacing: 8) {
                         Text(error).font(.footnote).foregroundStyle(.secondary)
@@ -428,17 +517,17 @@ private struct HomeAggregateOverview: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 24)
                 } else {
-                    LazyVStack(spacing: 10) {
-                        ForEach(plants) { item in
+                    LazyVStack(spacing: 12) {
+                        ForEach(sortedPlants) { item in
                             plantCard(item)
                         }
                     }
                     .padding(.horizontal, 14)
                 }
             }
-            .padding(.bottom, 16)
+            .padding(.bottom, 20)
         }
-        .padding(.top, 6)
+        .padding(.top, 8)
         .background(Color(uiColor: .systemGroupedBackground))
         .task(id: [unit, String(showsRunOverview), String(app.foregroundRefresh), String(refreshTrigger)]) {
             await load()
@@ -446,108 +535,162 @@ private struct HomeAggregateOverview: View {
     }
 
     private var runOverviewCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("运行一览", systemImage: "drop.fill")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(C.text)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("运行总览", systemImage: "waveform.path.ecg")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(C.text)
+                Spacer()
+                Text("实时汇总")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 kpiTile(
-                    icon: "iv_n_water",
+                    icon: "drop.fill",
                     value: runOverview?.currentFlow ?? "—",
-                    title: "当前流量",
+                    title: "实时流量",
                     unit: "m³/h",
                     accent: C.bar
                 )
                 kpiTile(
-                    icon: "iv_y_water",
+                    icon: "chart.bar.fill",
                     value: runOverview?.yesterdayTenThousand ?? "—",
-                    title: "昨日处理量",
+                    title: "昨日处理",
                     unit: "万吨",
                     accent: Color(hex: 0x00897B)
                 )
                 kpiTile(
-                    icon: "iv_y_water",
+                    icon: "calendar",
                     value: runOverview?.monthTenThousand ?? "—",
-                    title: "本月处理量",
+                    title: "本月累计",
                     unit: "万吨",
                     accent: Color(hex: 0x5E35B1)
                 )
             }
         }
         .padding(14)
-        .background(Color.white)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
+        .shadow(color: .black.opacity(0.05), radius: 8, y: 2)
     }
 
     private func kpiTile(icon: String, value: String, title: String, unit: String, accent: Color) -> some View {
-        VStack(spacing: 5) {
-            Image(icon)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 24, height: 24)
-                .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accent)
+                Text(title)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
             Text(value)
-                .font(.system(size: 16, weight: .bold))
+                .font(.system(size: 18, weight: .bold))
                 .monospacedDigit()
-                .foregroundStyle(accent)
+                .foregroundStyle(.primary)
                 .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            Text("\(title)(\(unit))")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.7)
+            Text(unit)
+                .font(.caption2)
+                .foregroundStyle(accent.opacity(0.9))
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 10)
-        .padding(.horizontal, 4)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 10)
+        .background(
+            LinearGradient(
+                colors: [accent.opacity(0.11), accent.opacity(0.04)],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 12)
+        )
     }
 
     private func plantCard(_ item: PlantSummary) -> some View {
         let canOpen = !item.id.isEmpty && selectablePlantIDs.contains(item.id)
-        let rateColor: Color = item.loadRate > 100 ? .red : (item.loadRate >= 90 ? .orange : C.bar)
-        let content = VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(item.name)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Text("\(item.flow) m³/h")
-                    .font(.caption.weight(.semibold))
-                    .monospacedDigit()
+        let isOverload = item.loadRate > 100
+        let isHighLoad = item.loadRate >= 90 && !isOverload
+        let rateColor: Color = isOverload ? Color(hex: 0xE53935) : (isHighLoad ? Color(hex: 0xFB8C00) : C.bar)
+        let rateGradient = LinearGradient(
+            colors: isOverload
+                ? [Color(hex: 0xFF7043), Color(hex: 0xE53935)]
+                : (isHighLoad ? [Color(hex: 0xFFB74D), Color(hex: 0xFB8C00)] : [Color(hex: 0x419DE4), C.bar]),
+            startPoint: .leading, endPoint: .trailing
+        )
+        let statusLabel = isOverload ? "超负荷" : (isHighLoad ? "高负荷" : "运行正常")
+
+        let content = HStack(spacing: 0) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(rateColor)
+                .frame(width: 4)
+                .padding(.vertical, 12)
+                .padding(.leading, 6)
+
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(spacing: 8) {
+                    Text(item.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    HStack(spacing: 3) {
+                        Image(systemName: "drop.fill")
+                            .font(.system(size: 10))
+                        Text("\(item.flow) m³/h")
+                            .font(.caption.weight(.semibold))
+                            .monospacedDigit()
+                    }
                     .foregroundStyle(C.bar)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
                     .background(C.bar.opacity(0.10), in: Capsule())
-                if canOpen {
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+                    if canOpen {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
                 }
-            }
 
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color(uiColor: .systemGray5))
-                    Capsule()
-                        .fill(rateColor)
-                        .frame(width: geo.size.width * CGFloat(min(max(item.loadRate, 0), 100) / 100.0))
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("运行负荷")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(item.loadRateText)% · \(statusLabel)")
+                            .font(.caption2.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(rateColor)
+                    }
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color(uiColor: .systemGray5))
+                            Capsule()
+                                .fill(rateGradient)
+                                .frame(width: max(6, geo.size.width * CGFloat(min(max(item.loadRate, 0), 100) / 100.0)))
+                        }
+                    }
+                    .frame(height: 6)
                 }
-            }
-            .frame(height: 5)
 
-            HStack(spacing: 0) {
-                metricCell("昨日水量", value: "\(item.yesterdayFlow) m³")
-                metricCell("设计规模", value: "\(item.designScale) m³/h")
-                metricCell("负荷率", value: "\(item.loadRateText)%", valueColor: rateColor)
+                HStack(spacing: 0) {
+                    metricCell("昨日水量", value: "\(item.yesterdayFlow) m³")
+                    Divider().frame(height: 22).padding(.horizontal, 8)
+                    metricCell("设计规模", value: "\(item.designScale) m³/h")
+                    Divider().frame(height: 22).padding(.horizontal, 8)
+                    metricCell("当前负荷", value: "\(item.loadRateText)%", valueColor: rateColor)
+                }
+                .padding(.vertical, 8)
+                .padding(.horizontal, 10)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
             }
+            .padding(12)
         }
-        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
-        .shadow(color: .black.opacity(0.04), radius: 4, y: 1)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
+        .shadow(color: .black.opacity(0.05), radius: 7, y: 2)
 
         return Group {
             if canOpen {
@@ -567,7 +710,7 @@ private struct HomeAggregateOverview: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             Text(value)
-                .font(.caption.weight(.medium))
+                .font(.caption.weight(.semibold))
                 .monospacedDigit()
                 .foregroundStyle(valueColor)
                 .lineLimit(1)
@@ -576,9 +719,22 @@ private struct HomeAggregateOverview: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private static func cacheKey(unit: String) -> String {
+        "com.patrol.checkin.aggregateOverview.\(Net.server).\(Net.shared.userid).\(unit)"
+    }
+
+    private func restoreCached() {
+        guard !unit.isEmpty,
+              let data = UserDefaults.standard.data(forKey: Self.cacheKey(unit: unit)),
+              let payload = try? JSONDecoder().decode(CachePayload.self, from: data) else { return }
+        if !payload.plants.isEmpty { plants = payload.plants }
+        if let overview = payload.runOverview { runOverview = overview }
+    }
+
     private func load() async {
         guard !unit.isEmpty else { return }
-        loading = true
+        restoreCached()
+        loading = plants.isEmpty
         error = nil
         defer { loading = false }
 
@@ -590,6 +746,10 @@ private struct HomeAggregateOverview: View {
             try Task.checkCancellation()
             plants = list
             if let overview { runOverview = overview }
+            let payload = CachePayload(runOverview: runOverview, plants: list)
+            if let data = try? JSONEncoder().encode(payload) {
+                UserDefaults.standard.set(data, forKey: Self.cacheKey(unit: unit))
+            }
         } catch {
             if !Task.isCancelled {
                 self.error = error.localizedDescription
@@ -616,6 +776,7 @@ private struct HomeAggregateOverview: View {
                 id: id.isEmpty ? "\(index)-\(name)" : id,
                 name: name,
                 flow: flowNum.map { String(Int($0.rounded())) } ?? "—",
+                flowValue: flowNum ?? 0,
                 yesterdayFlow: yestNum.map { String(Int($0.rounded())) } ?? "—",
                 designScale: dsnum.isEmpty ? "—" : PlantReadingValue.displayValue(dsnum),
                 loadRate: rateNum,

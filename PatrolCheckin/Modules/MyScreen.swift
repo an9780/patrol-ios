@@ -29,21 +29,38 @@ struct MyScreen: View {
                     .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
                     .background { HeaderArtwork(asset: "moudle_fifth_fg_bg") }
 
-                    VStack(alignment: .leading, spacing: 9) {
-                        Text(app.caption.isEmpty ? app.user : app.caption)
-                            .font(.headline).foregroundColor(C.text)
-                            .padding(.bottom, 6)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text(app.caption.isEmpty ? app.user : app.caption)
+                                .font(.title3.weight(.semibold))
+                                .foregroundColor(C.text)
+                            if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
+                                Text(badge)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(C.bar)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(C.bar.opacity(0.10), in: Capsule())
+                            }
+                        }
+                        if !app.unitName.isEmpty {
+                            Label(app.unitName, systemImage: app.isAggregateUnit ? "building.2" : "building")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(C.bar)
+                        }
+                        Divider().padding(.vertical, 2)
                         Text("登录时长：  " + (app.totalLoginHours.isEmpty ? "—" : app.totalLoginHours + " 小时"))
                         Text("上次登录：  " + (app.lastLogin.isEmpty ? "—" : app.lastLogin))
                     }
-                    .font(.subheadline)
+                    .font(.footnote)
                     .foregroundColor(C.sub)
-                    .padding(.vertical, 19)
-                    .padding(.horizontal, 20)
-                    .frame(maxWidth: .infinity, minHeight: 132, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 3).fill(Color.white))
-                    .padding(.horizontal, 10)
-                    .padding(.top, -12)
+                    .padding(.vertical, 16)
+                    .padding(.horizontal, 18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
+                    .shadow(color: .black.opacity(0.05), radius: 6, y: 2)
+                    .padding(.horizontal, 14)
+                    .padding(.top, -16)
 
                     VStack(spacing: 0) {
                         menuRow("关于软件", "moudle_about", showArrow: true) { showAbout = true }
@@ -58,13 +75,13 @@ struct MyScreen: View {
                                 .resizable().scaledToFit()
                                 .padding(13).frame(width: 44, height: 44)
                             Text("报警声音")
-                                .font(.system(size: 14)).foregroundColor(titleColor)
+                                .font(.system(size: 15)).foregroundColor(titleColor)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Toggle("", isOn: $voiceOn)
-                                .labelsHidden().scaleEffect(0.8)
-                                .frame(width: 80)
+                                .labelsHidden().scaleEffect(0.85)
+                                .frame(width: 72)
                         }
-                        .frame(height: 44)
+                        .frame(height: 50)
                         divider
 
                         menuRow("切换登录", "moudle_switch", showArrow: true) { app.logout() }
@@ -72,9 +89,10 @@ struct MyScreen: View {
 
                         menuRow("退出", "moudle_exit", showArrow: true) { confirmExit = true }
                     }
-                    .background(Color.white)
-                    .padding(.horizontal, 10)
-                    .padding(.top, 10)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
+                    .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 12)
 
                     Spacer(minLength: 30)
                 }
@@ -108,15 +126,15 @@ struct MyScreen: View {
                     .resizable().scaledToFit()
                     .padding(13).frame(width: 44, height: 44)
                 Text(title)
-                    .font(.system(size: 14)).foregroundColor(titleColor)
+                    .font(.system(size: 15)).foregroundColor(titleColor)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if showArrow {
                     Image("moudle_arrow_to_next")
                         .resizable().scaledToFit()
-                        .padding(15).frame(width: 44, height: 44)
+                        .padding(16).frame(width: 44, height: 44)
                 }
             }
-            .frame(height: 44)
+            .frame(height: 50)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

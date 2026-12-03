@@ -135,6 +135,7 @@ struct ScheduleListScreen: View {
             }
             .background(C.bg)
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
