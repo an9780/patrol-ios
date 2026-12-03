@@ -77,7 +77,7 @@ struct PatrolPointDataScreen: View {
     private func fetch(_ path: String, _ params: [String: String], name: String,
                        details: ([String: Any]) -> String) async -> [Row] {
         do {
-            let raw = try await Net.shared.post(path, params)
+            let raw = try await Net.shared.query(path, params)
             guard let result = Net.dict(raw)["result"], !(result is NSNull) else {
                 throw APIError.message("服务没有返回此类数据")
             }

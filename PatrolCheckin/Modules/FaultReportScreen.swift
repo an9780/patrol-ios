@@ -43,6 +43,7 @@ struct FaultReportScreen: View {
         .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
+        .dismissKeyboardOnDrag()
         .interactiveDismissDisabled(busy)
         .push(isPresented: $showSectionPicker) {
             OptionPicker(title: "选择工艺段", options: sections, selectedID: sectionId) { o in

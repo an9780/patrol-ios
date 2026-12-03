@@ -12,6 +12,7 @@ struct EquipmentCardScreen: View {
     @State private var records: [[String: Any]] = []
     @State private var recordsError: String?
     @State private var loadingRecords = true
+    @State private var updatedAt: Date?
 
     private let equipmentStatuses = ["0": "停用", "1": "在用", "2": "封存", "3": "报废待处理"]
     private let runningStatuses = ["0": "停止", "1": "运行", "2": "故障", "3": "检修"]
@@ -23,20 +24,23 @@ struct EquipmentCardScreen: View {
             BlueHeader(title: "设备详情", back: { dismiss() })
             MonitoringTabs(titles: ["设备详情", "维修记录", "测量点"], selection: $tab)
 
-            PullRefreshScrollView(refresh: { await reload() }) {
-                LazyVStack(spacing: 0) {
+            PullRefreshScrollView(updatedAt: updatedAt, refresh: { await reload() }) {
+                LazyVStack(spacing: 10) {
                     switch tab {
                     case 0: detailTab
                     case 1: recordTab
                     default: pointTab
                     }
                 }
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
                 .padding(.bottom, 20)
             }
-            .background(C.bg)
+            .background(Color(uiColor: .systemGroupedBackground))
         }
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
-        .task(id: equipmentId) { await reload() }
+        .task(id: [equipmentId, String(app.foregroundRefresh)]) { await reload() }
     }
 
     private var detailTab: some View {
@@ -45,46 +49,91 @@ struct EquipmentCardScreen: View {
         let model = field("equipmentmodelname")
         let configuredType = field("equipmentTypeNumber", "name")
         let properties = equipmentRows("equipmentCardPropList")
-        return VStack(spacing: 0) {
-            detailRow("设备名称", field("equipmentname"))
-            detailRow("设备编号", field("equipmentcardid"))
-            detailRow("设备状态", equipmentStatuses[status] ?? status)
-            detailRow("运行状态", runningStatuses[running] ?? running)
-            detailRow("规格型号", model.isEmpty ? "暂未配置" : model)
-            detailRow("ABC分类", field("equipmentLevel", "levelname"))
-            detailRow("设备类型", configuredType.isEmpty ? field("equipmentClass", "name") : configuredType)
-            detailRow("工艺位置", field("processSection", "name"))
-            detailRow("所属厂区", field("unit", "name"))
-            ForEach(Array(properties.enumerated()), id: \.offset) { _, property in
-                let name = value(property, "propName")
-                let reading = value(property, "propValue")
-                let unit = value(property, "propUnit")
-                if !name.isEmpty {
-                    readingRow(name) {
-                        Text(reading.isEmpty ? unit : PlantReadingValue.displayValue(PlantReadingValue.withUnit(reading, unit: unit)))
-                            .foregroundColor(.secondary)
+        let statusLabel = equipmentStatuses[status] ?? status
+        let runningLabel = runningStatuses[running] ?? running
+        return VStack(spacing: 10) {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Text(field("equipmentname").isEmpty ? "设备档案" : field("equipmentname"))
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Spacer()
+                    if !runningLabel.isEmpty {
+                        statusPill(runningLabel, color: runningStatusColor(running))
+                    }
+                    if !statusLabel.isEmpty {
+                        statusPill(statusLabel, color: status == "1" ? Color(hex: 0x00897B) : .secondary)
                     }
                 }
+                .padding(14)
+                Divider().padding(.leading, 14)
+                detailRow("设备编号", field("equipmentcardid"))
+                detailRow("规格型号", model.isEmpty ? "暂未配置" : model)
+                detailRow("ABC分类", field("equipmentLevel", "levelname"))
+                detailRow("设备类型", configuredType.isEmpty ? field("equipmentClass", "name") : configuredType)
+                detailRow("工艺位置", field("processSection", "name"))
+                detailRow("所属厂区", field("unit", "name"), showDivider: false)
+            }
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
+            .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
+
+            if !properties.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(properties.indices, id: \.self) { idx in
+                        let property = properties[idx]
+                        let name = value(property, "propName")
+                        let reading = value(property, "propValue")
+                        let unit = value(property, "propUnit")
+                        if !name.isEmpty {
+                            readingRow(name, showDivider: idx < properties.count - 1) {
+                                Text(reading.isEmpty ? unit : PlantReadingValue.displayValue(PlantReadingValue.withUnit(reading, unit: unit)))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
+                .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
             }
         }
     }
 
-    private func detailRow(_ label: String, _ value: String) -> some View {
+    private func statusPill(_ title: String, color: Color) -> some View {
+        Text(title)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.12), in: Capsule())
+    }
+
+    private func runningStatusColor(_ code: String) -> Color {
+        switch code {
+        case "1": return Color(hex: 0x00897B)
+        case "2": return Color(hex: 0xE53935)
+        case "3": return Color(hex: 0xFB8C00)
+        default:  return .secondary
+        }
+    }
+
+    private func detailRow(_ label: String, _ value: String, showDivider: Bool = true) -> some View {
         VStack(spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(label)
                     .foregroundColor(.secondary)
-                    .frame(minWidth: 82, alignment: .leading)
+                    .frame(minWidth: 78, alignment: .leading)
                 Text(value.isEmpty ? "—" : value)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .font(.system(size: 15))
+            .font(.subheadline)
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
-            Divider().padding(.leading, 14)
+            if showDivider {
+                Divider().padding(.leading, 14)
+            }
         }
-        .background(Color.white)
     }
 
     private var recordTab: some View {
@@ -92,19 +141,28 @@ struct EquipmentCardScreen: View {
             if records.isEmpty {
                 listStatus(loading: loadingRecords, error: recordsError, empty: "暂无维修记录")
             } else {
-                ForEach(Array(records.enumerated()), id: \.offset) { _, record in
+                ForEach(records.indices, id: \.self) { idx in
+                    let record = records[idx]
                     VStack(alignment: .leading, spacing: 6) {
                         let problem = value(record, "problemcontent")
                         let result = value(record, "problemresult")
                         Text(problem.isEmpty ? value(record, "contents") : problem)
-                        if !result.isEmpty { Text(result).foregroundColor(.secondary) }
-                        Text(value(record, "insdt")).font(.caption).foregroundColor(.secondary)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                        if !result.isEmpty {
+                            Text(result)
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        }
+                        Text(value(record, "insdt"))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
-                    .font(.system(size: 15))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
-                    .background(Color.white)
-                    Divider().padding(.leading, 14)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
+                    .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
+                    .id(value(record, "id").isEmpty ? "rec-\(idx)" : value(record, "id"))
                 }
             }
         }
@@ -119,46 +177,59 @@ struct EquipmentCardScreen: View {
             if points.isEmpty {
                 listStatus(loading: loadingDetail, error: detailError, empty: "暂无测量点")
             } else {
-                ForEach(Array(points.enumerated()), id: \.offset) { _, point in
-                    let name = value(point, "parmname")
-                    let id = value(point, "id")
-                    let configuredSignal = value(point, "signalType")
-                    let signal = (configuredSignal.isEmpty ? value(point, "signaltype") : configuredSignal).uppercased()
-                    let digital = signal == "DI" || signal == "DO"
-                    let reading = value(point, "parmvalue")
-                    let display = digital || reading.isEmpty ? reading : reading + value(point, "unit")
-                    let row = readingRow(name) {
-                        PlantReadingValue(name: name, value: display, digital: digital)
-                    }
-                    if id.isEmpty {
-                        row
-                    } else {
-                        NavigationLink {
-                            PointHistoryScreen(pointId: id, pointName: name)
-                        } label: {
-                            row
+                VStack(spacing: 0) {
+                    ForEach(points.indices, id: \.self) { idx in
+                        let point = points[idx]
+                        let name = value(point, "parmname")
+                        let id = value(point, "id")
+                        let configuredSignal = value(point, "signalType")
+                        let signal = (configuredSignal.isEmpty ? value(point, "signaltype") : configuredSignal).uppercased()
+                        let digital = signal == "DI" || signal == "DO"
+                        let reading = value(point, "parmvalue")
+                        let display = digital || reading.isEmpty ? reading : reading + value(point, "unit")
+                        let row = readingRow(name, showDivider: idx < points.count - 1) {
+                            HStack(spacing: 6) {
+                                PlantReadingValue(name: name, value: display, digital: digital)
+                                if !id.isEmpty {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityHint("查看历史曲线")
+                        if id.isEmpty {
+                            row
+                        } else {
+                            NavigationLink {
+                                PointHistoryScreen(pointId: id, pointName: name)
+                            } label: {
+                                row
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityHint("查看历史曲线")
+                        }
                     }
                 }
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
+                .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
             }
         }
     }
 
-    private func readingRow<Reading: View>(_ name: String, @ViewBuilder reading: () -> Reading) -> some View {
+    private func readingRow<Reading: View>(_ name: String, showDivider: Bool = true, @ViewBuilder reading: () -> Reading) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 PlantReadingIcon(name: name)
                 Text(name).frame(maxWidth: .infinity, alignment: .leading)
                 reading()
             }
-            .font(.system(size: 16))
+            .font(.subheadline)
             .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            Divider().padding(.leading, 53)
+            .padding(.vertical, 12)
+            if showDivider {
+                Divider().padding(.leading, 50)
+            }
         }
-        .background(Color.white)
         .contentShape(Rectangle())
     }
 
@@ -193,6 +264,7 @@ struct EquipmentCardScreen: View {
         async let card: Void = loadDetail()
         async let repair: Void = loadRecords()
         _ = await (card, repair)
+        updatedAt = Date()
     }
 
     private func loadDetail() async {

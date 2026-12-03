@@ -82,7 +82,9 @@ struct GoodsPickerScreen: View {
                 return FormOption(id: id, name: name.isEmpty ? id : name)
             }
         } catch {
-            self.error = error.localizedDescription
+            if !Task.isCancelled && !(error is CancellationError) {
+                self.error = error.localizedDescription
+            }
         }
         loading = false
     }
@@ -212,7 +214,9 @@ struct UserPickerScreen: View {
             let selectedIDs = Set(preselected.map(\.id))
             users = preselected + directory.filter { !selectedIDs.contains($0.id) }
         } catch {
-            self.error = error.localizedDescription
+            if !Task.isCancelled && !(error is CancellationError) {
+                self.error = error.localizedDescription
+            }
         }
         loading = false
     }
@@ -265,7 +269,9 @@ struct SectionTreeScreen: View {
                 return FormOption(id: id, name: name.isEmpty ? id : name)
             }
         } catch {
-            self.error = error.localizedDescription
+            if !Task.isCancelled && !(error is CancellationError) {
+                self.error = error.localizedDescription
+            }
         }
         loading = false
     }
@@ -321,7 +327,9 @@ struct PointListBySection: View {
             }
             rows = arr.enumerated().map { GenericRow.from($0.element, index: $0.offset) }
         } catch {
-            self.error = error.localizedDescription
+            if !Task.isCancelled && !(error is CancellationError) {
+                self.error = error.localizedDescription
+            }
         }
         loading = false
     }

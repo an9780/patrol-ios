@@ -287,7 +287,9 @@ final class AppState: ObservableObject {
             }
             if orgUnits.isEmpty && plants.isEmpty { plantError = "暂无可选厂区" }
         } catch {
-            plantError = error.localizedDescription
+            if !Task.isCancelled && !(error is CancellationError) {
+                plantError = error.localizedDescription
+            }
         }
     }
 
@@ -434,7 +436,9 @@ struct LoginView: View {
                 .padding(.vertical, 20)
                 .frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
+            .dismissKeyboardOnDrag()
         }
+        .keyboardDoneToolbar()
         .background {
             LinearGradient(colors: [Color(hex: 0x155FBF), Color(hex: 0x237BDC)],
                            startPoint: .top, endPoint: .bottom)
@@ -452,9 +456,9 @@ struct LoginView: View {
         }) {
             StackNavigation {
                 List {
-                    Section(header: Text("网络")) {
+                    Section(header: Text("服务器环境")) {
                         Text(Net.shared.base)
-                        Text("内网地址待配置").foregroundColor(.secondary)
+                        Text("当前已连接正式运营平台").font(.footnote).foregroundColor(.secondary)
                     }
                     Button("关于软件") { showAbout = true }
                     #if DEBUG

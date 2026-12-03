@@ -13,58 +13,69 @@ struct DetailField: Identifiable {
     var id: String { key }
 }
 
-/// 把 JSON 字典转成可读行：已知字段翻译成中文，其余原样显示
+/// 把 JSON 字典转成可读行：按固定语义顺序翻译已知字段，过滤内部技术列，避免泄露英文数据库列名
 func makeDetailFields(_ d: [String: Any], order: [String: String] = [:]) -> [DetailField] {
-    let labels: [String: String] = order.merging([
-        "id": "编号",
-        "name": "名称",
-        "contents": "内容",
-        "content": "内容",
-        "describe": "描述",
-        "abnormityDescription": "异常描述",
-        "problemcontent": "问题内容",
-        "problemresult": "处理结果",
-        "remark": "备注",
-        "status": "状态",
-        "type": "类型",
-        "typeName": "类型",
-        "insdt": "创建时间",
-        "insuserName": "创建人",
-        "stdt": "开始时间",
-        "eddt": "结束时间",
-        "finishDt": "完成时间",
-        "maintenanceMan": "维保人",
-        "equipmentName": "设备",
-        "pSectionName": "工艺段",
-        "processSectionName": "工艺段",
-        "alarmLevel": "报警级别",
-        "alarmType": "报警类型",
-        "mpointName": "测点",
-        "unitName": "单位",
-        "work_evaluate": "工作评价",
-        "auditopinion": "审核意见",
-        "passstatus": "审核结果",
-    ]) { a, _ in a }
+    let defaultOrder: [(String, String)] = [
+        ("name", "名称"),
+        ("unitName", "单位"),
+        ("pSectionName", "工艺段"),
+        ("processSectionName", "工艺段"),
+        ("equipmentName", "设备"),
+        ("mpointName", "测点"),
+        ("typeName", "类型"),
+        ("type", "类型"),
+        ("status", "状态"),
+        ("alarmLevel", "报警级别"),
+        ("alarmType", "报警类型"),
+        ("contents", "内容"),
+        ("content", "内容"),
+        ("describe", "描述"),
+        ("abnormityDescription", "异常描述"),
+        ("problemcontent", "问题内容"),
+        ("problemresult", "处理结果"),
+        ("remark", "备注"),
+        ("maintenanceMan", "维保人"),
+        ("insuserName", "创建人"),
+        ("insdt", "创建时间"),
+        ("stdt", "开始时间"),
+        ("eddt", "结束时间"),
+        ("finishDt", "完成时间"),
+        ("passstatus", "审核结果"),
+        ("auditopinion", "审核意见"),
+        ("work_evaluate", "工作评价"),
+        ("id", "编号"),
+    ]
 
     var out: [DetailField] = []
     var used = Set<String>()
 
-    // 先按顺序输出已知字段
-    for (k, label) in labels {
-        guard !used.contains(k), let v = d[k] else { continue }
-        let s = stringify(v)
-        if s.isEmpty || s == "null" || s == "<null>" { continue }
+    func appendField(_ k: String, label: String) {
+        guard !used.contains(k), let v = d[k] else { return }
+        let s = stringify(v).trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty || s == "null" || s == "<null>" { return }
         out.append(DetailField(key: k, label: label, value: s))
         used.insert(k)
     }
-    // 其余标量字段
-    for (k, v) in d.sorted(by: { $0.key < $1.key }) {
-        if used.contains(k) { continue }
-        if v is [String: Any] || v is [[String: Any]] { continue }
-        let s = stringify(v)
-        if s.isEmpty || s == "null" || s == "<null>" || s == "0" || s == "false" { continue }
-        if k.hasPrefix("_") { continue }
-        out.append(DetailField(key: k, label: k, value: s))
+
+    // 1) 调用方显式传入的字段优先（按 key 稳定排序）
+    for k in order.keys.sorted() {
+        if let label = order[k] { appendField(k, label: label) }
+    }
+    // 2) 默认固定中文顺序字段
+    for (k, label) in defaultOrder {
+        appendField(k, label: label)
+    }
+    // 3) 兜底：若完全没有任何已知字段，再展示可读标量（过滤常见内部 ID/技术列）
+    if out.isEmpty {
+        let ignored = Set(["delFlag", "delflag", "version", "tenantId", "companyId", "companyid",
+                           "unitId", "unitid", "createUserId", "updateUserId", "processInstanceId", "taskId"])
+        for (k, v) in d.sorted(by: { $0.key < $1.key }) {
+            if used.contains(k) || ignored.contains(k) || k.hasPrefix("_") || k.lowercased().hasSuffix("id") { continue }
+            if v is [String: Any] || v is [[String: Any]] { continue }
+            let s = stringify(v).trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.isEmpty || s == "null" || s == "<null>" || s == "0" || s == "false" { continue }
+            out.append(DetailField(key: k, label: k, value: s))
+        }
     }
     return out
 }
@@ -114,7 +125,7 @@ final class DetailStore: ObservableObject {
         loading = true
         error = nil
         do {
-            let any = try await Net.shared.post(path, params)
+            let any = try await Net.shared.query(path, params)
             var d = Net.dict(any)
             // 常见包裹：result / data
             if let row = Net.array(d, key: "result").first { d = row }
@@ -123,7 +134,9 @@ final class DetailStore: ObservableObject {
             raw = d
             fields = makeDetailFields(d, order: labelOrder)
         } catch {
-            self.error = error.localizedDescription
+            if !Task.isCancelled && !(error is CancellationError) {
+                self.error = error.localizedDescription
+            }
         }
         loading = false
     }

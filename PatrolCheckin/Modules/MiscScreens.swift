@@ -577,9 +577,10 @@ struct KnowledgeDocScreen: View {
                                     .font(.system(size: 13)).foregroundColor(C.grayText)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .padding(5)
-                            .background(RoundedRectangle(cornerRadius: 3).fill(Color.white))
-                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .padding(10)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
+                            .shadow(color: .black.opacity(0.04), radius: 4, y: 1)
+                            .padding(.horizontal, 12).padding(.vertical, 4)
                         }
                         .buttonStyle(.plain)
                         .disabled(Net.str(r.raw, "id").isEmpty)
@@ -611,7 +612,9 @@ struct KnowledgeDocScreen: View {
             let arr = Self.extractRows(raw)
             rows = arr.enumerated().map { GenericRow.from($0.element, index: $0.offset) }
         } catch {
-            self.error = error.localizedDescription
+            if !Task.isCancelled && !(error is CancellationError) {
+                self.error = error.localizedDescription
+            }
         }
         loading = false
     }
@@ -652,27 +655,48 @@ struct EquipmentSearchScreen: View {
     @State private var activeKeyword = ""
     @State private var loading = false
     @State private var error: String?
+    @State private var updatedAt: Date?
 
     private let pageSize = 20
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
+            HStack(spacing: 8) {
                 Button { dismiss() } label: {
-                    Image(systemName: "arrow.left").foregroundColor(.white)
+                    Image(systemName: "arrow.left")
+                        .foregroundColor(.white)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("返回")
-                HStack {
+                HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").foregroundColor(C.sub)
                     TextField("点击输入名称搜索", text: $keyword)
                         .submitLabel(.search)
                         .onSubmit { Task { await search() } }
+                    if !keyword.isEmpty {
+                        Button {
+                            keyword = ""
+                            Task { await search() }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索")
+                    }
                 }
-                .padding(8).background(Color.white).clipShape(Capsule())
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.white, in: Capsule())
                 Button("搜索") { Task { await search() } }
-                    .foregroundColor(.white).disabled(loading)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundColor(.white)
+                    .frame(minHeight: 44)
+                    .padding(.trailing, 12)
+                    .disabled(loading)
             }
-            .padding(.horizontal, 14)
             .frame(height: 50)
             .background(C.bar, ignoresSafeAreaEdges: .top)
             if !sectionName.isEmpty {
@@ -681,29 +705,69 @@ struct EquipmentSearchScreen: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 14).padding(.top, 10)
             }
-            Menu {
-                Button("全部") { selectClass("") }
-                ForEach(classes) { item in
-                    Button(item.name) { selectClass(item.id) }
+            HStack(spacing: 8) {
+                Menu {
+                    Button("全部类型") { selectClass("") }
+                    ForEach(classes) { item in
+                        Button(item.name) { selectClass(item.id) }
+                    }
+                } label: {
+                    HStack {
+                        Text(classes.first { $0.id == equipmentClass }?.name ?? "全部类型")
+                            .font(.subheadline)
+                            .lineLimit(1)
+                        Spacer()
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(C.sub)
+                    }
+                    .foregroundColor(.primary)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 38)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 10))
                 }
-            } label: {
-                HStack {
-                    Text(classes.first { $0.id == equipmentClass }?.name ?? "全部")
-                    Spacer()
-                    Image(systemName: "chevron.down").foregroundColor(C.sub)
-                }
-                .foregroundColor(.black)
-                .padding(.horizontal, 14)
-                .frame(minHeight: 38)
-                .background(Color.white)
-            }
-            .disabled(loading)
-            .padding(8)
+                .disabled(loading)
 
-            PullRefreshScrollView(refresh: { await search() }) {
-                LazyVStack(spacing: 8) {
-                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                if onSelect == nil && app.orgUnits.count > 1 {
+                    Menu {
+                        ForEach(app.orgUnits) { node in
+                            Button {
+                                if app.unit != node.id {
+                                    Haptics.selection()
+                                    app.unit = node.id
+                                }
+                            } label: {
+                                let indent = String(repeating: "　", count: min(node.depth, 3))
+                                let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                let label = "\(indent)\(prefix)\(node.name)"
+                                if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                                else { Text(label) }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(app.unitName)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(C.bar)
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: 130, minHeight: 38)
+                        .background(C.bar.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            PullRefreshScrollView(updatedAt: updatedAt, refresh: { await search() }) {
+                LazyVStack(spacing: 10) {
+                    ForEach(rows.indices, id: \.self) { idx in
+                        let row = rows[idx]
                         let name = Net.str(row, "equipmentname")
+                        let rowID = Net.str(row, "id").isEmpty ? "eq-\(idx)" : Net.str(row, "id")
                         if let onSelect = onSelect {
                             Button {
                                 onSelect(row)
@@ -713,6 +777,7 @@ struct EquipmentSearchScreen: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .id(rowID)
                         } else {
                             NavigationLink {
                                 EquipmentCardScreen(equipment: row)
@@ -720,6 +785,7 @@ struct EquipmentSearchScreen: View {
                                 equipmentRow(row, name: name)
                             }
                             .buttonStyle(.plain)
+                            .id(rowID)
                         }
                     }
                     if loading { ProgressView().padding() }
@@ -735,14 +801,15 @@ struct EquipmentSearchScreen: View {
                             .padding(8)
                     }
                 }
-                .padding(.horizontal, 7)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 16)
             }
         }
-        .background(C.bg)
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
-        .task(id: app.unit) {
+        .task(id: [app.unit, String(app.foregroundRefresh)]) {
             async let list: Void = search()
             async let filters: Void = loadClasses()
             _ = await (list, filters)
@@ -786,9 +853,8 @@ struct EquipmentSearchScreen: View {
             .padding(12)
         }
         .foregroundColor(.black)
-        .background(Color.white)
-        .clipShape(RoundedRectangle(cornerRadius: 5))
-        .shadow(color: .black.opacity(0.1), radius: 2, y: 1)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
+        .shadow(color: .black.opacity(0.05), radius: 6, y: 2)
     }
 
     private func badge(_ name: String, color: Color) -> some View {
@@ -849,6 +915,7 @@ struct EquipmentSearchScreen: View {
             rows = current
             page = requestedPage
             activeKeyword = query
+            if !nextPage { updatedAt = Date() }
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
             hasMore = !received.isEmpty && (total > 0 ? page * pageSize < total : received.count == pageSize)
         } catch {

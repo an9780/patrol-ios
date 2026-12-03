@@ -64,35 +64,41 @@ final class SparePartStore: ObservableObject {
                 else if let r = d["result"] as? [String: Any],
                         let a = r["rows"] as? [[String: Any]] { rows = a }
             }
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            if !Task.isCancelled && !(error is CancellationError) {
+                self.error = error.localizedDescription
+            }
+        }
         loading = false
     }
 }
 
 struct SparePartScreen: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.dismiss) private var dismiss
     @StateObject private var store = SparePartStore()
     @State private var qty: [Int: String] = [:]
     @State private var picked: Set<Int> = []
 
     var body: some View {
         VStack(spacing: 0) {
-            ZStack {
-                C.bar
-                Text("备件").font(.system(size: 15)).foregroundColor(.white)
-            }
-            .frame(height: 50)
-            .background(C.bar, ignoresSafeAreaEdges: .top)
+            BlueHeader(title: "备件", back: { dismiss() })
 
             if store.loading && store.rows.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if store.rows.isEmpty {
-                EmptyHint(text: store.error ?? "暂无备件")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 10) {
+                    EmptyHint(text: store.error ?? "暂无备件")
+                    if store.error != nil {
+                        Button("重试") { Task { await store.load(unit: app.unit) } }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(store.rows.enumerated()), id: \.offset) { idx, d in
+                        ForEach(store.rows.indices, id: \.self) { idx in
+                            let d = store.rows[idx]
                             SparePartRow(
                                 name: Net.str(d, "name"),
                                 quantity: Binding(
@@ -101,16 +107,19 @@ struct SparePartScreen: View {
                                 checked: Binding(
                                     get: { picked.contains(idx) },
                                     set: { if $0 { picked.insert(idx) } else { picked.remove(idx) } }))
+                            .id(Net.str(d, "id").isEmpty ? "sp-\(idx)" : Net.str(d, "id"))
                         }
                     }
                     .padding(.vertical, 4)
                 }
+                .refreshable { await store.load(unit: app.unit) }
                 .background(C.bg)
             }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
-        .task { await store.load(unit: app.unit) }
+        .task(id: app.unit) { await store.load(unit: app.unit) }
     }
 }

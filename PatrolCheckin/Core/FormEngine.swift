@@ -138,7 +138,8 @@ final class FormStore: ObservableObject {
     func loadOptions(field: String, path: String, params: [String: String],
                      idKey: String = "id", nameKey: String = "name") async {
         do {
-            let raw = try await Net.shared.post(path, params)
+            let raw = try await Net.shared.query(path, params)
+            try Task.checkCancellation()
             var arr: [[String: Any]] = []
             if let d = raw as? [String: Any] {
                 for k in ["rows", "result", "content1", "list", "data"] {
@@ -155,7 +156,9 @@ final class FormStore: ObservableObject {
                 return FormOption(id: id, name: name.isEmpty ? id : name)
             }
         } catch {
-            self.error = error.localizedDescription
+            if !Task.isCancelled && !(error is CancellationError) {
+                self.error = error.localizedDescription
+            }
         }
     }
 

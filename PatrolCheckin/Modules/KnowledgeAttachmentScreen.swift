@@ -23,7 +23,12 @@ struct KnowledgeAttachmentScreen: View {
             BlueHeader(title: title, back: { dismiss() })
             List {
                 if loading { ProgressView("正在读取附件") }
-                if let error = error { Text(error).foregroundColor(.red) }
+                if let error = error {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(error).foregroundColor(.red)
+                        Button("重试") { Task { await load() } }
+                    }
+                }
                 if !loading && error == nil && attachments.isEmpty {
                     Text("暂无附件").foregroundColor(.secondary)
                 }
@@ -31,16 +36,27 @@ struct KnowledgeAttachmentScreen: View {
                     Button {
                         Task { await open(file) }
                     } label: {
-                        HStack {
-                            Label(file.name, systemImage: "doc")
+                        HStack(spacing: 10) {
+                            Image(systemName: iconName(for: file.name))
+                                .foregroundStyle(C.bar)
+                                .frame(width: 24)
+                            Text(file.name)
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
                             Spacer()
                             if downloadingPath == file.path {
                                 ProgressView()
+                            } else {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
                             }
                         }
+                        .padding(.vertical, 2)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(downloadingPath != nil && downloadingPath != file.path)
                 }
             }
             .refreshable { await load() }
@@ -48,6 +64,18 @@ struct KnowledgeAttachmentScreen: View {
         .navigationBarHidden(true)
         .task { await load() }
         .quickLookPreview($preview)
+    }
+
+    private func iconName(for filename: String) -> String {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        switch ext {
+        case "pdf": return "doc.richtext.fill"
+        case "xls", "xlsx", "csv": return "tablecells.fill"
+        case "doc", "docx": return "doc.text.fill"
+        case "ppt", "pptx": return "rectangle.on.rectangle.angled"
+        case "jpg", "jpeg", "png", "heic", "webp": return "photo.fill"
+        default: return "doc.fill"
+        }
     }
 
     private func load() async {

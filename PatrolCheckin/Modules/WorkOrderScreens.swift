@@ -304,6 +304,7 @@ struct FaultAuditScreen: View {
         }
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
+        .dismissKeyboardOnDrag()
         .task(id: order.id) { await load() }
         .task(id: routeRequest) { if routeRequest != nil { await readRoutes() } }
         .task(id: recordID) {
@@ -992,6 +993,7 @@ private struct MaintainResultScreen: View {
         }
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
+        .dismissKeyboardOnDrag()
     }
 
     private func submit() async {
@@ -1078,6 +1080,7 @@ struct MaintainFillScreen: View {
         }
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
+        .dismissKeyboardOnDrag()
         .onChange(of: start) { value in if end < value { end = value } }
         .push(isPresented: $chooseEquipment) {
             EquipmentSearchScreen(onSelect: { row in

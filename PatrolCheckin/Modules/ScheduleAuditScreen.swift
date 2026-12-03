@@ -127,6 +127,7 @@ struct ScheduleAuditScreen: View {
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
+        .dismissKeyboardOnDrag()
         .interactiveDismissDisabled(busy)
         .task {
             if previewOnly { loading = false }
@@ -394,7 +395,9 @@ struct ScheduleAuditScreen: View {
             workTasks = Net.array(result, key: "workTasks")
             route = routes.first?.id ?? ""
         } catch {
-            loadError = error.localizedDescription
+            if !Task.isCancelled && !(error is CancellationError) {
+                loadError = error.localizedDescription
+            }
         }
     }
 

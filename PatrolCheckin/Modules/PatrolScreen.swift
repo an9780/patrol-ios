@@ -397,7 +397,7 @@ struct PatrolScreen: View {
                 taskList
             }
         }
-        .task { await store.load(unit: app.unit, date: app.date) }
+        .task(id: app.unit) { await store.load(unit: app.unit, date: app.date) }
         .onChange(of: app.foregroundRefresh) { _ in
             guard listVisible else { return }
             Task { await store.load(unit: app.unit, date: app.date) }
@@ -419,19 +419,59 @@ struct PatrolScreen: View {
         VStack(spacing: 0) {
             // 标题栏
             BlueHeader(title: store.demonstration ? "本地演示 · 今日巡检任务" : "今日巡检任务",
-                       trailing: AnyView(Button {
-                           Task { await store.load(unit: app.unit, date: app.date) }
-                       } label: {
-                           Image(systemName: "arrow.clockwise")
-                               .font(.system(size: 15)).foregroundColor(.white)
-                       }))
+                       trailing: AnyView(
+                           HStack(spacing: 4) {
+                               if !store.demonstration && app.orgUnits.count > 1 {
+                                   Menu {
+                                       ForEach(app.orgUnits) { node in
+                                           Button {
+                                               if app.unit != node.id {
+                                                   Haptics.selection()
+                                                   app.unit = node.id
+                                               }
+                                           } label: {
+                                               let indent = String(repeating: "　", count: min(node.depth, 3))
+                                               let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                               let label = "\(indent)\(prefix)\(node.name)"
+                                               if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                                               else { Text(label) }
+                                           }
+                                       }
+                                   } label: {
+                                       HStack(spacing: 2) {
+                                           Text(app.unitName)
+                                               .font(.caption)
+                                               .lineLimit(1)
+                                           Image(systemName: "chevron.down")
+                                               .font(.system(size: 9, weight: .semibold))
+                                       }
+                                       .foregroundColor(.white)
+                                       .padding(.horizontal, 8)
+                                       .frame(maxWidth: 96, minHeight: 44)
+                                   }
+                               }
+                               Button {
+                                   Task { await store.load(unit: app.unit, date: app.date) }
+                               } label: {
+                                   Image(systemName: "arrow.clockwise")
+                                       .font(.system(size: 15))
+                                       .foregroundColor(.white)
+                                       .frame(width: 40, height: 44)
+                                       .contentShape(Rectangle())
+                               }
+                               .buttonStyle(.plain)
+                               .accessibilityLabel("刷新任务")
+                           }
+                       ))
                 .overlay(alignment: .leading) {
                     if !store.demonstration {
                         Button { dismiss() } label: {
                             Image(systemName: "arrow.left")
                                 .foregroundColor(.white)
                                 .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                         .accessibilityLabel("返回主页")
                     }
                 }
@@ -600,6 +640,7 @@ struct PatrolDetailScreen: View {
     @State private var pointErrors: [String: String] = [:]
     @State private var equipmentPoint: Point?
     @State private var isVisible = false
+    @State private var draftRemarksPreview = ""
 
     private var shift: Shift? { store.shifts.first { $0.id == shiftId } }
     private var submittingShift: Bool { store.submittingShiftID == shiftId }
@@ -607,6 +648,7 @@ struct PatrolDetailScreen: View {
 
     var body: some View {
         let s = shift
+        let displayedRemarks = (s?.workResult.isEmpty == false ? s?.workResult : nil) ?? draftRemarksPreview
         VStack(spacing: 0) {
             // 蓝色渐变头部
             VStack(alignment: .leading, spacing: 0) {
@@ -615,62 +657,77 @@ struct PatrolDetailScreen: View {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 18, weight: .medium))
                             .foregroundColor(.white)
-                            .frame(width: 30, height: 30)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .accessibilityLabel("返回任务列表")
                     .disabled(submittingShift)
                     Spacer()
                     Text("任务详情")
-                        .font(.system(size: 15)).foregroundColor(.white)
+                        .font(.system(size: 16, weight: .medium)).foregroundColor(.white)
                         .frame(height: 50)
                     Spacer()
-                    Color.clear.frame(width: 30, height: 30)
+                    Color.clear.frame(width: 44, height: 44)
                 }
 
                 Text(s?.name ?? "")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundColor(.white)
-                    .padding(.horizontal, 30)
-                    .frame(height: 30, alignment: .leading)
+                    .padding(.horizontal, 24)
+                    .frame(height: 28, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text("任务时间：" + (s?.rangeText ?? ""))
                     .font(.system(size: 13))
-                    .foregroundColor(Color(hex: 0xCACACA))
-                    .padding(.horizontal, 30)
-                    .frame(height: 30, alignment: .leading)
+                    .foregroundColor(.white.opacity(0.82))
+                    .padding(.horizontal, 24)
+                    .frame(height: 24, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 8)
+                    .padding(.top, 4)
 
                 Text("内容：" + (s?.content ?? ""))
                     .font(.system(size: 14))
                     .foregroundColor(.white)
-                    .padding(.horizontal, 30)
-                    .padding(.bottom, s == nil ? 20 : 8)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 2)
+                    .padding(.bottom, s == nil ? 20 : 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 if let s {
-                    TimelineView(.everyMinute) { clock in
-                        Text(s.phase(at: clock.date).rawValue).fontWeight(.semibold)
-                        .font(.footnote)
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 30)
-                        .padding(.bottom, 6)
+                    HStack(spacing: 10) {
+                        TimelineView(.everyMinute) { clock in
+                            Text(s.phase(at: clock.date).rawValue)
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.white.opacity(0.20), in: Capsule())
+                        }
+                        if !s.points.isEmpty {
+                            Text("已完成 \(s.doneCount) / \(s.points.count) 点位")
+                                .font(.caption.weight(.medium))
+                                .monospacedDigit()
+                                .foregroundColor(.white.opacity(0.92))
+                        }
+                        Spacer()
                     }
-                    if !s.workResult.isEmpty {
-                        Text("备注：" + s.workResult)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 6)
+
+                    if !displayedRemarks.isEmpty {
+                        Text("备注：" + displayedRemarks)
                             .font(.footnote)
-                            .foregroundColor(.white)
+                            .foregroundColor(.white.opacity(0.92))
                             .lineLimit(2)
-                            .padding(.horizontal, 30)
+                            .padding(.horizontal, 24)
                     }
                     Spacer(minLength: 0).frame(height: 22)
                 }
             }
             .background(C.bar, ignoresSafeAreaEdges: .top)
 
-            // 白色点位区（顶部圆角 10）
+            // 白色点位区（顶部圆角 10，支持下拉刷新协同点位）
             ScrollView {
                 if loadingDetails {
                     ProgressView().padding()
@@ -689,6 +746,7 @@ struct PatrolDetailScreen: View {
                 .padding(.horizontal, 5)
                 .padding(.top, 15)
             }
+            .refreshable { await loadDetails() }
             .background(
                 RoundCorners(corners: [.topLeft, .topRight], radius: 10)
                     .fill(Color.white)
@@ -743,9 +801,15 @@ struct PatrolDetailScreen: View {
         }
         .background(Color.white, ignoresSafeAreaEdges: .bottom)
         .navigationBarHidden(true)
-        .onAppear { isVisible = true }
+        .onAppear {
+            isVisible = true
+            draftRemarksPreview = currentRemarks
+        }
         .onDisappear { isVisible = false }
-        .task(id: shiftId) { await loadDetails() }
+        .task(id: shiftId) {
+            draftRemarksPreview = currentRemarks
+            await loadDetails()
+        }
         .alert("确认提交巡检任务", isPresented: $confirmSubmission) {
             Button("取消", role: .cancel) { }
             Button("提交") { Task { await submit(remarks: pendingRemarks) } }
@@ -770,9 +834,11 @@ struct PatrolDetailScreen: View {
         }
         .overlay {
             if showRemarks {
-                TaskRemarksDialog(recordId: shiftId, isPresented: $showRemarks)
-                    .environmentObject(app)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                TaskRemarksDialog(recordId: shiftId, isPresented: $showRemarks) {
+                    draftRemarksPreview = currentRemarks
+                }
+                .environmentObject(app)
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
             }
         }
         .animation(.easeInOut(duration: 0.18), value: showRemarks)
