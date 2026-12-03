@@ -172,15 +172,18 @@ struct HomeScreen: View {
         }
         .refreshable {
             pullRefreshTick += 1
-            await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit)
+            if !app.isAggregateUnit {
+                await store.load(unit: app.unit, date: app.date, isAggregate: false)
+            }
         }
         .background(app.isAggregateUnit ? Color(uiColor: .systemGroupedBackground) : Color.white, ignoresSafeAreaEdges: [])
         .navigationBarHidden(true)
         .push(item: $destination) { target in
             moduleView(for: target)
         }
-        .task(id: [app.unit, String(app.foregroundRefresh)]) {
-            await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit)
+        .task(id: [app.unit, String(app.foregroundRefresh), String(app.isAggregateUnit)]) {
+            guard !app.isAggregateUnit else { return }
+            await store.load(unit: app.unit, date: app.date, isAggregate: false)
         }
     }
 

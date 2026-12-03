@@ -5,16 +5,20 @@ struct PatrolLocationFix {
     let coordinate: CLLocationCoordinate2D
     let timestamp: Date
 
-    func payload(for recordID: String, workerID: String) -> [String: String] {
-        let position = Self.baiduCoordinate(from: coordinate)
+    private static let payloadFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter
+    }()
+
+    func payload(for recordID: String, workerID: String) -> [String: String] {
+        let position = Self.baiduCoordinate(from: coordinate)
         return [
             "latitude": String(position.latitude),
             "longitude": String(position.longitude),
-            "insdt": formatter.string(from: timestamp),
+            "insdt": Self.payloadFormatter.string(from: timestamp),
             "insuser": workerID,
             "time": String(Int64(timestamp.timeIntervalSince1970 * 1000)),
             "patrolRecordId": recordID
@@ -59,7 +63,7 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
     private var result: CheckedContinuation<PatrolLocationFix, Error>?
     private var timeout: Task<Void, Never>?
 
-    init(desiredAccuracy: CLLocationAccuracy = kCLLocationAccuracyBest) {
+    init(desiredAccuracy: CLLocationAccuracy = kCLLocationAccuracyNearestTenMeters) {
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = desiredAccuracy
@@ -89,6 +93,15 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
         guard result != nil else { return }
         switch manager.authorizationStatus {
         case .authorizedWhenInUse, .authorizedAlways:
+            if let cached = manager.location,
+               CLLocationCoordinate2DIsValid(cached.coordinate),
+               cached.horizontalAccuracy >= 0, cached.horizontalAccuracy <= 100,
+               abs(cached.timestamp.timeIntervalSinceNow) <= 20,
+               (73.66...135.05).contains(cached.coordinate.longitude),
+               (3.86...53.55).contains(cached.coordinate.latitude) {
+                finish(.success(PatrolLocationFix(coordinate: cached.coordinate, timestamp: cached.timestamp)))
+                return
+            }
             guard timeout == nil else { return }
             manager.requestLocation()
             timeout = Task { [weak self] in

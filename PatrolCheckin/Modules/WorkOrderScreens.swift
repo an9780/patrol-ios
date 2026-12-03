@@ -667,16 +667,12 @@ struct FaultAuditScreen: View {
                 fields["passstatus"] = passed ? "true" : "false"
                 if !passed { fields["auditopinion"] = reason }
             } else {
-                let format = DateFormatter()
-                format.locale = Locale(identifier: "en_US_POSIX")
-                format.timeZone = TimeZone(identifier: "Asia/Shanghai")
-                format.dateFormat = "yyyy-MM-dd HH:mm:ss"
                 fields["actualMoney"] = NSDecimalNumber(decimal: amount).stringValue
                 fields["fieldName"] = node == .handle ? "" : "maintenanceMan"
                 fields["fieldValue"] = ""
                 fields["details"] = try jsonString([["id": "", "handledetail": result,
                     "detailsupplement": materials.trimmingCharacters(in: .whitespacesAndNewlines),
-                    "handledt": format.string(from: serviceDate)]])
+                    "handledt": WorkOrderTimestamp.formatter.string(from: serviceDate)]])
             }
             let endpoint = audit ? "SIPAIIS_Equipment/maintenance/doAuditDetail.do"
                 : "SIPAIIS_Equipment/maintenance/doHandleDetail.do"
@@ -1004,14 +1000,10 @@ private struct MaintainResultScreen: View {
         busy = true
         error = nil
         defer { busy = false }
-        let format = DateFormatter()
-        format.locale = Locale(identifier: "en_US_POSIX")
-        format.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        format.dateFormat = "yyyy-MM-dd HH:mm:ss"
         do {
             let raw = try await Net.shared.postJSON("SIPAIIS_Equipment/maintenance/updateDetailNoFlow.do", [
                 "id": entryID, "maintenanceid": maintenanceID, "status": "1",
-                "problemresult": outcome, "solvetime": format.string(from: completed)
+                "problemresult": outcome, "solvetime": WorkOrderTimestamp.formatter.string(from: completed)
             ])
             guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "后台未确认保养结果")) }
             app.show("保养结果已提交")
@@ -1019,6 +1011,16 @@ private struct MaintainResultScreen: View {
             dismiss()
         } catch { self.error = error.localizedDescription }
     }
+}
+
+private enum WorkOrderTimestamp {
+    static let formatter: DateFormatter = {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        format.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return format
+    }()
 }
 
 struct MaintainFillScreen: View {
@@ -1098,16 +1100,13 @@ struct MaintainFillScreen: View {
         busy = true
         error = nil
         defer { busy = false }
-        let format = DateFormatter()
-        format.locale = Locale(identifier: "en_US_POSIX")
-        format.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        format.dateFormat = "yyyy-MM-dd HH:mm:ss"
         do {
             let raw = try await Net.shared.postJSON(
                 "SIPAIIS_Equipment/maintenance/insetMaintenanceDetailNoFlow.do",
                 ["maintenanceId": "", "maintenanceid": maintenanceId, "equipmentId": equipment.id,
                  "maintenanceMan": staff.map(\.id).joined(separator: ","),
-                 "startDate": format.string(from: start), "plannedenddt": format.string(from: end),
+                 "startDate": WorkOrderTimestamp.formatter.string(from: start),
+                 "plannedenddt": WorkOrderTimestamp.formatter.string(from: end),
                  "planMoney": amount, "problemcontent": instructions.trimmingCharacters(in: .whitespacesAndNewlines)])
             guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "后台未确认保养明细")) }
             app.show("保养明细已提交")

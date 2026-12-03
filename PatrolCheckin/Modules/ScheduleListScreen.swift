@@ -8,6 +8,7 @@ final class ScheduleListStore: ObservableObject {
     @Published var loading = false
     @Published var error: String?
     @Published private(set) var hasMore = false
+    @Published private(set) var updatedAt: Date?
     private var page = 0
     private var requestNumber = 0
     private var filters: [String: String] = [:]
@@ -52,6 +53,7 @@ final class ScheduleListStore: ObservableObject {
             })
             rows = existing
             page = requestedPage
+            if requestedPage == 1 { updatedAt = Date() }
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
             hasMore = !incoming.isEmpty && (total > 0 ? page * pageSize < total : incoming.count == pageSize)
         } catch {
@@ -95,7 +97,8 @@ struct ScheduleListScreen: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
 
-            PullRefreshScrollView(centerShortContent: store.rows.isEmpty,
+            PullRefreshScrollView(updatedAt: store.updatedAt,
+                                  centerShortContent: store.rows.isEmpty,
                                   refresh: { await store.load(unit: app.unit, keyword: keyword) }) {
                 if store.loading && store.rows.isEmpty {
                     ProgressView()
@@ -108,7 +111,8 @@ struct ScheduleListScreen: View {
                     }
                 } else {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(store.rows.enumerated()), id: \.offset) { _, d in
+                        ForEach(store.rows.indices, id: \.self) { index in
+                            let d = store.rows[index]
                             NavigationLink {
                                 DispatchDetailScreen(
                                     orderId: Net.str(d, "id"),
@@ -121,6 +125,7 @@ struct ScheduleListScreen: View {
                                 card(d)
                             }
                             .buttonStyle(.plain)
+                            .id(Net.str(d, "id").isEmpty ? "sched-\(index)" : Net.str(d, "id"))
                         }
                         if store.loading {
                             ProgressView().padding()

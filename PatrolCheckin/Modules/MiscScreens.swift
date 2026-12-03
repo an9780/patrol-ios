@@ -46,7 +46,7 @@ struct SettingsScreen: View {
 
 struct ChangePasswordScreen: View {
     @EnvironmentObject var app: AppState
-    @Environment(\.presentationMode) private var presentation
+    @Environment(\.dismiss) private var dismiss
 
     @State private var oldPwd = ""
     @State private var newPwd = ""
@@ -86,7 +86,7 @@ struct ChangePasswordScreen: View {
             .keyboardDoneToolbar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { presentation.wrappedValue.dismiss() }
+                    Button("关闭") { dismiss() }
                 }
             }
         }

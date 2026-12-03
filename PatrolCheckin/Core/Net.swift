@@ -33,6 +33,7 @@ final class Net {
     private var tokenRevision = 0
     private var refreshTask: Task<Void, Error>?
     private var lastRefreshAttempt: TimeInterval?
+    var onSessionExpired: (() -> Void)?
 
     init(session: URLSession? = nil, base: String = Net.server) {
         self.base = base
@@ -375,12 +376,49 @@ final class Net {
         return url
     }
 
-    private func send(_ req: URLRequest, acceptsPlainSuccess: Bool = false) async throws -> Any {
-        let (data, resp) = try await session.data(for: req)
+    private func notifySessionExpiredIfNeeded(identity: UUID) {
+        guard identity == sessionID else { return }
+        onSessionExpired?()
+    }
+
+    private static func friendlyNetworkError(_ error: Error) -> Error {
+        if error is CancellationError { return error }
+        guard let urlError = error as? URLError else { return error }
+        switch urlError.code {
+        case .cancelled:
+            return CancellationError()
+        case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff:
+            return APIError.message("当前无网络连接，请检查手机网络或 Wi-Fi 后重试")
+        case .timedOut:
+            return APIError.message("服务器响应超时，请稍后重试")
+        case .networkConnectionLost:
+            return APIError.message("网络连接中断，请下拉或点击重试")
+        case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+            return APIError.message("暂时无法连接服务器，请检查网络后重试")
+        case .secureConnectionFailed, .serverCertificateUntrusted:
+            return APIError.message("安全连接失败，请检查手机系统时间或网络环境")
+        default:
+            return error
+        }
+    }
+
+    private func send(_ req: URLRequest, acceptsPlainSuccess: Bool = false,
+                      notifyOnAuthFailure: Bool = true) async throws -> Any {
+        let identity = sessionID
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await session.data(for: req)
+        } catch {
+            throw Self.friendlyNetworkError(error)
+        }
         guard let http = resp as? HTTPURLResponse else {
             throw APIError.message("无响应")
         }
-        if http.statusCode == 401 { throw APIError.authenticationRequired }
+        if http.statusCode == 401 {
+            if notifyOnAuthFailure { notifySessionExpiredIfNeeded(identity: identity) }
+            throw APIError.authenticationRequired
+        }
         guard http.statusCode == 200 else {
             if let decoded = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
                 let serverMsg = Self.message(decoded, fallback: "")
@@ -411,12 +449,26 @@ final class Net {
         throw APIError.message(String(s.prefix(120)))
     }
 
+    private func sendQueryWithTransientRetry(_ request: URLRequest) async throws -> Any {
+        do {
+            return try await send(request, notifyOnAuthFailure: false)
+        } catch let error as APIError {
+            if case .message(let msg) = error,
+               msg == "网络连接中断，请下拉或点击重试" || msg == "服务器响应超时，请稍后重试" {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                try Task.checkCancellation()
+                return try await send(request, notifyOnAuthFailure: false)
+            }
+            throw error
+        }
+    }
+
     private func sendQuery(_ request: URLRequest) async throws -> Any {
         let identity = sessionID
         let revision = tokenRevision
         var originalResponse: Any?
         do {
-            let response = try await send(request)
+            let response = try await sendQueryWithTransientRetry(request)
             try Task.checkCancellation()
             guard identity == sessionID else { throw CancellationError() }
             if !Self.explicitlyExpired(response) {
@@ -437,15 +489,19 @@ final class Net {
             if let originalResponse {
                 throw APIError.message(Self.message(originalResponse, fallback: "数据加载失败"))
             }
+            notifySessionExpiredIfNeeded(identity: identity)
             throw APIError.authenticationRequired
         }
 
         var retry = request
         retry.setValue(token, forHTTPHeaderField: "token")
-        let response = try await send(retry)
+        let response = try await send(retry, notifyOnAuthFailure: true)
         try Task.checkCancellation()
         guard identity == sessionID else { throw CancellationError() }
-        if Self.explicitlyExpired(response) { throw APIError.authenticationRequired }
+        if Self.explicitlyExpired(response) {
+            notifySessionExpiredIfNeeded(identity: identity)
+            throw APIError.authenticationRequired
+        }
         let body = Self.dict(response)
         if body.count == 1, Self.int(body, "code") == 10001 {
             throw APIError.message(Self.message(response, fallback: "数据加载失败"))

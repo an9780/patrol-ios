@@ -15,7 +15,7 @@ struct RoutePickerSheet: View {
     let pass: Bool
     var onConfirm: (RouteOption?, [FormOption]) -> Void
 
-    @Environment(\.presentationMode) private var presentation
+    @Environment(\.dismiss) private var dismiss
     @State private var routes: [RouteOption] = []
     @State private var users: [FormOption] = []
     @State private var selectedRoute: RouteOption?
@@ -75,7 +75,7 @@ struct RoutePickerSheet: View {
 
                 Button {
                     onConfirm(selectedRoute, users.filter { selectedUsers.contains($0.id) })
-                    presentation.wrappedValue.dismiss()
+                    dismiss()
                 } label: {
                     Text(selectedRoute == nil ? "不指定节点，直接提交" : "确认转交")
                         .frame(maxWidth: .infinity).padding(.vertical, 14)
@@ -87,7 +87,7 @@ struct RoutePickerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { presentation.wrappedValue.dismiss() }
+                    Button("取消") { dismiss() }
                 }
             }
             .task { await loadRoutes() }

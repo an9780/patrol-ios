@@ -9,6 +9,7 @@ final class AlarmStore: ObservableObject {
     @Published var loading = false
     @Published var error: String?
     @Published private(set) var hasMore = false
+    @Published private(set) var updatedAt: Date?
     private var page = 0
     private var filters: [String: String] = [:]
     private var knownAlarmKeys: Set<String> = []
@@ -68,10 +69,21 @@ final class AlarmStore: ObservableObject {
                 throw APIError.message("后台未返回报警记录列表")
             }
             if nextPage == 1 {
-                rows = received
-                notifyIfNewAlarms(received)
+                var seen = Set<String>()
+                rows = received.enumerated().compactMap { idx, item in
+                    let k = Net.str(item, "id")
+                    let key = k.isEmpty ? "row-\(idx)-\(Net.str(item, "alarmTime"))" : k
+                    return seen.insert(key).inserted ? item : nil
+                }
+                updatedAt = Date()
+                notifyIfNewAlarms(rows)
+            } else {
+                var seen = Set(rows.map { Net.str($0, "id") }.filter { !$0.isEmpty })
+                rows.append(contentsOf: received.filter {
+                    let k = Net.str($0, "id")
+                    return k.isEmpty || seen.insert(k).inserted
+                })
             }
-            else { rows.append(contentsOf: received) }
             page = nextPage
             let total = result["total"] ?? root["total"]
             let count = total.flatMap { Int(String(describing: $0)) }
@@ -191,7 +203,8 @@ struct AlarmScreen: View {
             if let confirmationError {
                 Text(confirmationError).font(.footnote).foregroundStyle(.red).padding(.horizontal)
             }
-            PullRefreshScrollView(centerShortContent: store.rows.isEmpty,
+            PullRefreshScrollView(updatedAt: store.updatedAt,
+                                  centerShortContent: store.rows.isEmpty,
                                   refresh: { await reload() }) {
                 if store.loading && store.rows.isEmpty {
                     ProgressView()
@@ -207,8 +220,10 @@ struct AlarmScreen: View {
                     }
                 } else {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(store.rows.enumerated()), id: \.offset) { _, d in
+                        ForEach(store.rows.indices, id: \.self) { idx in
+                            let d = store.rows[idx]
                             alarmRow(d)
+                                .id(Net.str(d, "id").isEmpty ? "alarm-\(idx)-\(Net.str(d, "alarmTime"))" : Net.str(d, "id"))
                         }
                         if store.loading {
                             ProgressView().padding()

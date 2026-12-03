@@ -5,7 +5,7 @@ import UIKit
 
 struct GoodsPickerScreen: View {
     @EnvironmentObject var app: AppState
-    @Environment(\.presentationMode) private var presentation
+    @Environment(\.dismiss) private var dismiss
 
     let onPick: (FormOption) -> Void
 
@@ -37,7 +37,7 @@ struct GoodsPickerScreen: View {
                     List(rows) { o in
                         Button {
                             onPick(o)
-                            presentation.wrappedValue.dismiss()
+                            dismiss()
                         } label: {
                             SelectableGreenRow(title: o.name, checked: false)
                         }
@@ -55,7 +55,7 @@ struct GoodsPickerScreen: View {
             .keyboardDoneToolbar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { presentation.wrappedValue.dismiss() }
+                    Button("关闭") { dismiss() }
                 }
             }
             .task { await search() }
@@ -92,7 +92,7 @@ struct GoodsPickerScreen: View {
 
 struct UserPickerScreen: View {
     @EnvironmentObject var app: AppState
-    @Environment(\.presentationMode) private var presentation
+    @Environment(\.dismiss) private var dismiss
 
     let multiple: Bool
     let onPick: ([FormOption]) -> Void
@@ -144,7 +144,7 @@ struct UserPickerScreen: View {
                                     else { selected.insert(u.id) }
                                 } else {
                                     onPick([u])
-                                    presentation.wrappedValue.dismiss()
+                                    dismiss()
                                 }
                             } label: {
                                 SelectableGreenRow(title: u.name,
@@ -162,7 +162,7 @@ struct UserPickerScreen: View {
                 if multiple {
                     Button {
                         onPick(users.filter { selected.contains($0.id) })
-                        presentation.wrappedValue.dismiss()
+                        dismiss()
                     } label: {
                         Text("确定（\(selected.count)）")
                             .frame(maxWidth: .infinity).padding(.vertical, 14)
@@ -176,7 +176,7 @@ struct UserPickerScreen: View {
             .keyboardDoneToolbar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { presentation.wrappedValue.dismiss() }
+                    Button("关闭") { dismiss() }
                 }
             }
             .task { await load() }
@@ -336,12 +336,12 @@ struct RemarkImageScreen: View {
 
     @State private var photos: [UIImage] = []
     @State private var busy = false
-    @Environment(\.presentationMode) private var presentation
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: "补充图片", back: {
-                if !busy { presentation.wrappedValue.dismiss() }
+                if !busy { dismiss() }
             })
 
             // 「点击图片」提示条（#E9E9E9 描边，padding 6）
@@ -402,7 +402,7 @@ struct RemarkImageScreen: View {
                 return
             }
             app.show("图片已补充 ✓")
-            presentation.wrappedValue.dismiss()
+            dismiss()
         } catch {
             uploadError = error.localizedDescription
         }

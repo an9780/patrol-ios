@@ -146,13 +146,46 @@ struct FaultScreen: View {
         VStack(spacing: 0) {
             // ── 标题栏：bg_title 渐变，50dp ──
             HStack(spacing: 0) {
-                Color.clear.frame(maxWidth: .infinity)
+                Group {
+                    if app.orgUnits.count > 1 {
+                        Menu {
+                            ForEach(app.orgUnits) { node in
+                                Button {
+                                    if app.unit != node.id {
+                                        Haptics.selection()
+                                        app.unit = node.id
+                                    }
+                                } label: {
+                                    let indent = String(repeating: "　", count: min(node.depth, 3))
+                                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                    let label = "\(indent)\(prefix)\(node.name)"
+                                    if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                                    else { Text(label) }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(app.unitName)
+                                    .font(.system(size: 13))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.leading, 12)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        }
+                    } else {
+                        Color.clear.frame(maxWidth: .infinity)
+                    }
+                }
                 Text("异常处理")
-                    .font(.system(size: 15)).foregroundColor(.white)
+                    .font(.system(size: 16, weight: .medium)).foregroundColor(.white)
                     .frame(maxWidth: .infinity)
                 Button("历史记录") { showHistory = true }
                     .font(.system(size: 13)).foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
+                    .padding(.trailing, 12)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
             }
             .frame(height: 50)
             .background(C.bar, ignoresSafeAreaEdges: .top)

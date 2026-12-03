@@ -494,7 +494,7 @@ struct DispatchDetailScreen: View {
 struct CameraPicker: UIViewControllerRepresentable {
     @Binding var images: [UIImage]
     var useCamera: Bool
-    @Environment(\.presentationMode) private var presentation
+    @Environment(\.dismiss) private var dismiss
 
     func makeUIViewController(context: Context) -> UIImagePickerController {
         let p = UIImagePickerController()
@@ -525,15 +525,15 @@ struct CameraPicker: UIViewControllerRepresentable {
                         img.resized(maxSide: 1600)
                     }.value
                     parent.images.append(resized)
-                    parent.presentation.wrappedValue.dismiss()
+                    parent.dismiss()
                 }
             } else {
-                parent.presentation.wrappedValue.dismiss()
+                parent.dismiss()
             }
         }
 
         func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-            parent.presentation.wrappedValue.dismiss()
+            parent.dismiss()
         }
     }
 }

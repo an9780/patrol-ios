@@ -35,28 +35,57 @@ struct PointHistoryScreen: View {
     }
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             BlueHeader(title: "历史曲线", back: { dismiss() })
-            Text(pointName).font(.system(size: 16)).foregroundColor(C.sub)
-            HStack(spacing: 4) {
-                dateControl(.start, date: interval.start)
-                Text("至").font(.footnote).foregroundColor(C.sub)
-                dateControl(.end, date: interval.end)
+
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(C.bar)
+                        .frame(width: 28, height: 28)
+                        .background(C.bar.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                    Text(pointName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Spacer()
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        quickRangeChip("近6小时", hours: 6)
+                        quickRangeChip("近24小时", hours: 24)
+                        quickRangeChip("近3天", hours: 72)
+                        quickRangeChip("近7天", hours: 168)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    dateControl(.start, date: interval.start)
+                    Text("至").font(.caption).foregroundStyle(.secondary)
+                    dateControl(.end, date: interval.end)
+                }
+
+                HStack(spacing: 8) {
+                    action("上一天", primary: false) { shift(-1) }
+                    action("查询", primary: true) { runQuery() }
+                    action("下一天", primary: false) { shift(1) }
+                }
             }
-            .padding(.horizontal, 8)
-            HStack(spacing: 8) {
-                action("上一天") { shift(-1) }
-                action("查询") { runQuery() }
-                action("下一天") { shift(1) }
-            }
-            .padding(.horizontal, 8)
+            .padding(12)
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
+            .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
+            .padding(.horizontal, 12)
+            .padding(.top, 2)
+
             if !loading && error == nil && !samples.isEmpty {
                 HistorySummaryBar(samples: samples, pointName: pointName)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 12)
             }
             Group {
                 if loading {
-                    ProgressView()
+                    ProgressView("正在读取历史曲线…")
                 } else if let error {
                     EmptyHint(text: error)
                         .multilineTextAlignment(.center)
@@ -68,13 +97,13 @@ struct PointHistoryScreen: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.white)
-            .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.gray.opacity(0.24), lineWidth: 0.5))
-            .padding(.horizontal, 8)
-            .padding(.bottom, 8)
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
+            .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
         }
         .environment(\.timeZone, Self.zone)
-        .background(C.bg)
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .task(id: [reloadCount, app.foregroundRefresh]) { await load(window: query) }
         .sheet(item: $editingDate) { boundary in
@@ -85,6 +114,23 @@ struct PointHistoryScreen: View {
         }
     }
 
+    private func quickRangeChip(_ title: String, hours: Double) -> some View {
+        Button {
+            Haptics.selection()
+            let now = Date()
+            interval = DateInterval(start: now.addingTimeInterval(-hours * 3600), end: now)
+            runQuery()
+        } label: {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(C.bar)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(C.bar.opacity(0.10), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func dateControl(_ boundary: DateBoundary, date: Date) -> some View {
         let label = DateRangeBar.display(date, includesTime: true)
         return Button {
@@ -92,11 +138,12 @@ struct PointHistoryScreen: View {
         } label: {
             Text(label)
                 .font(.system(size: 12)).monospacedDigit()
-                .lineLimit(1).minimumScaleFactor(0.7)
+                .lineLimit(1).minimumScaleFactor(0.72)
+                .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, minHeight: 34)
-                .padding(.horizontal, 5)
-                .overlay(Capsule().stroke(Color.gray.opacity(0.22), lineWidth: 0.6))
-                .contentShape(Capsule())
+                .padding(.horizontal, 6)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(boundary.rawValue)
@@ -108,11 +155,13 @@ struct PointHistoryScreen: View {
                          : DateInterval(start: min(date, interval.start), end: date)
     }
 
-    private func action(_ title: String, perform: @escaping () -> Void) -> some View {
+    private func action(_ title: String, primary: Bool, perform: @escaping () -> Void) -> some View {
         Button(action: perform) {
-            Text(title).font(.system(size: 14)).foregroundColor(.white)
+            Text(title)
+                .font(.system(size: 14, weight: primary ? .semibold : .medium))
+                .foregroundColor(primary ? .white : C.bar)
                 .frame(maxWidth: .infinity, minHeight: 34)
-                .background(C.blue).cornerRadius(3)
+                .background(primary ? C.bar : C.bar.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
     }

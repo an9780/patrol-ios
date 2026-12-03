@@ -6,7 +6,7 @@ import UIKit
 struct FaultReportScreen: View {
     var patrolRecordID = ""
     @EnvironmentObject var app: AppState
-    @Environment(\.presentationMode) private var presentation
+    @Environment(\.dismiss) private var dismiss
 
     @State private var sections: [FormOption] = []
     @State private var sectionId = ""
@@ -35,7 +35,7 @@ struct FaultReportScreen: View {
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: "异常上报", back: {
-                if !busy { presentation.wrappedValue.dismiss() }
+                if !busy { dismiss() }
             })
 
             reportForm
@@ -241,7 +241,7 @@ struct FaultReportScreen: View {
                 }
             }
             app.show("异常上报成功")
-            presentation.wrappedValue.dismiss()
+            dismiss()
         } catch {
             message = saved ? "工单已保存，附件上传失败。\(error.localizedDescription)" : error.localizedDescription
         }

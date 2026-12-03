@@ -322,7 +322,7 @@ struct ProductionBoardScreen: View {
         .push(item: $selectedHistory) { target in
             PointHistoryScreen(pointId: target.pointID, pointName: target.label, initialInterval: target.interval)
         }
-        .task(id: [app.unit, kind.rawValue, fromDay, throughDay]) { await load() }
+        .task(id: [app.unit, kind.rawValue, fromDay, throughDay, String(app.foregroundRefresh)]) { await load() }
     }
 
     private var unitSwitchMenu: some View {

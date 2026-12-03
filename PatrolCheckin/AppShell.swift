@@ -114,6 +114,19 @@ final class AppState: ObservableObject {
             attemptedAutoLogin = true
             loggedIn = true
         }
+        Net.shared.onSessionExpired = { [weak self] in
+            guard let self, self.loggedIn else { return }
+            self.handleExpiredSession()
+        }
+    }
+
+    private func handleExpiredSession() {
+        attemptedAutoLogin = true
+        PersistedSession.clear()
+        Net.shared.clear()
+        tab = 0
+        loggedIn = false
+        show("登录会话已过期，请重新登录")
     }
 
     private static func orgUnitsCacheKey(userid: String) -> String {

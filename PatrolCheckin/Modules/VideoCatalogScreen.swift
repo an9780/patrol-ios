@@ -650,10 +650,10 @@ private struct CameraDetail: View {
         }
         .task(id: activeRow.id) {
             CameraStreamPlayer.prewarm()
-            if !Self.isCameraUITest && mode == .live && request == nil {
-                startPlayback()
-            } else {
+            if Self.isCameraUITest {
                 await prefetchLiveURL()
+            } else if mode == .live && request == nil {
+                startPlayback()
             }
         }
         .onChange(of: scenePhase) { phase in
@@ -712,6 +712,7 @@ private struct CameraDetail: View {
                         playing = false
                         error = nil
                         diagnostic = nil
+                        preferredProfile = .rtspTCPHardware
                         request = Request(mode: current.mode, start: current.start, end: current.end,
                                           profile: .rtspTCPHardware, allowFallback: false)
                         return
@@ -878,7 +879,38 @@ private struct CameraDetail: View {
                     .buttonStyle(.plain)
                 }
 
+                if !playing {
+                    Text(activeRow.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(1)
+                }
+
                 Spacer()
+
+                if !playing && canSwitchCameras {
+                    HStack(spacing: 6) {
+                        Button { stepCamera(by: -1) } label: {
+                            Image(systemName: "backward.end.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 32, height: 30)
+                                .background(Color.black.opacity(0.50), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("上一个摄像头")
+
+                        Button { stepCamera(by: 1) } label: {
+                            Image(systemName: "forward.end.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 32, height: 30)
+                                .background(Color.black.opacity(0.50), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("下一个摄像头")
+                    }
+                }
             }
             .padding(.horizontal, 14)
             .padding(.top, 10)
@@ -1044,7 +1076,7 @@ private struct CameraDetail: View {
                     Button {
                         toggleDecoderProfile()
                     } label: {
-                        Text(preferredProfile == .rtspTCPSoftware ? "软解" : "硬解")
+                        Text((request?.profile ?? preferredProfile) == .rtspTCPSoftware ? "软解" : "硬解")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 9)
@@ -1190,7 +1222,7 @@ private struct CameraDetail: View {
                     }
                     .accessibilityIdentifier("camera-playing")
                     Spacer()
-                    Button(preferredProfile == .rtspTCPSoftware ? "软解" : "硬解") {
+                    Button((request?.profile ?? preferredProfile) == .rtspTCPSoftware ? "软解" : "硬解") {
                         toggleDecoderProfile()
                     }
                     .font(.caption.weight(.semibold))
@@ -1536,7 +1568,6 @@ private struct CameraDetail: View {
         vlcLogs = ""
         copiedLogs = false
         isScrubbing = false
-        resetZoom()
         controller.resetForNewStream()
     }
 
@@ -1566,7 +1597,7 @@ private struct CameraDetail: View {
         currentRow = target
         showBanner("切换至 \(target.title)")
         if isFullscreen { scheduleHUDHide() }
-        if mode == .live && !Self.isCameraUITest {
+        if (mode == .live || (mode == .replay && start < end)) && !Self.isCameraUITest {
             startPlayback()
         }
     }
@@ -1918,6 +1949,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 subview.transform = .identity
                 subview.bounds = CGRect(origin: .zero, size: containerSize)
                 subview.center = center
+                subview.layoutIfNeeded()
                 subview.transform = stretchTransform
             }
         }

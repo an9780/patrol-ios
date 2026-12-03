@@ -27,6 +27,7 @@ final class HistoryStore: ObservableObject {
     @Published var loading = false
     @Published var error: String?
     @Published private(set) var hasMore = false
+    @Published private(set) var updatedAt: Date?
     private var page = 0
     private var requestNumber = 0
     private let pageSize = 20
@@ -76,8 +77,16 @@ final class HistoryStore: ObservableObject {
                 throw APIError.message("服务未返回历史记录")
             }
             let received = Net.array(result)
-            if nextPage { rows.append(contentsOf: received) }
-            else { rows = received }
+            if nextPage {
+                var seen = Set(rows.map { Net.str($0, "id") }.filter { !$0.isEmpty })
+                rows.append(contentsOf: received.filter {
+                    let id = Net.str($0, "id")
+                    return id.isEmpty || seen.insert(id).inserted
+                })
+            } else {
+                rows = received
+                updatedAt = Date()
+            }
             page = requestedPage
             let total = max(Net.int(root, "total"), Net.int(nested, "total"))
             hasMore = !received.isEmpty && (total > 0 ? page * pageSize < total : received.count == pageSize)
@@ -149,7 +158,8 @@ struct HistoryListScreen: View {
     }
 
     private var records: some View {
-        PullRefreshScrollView(centerShortContent: store.rows.isEmpty,
+        PullRefreshScrollView(updatedAt: store.updatedAt,
+                              centerShortContent: store.rows.isEmpty,
                               refresh: { await reload() }) {
             if store.loading && store.rows.isEmpty {
                 ProgressView()
@@ -162,7 +172,8 @@ struct HistoryListScreen: View {
                 }
             } else {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(store.rows.enumerated()), id: \.offset) { _, d in
+                    ForEach(store.rows.indices, id: \.self) { idx in
+                        let d = store.rows[idx]
                         NavigationLink {
                             HistoryDetailScreen(record: d, abnormal: abnormal)
                                 .environmentObject(app)
@@ -175,6 +186,7 @@ struct HistoryListScreen: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(Net.str(d, "id").isEmpty)
+                        .id(Net.str(d, "id").isEmpty ? "hist-\(idx)" : Net.str(d, "id"))
                     }
                     if store.loading { ProgressView().padding() }
                     if let error = store.error {
