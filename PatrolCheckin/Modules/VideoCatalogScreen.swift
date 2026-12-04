@@ -425,6 +425,7 @@ private final class CameraPlaybackController: ObservableObject {
     @Published var timeMs: Int32 = 0
     @Published var lengthMs: Int32 = 0
     @Published var zoomScale: CGFloat = 1.0
+    @Published var surfaceMountCount = 0
 
     weak var coordinator: CameraStreamPlayer.Coordinator?
 
@@ -511,6 +512,7 @@ private struct CameraDetail: View {
 
     @State private var isFullscreen = false
     @State private var fillFullscreen = true
+    @State private var portraitWidth: CGFloat = min(UIScreen.main.bounds.width, UIScreen.main.bounds.height)
     @State private var showHUD = true
     @State private var hudHideTask: Task<Void, Never>?
     @State private var isScrubbing = false
@@ -565,6 +567,17 @@ private struct CameraDetail: View {
         return min(1, max(0, currentReplayDate.timeIntervalSince(start) / replaySpan))
     }
 
+    private var portraitVideoHeight: CGFloat {
+        let stageWidth = min(max(1, portraitWidth - 32), 640)
+        return stageWidth * 9 / 16
+    }
+
+    private func updatePortraitWidth(_ size: CGSize) {
+        guard !isFullscreen, size.width > 100, size.height >= size.width,
+              abs(portraitWidth - size.width) > 0.5 else { return }
+        portraitWidth = size.width
+    }
+
     var body: some View {
         ZStack {
             (isFullscreen ? Color.black : Color(uiColor: .systemGroupedBackground))
@@ -584,10 +597,10 @@ private struct CameraDetail: View {
                     .frame(maxWidth: 640)
                 }
 
-                // Single stably-mounted player view across portrait & fullscreen (zero reconnect / zero teardown).
+                // Single stably-mounted player view across portrait & fullscreen (zero structural branch = zero reconnect / zero teardown).
                 videoStage
-                    .frame(maxWidth: isFullscreen ? .infinity : 640)
-                    .frame(maxHeight: isFullscreen ? .infinity : nil)
+                    .frame(height: isFullscreen ? nil : portraitVideoHeight)
+                    .frame(maxWidth: isFullscreen ? .infinity : 640, maxHeight: isFullscreen ? .infinity : nil)
                     .padding(.horizontal, isFullscreen ? 0 : 16)
 
                 if !isFullscreen {
@@ -627,6 +640,13 @@ private struct CameraDetail: View {
                 .transition(.opacity)
             }
         }
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { updatePortraitWidth(geo.size) }
+                    .onChange(of: geo.size) { updatePortraitWidth($0) }
+            }
+        )
         .navigationBarHidden(true)
         .statusBar(hidden: isFullscreen)
         .onChange(of: playing) { isPlaying in
@@ -789,7 +809,6 @@ private struct CameraDetail: View {
             }
         }
         .clipped()
-        .modifier(VideoStageAspectModifier(isFullscreen: isFullscreen))
         .clipShape(RoundedRectangle(cornerRadius: isFullscreen ? 0 : 16))
     }
 
@@ -1220,7 +1239,9 @@ private struct CameraDetail: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                    .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("camera-playing")
+                    .accessibilityValue("mounts=\(controller.surfaceMountCount)")
                     Spacer()
                     Button((request?.profile ?? preferredProfile) == .rtspTCPSoftware ? "软解" : "硬解") {
                         toggleDecoderProfile()
@@ -1425,7 +1446,9 @@ private struct CameraDetail: View {
     private func enterFullscreen() {
         Haptics.light()
         showHUD = true
-        withAnimation(.easeInOut(duration: 0.2)) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
             isFullscreen = true
         }
         AppOrientationDelegate.setOrientation(.landscape, rotateTo: .landscapeRight)
@@ -1437,7 +1460,9 @@ private struct CameraDetail: View {
         hudHideTask?.cancel()
         controller.setZoomScale(1.0, animated: false)
         AppOrientationDelegate.setOrientation(.portrait, rotateTo: .portrait)
-        withAnimation(.easeInOut(duration: 0.2)) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
             isFullscreen = false
             showHUD = true
         }
@@ -1693,18 +1718,6 @@ private struct CameraDetail: View {
     }()
 }
 
-private struct VideoStageAspectModifier: ViewModifier {
-    let isFullscreen: Bool
-
-    func body(content: Content) -> some View {
-        if isFullscreen {
-            content
-        } else {
-            content.aspectRatio(16 / 9, contentMode: .fit)
-        }
-    }
-}
-
 enum CameraStreamAddress {
     static func isRTSP(_ url: URL) -> Bool {
         ["rtsp", "rtsps"].contains(url.scheme?.lowercased() ?? "")
@@ -1791,9 +1804,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         surface.onReady = { [weak coordinator = context.coordinator] view in
             coordinator?.attachSurface(view)
         }
-        surface.onBoundsSizeChanged = { [weak coordinator = context.coordinator] size in
-            coordinator?.surfaceBoundsChanged(size)
-        }
         surface.onSingleTap = onSingleTap
         surface.onDoubleTap = onDoubleTap
         surface.onZoomScaleChanged = { [weak controller] scale in
@@ -1802,6 +1812,9 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                     controller.zoomScale = scale
                 }
             }
+        }
+        Task { @MainActor [weak controller] in
+            controller?.surfaceMountCount += 1
         }
         return surface
     }
@@ -1815,7 +1828,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: PlaybackSurface, coordinator: Coordinator) {
         uiView.onReady = nil
-        uiView.onBoundsSizeChanged = nil
         uiView.onSingleTap = nil
         uiView.onDoubleTap = nil
         uiView.onZoomScaleChanged = nil
@@ -1824,7 +1836,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
 
     final class PlaybackSurface: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
         var onReady: ((PlaybackSurface) -> Void)?
-        var onBoundsSizeChanged: ((CGSize) -> Void)?
         var onSingleTap: (() -> Void)?
         var onDoubleTap: (() -> Void)?
         var onZoomScaleChanged: ((CGFloat) -> Void)?
@@ -1907,11 +1918,14 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 scrollView.contentSize = bounds.size
                 scrollView.contentOffset = .zero
                 scrollView.isScrollEnabled = false
-                onBoundsSizeChanged?(bounds.size)
             }
             guard window != nil, !bounds.isEmpty, let onReady else { return }
             self.onReady = nil
             onReady(self)
+        }
+
+        func resetNaturalVideoSize() {
+            naturalVideoSize = .zero
         }
 
         func setFillScreen(_ enabled: Bool, videoSize: CGSize) {
@@ -1949,6 +1963,10 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 subview.transform = .identity
                 subview.bounds = CGRect(origin: .zero, size: containerSize)
                 subview.center = center
+                for glView in subview.subviews {
+                    glView.frame = subview.bounds
+                    glView.setNeedsLayout()
+                }
                 subview.layoutIfNeeded()
                 subview.transform = stretchTransform
             }
@@ -2050,6 +2068,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         private var lastState: VLCMediaPlayerState?
         private var fillScreen = false
         private var naturalVideoSize: CGSize = .zero
+        private var videoSizePollRetries = 0
 
         init(controller: CameraPlaybackController, onPlayback: @escaping (UUID, String?, String?, String) -> Void) {
             self.controller = controller
@@ -2063,10 +2082,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             if let session = currentSession, activeRevision != session.revision {
                 start(session)
             }
-        }
-
-        func surfaceBoundsChanged(_ size: CGSize) {
-            containerSurface?.updateVideoStretchTransform()
         }
 
         func update(session: StreamSession?, fillScreen: Bool, surface: PlaybackSurface) {
@@ -2204,6 +2219,8 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             container.addSubview(renderView)
             activeRenderView = renderView
             naturalVideoSize = .zero
+            videoSizePollRetries = 0
+            surface.resetNaturalVideoSize()
             surface.updateVideoStretchTransform()
 
             let stopFlag = StopFlag()
@@ -2297,9 +2314,12 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                             if ctrl.lengthMs != lengthMs { ctrl.lengthMs = lengthMs }
                         }
                     }
-                    // Stop polling once live picture is confirmed (zero idle CPU / zero periodic redraws).
+                    // Stop polling once live picture is confirmed and natural aspect ratio is captured (or after short retry cap).
                     if self.pictureConfirmed && self.currentSession?.isLive == true {
-                        return
+                        if self.naturalVideoSize.width > 1 || self.videoSizePollRetries >= 12 {
+                            return
+                        }
+                        self.videoSizePollRetries += 1
                     }
                     self.scheduleStatsPoll(player: player, media: media, queue: queue, stopFlag: stopFlag, revision: revision)
                 }

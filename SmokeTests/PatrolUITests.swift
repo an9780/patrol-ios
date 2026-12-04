@@ -50,6 +50,15 @@ final class PatrolUITests: XCTestCase {
         shot.name = "camera-picture-output"
         shot.lifetime = .keepAlways
         add(shot)
+        XCTAssertEqual(playback.value as? String, "mounts=1", "首次播放应仅挂载一次播放器视图")
+        let enterFullscreen = app.buttons["全屏播放"].firstMatch
+        XCTAssertTrue(enterFullscreen.waitForExistence(timeout: 5))
+        enterFullscreen.tap()
+        let exitFullscreen = app.buttons["退出全屏"].firstMatch
+        XCTAssertTrue(exitFullscreen.waitForExistence(timeout: 5), "进入全屏后应立即显示退出全屏按钮")
+        exitFullscreen.tap()
+        XCTAssertTrue(playback.waitForExistence(timeout: 5), "退出全屏后应直接继续播放")
+        XCTAssertEqual(playback.value as? String, "mounts=1", "进入/退出全屏绝不能销毁重建播放器或重连流")
         XCTAssertTrue(app.buttons["停止播放"].isHittable)
         app.buttons["返回"].tap()
         XCTAssertTrue(camera.waitForExistence(timeout: 10))
