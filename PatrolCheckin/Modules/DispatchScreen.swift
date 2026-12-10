@@ -210,7 +210,7 @@ struct DispatchScreen: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 360)
             } else {
-                LazyVStack(spacing: 6) {
+                LazyVStack(spacing: 10) {
                     if visibleOrders.isEmpty {
                         EmptyHint(text: store.orders.isEmpty ? "暂无工单" : "暂无匹配工单")
                     }
@@ -230,7 +230,7 @@ struct DispatchScreen: View {
                         } label: {
                             card(order)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                     }
                     if let error = store.listError {
                         Text(error).font(.footnote).foregroundColor(C.sub)
@@ -260,25 +260,36 @@ struct DispatchScreen: View {
     }
 
     private func card(_ order: DispatchOrder) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image("moudle_flow").resizable().scaledToFit().frame(width: 18, height: 18)
-                Text(order.statusText).font(.system(size: 15))
-            }
-            Text(order.contents).font(.system(size: 16))
-            HStack {
-                Text(order.insdt).foregroundColor(C.grayText)
+                Text(order.statusText)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
                 Spacer()
-                Text(order.company).foregroundColor(C.bar)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
-            .font(.system(size: 14))
+            Text(order.contents)
+                .font(.body)
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+            Divider()
+            HStack {
+                Text(order.insdt)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(order.company)
+                    .fontWeight(.medium)
+                    .foregroundColor(C.bar)
+            }
+            .font(.caption)
         }
-        .foregroundColor(.black)
-        .padding(10)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.white)
-        .clipShape(RoundedRectangle(cornerRadius: 5))
-        .overlay(RoundedRectangle(cornerRadius: 5).stroke(C.bar, lineWidth: 0.5))
+        .elevatedCard(cornerRadius: 14)
     }
 }
 
@@ -323,9 +334,10 @@ struct DispatchDetailScreen: View {
                 }
                 .padding(14)
             }
+            .softScrollEdges(.vertical)
             .refreshable { await store.loadDetail(orderId) }
         }
-        .background(C.bg)
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .task(id: orderId) { await store.loadDetail(orderId) }
         .quickLookPreview($attachmentPreview)
@@ -387,8 +399,7 @@ struct DispatchDetailScreen: View {
             }
         }
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
+        .elevatedCard(cornerRadius: 16)
     }
 
     private var timeline: some View {
@@ -426,8 +437,7 @@ struct DispatchDetailScreen: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
+        .elevatedCard(cornerRadius: 16)
     }
 
     private func attachmentRow(_ file: FlowFileItem, number: Int) -> some View {

@@ -315,9 +315,10 @@ struct ProductionBoardScreen: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .softScrollEdges(.vertical)
             .refreshable { await load() }
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .push(item: $selectedHistory) { target in
             PointHistoryScreen(pointId: target.pointID, pointName: target.label, initialInterval: target.interval)
@@ -342,11 +343,15 @@ struct ProductionBoardScreen: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Text("切换单位").font(.subheadline)
-                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+            HeaderGlassPill(subtlePillOnLegacy: true) {
+                HStack(spacing: 4) {
+                    Text("切换单位").font(.caption.weight(.medium))
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
             }
-            .foregroundColor(.white)
             .frame(minHeight: 44)
         }
     }

@@ -108,12 +108,16 @@ struct MaintainScreen: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 3) {
-                            Text(app.unitName).font(.caption).lineLimit(1)
-                            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                        HeaderGlassPill(subtlePillOnLegacy: true) {
+                            HStack(spacing: 3) {
+                                Text(app.unitName).font(.caption.weight(.medium)).lineLimit(1)
+                                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
                         }
-                        .foregroundColor(.white)
-                        .frame(maxWidth: 100, minHeight: 44, alignment: .trailing)
+                        .frame(maxWidth: 112, minHeight: 44, alignment: .trailing)
                     }
                 ) : nil,
                 back: { dismiss() }
@@ -121,27 +125,30 @@ struct MaintainScreen: View {
 
             VStack(spacing: 6) {
                 DateRangeBar(start: $start, end: $end)
-                HStack(spacing: 8) {
-                    ForEach(["", "1", "2", "3"], id: \.self) { value in
-                        let title = value.isEmpty ? "全部状态" : statusText(value)
-                        let selected = status == value
-                        Button {
-                            Haptics.selection()
-                            status = value
-                        } label: {
-                            Text(title)
-                                .font(.caption.weight(selected ? .semibold : .regular))
-                                .foregroundStyle(selected ? .white : .primary)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(selected ? C.bar : Color.white, in: Capsule())
+                AdaptiveGlassContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        ForEach(["", "1", "2", "3"], id: \.self) { value in
+                            let title = value.isEmpty ? "全部状态" : statusText(value)
+                            let selected = status == value
+                            Button {
+                                Haptics.selection()
+                                status = value
+                            } label: {
+                                Text(title)
+                                    .font(.caption.weight(selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? .white : .primary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .liquidGlassChip(selected: selected)
+                            }
+                            .buttonStyle(AdaptivePressButtonStyle())
                         }
-                        .buttonStyle(.plain)
+                        Spacer()
                     }
-                    Spacer()
+                    .padding(.vertical, 4)
                 }
                 .padding(.horizontal, 12)
-                .padding(.bottom, 6)
+                .padding(.bottom, 4)
             }
 
             if let error = store.error, !store.rows.isEmpty {
@@ -229,8 +236,7 @@ struct MaintainScreen: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
-        .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
+        .elevatedCard(cornerRadius: 14, shadowRadius: 5)
     }
 
     private func statusColor(_ s: String) -> Color {

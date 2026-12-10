@@ -26,7 +26,9 @@ struct GoodsPickerScreen: View {
                     Button("搜索") { Task { await search() } }
                         .font(.system(size: 13)).foregroundColor(C.blue)
                 }
-                .padding(10).background(Color.white).cornerRadius(8)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .adaptiveSearchField()
                 .padding(12)
 
                 if loading {
@@ -46,6 +48,7 @@ struct GoodsPickerScreen: View {
                         .listRowSeparator(.hidden)
                     }
                     .listStyle(.plain)
+                    .softScrollEdges(.vertical)
                     .dismissKeyboardOnDrag()
                 }
             }
@@ -130,7 +133,9 @@ struct UserPickerScreen: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(10).background(Color.white).cornerRadius(8)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .adaptiveSearchField()
                 .padding(12)
 
                 if loading {
@@ -158,6 +163,7 @@ struct UserPickerScreen: View {
                         }
                     }
                     .listStyle(.plain)
+                    .softScrollEdges(.vertical)
                     .dismissKeyboardOnDrag()
                 }
 
@@ -167,9 +173,14 @@ struct UserPickerScreen: View {
                         dismiss()
                     } label: {
                         Text("确定（\(selected.count)）")
-                            .frame(maxWidth: .infinity).padding(.vertical, 14)
-                            .background(C.blue).foregroundColor(.white)
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 34)
                     }
+                    .adaptiveGlassButton(prominent: true, tint: C.bar)
+                    .controlSize(.large)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
                 }
             }
             .background(C.bg)
@@ -303,7 +314,7 @@ struct PointListBySection: View {
                 }
             }
         }
-        .background(C.bg)
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationTitle(sectionName)
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
@@ -352,38 +363,46 @@ struct RemarkImageScreen: View {
                 if !busy { dismiss() }
             })
 
-            // 「点击图片」提示条（#E9E9E9 描边，padding 6）
-            Text("点击图片")
-                .font(.system(size: 14))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(6)
-                .overlay(Rectangle().stroke(Color(hex: 0xE9E9E9), lineWidth: 1))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("点击下方添加或拍摄现场巡检照片", systemImage: "photo.on.rectangle.angled")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
 
-            // 图片网格区 120dp
-            PhotoGrid(photos: $photos)
-                .frame(height: 120)
-                .disabled(busy)
+                        PhotoGrid(photos: $photos)
+                            .frame(minHeight: 120)
+                            .disabled(busy)
+                    }
+                    .padding(14)
+                    .elevatedCard(cornerRadius: 16)
 
-            if let error = uploadError { Text(error).font(.footnote).foregroundColor(.red).padding(.horizontal) }
+                    if let error = uploadError {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundColor(.red)
+                            .padding(.horizontal, 4)
+                    }
 
-            // 提交按钮 16sp 白，高 30
-            Button {
-                Task { await submit() }
-            } label: {
-                HStack(spacing: 6) {
-                    if busy { ProgressView().tint(.white).scaleEffect(0.7) }
-                    Text(busy ? "提交中…" : "提交")
-                        .font(.system(size: 16)).foregroundColor(.white)
+                    Button {
+                        Task { await submit() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if busy { ProgressView().tint(.white) }
+                            Text(busy ? "上传中…" : "提交照片")
+                                .font(.body.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .adaptiveGlassButton(prominent: true, tint: C.bar)
+                    .controlSize(.large)
+                    .disabled(busy || photos.isEmpty)
                 }
-                .frame(maxWidth: .infinity).frame(height: 30)
-                .background(C.blue).cornerRadius(3)
+                .padding(14)
             }
-            .disabled(busy || photos.isEmpty)
-            .padding(10)
-
-            Spacer()
+            .softScrollEdges(.vertical)
         }
-        .background(C.bg)
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
     }
 
@@ -409,6 +428,7 @@ struct RemarkImageScreen: View {
                 uploadError = "上传未获确认：" + Net.message(raw)
                 return
             }
+            Haptics.success()
             app.show("图片已补充 ✓")
             dismiss()
         } catch {
@@ -434,23 +454,29 @@ struct PhotoGrid: View {
                 ForEach(Array(photos.enumerated()), id: \.offset) { idx, img in
                     ZStack(alignment: .topTrailing) {
                         Image(uiImage: img).resizable().scaledToFill()
-                            .frame(width: 100, height: 100).clipped().cornerRadius(4)
+                            .frame(width: 100, height: 100)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         Button { photos.remove(at: idx) } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundColor(.white)
-                                .background(Circle().fill(Color.black.opacity(0.5)))
+                                .background(Circle().fill(Color.black.opacity(0.55)))
+                                .padding(4)
                         }
                         .buttonStyle(.plain)
-                        .offset(x: 3, y: -3)
                     }
                 }
                 Button { chooseSource = true } label: {
                     Image(systemName: "camera.fill")
                         .font(.system(size: 24)).foregroundColor(C.blue)
                         .frame(width: 100, height: 100)
-                        .background(Color.white).cornerRadius(4)
-                        .overlay(RoundedRectangle(cornerRadius: 4)
-                            .stroke(Color(hex: 0xE9E9E9), lineWidth: 1))
+                        .background(
+                            Color(uiColor: .secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(C.cardBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
+                        )
                 }
                 .buttonStyle(.plain)
             }

@@ -72,30 +72,40 @@ struct ScheduleListScreen: View {
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: "调度单", trailing: AnyView(
-                Button("新增") { creating = true }.foregroundColor(.white)
+                Button {
+                    creating = true
+                } label: {
+                    HeaderGlassPill {
+                        Text("新增")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                    }
+                    .frame(minHeight: 44)
+                }
+                .buttonStyle(.plain)
             ), back: { dismiss() })
 
-            // 搜索框 36dp（bg_white_all 圆角 6）
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 6).fill(Color.white)
-                HStack(spacing: 0) {
-                    Image("moudle_search")
-                        .resizable().scaledToFit()
-                        .padding(8).frame(width: 36, height: 36)
-                    TextField("搜索调度单", text: $keyword)
-                        .font(.system(size: 14))
-                        .padding(.leading, 9).padding(.trailing, 8)
-                        .submitLabel(.search)
-                        .onSubmit { Task { await store.load(unit: app.unit, keyword: keyword) } }
-                    Button("搜索") { Task { await store.load(unit: app.unit, keyword: keyword) } }
-                        .font(.subheadline)
-                        .padding(.trailing, 12)
-                        .disabled(store.loading)
-                }
+            // 液态玻璃搜索胶囊
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                TextField("搜索调度单", text: $keyword)
+                    .font(.system(size: 14))
+                    .submitLabel(.search)
+                    .onSubmit { Task { await store.load(unit: app.unit, keyword: keyword) } }
+                Button("搜索") { Task { await store.load(unit: app.unit, keyword: keyword) } }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(C.bar)
+                    .disabled(store.loading)
             }
-            .frame(height: 36)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 14)
+            .frame(height: 38)
+            .adaptiveSearchField()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
 
             PullRefreshScrollView(updatedAt: store.updatedAt,
                                   centerShortContent: store.rows.isEmpty,
@@ -124,7 +134,7 @@ struct ScheduleListScreen: View {
                             } label: {
                                 card(d)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                             .id(Net.str(d, "id").isEmpty ? "sched-\(index)" : Net.str(d, "id"))
                         }
                         if store.loading {
@@ -163,46 +173,48 @@ struct ScheduleListScreen: View {
             .filter { !$0.isEmpty }.joined(separator: "|")
         let company = Net.dict(d["targetCompany"])
         let companyName = Net.str(company, "name")
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 0) {
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
                 Image("moudle_flow")
                     .resizable().scaledToFit()
-                    .padding(.leading, 10).padding(.vertical, 6)
-                    .frame(width: 28, height: 28)
-                Text([Net.str(d, "typeName"), Net.str(d, "adjustmentLevel").isEmpty ? "" : Net.str(d, "adjustmentLevel") + "级"].filter { !$0.isEmpty }.joined(separator: " | "))
-                    .font(.system(size: 14)).foregroundColor(.black)
-                    .padding(.leading, 8).padding(.trailing, 8)
-                    .padding(.vertical, 5)
-                    .frame(height: 30, alignment: .leading)
+                    .frame(width: 20, height: 20)
+                Text([Net.str(d, "typeName"), Net.str(d, "adjustmentLevel").isEmpty ? "" : Net.str(d, "adjustmentLevel") + "级"].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if !status.isEmpty {
-                    StatusPill(text: status, color: status == "已完成" ? .green : C.bar)
-                        .padding(.leading, 10).padding(.trailing, 8).padding(.vertical, 5)
+                    StatusPill(text: status, color: status == "已完成" ? Color(hex: 0x0E8F4E) : C.bar)
                 }
             }
-            Text("调度厂区： " + (companyName.isEmpty ? Net.str(company, "sname") : companyName))
-                .font(.system(size: 14)).foregroundColor(.black)
-                .padding(.horizontal, 10).padding(.vertical, 5)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Text("工单内容： " + Net.str(d, "contents"))
-                .font(.system(size: 16)).foregroundColor(.black)
-                .padding(.horizontal, 10).padding(.vertical, 5)
+            Text(Net.str(d, "contents"))
+                .font(.body)
+                .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
-            if !candidates.isEmpty {
-                Text(candidates)
-                    .font(.system(size: 14)).foregroundColor(C.sub)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
+            Divider()
+            HStack(spacing: 8) {
+                Text(companyName.isEmpty ? Net.str(company, "sname") : companyName)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(C.bar)
+                    .lineLimit(1)
+                if !candidates.isEmpty {
+                    Text(candidates)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Text(String(Net.str(d, "stdt").prefix(10)))
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
             }
-            Text("发起时间： " + String(Net.str(d, "stdt").prefix(10)))
-                .font(.system(size: 14)).foregroundColor(.black)
-                .padding(.horizontal, 10).padding(.vertical, 5)
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(5)
-        .background(RoundedRectangle(cornerRadius: 5).fill(Color.white))
-        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(hex: 0x2E59F7), lineWidth: 0.5))
-        .padding(.horizontal, 5).padding(.vertical, 3)
+        .padding(14)
+        .elevatedCard(cornerRadius: 14)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
     }
 
     private func status(for order: [String: Any]) -> String {

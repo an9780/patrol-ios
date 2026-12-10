@@ -13,6 +13,7 @@ struct PullRefreshScrollView<Content: View>: View {
                 page(height: viewport.size.height + 1)
                     .background(RefreshControlHost(updatedAt: updatedAt, refresh: refresh))
             }
+            .softScrollEdges(.vertical)
         }
     }
 

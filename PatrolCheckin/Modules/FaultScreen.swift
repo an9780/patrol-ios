@@ -144,67 +144,81 @@ struct FaultScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // ── 标题栏：bg_title 渐变，50dp ──
-            HStack(spacing: 0) {
-                Group {
-                    if app.orgUnits.count > 1 {
-                        Menu {
-                            ForEach(app.orgUnits) { node in
-                                Button {
-                                    if app.unit != node.id {
-                                        Haptics.selection()
-                                        app.unit = node.id
+            // ── 标题栏：顶部渐变 + 液态玻璃交互胶囊 ──
+            AdaptiveGlassContainer(spacing: 8) {
+                HStack(spacing: 0) {
+                    Group {
+                        if app.orgUnits.count > 1 {
+                            Menu {
+                                ForEach(app.orgUnits) { node in
+                                    Button {
+                                        if app.unit != node.id {
+                                            Haptics.selection()
+                                            app.unit = node.id
+                                        }
+                                    } label: {
+                                        let indent = String(repeating: "　", count: min(node.depth, 3))
+                                        let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                        let label = "\(indent)\(prefix)\(node.name)"
+                                        if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                                        else { Text(label) }
                                     }
-                                } label: {
-                                    let indent = String(repeating: "　", count: min(node.depth, 3))
-                                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                                    let label = "\(indent)\(prefix)\(node.name)"
-                                    if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                                    else { Text(label) }
                                 }
+                            } label: {
+                                HeaderGlassPill(subtlePillOnLegacy: true) {
+                                    HStack(spacing: 3) {
+                                        Text(app.unitName)
+                                            .font(.caption.weight(.medium))
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 9, weight: .semibold))
+                                    }
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                }
+                                .padding(.leading, 10)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Text(app.unitName)
-                                    .font(.system(size: 13))
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 10, weight: .semibold))
-                            }
-                            .foregroundColor(.white)
-                            .padding(.leading, 12)
-                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        } else {
+                            Color.clear.frame(maxWidth: .infinity)
                         }
-                    } else {
-                        Color.clear.frame(maxWidth: .infinity)
                     }
+                    Text("异常处理")
+                        .font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                    Button {
+                        showHistory = true
+                    } label: {
+                        HeaderGlassPill {
+                            Text("历史记录")
+                                .font(.caption.weight(.medium))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                        }
+                        .padding(.trailing, 10)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
+                    }
+                    .buttonStyle(.plain)
                 }
-                Text("异常处理")
-                    .font(.system(size: 16, weight: .medium)).foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                Button("历史记录") { showHistory = true }
-                    .font(.system(size: 13)).foregroundColor(.white)
-                    .padding(.trailing, 12)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
             }
-            .frame(height: 50)
-            .background(C.bar, ignoresSafeAreaEdges: .top)
+            .frame(height: 52)
+            .background(
+                LinearGradient(colors: [Color(hex: 0x2F56F6), C.bar], startPoint: .top, endPoint: .bottom),
+                ignoresSafeAreaEdges: .top
+            )
 
-            // ── 搜索行：padding 16 ──
-            HStack(spacing: 0) {
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 6).fill(Color.white)
-                    HStack(spacing: 0) {
-                        Spacer().frame(width: 12)
-                        Image("moudle_search")
-                            .resizable().scaledToFit()
-                            .padding(8)
-                            .frame(width: 36, height: 36)
+            // ── 搜索行：液态玻璃搜索胶囊 + 异常上报 ──
+            AdaptiveGlassContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                         TextField("搜索异常或工单", text: $search)
                             .font(.system(size: 14))
                             .submitLabel(.search)
-                            .padding(.leading, 9)
-                            .padding(.trailing, 8)
                             .onSubmit { Task { await reload() } }
                         if !search.isEmpty {
                             Button {
@@ -213,51 +227,60 @@ struct FaultScreen: View {
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
-                                    .padding(.trailing, 8)
                             }
                             .buttonStyle(.plain)
                         }
                     }
-                }
-                .frame(height: 36)
-                .padding(.trailing, 28)
+                    .padding(.horizontal, 12)
+                    .frame(height: 38)
+                    .adaptiveSearchField()
 
-                Button("异常上报") {
-                    if app.isAggregateUnit {
-                        app.show("非厂级单位，请先在顶部切换至具体厂区后再上报异常")
-                    } else {
-                        showReport = true
-                    }
-                }
-                    .font(.system(size: 12)).foregroundColor(C.bar)
-                    .frame(width: 90, height: 32)
-                    .background(Color(hex: 0xEBF5FE))
-                    .cornerRadius(4)
-            }
-            .padding(16)
-
-            // ── 5 个页签：横向滚动，34dp 白色胶囊 ──
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(FaultTab.allCases) { t in
-                        Button {
-                            tab = t
-                            Task { await reload() }
-                        } label: {
-                            Text(t.rawValue)
-                                .font(.system(size: 14))
-                                .foregroundColor(tab == t ? .white : Color(hex: 0x6179FF))
-                                .padding(.horizontal, 18)
-                                .frame(height: 34)
-                                .background(tab == t ? Color(hex: 0x6179FF) : Color.white)
-                                .cornerRadius(17)
+                    Button {
+                        if app.isAggregateUnit {
+                            app.show("非厂级单位，请先在顶部切换至具体厂区后再上报异常")
+                        } else {
+                            showReport = true
                         }
-                        .buttonStyle(.plain)
+                    } label: {
+                        Text("异常上报")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .frame(height: 38)
+                            .liquidGlassChip(selected: true, tint: C.bar)
                     }
+                    .buttonStyle(AdaptivePressButtonStyle())
                 }
-                .padding(.horizontal, 16)
             }
-            .frame(height: 35)
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 6)
+
+            // ── 5 个页签：横向滚动液态玻璃胶囊（预留上下光晕空间，不裁切阴影与折射边缘） ──
+            ScrollView(.horizontal, showsIndicators: false) {
+                AdaptiveGlassContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        ForEach(FaultTab.allCases) { t in
+                            let isSelected = tab == t
+                            Button {
+                                Haptics.selection()
+                                tab = t
+                                Task { await reload() }
+                            } label: {
+                                Text(t.rawValue)
+                                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                                    .foregroundColor(isSelected ? .white : C.bar)
+                                    .padding(.horizontal, 16)
+                                    .frame(height: 34)
+                                    .liquidGlassChip(selected: isSelected, tint: C.bar)
+                            }
+                            .buttonStyle(AdaptivePressButtonStyle())
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                }
+            }
 
             // ── 列表区：左右 9，上 8 ──
             if tab == .dispatch {
@@ -266,6 +289,7 @@ struct FaultScreen: View {
                 faultList
             }
         }
+        .background(C.bg, ignoresSafeAreaEdges: .bottom)
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
@@ -288,7 +312,7 @@ struct FaultScreen: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 16)
             } else {
-                LazyVStack(spacing: 8) {
+                LazyVStack(spacing: 10) {
                     if let error = store.error {
                         Text(error).font(.footnote).foregroundColor(C.sub)
                     }
@@ -298,7 +322,7 @@ struct FaultScreen: View {
                         } label: {
                             faultRow(row)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                     }
                     if store.loading {
                         ProgressView().padding()
@@ -307,8 +331,9 @@ struct FaultScreen: View {
                             .frame(minHeight: 44)
                     }
                 }
-                .padding(.horizontal, 9)
-                .padding(.top, 8)
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+                .padding(.bottom, 16)
             }
         }
         .background(C.bg)
@@ -332,9 +357,8 @@ struct FaultScreen: View {
                     .background(C.doingBg).cornerRadius(11)
             }
         }
-        .padding(12)
-        .background(Color.white)
-        .cornerRadius(8)
+        .padding(14)
+        .elevatedCard(cornerRadius: 14)
     }
 
     private func statusText(_ s: String) -> String {

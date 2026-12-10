@@ -102,57 +102,42 @@ struct HistoryListScreen: View {
     @Environment(\.dismiss) private var dismiss
     let abnormal: Bool
     @State private var status: AbnormalHistoryStatus = .all
-    @State private var showingStatuses = false
 
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: abnormal ? "异常记录" : "缺陷记录", back: { dismiss() })
 
             if abnormal {
-                Button {
-                    showingStatuses.toggle()
-                } label: {
-                    Text(status.title)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .overlay(alignment: .trailing) {
-                            Image(systemName: showingStatuses ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 12)).padding(.trailing, 14)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    AdaptiveGlassContainer(spacing: 8) {
+                        HStack(spacing: 8) {
+                            ForEach(AbnormalHistoryStatus.allCases) { option in
+                                let selected = status == option
+                                Button {
+                                    Haptics.selection()
+                                    status = option
+                                } label: {
+                                    Text(option.title)
+                                        .font(.caption.weight(selected ? .semibold : .medium))
+                                        .foregroundStyle(selected ? .white : .primary)
+                                        .padding(.horizontal, 13)
+                                        .padding(.vertical, 7)
+                                        .liquidGlassChip(selected: selected)
+                                }
+                                .buttonStyle(AdaptivePressButtonStyle())
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
                         }
-                        .foregroundColor(C.text)
-                        .background(Color.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("记录状态")
-                .accessibilityValue(status.title)
+                .padding(.top, 4)
             }
 
-            ZStack(alignment: .top) {
-                records
-                if showingStatuses {
-                    Color.black.opacity(0.001)
-                        .onTapGesture { showingStatuses = false }
-                        .accessibilityHidden(true)
-                    VStack(spacing: 0) {
-                        ForEach(AbnormalHistoryStatus.allCases) { option in
-                            Button {
-                                showingStatuses = false
-                                status = option
-                            } label: {
-                                Text(option.title)
-                                    .foregroundColor(C.text)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(status == option ? .isSelected : [])
-                        }
-                    }
-                    .background(Color.white)
-                    .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
-                }
-            }
+            records
         }
-        .background(C.bg)
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .task(id: "\(app.unit)|\(status.rawValue)|\(app.foregroundRefresh)") { await reload() }
     }
@@ -239,29 +224,34 @@ struct HistoryListScreen: View {
         let content = [unit.isEmpty ? app.unitName : unit, location, Net.str(row, "equipmentNames"),
                        description, remark].filter { !$0.isEmpty && $0 != "null" }
         return VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(content.enumerated()), id: \.offset) { _, value in
-                    Text(value).foregroundColor(C.text)
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(Array(content.enumerated()), id: \.offset) { idx, value in
+                    Text(value)
+                        .font(idx == 0 ? .subheadline.weight(.semibold) : .subheadline)
+                        .foregroundStyle(idx == 0 ? .primary : .secondary)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10)
+            .padding(14)
 
             HStack {
-                Text(displayTime).foregroundColor(C.sub)
+                Text(displayTime)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
                 Spacer()
-                Text(name).foregroundColor(C.bar)
+                Text(name)
+                    .fontWeight(.medium)
+                    .foregroundColor(C.bar)
             }
-            .font(.system(size: 13))
-            .padding(.horizontal, 10)
-            .frame(minHeight: 34)
-            .background(Color(hex: 0xEDEDED))
+            .font(.caption)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 36)
+            .background(Color(hex: 0xF5F7FB))
         }
-        .font(.system(size: 15))
-        .background(Color.white)
-        .clipShape(RoundedRectangle(cornerRadius: 4))
-        .contentShape(Rectangle())
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .elevatedCard(cornerRadius: 14)
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
     }
 }

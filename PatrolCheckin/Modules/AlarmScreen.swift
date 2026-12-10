@@ -158,42 +158,70 @@ struct AlarmScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Button { dismiss() } label: {
-                    Image(systemName: "arrow.left").foregroundColor(.white)
-                }
-                .accessibilityLabel("返回")
+            AdaptiveGlassContainer(spacing: 8) {
                 HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundColor(C.sub)
-                        .accessibilityHidden(true)
-                    TextField("按测点或报警内容搜索", text: $query)
-                        .font(.subheadline)
-                        .submitLabel(.search)
-                        .onSubmit { Task { await reload() } }
-                }
-                    .padding(7)
-                    .background(Color.white)
-                    .clipShape(Capsule())
-                Button("搜索") { Task { await reload() } }.foregroundColor(.white).disabled(store.loading)
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 50)
-            .background(C.bar, ignoresSafeAreaEdges: .top)
-            DateRangeBar(start: $start, end: $end, includesTime: true)
-            HStack(spacing: 16) {
-                Picker("报警类别", selection: $category) {
-                    ForEach(Category.allCases) { item in Text(item.title).tag(item) }
-                }
-                Picker("报警级别", selection: $level) {
-                    Text("全部级别").tag("")
-                    ForEach(1...4, id: \.self) { index in
-                        Text(levelName(String(index))).tag(String(index))
+                    HeaderGlassCircleButton(systemName: "chevron.left", accessibilityLabel: "返回", fontSize: 16) {
+                        dismiss()
                     }
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundColor(C.sub)
+                            .accessibilityHidden(true)
+                        TextField("按测点或报警内容搜索", text: $query)
+                            .font(.subheadline)
+                            .submitLabel(.search)
+                            .onSubmit { Task { await reload() } }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.94), in: Capsule())
+                    Button {
+                        Task { await reload() }
+                    } label: {
+                        HeaderGlassPill {
+                            Text("搜索")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.loading)
                 }
             }
-            .pickerStyle(.menu)
-            .labelsHidden()
+            .padding(.leading, 6)
+            .padding(.trailing, 12)
+            .frame(height: 52)
+            .background(
+                LinearGradient(colors: [Color(hex: 0x2F56F6), C.bar], startPoint: .top, endPoint: .bottom),
+                ignoresSafeAreaEdges: .top
+            )
+            DateRangeBar(start: $start, end: $end, includesTime: true)
+            AdaptiveGlassContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    Picker("报警类别", selection: $category) {
+                        ForEach(Category.allCases) { item in Text(item.title).tag(item) }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+
+                    Picker("报警级别", selection: $level) {
+                        Text("全部级别").tag("")
+                        ForEach(1...4, id: \.self) { index in
+                            Text(levelName(String(index))).tag(String(index))
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
             .onChange(of: level) { _ in Task { await reload() } }
             .onChange(of: category) { _ in Task { await reload() } }
             .disabled(store.loading)
@@ -234,7 +262,7 @@ struct AlarmScreen: View {
                 }
             }
         }
-        .background(C.bg)
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
@@ -270,75 +298,74 @@ struct AlarmScreen: View {
         }
     }
 
-    /// 严格照 item_alarm.xml：白底圆角 3、外边距 8/3/8/2、图标 50dp
+    /// 报警记录现代卡片（14pt 连续圆角 + 状态胶囊 + 柔和阴影）
     private func alarmRow(_ d: [String: Any]) -> some View {
-        HStack(alignment: .center, spacing: 0) {
+        let state = Net.str(d, "status")
+        let stateText = ["0": "报警中", "1": "已确认", "2": "已恢复"][state] ?? state
+        let stateColor: Color = state == "0" ? Color(hex: 0xE53935) : (state == "2" ? Color(hex: 0x0E8F4E) : C.bar)
+        let id = Net.str(d, "id")
+        return HStack(alignment: .top, spacing: 10) {
             Image("moudle_alarm_logo")
                 .resizable().scaledToFit()
-                .padding(8)
-                .frame(width: 50)
+                .padding(6)
+                .frame(width: 42, height: 42)
+                .background(stateColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 0) {
-                // 时间 + 状态
-                HStack(spacing: 0) {
-                    Text(String(Net.str(d, "insdt").replacingOccurrences(of: "T", with: " ").prefix(16)))
-                        .font(.system(size: 13))
-                        .foregroundColor(C.grayText)
-                        .padding(.leading, 8).padding(.trailing, 8)
-                        .padding(.top, 8).padding(.bottom, 3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    let state = Net.str(d, "status")
-                    Text(["0": "报警", "1": "确认", "2": "恢复"][state] ?? state)
-                        .font(.system(size: 13))
-                        .foregroundColor(state == "0" ? Color(hex: 0xE0796C) : C.blue)
-                        .padding(.leading, 8).padding(.trailing, 8)
-                        .padding(.top, 8).padding(.bottom, 3)
-                }
-
-                // 级别 + 类型
-                HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
                     Text(levelName(Net.str(d, "alarmLevel")))
-                        .font(.system(size: 13))
-                        .foregroundColor(Color(hex: 0xE0796C))
-                        .padding(.leading, 8).padding(.trailing, 8)
-                        .padding(.top, 3).padding(.bottom, 3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(categoryName(d))
-                        .font(.system(size: 13))
-                        .foregroundColor(Color(hex: 0x67686C))
-                        .padding(.leading, 8).padding(.trailing, 8)
-                        .padding(.top, 3).padding(.bottom, 3)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(state == "0" ? Color(hex: 0xE53935) : .primary)
+                    let cat = categoryName(d)
+                    if !cat.isEmpty {
+                        Text(cat)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !stateText.isEmpty {
+                        StatusPill(text: stateText, color: stateColor)
+                    }
                 }
 
-                // 内容
                 Text(Net.str(d, "describe").isEmpty
                      ? Net.str(d, "content") : Net.str(d, "describe"))
-                    .font(.system(size: 14))
-                    .foregroundColor(Color(hex: 0x67686C))
-                    .padding(8)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                let id = Net.str(d, "id")
-                if Net.str(d, "status") == "0", !id.isEmpty {
-                    Button {
-                        guard confirmingID == nil else { return }
-                        alarmToConfirm = id
-                        showConfirmation = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(confirmingID == id ? "正在确认…" : "确认报警")
-                            if confirmingID == id { ProgressView().scaleEffect(0.8) }
+
+                HStack {
+                    Text(String(Net.str(d, "insdt").replacingOccurrences(of: "T", with: " ").prefix(16)))
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if state == "0", !id.isEmpty {
+                        Button {
+                            guard confirmingID == nil else { return }
+                            alarmToConfirm = id
+                            showConfirmation = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                if confirmingID == id { ProgressView().scaleEffect(0.75) }
+                                Text(confirmingID == id ? "正在确认…" : "确认报警")
+                                    .font(.caption.weight(.semibold))
+                            }
                         }
+                        .adaptiveGlassButton(prominent: false, tint: C.bar)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.bordered)
-                    .padding([.horizontal, .bottom], 8)
                 }
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: 3).fill(Color.white)
+        .padding(12)
+        .elevatedCard(
+            cornerRadius: 14,
+            borderColor: state == "0" ? Color(hex: 0xE53935).opacity(0.22) : Color.black.opacity(0.045),
+            borderWidth: 0.7
         )
-        .padding(.leading, 8).padding(.trailing, 8)
-        .padding(.top, 3).padding(.bottom, 2)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
     }
     private func levelName(_ value: String) -> String {
         ["1": "一级报警", "2": "二级报警", "3": "三级报警", "4": "四级报警"][value] ?? value

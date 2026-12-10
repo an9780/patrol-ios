@@ -4,7 +4,7 @@ import UIKit
 // MARK: - 故障上报
 
 struct FaultReportScreen: View {
-    var patrolRecordID = ""
+    let patrolRecordID: String
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
 
@@ -25,12 +25,18 @@ struct FaultReportScreen: View {
     @State private var photoSource: PhotoSource?
     @State private var sectionsError: String?
     @State private var loadingSections = true
-    @State private var description = ""
-    @State private var photos: [UIImage] = []
+    @State private var description: String
+    @State private var photos: [UIImage]
     @State private var busy = false
     @State private var message: String?
     @State private var showSectionPicker = false
     @State private var showEquPicker = false
+
+    init(patrolRecordID: String = "", initialDescription: String = "", initialPhotos: [UIImage] = []) {
+        self.patrolRecordID = patrolRecordID
+        _description = State(initialValue: initialDescription)
+        _photos = State(initialValue: initialPhotos)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -161,6 +167,7 @@ struct FaultReportScreen: View {
                 }
                 if let message { Text(message).font(.footnote).foregroundStyle(.red) }
             }
+            .softScrollEdges(.bottom)
             .disabled(busy || saved)
             workOrderSubmit(saved ? "重试上传附件" : "提交上报", busy: busy) { Task { await submit() } }
                 .disabled(busy || (!saved && (description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -241,6 +248,7 @@ struct FaultReportScreen: View {
                     throw APIError.message(Net.message(response))
                 }
             }
+            Haptics.success()
             app.show("异常上报成功")
             dismiss()
         } catch {

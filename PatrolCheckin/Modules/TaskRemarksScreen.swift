@@ -33,72 +33,104 @@ struct TaskRemarksDialog: View {
                 .ignoresSafeArea()
                 .onTapGesture { dismissDialog() }
 
-            VStack(spacing: 0) {
-                HStack {
-                    Text("备注")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.black)
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .frame(height: 44)
-                .background(Color(hex: 0xF2F3F5))
-
-                ZStack(alignment: .topLeading) {
-                    remarksEditor
-                        .font(.system(size: 15))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .frame(minHeight: 156, maxHeight: 196)
-                    if remarks.isEmpty {
-                        Text("填写内容")
-                            .font(.system(size: 15))
-                            .foregroundColor(Color(hex: 0xC7C7CD))
-                            .padding(.horizontal, 15)
-                            .padding(.vertical, 16)
-                            .allowsHitTesting(false)
+            GeometryReader { geo in
+                ScrollView(showsIndicators: false) {
+                    VStack {
+                        Spacer(minLength: 16)
+                        dialogBody
+                            .padding(.horizontal, 24)
+                            .frame(maxWidth: 380)
+                        Spacer(minLength: 16)
                     }
+                    .frame(maxWidth: .infinity, minHeight: geo.size.height)
                 }
-                .background(Color.white)
-
-                HStack(spacing: 12) {
-                    Spacer()
-                    Button {
-                        dismissDialog()
-                    } label: {
-                        Text("关闭")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(.white)
-                            .frame(width: 72, height: 36)
-                            .background(Color(hex: 0xE6786D), in: RoundedRectangle(cornerRadius: 6))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        save()
-                    } label: {
-                        Text("确定")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(.white)
-                            .frame(width: 72, height: 36)
-                            .background(C.bar, in: RoundedRectangle(cornerRadius: 6))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 4)
-                .padding(.bottom, 14)
-                .background(Color.white)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .shadow(color: .black.opacity(0.22), radius: 20, y: 8)
-            .padding(.horizontal, 28)
-            .frame(maxWidth: 380)
         }
         .keyboardDoneToolbar()
         .onAppear {
             remarks = TaskRemarksScreen.draft(userID: Net.shared.userid, unit: app.unit, recordID: recordId)
+        }
+    }
+
+    @ViewBuilder
+    private var dialogBody: some View {
+        let card = VStack(spacing: 14) {
+            HStack {
+                Text("任务备注")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                Spacer()
+                Button {
+                    dismissDialog()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+            }
+
+            ZStack(alignment: .topLeading) {
+                remarksEditor
+                    .font(.system(size: 15))
+                    .foregroundColor(.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 144, maxHeight: 188)
+                if remarks.isEmpty {
+                    Text("填写任务备注或未巡检说明…")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 15)
+                        .padding(.vertical, 16)
+                        .allowsHitTesting(false)
+                }
+            }
+            .background(Color(uiColor: .secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.black.opacity(0.06), lineWidth: 0.6)
+            )
+
+            HStack(spacing: 10) {
+                Button {
+                    dismissDialog()
+                } label: {
+                    Text("取消")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .background(Color(uiColor: .secondarySystemFill), in: Capsule())
+                }
+                .buttonStyle(TactilePressButtonStyle())
+
+                Button {
+                    save()
+                } label: {
+                    Text("保存备注")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .background(C.bar, in: Capsule())
+                }
+                .buttonStyle(TactilePressButtonStyle())
+            }
+        }
+        .padding(18)
+
+        if #available(iOS 26.0, *) {
+            card.liquidGlassChrome(in: RoundedRectangle(cornerRadius: 24, style: .continuous), shadowOpacity: 0.22)
+        } else {
+            card
+                .elevatedCard(
+                    cornerRadius: 20,
+                    borderColor: Color.black.opacity(0.06),
+                    shadowOpacity: 0.20,
+                    shadowRadius: 22,
+                    shadowY: 10
+                )
         }
     }
 

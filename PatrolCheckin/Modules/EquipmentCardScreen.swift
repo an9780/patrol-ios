@@ -75,8 +75,7 @@ struct EquipmentCardScreen: View {
                 detailRow("工艺位置", field("processSection", "name"))
                 detailRow("所属厂区", field("unit", "name"), showDivider: false)
             }
-            .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
-            .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
+            .elevatedCard(cornerRadius: 14, shadowRadius: 5)
 
             if !properties.isEmpty {
                 VStack(spacing: 0) {
@@ -93,8 +92,7 @@ struct EquipmentCardScreen: View {
                         }
                     }
                 }
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
-                .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
+                .elevatedCard(cornerRadius: 14, shadowRadius: 5)
             }
         }
     }
@@ -160,8 +158,7 @@ struct EquipmentCardScreen: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
-                    .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
+                    .elevatedCard(cornerRadius: 14, shadowRadius: 5)
                     .id(value(record, "id").isEmpty ? "rec-\(idx)" : value(record, "id"))
                 }
             }
@@ -210,8 +207,7 @@ struct EquipmentCardScreen: View {
                         }
                     }
                 }
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
-                .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
+                .elevatedCard(cornerRadius: 14, shadowRadius: 5)
             }
         }
     }

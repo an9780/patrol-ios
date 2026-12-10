@@ -14,7 +14,7 @@ workflows:
       - name: Exercise the local patrol flow on iPhone simulator
         script: bash ci/simulator.sh
     artifacts:
-      - dist/Operations-Management-1.18.zip
+      - dist/Operations-Management-1.19.zip
       - dist/PatrolCheckin-unsigned.ipa
       - dist/XcodeProject.zip
       - dist/SHA256.txt

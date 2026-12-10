@@ -208,17 +208,21 @@ struct FormView: View {
                             store.submitting = true
                             let ok = await onSubmit()
                             store.submitting = false
-                            if ok { store.done = true }
+                            if ok {
+                                Haptics.success()
+                                store.done = true
+                            }
                         }
                     } label: {
                         HStack(spacing: 8) {
                             if store.submitting { ProgressView().tint(.white) }
                             Text(store.submitting ? "提交中…" : submitTitle)
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(.body.weight(.semibold))
                         }
-                        .frame(maxWidth: .infinity).padding(.vertical, 14)
-                        .background(C.blue).foregroundColor(.white).cornerRadius(10)
+                        .frame(maxWidth: .infinity, minHeight: 34)
                     }
+                    .adaptiveGlassButton(prominent: true, tint: C.bar)
+                    .controlSize(.large)
                     .disabled(store.submitting)
 
                     if let e = store.error {
@@ -226,11 +230,17 @@ struct FormView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                .padding(14).background(Color.white).cornerRadius(10)
+                .padding(14)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.black.opacity(0.045), lineWidth: 0.6)
+                )
             }
             .padding(12)
         }
-        .background(C.bg)
+        .softScrollEdges(.vertical)
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .keyboardDoneToolbar()
         .sheet(item: $photoSource) { source in
             CameraPicker(images: $store.photos, useCamera: source == .camera)
@@ -250,11 +260,16 @@ struct FormView: View {
                 TextField(f.placeholder.isEmpty ? f.label : f.placeholder,
                           text: Binding(get: { store.value(f.key) },
                                         set: { store.set(f.key, $0) }))
-                    .font(.system(size: 15)).padding(10)
-                    .background(Color(red: 0.97, green: 0.98, blue: 0.99))
-                    .overlay(RoundedRectangle(cornerRadius: 7)
-                        .stroke(Color(red: 0.89, green: 0.91, blue: 0.94)))
-                    .cornerRadius(7)
+                    .font(.system(size: 15))
+                    .padding(.horizontal, 12).padding(.vertical, 11)
+                    .background(
+                        Color(uiColor: .secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.6)
+                    )
 
             case .multiline:
                 ZStack(alignment: .topLeading) {
@@ -269,10 +284,14 @@ struct FormView: View {
                             .allowsHitTesting(false)
                     }
                 }
-                .background(Color(red: 0.97, green: 0.98, blue: 0.99))
-                .overlay(RoundedRectangle(cornerRadius: 7)
-                    .stroke(Color(red: 0.89, green: 0.91, blue: 0.94)))
-                .cornerRadius(7)
+                .background(
+                    Color(uiColor: .secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.6)
+                )
 
             case .picker:
                 let opts = store.options[f.key] ?? []
@@ -290,11 +309,15 @@ struct FormView: View {
                         Spacer()
                         Image(systemName: "chevron.down").font(.system(size: 12)).foregroundColor(C.sub)
                     }
-                    .padding(11)
-                    .background(Color(red: 0.97, green: 0.98, blue: 0.99))
-                    .overlay(RoundedRectangle(cornerRadius: 7)
-                        .stroke(Color(red: 0.89, green: 0.91, blue: 0.94)))
-                    .cornerRadius(7)
+                    .padding(.horizontal, 12).padding(.vertical, 11)
+                    .background(
+                        Color(uiColor: .secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.6)
+                    )
                 }
 
             case .date:
@@ -304,7 +327,12 @@ struct FormView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14).background(Color.white).cornerRadius(10)
+        .padding(14)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.black.opacity(0.045), lineWidth: 0.6)
+        )
     }
 
     private var photoBlock: some View {
@@ -318,9 +346,11 @@ struct FormView: View {
                             Text("拍照").font(.system(size: 11))
                         }
                         .frame(maxWidth: .infinity).padding(.vertical, 18)
-                        .background(C.cardBg).cornerRadius(8)
-                        .overlay(RoundedRectangle(cornerRadius: 8)
-                            .stroke(C.cardBorder, style: StrokeStyle(lineWidth: 1, dash: [4])))
+                        .background(C.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(C.cardBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
+                        )
                     }
                     .buttonStyle(.plain)
 
@@ -330,9 +360,11 @@ struct FormView: View {
                             Text("相册").font(.system(size: 11))
                         }
                         .frame(maxWidth: .infinity).padding(.vertical, 18)
-                        .background(C.cardBg).cornerRadius(8)
-                        .overlay(RoundedRectangle(cornerRadius: 8)
-                            .stroke(C.cardBorder, style: StrokeStyle(lineWidth: 1, dash: [4])))
+                        .background(C.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(C.cardBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
+                        )
                     }
                     .buttonStyle(.plain)
                 }
@@ -342,21 +374,26 @@ struct FormView: View {
                         ForEach(Array(store.photos.enumerated()), id: \.offset) { idx, img in
                             ZStack(alignment: .topTrailing) {
                                 Image(uiImage: img).resizable().scaledToFill()
-                                    .frame(width: 84, height: 84).clipped().cornerRadius(6)
+                                    .frame(width: 84, height: 84)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 Button { store.photos.remove(at: idx) } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .foregroundColor(.white)
-                                        .background(Circle().fill(Color.black.opacity(0.5)))
+                                        .background(Circle().fill(Color.black.opacity(0.55)))
+                                        .padding(4)
                                 }
-                                .offset(x: 4, y: -4)
+                                .buttonStyle(.plain)
                             }
                         }
                         Button { photoSource = .camera } label: {
                             Image(systemName: "camera.fill")
                                 .font(.system(size: 20)).foregroundColor(C.blue)
                                 .frame(width: 84, height: 84)
-                                .background(C.cardBg).cornerRadius(6)
-                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(C.cardBorder, lineWidth: 1))
+                                .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(C.cardBorder, lineWidth: 0.8)
+                                )
                         }
                         .buttonStyle(.plain)
                     }
@@ -365,15 +402,24 @@ struct FormView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14).background(Color.white).cornerRadius(10)
+        .padding(14)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.black.opacity(0.045), lineWidth: 0.6)
+        )
     }
 
-    static func parseDate(_ s: String) -> Date {
+    private static let dateParser: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = DateRangeBar.zone
         f.dateFormat = "yyyy-MM-dd"
-        return f.date(from: s) ?? Date()
+        return f
+    }()
+
+    static func parseDate(_ s: String) -> Date {
+        dateParser.date(from: s) ?? Date()
     }
     static func formatDate(_ d: Date) -> String {
         DateRangeBar.display(d, includesTime: false)

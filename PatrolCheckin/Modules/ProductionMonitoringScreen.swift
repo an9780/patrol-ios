@@ -65,38 +65,47 @@ struct ProductionMonitoringScreen: View {
                 NavigationLink {
                     ProductionBoardScreen()
                 } label: {
-                    Text("生产看板").font(.subheadline).foregroundColor(.white)
-                        .frame(minHeight: 44)
+                    HeaderGlassPill {
+                        Text("生产看板")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                    }
+                    .frame(minHeight: 44)
                 }
             ))
             MonitoringTabs(titles: ["集控监视", "所有点"], selection: $tab)
             if tab == 0 {
                 centralMonitoring
             } else {
-                HStack(spacing: 0) {
-                    Picker("工艺段", selection: $sectionCode) {
-                        if sections.isEmpty { Text("工艺段").tag("") }
-                        ForEach(sections) { section in Text(section.name).tag(section.id) }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .accessibilityLabel("工艺段")
-                    .frame(maxWidth: .infinity)
-                    Divider().frame(height: 22)
-                    Picker("信号类型", selection: $signal) {
-                        Text("全部信号").tag("")
-                        ForEach(["AI", "DI", "AO", "DO"], id: \.self) { type in
-                            Text(type).tag(type)
+                AdaptiveGlassContainer(spacing: 10) {
+                    HStack(spacing: 10) {
+                        Picker("工艺段", selection: $sectionCode) {
+                            if sections.isEmpty { Text("工艺段").tag("") }
+                            ForEach(sections) { section in Text(section.name).tag(section.id) }
                         }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .accessibilityLabel("工艺段")
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+
+                        Picker("信号类型", selection: $signal) {
+                            Text("全部信号").tag("")
+                            ForEach(["AI", "DI", "AO", "DO"], id: \.self) { type in
+                                Text(type).tag(type)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .accessibilityLabel("信号类型")
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
                     }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .accessibilityLabel("信号类型")
-                    .frame(maxWidth: .infinity)
                 }
-                .padding(.horizontal, 16)
-                .frame(minHeight: 40)
-                .background(Color(uiColor: .systemGray6))
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
                 .disabled(!sectionsLoaded)
                 List {
                     if let sectionError = sectionError {
@@ -118,6 +127,7 @@ struct ProductionMonitoringScreen: View {
                     }
                 }
                 .listStyle(.plain)
+                .softScrollEdges(.vertical)
                 .refreshable { await load(page: 1) }
                 .task(id: filter) { await load(page: 1) }
             }
@@ -147,6 +157,7 @@ struct ProductionMonitoringScreen: View {
                 }
             }
         }
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
     }
 
@@ -156,8 +167,11 @@ struct ProductionMonitoringScreen: View {
                 if groups.isEmpty { Text("暂无监视范围").tag("") }
                 ForEach(groups) { item in Text(item.name).tag(item.id) }
             }
-            .frame(maxWidth: .infinity, minHeight: 42)
-            .background(Color(uiColor: .systemGray6))
+            .pickerStyle(.menu)
+            .frame(maxWidth: .infinity, minHeight: 38)
+            .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
             List {
                 if centralLoading { ProgressView() }
                 if let error = centralError {
@@ -169,6 +183,7 @@ struct ProductionMonitoringScreen: View {
                 ForEach(centralPoints) { readingLink($0) }
             }
             .listStyle(.plain)
+            .softScrollEdges(.vertical)
             .refreshable { await loadGroupPoints() }
         }
         .task(id: [group, String(app.foregroundRefresh)]) { await loadGroupPoints() }
@@ -339,27 +354,76 @@ struct ProductionMonitoringScreen: View {
 struct MonitoringTabs: View {
     let titles: [String]
     @Binding var selection: Int
+    var horizontalPadding: CGFloat = 14
+    @Namespace private var tabNamespace
 
     var body: some View {
-        HStack(spacing: 0) {
-            ForEach(titles.indices, id: \.self) { index in
-                Button {
-                    selection = index
-                } label: {
-                    VStack(spacing: 0) {
-                        Text(titles[index])
-                            .foregroundColor(index == selection ? C.blue : .secondary)
-                            .frame(maxWidth: .infinity, minHeight: 40)
-                        Capsule()
-                            .fill(index == selection ? C.blue : Color.clear)
-                            .frame(height: 3)
+        Group {
+            if #available(iOS 26.0, *) {
+                // iOS 26 / 27: Liquid Glass capsule segmented control.
+                AdaptiveGlassContainer(spacing: 6) {
+                    HStack(spacing: 4) {
+                        ForEach(titles.indices, id: \.self) { index in
+                            let isSelected = index == selection
+                            Button {
+                                guard selection != index else { return }
+                                Haptics.selection()
+                                selection = index
+                            } label: {
+                                Text(titles[index])
+                                    .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                                    .foregroundColor(isSelected ? .white : .secondary)
+                                    .frame(maxWidth: .infinity, minHeight: 34)
+                                    .background {
+                                        if isSelected {
+                                            Capsule()
+                                                .fill(C.bar)
+                                                .matchedGeometryEffect(id: "monitoringTab", in: tabNamespace)
+                                        }
+                                    }
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        }
                     }
-                    .contentShape(Rectangle())
+                    .padding(4)
+                    .liquidGlassChrome(in: Capsule(), shadowOpacity: 0.06)
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(index == selection ? .isSelected : [])
+            } else {
+                // iOS 15–25: Classic Apple native UISegmentedControl aesthetic (soft gray track + crisp elevated white thumb).
+                HStack(spacing: 2) {
+                    ForEach(titles.indices, id: \.self) { index in
+                        let isSelected = index == selection
+                        Button {
+                            guard selection != index else { return }
+                            Haptics.selection()
+                            selection = index
+                        } label: {
+                            Text(titles[index])
+                                .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                                .foregroundColor(isSelected ? C.bar : .secondary)
+                                .frame(maxWidth: .infinity, minHeight: 32)
+                                .background {
+                                    if isSelected {
+                                        RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                            .fill(Color.white)
+                                            .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
+                                            .matchedGeometryEffect(id: "monitoringTab", in: tabNamespace)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+                .padding(3)
+                .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             }
         }
-        .background(Color.white)
+        .animation(.spring(response: 0.26, dampingFraction: 0.84), value: selection)
+        .padding(.horizontal, horizontalPadding)
+        .padding(.vertical, 8)
     }
 }

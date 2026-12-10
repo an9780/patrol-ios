@@ -59,8 +59,11 @@ struct KnowledgeAttachmentScreen: View {
                     .disabled(downloadingPath != nil && downloadingPath != file.path)
                 }
             }
+            .listStyle(.insetGrouped)
+            .softScrollEdges(.vertical)
             .refreshable { await load() }
         }
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .task { await load() }
         .quickLookPreview($preview)

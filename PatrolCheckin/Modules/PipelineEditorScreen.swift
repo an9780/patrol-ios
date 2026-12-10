@@ -81,6 +81,7 @@ struct PipelineEditorScreen: View {
                         }
                     }
                 }
+                .softScrollEdges(.vertical)
                 .dismissKeyboardOnDrag()
                 .searchable(text: $query, prompt: "搜索名称或编号")
             }

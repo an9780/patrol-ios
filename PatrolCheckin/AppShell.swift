@@ -345,6 +345,15 @@ final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
 struct PatrolCheckinApp: App {
     @UIApplicationDelegateAdaptor(AppOrientationDelegate.self) private var appDelegate
 
+    init() {
+        // iOS 15 lacks `.scrollDismissesKeyboard(.interactively)` and `.scrollContentBackground(.hidden)`.
+        // Configure UIKit appearances once at launch so iOS 15 users get native drag-to-dismiss and clean editors.
+        if #unavailable(iOS 16.0) {
+            UIScrollView.appearance().keyboardDismissMode = .onDrag
+            UITextView.appearance().backgroundColor = .clear
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
             #if DEBUG
@@ -370,16 +379,16 @@ struct RootView: View {
             if app.loggedIn { MainTabView().environmentObject(app) }
             else { LoginView().environmentObject(app) }
         }
-        .overlay {
+        .overlay(alignment: .bottom) {
             if let t = app.toast {
-                Text(t).font(.subheadline).foregroundColor(.white)
-                    .padding(.horizontal, 18).padding(.vertical, 12)
-                    .background(Color.black.opacity(0.82))
-                    .cornerRadius(12)
+                toastBanner(t)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, toastBottomPadding)
                     .allowsHitTesting(false)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.easeInOut(duration: 0.18), value: app.toast)
+        .animation(.spring(response: 0.32, dampingFraction: 0.85), value: app.toast)
         .onChange(of: scenePhase) { phase in
             if phase == .background {
                 wasInBackground = true
@@ -387,6 +396,42 @@ struct RootView: View {
                 wasInBackground = false
                 app.refreshAfterReturningToForeground()
             }
+        }
+    }
+
+    private var toastBottomPadding: CGFloat {
+        if #available(iOS 26.0, *) {
+            return app.loggedIn ? 92 : 40
+        } else {
+            return app.loggedIn ? 74 : 36
+        }
+    }
+
+    @ViewBuilder
+    private func toastBanner(_ message: String) -> some View {
+        if #available(iOS 26.0, *) {
+            Text(message)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .liquidGlassChrome(in: Capsule(), shadowOpacity: 0.14)
+        } else {
+            Text(message)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 11)
+                .background {
+                    ZStack {
+                        Capsule().fill(.ultraThinMaterial).environment(\.colorScheme, .dark)
+                        Capsule().fill(Color.black.opacity(0.62))
+                    }
+                    .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+                }
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5))
         }
     }
 }
@@ -442,9 +487,13 @@ struct LoginView: View {
         }
         .keyboardDoneToolbar()
         .background {
-            LinearGradient(colors: [Color(hex: 0x155FBF), Color(hex: 0x237BDC)],
-                           startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea(.container)
+            ZStack {
+                LinearGradient(colors: [Color(hex: 0x114EA8), Color(hex: 0x1F6FD3), Color(hex: 0x2748F1)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                RadialGradient(colors: [Color.white.opacity(0.18), .clear],
+                               center: .top, startRadius: 12, endRadius: 340)
+            }
+            .ignoresSafeArea(.container)
         }
         .preferredColorScheme(.dark)
         .task {
@@ -581,30 +630,32 @@ struct LoginView: View {
                 Task { await app.login(password: password) }
             } label: {
                 HStack(spacing: 8) {
-                    if app.busy { ProgressView().tint(.white) }
+                    if app.busy { ProgressView().tint(Color(hex: 0x155FBF)) }
                     Text("登录").font(.body.weight(.semibold))
                 }
-                .frame(maxWidth: .infinity, minHeight: 48)
-                .background(
-                    RoundedRectangle(cornerRadius: 9)
-                        .fill(canLogin ? Color(hex: 0xFFFFFF) : .white.opacity(0.25))
-                )
+                .frame(maxWidth: .infinity, minHeight: 50)
+                .background {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(canLogin ? Color(hex: 0xFFFFFF) : .white.opacity(0.24))
+                        .shadow(color: canLogin ? .black.opacity(0.12) : .clear, radius: 10, y: 4)
+                }
                 .foregroundColor(canLogin ? Color(hex: 0x155FBF) : .white)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
             .disabled(!canLogin)
 
             Button { showSettings = true } label: {
                 Text("设置")
                     .font(.subheadline.weight(.medium))
                     .foregroundColor(.white)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(
-                        RoundedRectangle(cornerRadius: 9)
-                            .strokeBorder(.white.opacity(0.45), lineWidth: 1)
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .liquidGlassVividHeader(
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous),
+                        interactive: true,
+                        fillOpacity: 0.14
                     )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(AdaptivePressButtonStyle())
         }
         .foregroundColor(.white)
         .disabled(app.busy)
@@ -633,13 +684,14 @@ struct LoginView: View {
                 .font(.body)
                 .foregroundColor(.white)
         }
-        .padding(.leading, 13)
-        .padding(.trailing, 5)
-        .frame(minHeight: 49)
-        .background(
-            RoundedRectangle(cornerRadius: 9).fill(.white.opacity(0.14))
+        .padding(.leading, 14)
+        .padding(.trailing, 6)
+        .frame(minHeight: 50)
+        .liquidGlassVividHeader(
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous),
+            interactive: false,
+            fillOpacity: 0.15
         )
-        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.28), lineWidth: 1))
     }
 
     private func loginOption(_ title: String, checked: Bool, action: @escaping () -> Void) -> some View {
@@ -666,6 +718,7 @@ struct TabItem {
 struct MainTabView: View {
     @EnvironmentObject var app: AppState
     @State private var visitedTabs: Set<Int> = []
+    @Namespace private var tabBarNamespace
 
     private let tabs = [
         TabItem(title: "主页", iconFull: "moudle_tab_main_full", iconEmpty: "moudle_tab_main_empty"),
@@ -676,7 +729,7 @@ struct MainTabView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            Color.white.ignoresSafeArea()
+            Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
             C.bar.frame(height: 1).background(C.bar, ignoresSafeAreaEdges: .top)
             StackNavigation {
                 tabContent.navigationBarHidden(true)
@@ -689,60 +742,124 @@ struct MainTabView: View {
     }
 
     private var tabContent: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                ForEach(tabs.indices, id: \.self) { index in
-                    if index == app.tab || visitedTabs.contains(index) {
-                        let isActive = index == app.tab
-                        tabScreen(index)
-                            .opacity(isActive ? 1 : 0)
-                            .allowsHitTesting(isActive)
-                            .accessibilityHidden(!isActive)
-                            .zIndex(isActive ? 1 : 0)
-                    }
+        ZStack {
+            ForEach(tabs.indices, id: \.self) { index in
+                if index == app.tab || visitedTabs.contains(index) {
+                    let isActive = index == app.tab
+                    tabScreen(index)
+                        .opacity(isActive ? 1 : 0)
+                        .allowsHitTesting(isActive)
+                        .accessibilityHidden(!isActive)
+                        .zIndex(isActive ? 1 : 0)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            VStack(spacing: 0) {
-                Rectangle()
-                    .fill(Color.black.opacity(0.08))
-                    .frame(height: 0.5)
-                HStack(spacing: 0) {
-                    ForEach(0..<4) { i in
-                        Button {
-                            guard app.tab != i else { return }
-                            Haptics.selection()
-                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
-                                                             to: nil, from: nil, for: nil)
-                            visitedTabs.insert(app.tab)
-                            app.tab = i
-                        } label: {
-                            VStack(spacing: 1) {
-                                Image(app.tab == i ? tabs[i].iconFull : tabs[i].iconEmpty)
-                                    .resizable().scaledToFit()
-                                    .frame(height: 25)
-                                    .padding(.horizontal, 4)
-                                Text(tabs[i].title)
-                                    .font(.system(size: 11, weight: app.tab == i ? .semibold : .regular))
-                                    .foregroundColor(app.tab == i ? C.bar : Color(hex: 0x6E7681))
-                                    .frame(height: 17)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 3)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(app.tab == i ? .isSelected : [])
-                    }
-                }
-                .frame(height: 50)
-            }
-            .background(Color.white, ignoresSafeAreaEdges: .bottom)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .softScrollEdges(.bottom)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            floatingTabBar
+        }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .background(alignment: .top) {
             Color.clear.frame(height: 1).background(C.bar, ignoresSafeAreaEdges: .top)
         }
+    }
+
+    private var floatingTabBar: some View {
+        Group {
+            if #available(iOS 26.0, *) {
+                // iOS 26 / 27: Floating Liquid Glass Capsule Tab Bar with sliding selection lens.
+                AdaptiveGlassContainer(spacing: 8) {
+                    HStack(spacing: 2) {
+                        ForEach(0..<4) { i in
+                            let selected = app.tab == i
+                            Button {
+                                switchTab(to: i)
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Image(selected ? tabs[i].iconFull : tabs[i].iconEmpty)
+                                        .resizable().scaledToFit()
+                                        .frame(height: 22)
+                                        .padding(.horizontal, 4)
+                                    Text(tabs[i].title)
+                                        .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
+                                        .foregroundColor(selected ? C.bar : Color(hex: 0x5C6470))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 48)
+                                .background {
+                                    if selected {
+                                        Capsule()
+                                            .fill(C.bar.opacity(0.13))
+                                            .matchedGeometryEffect(id: "activeTabPill", in: tabBarNamespace)
+                                    }
+                                }
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 5)
+                    .liquidGlassChrome(in: Capsule(), interactive: true, shadowOpacity: 0.12)
+                }
+                .animation(.spring(response: 0.28, dampingFraction: 0.82), value: app.tab)
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 6)
+            } else {
+                // iOS 15–25: Classic full-width docked frosted UITabBar style with hairline top separator.
+                VStack(spacing: 0) {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.10))
+                        .frame(height: 0.5)
+                    HStack(spacing: 0) {
+                        ForEach(0..<4) { i in
+                            let selected = app.tab == i
+                            Button {
+                                switchTab(to: i)
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Image(selected ? tabs[i].iconFull : tabs[i].iconEmpty)
+                                        .resizable().scaledToFit()
+                                        .frame(height: 23)
+                                    Text(tabs[i].title)
+                                        .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
+                                        .foregroundColor(selected ? C.bar : Color(hex: 0x66707D))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 49)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.93))
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+                .background {
+                    ZStack {
+                        Rectangle().fill(.ultraThinMaterial)
+                        Rectangle().fill(Color.white.opacity(0.52))
+                    }
+                    .ignoresSafeArea(edges: .bottom)
+                }
+            }
+        }
+    }
+
+    private func switchTab(to index: Int) {
+        guard app.tab != index else { return }
+        Haptics.selection()
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                         to: nil, from: nil, for: nil)
+        visitedTabs.insert(app.tab)
+        app.tab = index
     }
 
     @ViewBuilder private func tabScreen(_ index: Int) -> some View {
@@ -792,19 +909,20 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
 
 @MainActor
 enum Haptics {
+    private static let selectionGenerator = UISelectionFeedbackGenerator()
+    private static let lightGenerator = UIImpactFeedbackGenerator(style: .light)
+    private static let notificationGenerator = UINotificationFeedbackGenerator()
+
     static func selection() {
-        let gen = UISelectionFeedbackGenerator()
-        gen.selectionChanged()
+        selectionGenerator.selectionChanged()
     }
 
     static func light() {
-        let gen = UIImpactFeedbackGenerator(style: .light)
-        gen.impactOccurred()
+        lightGenerator.impactOccurred()
     }
 
     static func success() {
-        let gen = UINotificationFeedbackGenerator()
-        gen.notificationOccurred(.success)
+        notificationGenerator.notificationOccurred(.success)
     }
 }
 
@@ -957,30 +1075,41 @@ struct BlueHeader: View {
     var trailing: AnyView? = nil
     var back: (() -> Void)? = nil
 
+    private var barHeight: CGFloat {
+        if #available(iOS 26.0, *) { return 52 }
+        return 48
+    }
+
     var body: some View {
         ZStack {
-            C.bar
             Text(title)
-                .font(.system(size: 16, weight: .medium)).foregroundColor(.white)
+                .font(.system(size: 16.5, weight: .semibold)).foregroundColor(.white)
                 .lineLimit(1)
-                .padding(.horizontal, 52)
+                .minimumScaleFactor(0.85)
+                .padding(.horizontal, 56)
             HStack {
                 if let back = back {
-                    Button(action: back) {
-                        Image(systemName: "arrow.left").foregroundColor(.white)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("返回")
+                    HeaderGlassCircleButton(systemName: "chevron.left", accessibilityLabel: "返回", fontSize: 16, action: back)
+                        .padding(.leading, 6)
                 }
                 Spacer()
-                if let t = trailing { t }
+                if let t = trailing {
+                    AdaptiveGlassContainer(spacing: 8) {
+                        t
+                    }
+                }
             }
-            .padding(.trailing, 12)
+            .padding(.trailing, 10)
         }
-        .frame(height: 50)
-        .background(C.bar, ignoresSafeAreaEdges: .top)
+        .frame(height: barHeight)
+        .background(
+            LinearGradient(
+                colors: [Color(hex: 0x2F56F6), C.bar],
+                startPoint: .top,
+                endPoint: .bottom
+            ),
+            ignoresSafeAreaEdges: .top
+        )
     }
 }
 
@@ -989,23 +1118,30 @@ struct StatusPill: View {
     let color: Color
     var body: some View {
         Text(text)
-            .font(.system(size: 12))
+            .font(.caption.weight(.medium))
             .foregroundColor(color)
-            .padding(.horizontal, 8)
-            .frame(height: 22)
-            .background(color.opacity(0.12))
-            .cornerRadius(11)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3.5)
+            .frame(minHeight: 22)
+            .background(color.opacity(0.12), in: Capsule())
     }
 }
 
 struct EmptyHint: View {
     let text: String
     var body: some View {
-        VStack(spacing: 8) {
-            Image("blankpage_ico_default").resizable().scaledToFit().frame(width: 80, height: 80)
-            Text(text).font(.system(size: 18)).foregroundColor(C.blue)
+        VStack(spacing: 10) {
+            Image("blankpage_ico_default")
+                .resizable().scaledToFit()
+                .frame(width: 76, height: 76)
+                .opacity(0.88)
+            Text(text)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
         }
-        .frame(maxWidth: .infinity).padding(.vertical, 60)
+        .frame(maxWidth: .infinity).padding(.vertical, 56)
     }
 }
 
@@ -1031,6 +1167,7 @@ struct LoadableList<Item: Identifiable, Row: View>: View {
             }
             .padding(12)
         }
+        .softScrollEdges(.vertical)
         .background(C.bg)
     }
 }

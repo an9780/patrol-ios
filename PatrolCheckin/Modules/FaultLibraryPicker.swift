@@ -72,6 +72,7 @@ struct FaultLibraryPicker: View {
                     .disabled(loading)
                 }
             }
+            .softScrollEdges(.vertical)
             .dismissKeyboardOnDrag()
             .navigationTitle("故障库")
             .navigationBarTitleDisplayMode(.inline)

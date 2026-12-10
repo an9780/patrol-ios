@@ -57,8 +57,7 @@ struct MyScreen: View {
                     .padding(.vertical, 16)
                     .padding(.horizontal, 18)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
-                    .shadow(color: .black.opacity(0.05), radius: 6, y: 2)
+                    .elevatedCard(cornerRadius: 18, shadowOpacity: 0.05, shadowRadius: 8, shadowY: 3)
                     .padding(.horizontal, 14)
                     .padding(.top, -16)
 
@@ -78,10 +77,11 @@ struct MyScreen: View {
                                 .font(.system(size: 15)).foregroundColor(titleColor)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Toggle("", isOn: $voiceOn)
-                                .labelsHidden().scaleEffect(0.85)
-                                .frame(width: 72)
+                                .labelsHidden()
+                                .tint(C.bar)
+                                .padding(.trailing, 14)
                         }
-                        .frame(height: 50)
+                        .frame(height: 52)
                         divider
 
                         menuRow("切换登录", "moudle_switch", showArrow: true) { app.logout() }
@@ -89,14 +89,14 @@ struct MyScreen: View {
 
                         menuRow("退出", "moudle_exit", showArrow: true) { confirmExit = true }
                     }
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
-                    .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
+                    .elevatedCard(cornerRadius: 18, shadowOpacity: 0.05, shadowRadius: 8, shadowY: 3)
                     .padding(.horizontal, 14)
                     .padding(.top, 12)
 
                     Spacer(minLength: 30)
                 }
             }
+            .softScrollEdges(.bottom)
         }
         .navigationBarHidden(true)
         .confirmationDialog("是否确认退出？", isPresented: $confirmExit, titleVisibility: .visible) {
@@ -115,7 +115,7 @@ struct MyScreen: View {
     }
 
     private var divider: some View {
-        Rectangle().fill(lineColor).frame(height: 0.6)
+        Rectangle().fill(lineColor.opacity(0.75)).frame(height: 0.5).padding(.leading, 48)
     }
 
     private func menuRow(_ title: String, _ icon: String,
@@ -134,10 +134,10 @@ struct MyScreen: View {
                         .padding(16).frame(width: 44, height: 44)
                 }
             }
-            .frame(height: 50)
+            .frame(height: 52)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
     }
 }
 

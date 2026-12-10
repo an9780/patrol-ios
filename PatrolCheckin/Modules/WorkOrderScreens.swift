@@ -69,6 +69,7 @@ struct FaultDetailScreen: View {
                 .disabled(busy)
                 if let message { Text(message).font(.footnote).foregroundStyle(.red) }
             }
+            .softScrollEdges(.vertical)
             .dismissKeyboardOnDrag()
             workOrderSubmit("生成缺陷", busy: busy) { Task { await createDefect() } }
                 .disabled(solver == nil || busy)
@@ -106,6 +107,7 @@ struct FaultDetailScreen: View {
             guard Net.isOK(raw) || [1, 2].contains(raw as? Int ?? 0) || ["1", "2"].contains(raw as? String ?? "") else {
                 throw APIError.message(Net.message(raw, fallback: "生成缺陷失败"))
             }
+            Haptics.success()
             app.show("缺陷已生成")
             onChanged()
             dismiss()
@@ -300,6 +302,7 @@ struct FaultAuditScreen: View {
                     }
                 }
             }
+            .softScrollEdges(.vertical)
             if showsForm { workflowSubmitBar }
         }
         .navigationBarHidden(true)
@@ -501,7 +504,8 @@ struct FaultAuditScreen: View {
                     Button { photoPreview = photo } label: {
                         HStack {
                             Image(uiImage: photo.image).resizable().scaledToFill()
-                                .frame(width: 38, height: 38).clipped().cornerRadius(5)
+                                .frame(width: 38, height: 38)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             Text("查看照片")
                         }
                     }
@@ -690,6 +694,7 @@ struct FaultAuditScreen: View {
             guard WorkOrderNode.submitSucceeded(raw) else {
                 throw APIError.message(Net.message(raw, fallback: "后台未确认提交"))
             }
+            Haptics.success()
             app.show(evaluating ? "维修评价已提交" : (audit ? "工单审核已提交" : "工单处理结果已提交"))
             onChanged()
             dismiss()
@@ -739,9 +744,11 @@ struct FaultAuditScreen: View {
             if receiver == nil {
                 guard Net.shared.userid == requestingUser else { return }
                 claimedBy = requestingUser
+                Haptics.success()
                 app.show("工单已领取")
                 await load()
             } else {
+                Haptics.success()
                 app.show("工单已转派")
             }
             onChanged()
@@ -930,8 +937,10 @@ struct MaintainDetailScreen: View {
                     }
                 }
             }
+            .softScrollEdges(.vertical)
             .refreshable { await load() }
         }
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .task(id: order.id) { await load() }
         .push(isPresented: $showEntryForm) {
@@ -986,6 +995,7 @@ private struct MaintainResultScreen: View {
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
+            .softScrollEdges(.vertical)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)
             workOrderSubmit("提交保养结果", busy: busy) { Task { await submit() } }
@@ -1008,6 +1018,7 @@ private struct MaintainResultScreen: View {
                 "problemresult": outcome, "solvetime": WorkOrderTimestamp.formatter.string(from: completed)
             ])
             guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "后台未确认保养结果")) }
+            Haptics.success()
             app.show("保养结果已提交")
             onSaved()
             dismiss()
@@ -1073,6 +1084,7 @@ struct MaintainFillScreen: View {
                 }
                 if let error { Text(error).font(.footnote).foregroundStyle(.red) }
             }
+            .softScrollEdges(.vertical)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)
             workOrderSubmit("提交保养明细", busy: busy) { Task { await submit() } }
@@ -1112,6 +1124,7 @@ struct MaintainFillScreen: View {
                  "plannedenddt": WorkOrderTimestamp.formatter.string(from: end),
                  "planMoney": amount, "problemcontent": instructions.trimmingCharacters(in: .whitespacesAndNewlines)])
             guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "后台未确认保养明细")) }
+            Haptics.success()
             app.show("保养明细已提交")
             onSaved()
             dismiss()
@@ -1153,14 +1166,14 @@ func workOrderSubmit(_ title: String, busy: Bool, action: @escaping () -> Void) 
     Button(action: action) {
         HStack(spacing: 8) {
             if busy { ProgressView().tint(.white) }
-            Text(busy ? "提交中…" : title).fontWeight(.semibold)
+            Text(busy ? "提交中…" : title)
+                .font(.body.weight(.semibold))
         }
-        .frame(maxWidth: .infinity, minHeight: 30)
+        .frame(maxWidth: .infinity, minHeight: 34)
     }
-    .buttonStyle(.borderedProminent)
+    .adaptiveGlassButton(prominent: true, tint: C.bar)
     .controlSize(.large)
-    .tint(C.bar)
     .padding(.horizontal, 16)
-    .padding(.vertical, 9)
-    .background(.bar)
+    .padding(.vertical, 10)
+    .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
 }

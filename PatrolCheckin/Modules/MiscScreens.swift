@@ -318,6 +318,7 @@ struct AboutScreen: View {
                 .frame(maxWidth: 540)
                 .frame(maxWidth: .infinity)
             }
+            .softScrollEdges(.top)
         }
         .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
     }
@@ -438,11 +439,12 @@ struct KnowledgeTreeScreen: View {
                         }
                     }
                     .listStyle(.insetGrouped)
+                    .softScrollEdges(.vertical)
                     .refreshable { await load() }
                 }
             }
         }
-        .background(C.bg)
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .push(item: $selectedType) { t in
             KnowledgeDocScreen(typeId: t.id, typeName: t.name)
@@ -535,9 +537,9 @@ struct KnowledgeDocScreen: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14)
             .padding(.vertical, 9)
-            .background(Color.white, in: RoundedRectangle(cornerRadius: 10))
+            .adaptiveSearchField()
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             Group {
@@ -577,12 +579,11 @@ struct KnowledgeDocScreen: View {
                                     .font(.system(size: 13)).foregroundColor(C.grayText)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .padding(10)
-                            .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
-                            .shadow(color: .black.opacity(0.04), radius: 4, y: 1)
+                            .padding(12)
+                            .elevatedCard(cornerRadius: 14, shadowRadius: 5)
                             .padding(.horizontal, 12).padding(.vertical, 4)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         .disabled(Net.str(r.raw, "id").isEmpty)
                     }
                     .refreshable { await load() }
@@ -590,7 +591,7 @@ struct KnowledgeDocScreen: View {
                 }
             }
         }
-        .background(C.bg)
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .push(item: $selectedDoc) { doc in
@@ -661,101 +662,113 @@ struct EquipmentSearchScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Button { dismiss() } label: {
-                    Image(systemName: "arrow.left")
-                        .foregroundColor(.white)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("返回")
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").foregroundColor(C.sub)
-                    TextField("点击输入名称搜索", text: $keyword)
-                        .submitLabel(.search)
-                        .onSubmit { Task { await search() } }
-                    if !keyword.isEmpty {
-                        Button {
-                            keyword = ""
-                            Task { await search() }
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清除搜索")
+            AdaptiveGlassContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    HeaderGlassCircleButton(systemName: "chevron.left", accessibilityLabel: "返回", fontSize: 16) {
+                        dismiss()
                     }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Color.white, in: Capsule())
-                Button("搜索") { Task { await search() } }
-                    .font(.subheadline.weight(.medium))
-                    .foregroundColor(.white)
-                    .frame(minHeight: 44)
-                    .padding(.trailing, 12)
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass").foregroundColor(C.sub)
+                        TextField("点击输入名称搜索", text: $keyword)
+                            .font(.subheadline)
+                            .submitLabel(.search)
+                            .onSubmit { Task { await search() } }
+                        if !keyword.isEmpty {
+                            Button {
+                                keyword = ""
+                                Task { await search() }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清除搜索")
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.94), in: Capsule())
+                    Button {
+                        Task { await search() }
+                    } label: {
+                        HeaderGlassPill {
+                            Text("搜索")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                        }
+                    }
+                    .buttonStyle(.plain)
                     .disabled(loading)
+                }
             }
-            .frame(height: 50)
-            .background(C.bar, ignoresSafeAreaEdges: .top)
+            .padding(.leading, 6)
+            .padding(.trailing, 12)
+            .frame(height: 52)
+            .background(
+                LinearGradient(colors: [Color(hex: 0x2F56F6), C.bar], startPoint: .top, endPoint: .bottom),
+                ignoresSafeAreaEdges: .top
+            )
             if !sectionName.isEmpty {
                 Label(sectionName, systemImage: "mappin")
                     .font(.subheadline).foregroundColor(C.sub)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 14).padding(.top, 10)
             }
-            HStack(spacing: 8) {
-                Menu {
-                    Button("全部类型") { selectClass("") }
-                    ForEach(classes) { item in
-                        Button(item.name) { selectClass(item.id) }
-                    }
-                } label: {
-                    HStack {
-                        Text(classes.first { $0.id == equipmentClass }?.name ?? "全部类型")
-                            .font(.subheadline)
-                            .lineLimit(1)
-                        Spacer()
-                        Image(systemName: "chevron.down")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(C.sub)
-                    }
-                    .foregroundColor(.primary)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 38)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 10))
-                }
-                .disabled(loading)
-
-                if onSelect == nil && app.orgUnits.count > 1 {
+            AdaptiveGlassContainer(spacing: 8) {
+                HStack(spacing: 8) {
                     Menu {
-                        ForEach(app.orgUnits) { node in
-                            Button {
-                                if app.unit != node.id {
-                                    Haptics.selection()
-                                    app.unit = node.id
-                                }
-                            } label: {
-                                let indent = String(repeating: "　", count: min(node.depth, 3))
-                                let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                                let label = "\(indent)\(prefix)\(node.name)"
-                                if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                                else { Text(label) }
-                            }
+                        Button("全部类型") { selectClass("") }
+                        ForEach(classes) { item in
+                            Button(item.name) { selectClass(item.id) }
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Text(app.unitName)
-                                .font(.caption.weight(.medium))
+                        HStack {
+                            Text(classes.first { $0.id == equipmentClass }?.name ?? "全部类型")
+                                .font(.subheadline)
                                 .lineLimit(1)
+                            Spacer()
                             Image(systemName: "chevron.down")
-                                .font(.caption2.weight(.semibold))
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(C.sub)
                         }
-                        .foregroundStyle(C.bar)
-                        .padding(.horizontal, 10)
-                        .frame(maxWidth: 130, minHeight: 38)
-                        .background(C.bar.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                        .foregroundColor(.primary)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 38)
+                        .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+                    }
+                    .disabled(loading)
+
+                    if onSelect == nil && app.orgUnits.count > 1 {
+                        Menu {
+                            ForEach(app.orgUnits) { node in
+                                Button {
+                                    if app.unit != node.id {
+                                        Haptics.selection()
+                                        app.unit = node.id
+                                    }
+                                } label: {
+                                    let indent = String(repeating: "　", count: min(node.depth, 3))
+                                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                    let label = "\(indent)\(prefix)\(node.name)"
+                                    if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                                    else { Text(label) }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(app.unitName)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(C.bar)
+                            .padding(.horizontal, 12)
+                            .frame(maxWidth: 132, minHeight: 38)
+                            .liquidGlassChip(selected: false)
+                        }
                     }
                 }
             }
@@ -853,16 +866,15 @@ struct EquipmentSearchScreen: View {
             .padding(12)
         }
         .foregroundColor(.black)
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
-        .shadow(color: .black.opacity(0.05), radius: 6, y: 2)
+        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.05)
     }
 
     private func badge(_ name: String, color: Color) -> some View {
         Text(name)
-            .font(.system(size: 13))
+            .font(.system(size: 12.5, weight: .medium))
             .foregroundColor(color)
-            .padding(.horizontal, 7).padding(.vertical, 4)
-            .background(color.opacity(0.16)).cornerRadius(4)
+            .padding(.horizontal, 9).padding(.vertical, 4)
+            .background(color.opacity(0.14), in: Capsule())
     }
 
     private func equipmentField(_ label: String, _ value: String, fallback: String = "暂未配置") -> some View {

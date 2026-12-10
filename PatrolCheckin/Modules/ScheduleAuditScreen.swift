@@ -156,17 +156,17 @@ struct ScheduleAuditScreen: View {
         } label: {
             HStack(spacing: 8) {
                 if busy { ProgressView().tint(.white) }
-                Text(busy ? "提交中…" : "提交审核").fontWeight(.semibold)
+                Text(busy ? "提交中…" : "提交审核")
+                    .font(.body.weight(.semibold))
             }
-            .frame(maxWidth: .infinity, minHeight: 30)
+            .frame(maxWidth: .infinity, minHeight: 34)
         }
-        .buttonStyle(.borderedProminent)
+        .adaptiveGlassButton(prominent: true, tint: C.bar)
         .controlSize(.large)
-        .tint(C.bar)
         .disabled(busy || previewOnly)
         .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .background(.bar)
+        .padding(.vertical, 10)
+        .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
     }
 
     private var details: some View {
@@ -191,8 +191,8 @@ struct ScheduleAuditScreen: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
             }
         }
         .listRowSeparatorTint(Color(uiColor: .separator))
@@ -240,8 +240,8 @@ struct ScheduleAuditScreen: View {
                         .frame(minHeight: 72)
                         .padding(4)
                         .background(Color(uiColor: .secondarySystemGroupedBackground),
-                                    in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
                     if opinion.isEmpty {
                         Text(pass ? "无照片时可在此打字说明处理情况…" : "请输入驳回原因…")
                             .font(.body)
@@ -324,9 +324,17 @@ struct ScheduleAuditScreen: View {
                 Image(systemName: "magnifyingglass").foregroundColor(C.sub).accessibilityHidden(true)
                 TextField("搜索姓名", text: $userQuery)
                     .accessibilityLabel("搜索姓名")
+                if !userQuery.isEmpty {
+                    Button { userQuery = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundColor(C.sub)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空搜索")
+                }
             }
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 8).fill(C.bg))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .adaptiveSearchField()
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             List {
@@ -350,7 +358,17 @@ struct ScheduleAuditScreen: View {
                 }
             }
             .listStyle(.plain)
-            Button("完成（\(selected.wrappedValue.count)）") { selecting = nil }.padding()
+            .softScrollEdges(.vertical)
+            Button { selecting = nil } label: {
+                Text("完成（\(selected.wrappedValue.count)）")
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 34)
+            }
+            .adaptiveGlassButton(prominent: true, tint: C.bar)
+            .controlSize(.large)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
         }
         .task { if users.isEmpty { await loadUsers() } }
     }
@@ -482,6 +500,7 @@ struct ScheduleAuditScreen: View {
                     || (response as? String) == "suc" else {
                 throw APIError.message(Net.message(response))
             }
+            Haptics.success()
             app.show("调度审核已提交")
             onSubmitted()
             dismiss()

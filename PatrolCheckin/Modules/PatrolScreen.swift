@@ -43,9 +43,11 @@ struct Shift: Identifiable, Codable {
         return formatter
     }()
 
+    private static let isoClock = ISO8601DateFormatter()
+
     private static func parseTime(_ value: String) -> Date? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.contains("T"), let instant = ISO8601DateFormatter().date(from: trimmed) {
+        if trimmed.contains("T"), let instant = isoClock.date(from: trimmed) {
             return instant
         }
         let time = trimmed
@@ -345,15 +347,21 @@ final class PatrolStore: ObservableObject {
         }
     }
 
+    private static let sampleFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter
+    }()
+
     func markSample(_ point: Point, shiftID: String) {
         guard demonstration, let i = shifts.firstIndex(where: { $0.id == shiftID }),
               let j = shifts[i].points.firstIndex(where: { $0.id == point.id }),
               !shifts[i].points[j].isDone else { return }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
         shifts[i].points[j].status = "3"
         shifts[i].points[j].worker = "演示员"
-        shifts[i].points[j].finish = formatter.string(from: Date())
+        shifts[i].points[j].finish = Self.sampleFormatter.string(from: Date())
     }
 
     private static func sampleShifts(date: String) -> [Shift] {
@@ -388,6 +396,7 @@ struct PatrolScreen: View {
     @State private var listVisible = false
     @State private var didPullToRefresh = false
     @State private var selectedShiftID: String?
+    @Namespace private var patrolTabNS
 
     var body: some View {
         Group {
@@ -438,71 +447,40 @@ struct PatrolScreen: View {
                                            }
                                        }
                                    } label: {
-                                       HStack(spacing: 2) {
-                                           Text(app.unitName)
-                                               .font(.caption)
-                                               .lineLimit(1)
-                                           Image(systemName: "chevron.down")
-                                               .font(.system(size: 9, weight: .semibold))
+                                       HeaderGlassPill(subtlePillOnLegacy: true) {
+                                           HStack(spacing: 2) {
+                                               Text(app.unitName)
+                                                   .font(.caption.weight(.medium))
+                                                   .lineLimit(1)
+                                               Image(systemName: "chevron.down")
+                                                   .font(.system(size: 9, weight: .semibold))
+                                           }
+                                           .foregroundColor(.white)
+                                           .padding(.horizontal, 9)
+                                           .padding(.vertical, 6)
                                        }
-                                       .foregroundColor(.white)
-                                       .padding(.horizontal, 8)
-                                       .frame(maxWidth: 96, minHeight: 44)
+                                       .frame(maxWidth: 86, minHeight: 44)
                                    }
                                }
-                               Button {
+                               HeaderGlassCircleButton(systemName: "arrow.clockwise", accessibilityLabel: "刷新任务", fontSize: 14, hitWidth: 38) {
                                    Task { await store.load(unit: app.unit, date: app.date) }
-                               } label: {
-                                   Image(systemName: "arrow.clockwise")
-                                       .font(.system(size: 15))
-                                       .foregroundColor(.white)
-                                       .frame(width: 40, height: 44)
-                                       .contentShape(Rectangle())
                                }
-                               .buttonStyle(.plain)
-                               .accessibilityLabel("刷新任务")
                            }
                        ))
                 .overlay(alignment: .leading) {
                     if !store.demonstration {
-                        Button { dismiss() } label: {
-                            Image(systemName: "arrow.left")
-                                .foregroundColor(.white)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
+                        HeaderGlassCircleButton(systemName: "chevron.left", accessibilityLabel: "返回主页", fontSize: 16) {
+                            dismiss()
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("返回主页")
+                        .padding(.leading, 6)
                     }
                 }
 
-            // 日常 / 临时 页签 + 3dp 指示条
-            VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    Button { tabIndex = 0 } label: {
-                        Text("日   常").font(.system(size: 15))
-                            .foregroundColor(tabIndex == 0 ? C.tabSel : C.tabUnsel)
-                            .frame(maxWidth: .infinity).frame(height: 35)
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityIdentifier("dailyTab")
-                    Button { tabIndex = 1 } label: {
-                        Text("临   时").font(.system(size: 15))
-                            .foregroundColor(tabIndex == 1 ? C.tabSel : C.tabUnsel)
-                            .frame(maxWidth: .infinity).frame(height: 35)
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityIdentifier("temporaryTab")
-                }
-                .padding(.leading, 50).padding(.trailing, 50)
-
-                HStack(spacing: 0) {
-                    ForEach(0..<2) { index in
-                        Capsule().fill(tabIndex == index ? C.tabSel : Color.clear)
-                            .frame(height: 3)
-                    }
-                }
-                .padding(.horizontal, 83)
-            }
-            .background(Color.white)
+            // 日常 / 临时 分代分段器（iOS 26/27 液态玻璃胶囊；iOS 15–25 经典灰槽白滑块）
+            patrolSegmentedBar
+                .padding(.horizontal, 28)
+                .padding(.vertical, 8)
+                .background(Color(uiColor: .systemGroupedBackground))
 
             // 列表
             TimelineView(.everyMinute) { clock in
@@ -522,21 +500,86 @@ struct PatrolScreen: View {
                     ForEach(visibleShifts) { shift in
                         Button { selectedShiftID = shift.id } label: {
                             shiftCard(shift, phase: shift.phase(at: clock.date))
-                                .contentShape(Rectangle())
+                                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         .accessibilityIdentifier("shift-" + shift.id)
-                        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 0, trailing: 8))
+                        .listRowInsets(EdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 12))
                         .listRowSeparator(.hidden)
+                        .listRowBackground(shiftListRowBackground)
                     }
                 }
                 .listStyle(.plain)
+                .hideScrollBackground()
+                .softScrollEdges(.vertical)
                 .refreshable { await refreshTasks() }
                 .accessibilityIdentifier("patrol-task-list")
-                .background(Color.white)
+                .background(Color(uiColor: .systemGroupedBackground))
             }
         }
-        .background(Color.white, ignoresSafeAreaEdges: .bottom)
+        .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
+    }
+
+    private var shiftListRowBackground: Color {
+        if #available(iOS 16.0, *) {
+            return .clear
+        } else {
+            return Color(uiColor: .systemGroupedBackground)
+        }
+    }
+
+    @ViewBuilder
+    private var patrolSegmentedBar: some View {
+        Group {
+            if #available(iOS 26.0, *) {
+                AdaptiveGlassContainer(spacing: 6) {
+                    HStack(spacing: 4) {
+                        patrolTabButton(title: "日   常", index: 0, id: "dailyTab", isGlass: true)
+                        patrolTabButton(title: "临   时", index: 1, id: "temporaryTab", isGlass: true)
+                    }
+                    .padding(4)
+                    .liquidGlassChrome(in: Capsule(), shadowOpacity: 0.06)
+                }
+            } else {
+                HStack(spacing: 2) {
+                    patrolTabButton(title: "日   常", index: 0, id: "dailyTab", isGlass: false)
+                    patrolTabButton(title: "临   时", index: 1, id: "temporaryTab", isGlass: false)
+                }
+                .padding(3)
+                .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: tabIndex)
+    }
+
+    private func patrolTabButton(title: String, index: Int, id: String, isGlass: Bool) -> some View {
+        let selected = tabIndex == index
+        return Button {
+            guard tabIndex != index else { return }
+            Haptics.selection()
+            tabIndex = index
+        } label: {
+            Text(title)
+                .font(.system(size: 14.5, weight: selected ? .semibold : .medium))
+                .foregroundColor(selected ? (isGlass ? .white : C.bar) : C.tabUnsel)
+                .frame(maxWidth: .infinity).frame(height: 34)
+                .background {
+                    if selected {
+                        if isGlass {
+                            Capsule().fill(C.bar)
+                                .matchedGeometryEffect(id: "patrolTabPill", in: patrolTabNS)
+                        } else {
+                            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                .fill(Color.white)
+                                .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
+                                .matchedGeometryEffect(id: "patrolTabPill", in: patrolTabNS)
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+        .accessibilityIdentifier(id)
     }
 
     private func refreshTasks() async {
@@ -545,59 +588,54 @@ struct PatrolScreen: View {
         if store.updatedAt != previous { didPullToRefresh = true }
     }
 
-    /// 照 item_pro_patrol_task_list.xml
+    /// 照 item_pro_patrol_task_list.xml（圆角卡片升级版）
     private func shiftCard(_ s: Shift, phase: Shift.Phase) -> some View {
         let accent = statusColor(phase)
         return VStack(spacing: 0) {
-            // 顶部 10dp 色带
+            // 顶部 6pt 状态色带
             HStack(spacing: 0) {
                 Rectangle().fill(statusBand(phase, trailing: false))
-                    .frame(height: 10)
+                    .frame(height: 6)
                 Rectangle().fill(statusBand(phase, trailing: true))
-                    .frame(height: 10)
+                    .frame(height: 6)
             }
 
             HStack(spacing: 0) {
                 Text(s.name)
                     .font(.system(size: 15, weight: .bold))
                     .foregroundColor(.black)
-                    .padding(.leading, 10)
-                    .frame(height: 30, alignment: .leading)
+                    .padding(.leading, 12)
+                    .frame(height: 32, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(phase.rawValue)
-                    .font(.system(size: 12))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundColor(accent)
                     .frame(height: 22)
                     .padding(.horizontal, 10)
                     .background(accent.opacity(0.11))
                     .cornerRadius(11)
-                    .padding(.trailing, 5)
+                    .padding(.trailing, 10)
             }
-            .frame(height: 30)
+            .padding(.top, 6)
 
             Text("任务时限：" + s.rangeText)
                 .font(.system(size: 13))
-                .foregroundColor(.black)
-                .padding(.leading, 10)
-                .frame(height: 20, alignment: .leading)
+                .foregroundColor(C.sub)
+                .padding(.leading, 12)
+                .frame(height: 22, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             Text(s.content.isEmpty ? "生产巡检" : s.content)
                 .font(.system(size: 14))
                 .foregroundColor(.black)
-                .padding(.leading, 10)
-                .padding(.vertical, 3)
+                .padding(.horizontal, 12)
+                .padding(.top, 2)
+                .padding(.bottom, 12)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.bottom, 10)
-        .background(
-            RoundCorners(corners: [.bottomLeft, .bottomRight], radius: 8)
-                .fill(C.pointUncom)
-        )
-        .padding(.horizontal, 0)
-        .padding(.top, 2)
-        .padding(.bottom, 10)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .elevatedCard(cornerRadius: 14, borderColor: Color.black.opacity(0.05), shadowOpacity: 0.05, shadowRadius: 7)
     }
 
     private func statusBand(_ phase: Shift.Phase, trailing: Bool) -> Color {
@@ -653,22 +691,17 @@ struct PatrolDetailScreen: View {
             // 蓝色渐变头部
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 0) {
-                    Button { dismiss() } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 18, weight: .medium))
-                            .foregroundColor(.white)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
+                    HeaderGlassCircleButton(systemName: "chevron.left", accessibilityLabel: "返回任务列表", fontSize: 16) {
+                        dismiss()
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("返回任务列表")
+                    .padding(.leading, 6)
                     .disabled(submittingShift)
                     Spacer()
                     Text("任务详情")
-                        .font(.system(size: 16, weight: .medium)).foregroundColor(.white)
-                        .frame(height: 50)
+                        .font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
+                        .frame(height: 52)
                     Spacer()
-                    Color.clear.frame(width: 44, height: 44)
+                    Color.clear.frame(width: 50, height: 44)
                 }
 
                 Text(s?.name ?? "")
@@ -700,9 +733,9 @@ struct PatrolDetailScreen: View {
                             Text(s.phase(at: clock.date).rawValue)
                                 .font(.caption.weight(.semibold))
                                 .foregroundColor(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.white.opacity(0.20), in: Capsule())
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .liquidGlassVividHeader(in: Capsule(), interactive: false, fillOpacity: 0.18)
                         }
                         if !s.points.isEmpty {
                             Text("已完成 \(s.doneCount) / \(s.points.count) 点位")
@@ -725,7 +758,10 @@ struct PatrolDetailScreen: View {
                     Spacer(minLength: 0).frame(height: 22)
                 }
             }
-            .background(C.bar, ignoresSafeAreaEdges: .top)
+            .background(
+                LinearGradient(colors: [Color(hex: 0x2F56F6), C.bar], startPoint: .top, endPoint: .bottom),
+                ignoresSafeAreaEdges: .top
+            )
 
             // 白色点位区（顶部圆角 10，支持下拉刷新协同点位）
             ScrollView {
@@ -747,57 +783,15 @@ struct PatrolDetailScreen: View {
                 .padding(.top, 15)
             }
             .refreshable { await loadDetails() }
+            .softScrollEdges(.bottom)
             .background(
-                RoundCorners(corners: [.topLeft, .topRight], radius: 10)
+                RoundCorners(corners: [.topLeft, .topRight], radius: 14)
                     .fill(Color.white)
             )
             .padding(.top, -15)
-
-            if let submissionMessage {
-                Text(submissionMessage)
-                    .font(.footnote)
-                    .foregroundColor(s?.isSubmitted == true ? C.text : Color(hex: 0xA82D3A))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 8)
-                    .background(Color.white)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                patrolBottomBar(shift: s)
             }
-
-            // 底部操作栏（62dp）
-            HStack(spacing: 0) {
-                Button { showReport = true } label: {
-                    bottomItem("异常上报", "moudle_patrol_task_sub_fault")
-                }.disabled(store.demonstration)
-                Button { showImages = true } label: {
-                    bottomItem("图片补充", "add_iv")
-                }
-                .buttonStyle(.plain)
-                .disabled(store.demonstration)
-                Button { showRemarks = true } label: {
-                    bottomItem("填写备注", "moudle_patrol_task_remark")
-                }
-                .buttonStyle(.plain)
-                .disabled(store.demonstration)
-                Spacer()
-                Button { prepareSubmission() } label: {
-                    HStack(spacing: 6) {
-                        if submittingShift { ProgressView().tint(.white) }
-                        Text(submittingShift ? (store.locatingForSubmission ? "定位中…" : "提交中…")
-                             : s?.isSubmitted == true ? "已提交" : "完成")
-                            .font(.system(size: 15))
-                    }
-                    .foregroundColor(.white)
-                    .frame(width: 108, height: 44)
-                    .background(s?.isSubmitted == true ? C.sub : C.blue)
-                    .cornerRadius(5)
-                }
-                .buttonStyle(.plain)
-                .disabled(submittingShift || s?.isSubmitted == true)
-                .accessibilityIdentifier("submit-patrol")
-                .padding(.trailing, 15)
-            }
-            .frame(height: 62)
-            .background(Color.white, ignoresSafeAreaEdges: .bottom)
         }
         .background(Color.white, ignoresSafeAreaEdges: .bottom)
         .navigationBarHidden(true)
@@ -901,6 +895,7 @@ struct PatrolDetailScreen: View {
         do {
             try await store.submit(shiftID: shiftId, remarks: remarks, location: PatrolSubmissionLocation(),
                                    automatic: automatic)
+            Haptics.success()
             submissionMessage = "巡检任务提交成功"
         } catch {
             submissionMessage = automatic ? "自动提交未完成：\(error.localizedDescription)" : error.localizedDescription
@@ -914,6 +909,7 @@ struct PatrolDetailScreen: View {
         let pointStatus = p.isDone ? "已完成" : canCheckIn ? "待巡检" : p.isEquipmentPoint ? "设备检查" : "不可直接打卡"
         return Button {
             if store.demonstration {
+                Haptics.success()
                 store.markSample(p, shiftID: shiftId)
             } else if p.isEquipmentPoint {
                 if let restriction = shift?.checkInRestriction(at: Date()) { pointErrors[p.id] = restriction }
@@ -923,6 +919,7 @@ struct PatrolDetailScreen: View {
                 Task {
                     do {
                         try await store.checkIn(p, shiftID: shiftId)
+                        Haptics.success()
                         if isVisible { await submitWhenComplete() }
                     } catch {
                         pointErrors[p.id] = error.localizedDescription
@@ -930,43 +927,64 @@ struct PatrolDetailScreen: View {
                 }
             }
         } label: {
-            VStack(spacing: 0) {
-                Text(p.name)
-                    .font(.system(size: 16))
-                    .foregroundColor(.black)
-                    .padding(.vertical, 8)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity)
-
-                HStack(spacing: 0) {
-                    Text(p.area)
-                        .font(.system(size: 12)).foregroundColor(C.pointArea)
-                        .frame(maxWidth: .infinity).frame(height: 20)
-                    Text(p.isDone && !p.worker.isEmpty ? p.worker : "暂无")
-                        .font(.system(size: 12)).foregroundColor(C.pointArea)
-                        .frame(maxWidth: .infinity).frame(height: 20)
+            VStack(spacing: 4) {
+                HStack(spacing: 4) {
+                    if p.isDone {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(C.bar)
+                    }
+                    Text(p.name)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.black)
+                        .lineLimit(1)
                 }
+                .padding(.top, 6)
+                .padding(.horizontal, 6)
+                .frame(maxWidth: .infinity)
+
+                HStack(spacing: 4) {
+                    Text(p.area)
+                        .font(.system(size: 11.5)).foregroundColor(C.pointArea)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                    Text(p.isDone && !p.worker.isEmpty ? p.worker : "暂无")
+                        .font(.system(size: 11.5)).foregroundColor(C.pointArea)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                }
+                .frame(height: 18)
+                .padding(.horizontal, 4)
 
                 HStack(spacing: 5) {
                     if submitting { ProgressView().scaleEffect(0.65) }
                     Text(submitting ? "正在打卡…" : (p.isDone || canCheckIn ? p.dateLine : pointStatus))
-                        .font(.system(size: 12))
-                        .foregroundColor(C.pointArea)
+                        .font(.system(size: 11.5, weight: p.isDone ? .medium : .regular))
+                        .foregroundColor(p.isDone ? C.bar : C.pointArea)
+                        .lineLimit(1)
                 }
-                .frame(maxWidth: .infinity, minHeight: 25)
+                .frame(maxWidth: .infinity, minHeight: 22)
+                .padding(.bottom, 4)
+
                 if let reason = pointErrors[p.id] {
                     Text(reason)
                         .font(.system(size: 11))
                         .foregroundColor(Color(hex: 0xA82D3A))
                         .multilineTextAlignment(.center)
+                        .padding(.horizontal, 4)
                         .padding(.bottom, 4)
                 }
             }
-            .padding(5)
-            .background(p.isDone ? C.pointCom : submitting ? C.doingBg : C.pointUncom)
-            .cornerRadius(5)
-            .shadow(color: .black.opacity(0.12), radius: 2, y: 2)
-            .contentShape(Rectangle())
+            .padding(6)
+            .elevatedCard(
+                fill: p.isDone ? C.pointCom : submitting ? C.doingBg : Color.white,
+                cornerRadius: 14,
+                borderColor: p.isDone ? C.bar.opacity(0.24) : Color.black.opacity(0.06),
+                borderWidth: 0.75,
+                shadowOpacity: 0.05,
+                shadowRadius: 6
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(PatrolPointCardStyle())
         .disabled(loadingDetails || p.isDone || submitting || submittingShift || shift?.isSubmitted == true)
@@ -974,26 +992,143 @@ struct PatrolDetailScreen: View {
         .accessibilityValue(submitting ? "正在打卡" : pointStatus)
     }
 
+    @ViewBuilder
+    private func patrolBottomBar(shift s: Shift?) -> some View {
+        if #available(iOS 26.0, *) {
+            // iOS 26 / 27: 分体式悬浮双胶囊液态玻璃工具栏
+            VStack(spacing: 6) {
+                if let submissionMessage {
+                    Text(submissionMessage)
+                        .font(.footnote)
+                        .foregroundColor(s?.isSubmitted == true ? C.text : Color(hex: 0xA82D3A))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .liquidGlassChrome(in: RoundedRectangle(cornerRadius: 14, style: .continuous), shadowOpacity: 0.06)
+                        .padding(.horizontal, 12)
+                }
+                AdaptiveGlassContainer(spacing: 10) {
+                    HStack(spacing: 10) {
+                        HStack(spacing: 2) {
+                            patrolActionTools
+                        }
+                        .padding(.horizontal, 6)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 58)
+                        .liquidGlassChrome(in: Capsule(), shadowOpacity: 0.12)
+
+                        Button { prepareSubmission() } label: {
+                            HStack(spacing: 6) {
+                                if submittingShift { ProgressView().tint(.white) }
+                                Text(submittingShift ? (store.locatingForSubmission ? "定位中…" : "提交中…")
+                                     : s?.isSubmitted == true ? "已提交" : "完成")
+                                    .font(.system(size: 15, weight: .semibold))
+                            }
+                            .foregroundColor(.white)
+                            .frame(width: 104, height: 58)
+                            .liquidGlassChip(selected: true, tint: s?.isSubmitted == true ? C.sub : C.bar)
+                        }
+                        .buttonStyle(AdaptivePressButtonStyle())
+                        .disabled(submittingShift || s?.isSubmitted == true)
+                        .accessibilityIdentifier("submit-patrol")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
+            }
+        } else {
+            // iOS 15–25: 经典全宽贴底磨砂工具栏（顶部 0.5pt 细分隔线 + 右侧圆角主按钮）
+            VStack(spacing: 0) {
+                if let submissionMessage {
+                    Text(submissionMessage)
+                        .font(.footnote)
+                        .foregroundColor(s?.isSubmitted == true ? C.text : Color(hex: 0xA82D3A))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground))
+                }
+                Rectangle()
+                    .fill(Color.black.opacity(0.09))
+                    .frame(height: 0.5)
+                HStack(spacing: 8) {
+                    HStack(spacing: 2) {
+                        patrolActionTools
+                    }
+                    .frame(maxWidth: .infinity)
+
+                    Button { prepareSubmission() } label: {
+                        HStack(spacing: 6) {
+                            if submittingShift { ProgressView().tint(.white) }
+                            Text(submittingShift ? (store.locatingForSubmission ? "定位中…" : "提交中…")
+                                 : s?.isSubmitted == true ? "已提交" : "完成")
+                                .font(.system(size: 15, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .frame(width: 108, height: 42)
+                        .background(
+                            s?.isSubmitted == true ? C.sub : C.bar,
+                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(TactilePressButtonStyle())
+                    .disabled(submittingShift || s?.isSubmitted == true)
+                    .accessibilityIdentifier("submit-patrol")
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 58)
+            }
+            .background {
+                ZStack {
+                    Rectangle().fill(.regularMaterial)
+                    Rectangle().fill(Color.white.opacity(0.55))
+                }
+                .ignoresSafeArea(edges: .bottom)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var patrolActionTools: some View {
+        Button { showReport = true } label: {
+            bottomItem("异常上报", "moudle_patrol_task_sub_fault")
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+        .disabled(store.demonstration)
+        Button { showImages = true } label: {
+            bottomItem("图片补充", "add_iv")
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+        .disabled(store.demonstration)
+        Button { showRemarks = true } label: {
+            bottomItem("填写备注", "moudle_patrol_task_remark")
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+        .disabled(store.demonstration)
+    }
+
     private func bottomItem(_ title: String, _ image: String) -> some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 2) {
             Image(image)
                 .resizable().scaledToFit()
-                .frame(height: 22)
-                .padding(1)
-                .frame(maxHeight: .infinity)
+                .frame(height: 20)
             Text(title)
-                .font(.system(size: 12))
-                .foregroundColor(Color(hex: 0x868686))
-                .frame(height: 18)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(Color(hex: 0x5C6470))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
-        .frame(width: 50)
-        .padding(.top, 11).padding(.bottom, 8)
-        .padding(.leading, 15)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Capsule())
     }
 }
 
 private struct PatrolPointCardStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.opacity(configuration.isPressed ? 0.82 : 1)
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .opacity(configuration.isPressed ? 0.86 : 1)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }

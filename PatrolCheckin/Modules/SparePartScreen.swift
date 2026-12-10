@@ -8,40 +8,48 @@ struct SparePartRow: View {
     @Binding var checked: Bool
 
     var body: some View {
-        HStack(spacing: 0) {
-            HStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("名称：")
-                        .font(.system(size: 13)).foregroundColor(Color(hex: 0x858585))
-                    Text(name)
-                        .font(.system(size: 14)).foregroundColor(.black)
-                        .padding(5)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxWidth: .infinity)
-
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("数量：")
-                        .font(.system(size: 13)).foregroundColor(Color(hex: 0x858585))
-                    VStack(spacing: 0) {
-                        TextField("", text: $quantity)
-                            .font(.system(size: 14))
-                            .keyboardType(.numberPad)
-                            .padding(5)
-                            .frame(height: 28)
-                        Rectangle().fill(C.grayText).frame(height: 1)
-                    }
-                    .frame(height: 29)
-                }
-                .frame(maxWidth: .infinity)
-
-                Toggle("", isOn: $checked)
-                    .labelsHidden()
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("备件名称")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(name)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
             }
-            .padding(5)
-            .background(RoundedRectangle(cornerRadius: 3).fill(Color.white))
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("数量")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                TextField("0", text: $quantity)
+                    .font(.subheadline.monospacedDigit())
+                    .keyboardType(.numberPad)
+                    .padding(.horizontal, 8)
+                    .frame(width: 68, height: 32)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.6)
+                    )
+            }
+
+            Toggle("", isOn: $checked)
+                .labelsHidden()
+                .tint(C.bar)
         }
-        .padding(.horizontal, 8).padding(.vertical, 3)
+        .padding(12)
+        .elevatedCard(
+            cornerRadius: 14,
+            borderColor: checked ? C.bar.opacity(0.28) : Color.black.opacity(0.045),
+            borderWidth: 0.7,
+            shadowRadius: 5
+        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
     }
 }
 
@@ -112,6 +120,7 @@ struct SparePartScreen: View {
                     }
                     .padding(.vertical, 4)
                 }
+                .softScrollEdges(.vertical)
                 .refreshable { await store.load(unit: app.unit) }
                 .background(C.bg)
             }

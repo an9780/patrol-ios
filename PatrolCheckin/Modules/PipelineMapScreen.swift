@@ -26,27 +26,39 @@ struct PipelineMapScreen: View {
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: locationOnly ? "厂区位置" : "管网巡检", back: { if submitting == nil { dismiss() } })
-            if let map {
-                PipelineMap(data: map, completed: Set(records.filter(\.done).map(\.id)))
-                    .frame(maxHeight: .infinity)
-            } else if loading {
-                ProgressView("正在加载管网…").frame(maxHeight: .infinity)
-            } else if let mapError {
-                VStack(spacing: 10) {
-                    Text(mapError).multilineTextAlignment(.center)
-                    Button("重试加载地图") { Task { await loadMap() } }
+            ZStack(alignment: .bottom) {
+                Group {
+                    if let map {
+                        PipelineMap(data: map, completed: Set(records.filter(\.done).map(\.id)))
+                            .ignoresSafeArea(edges: .bottom)
+                    } else if loading {
+                        ProgressView("正在加载管网…")
+                    } else if let mapError {
+                        VStack(spacing: 10) {
+                            Text(mapError).multilineTextAlignment(.center)
+                            Button("重试加载地图") { Task { await loadMap() } }
+                                .adaptiveGlassButton(prominent: true, tint: C.bar)
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding()
+                    }
                 }
-                .foregroundStyle(.secondary)
-                .padding()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            if locationOnly {
-                Text(plant).font(.headline)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                    .background(.background)
-            } else {
-                planSummary
+
+                if locationOnly {
+                    adaptiveMapBottomPanel {
+                        HStack(spacing: 8) {
+                            Image(systemName: "mappin.and.ellipse")
+                                .foregroundStyle(C.bar)
+                            Text(plant).font(.headline)
+                            Spacer()
+                        }
+                    }
+                } else {
+                    adaptiveMapBottomPanel {
+                        planSummaryContent
+                    }
+                }
             }
         }
         .background(C.bg)
@@ -72,7 +84,40 @@ struct PipelineMapScreen: View {
         }
     }
 
-    private var planSummary: some View {
+    @ViewBuilder
+    private func adaptiveMapBottomPanel<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        if #available(iOS 26.0, *) {
+            // iOS 26 / 27: Detached floating Liquid Glass map panel.
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .liquidGlassChrome(in: RoundedRectangle(cornerRadius: 22, style: .continuous), shadowOpacity: 0.14)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+        } else {
+            // iOS 15–25: Classic Apple Maps bottom sheet anchored to bottom safe area with grab handle.
+            VStack(spacing: 10) {
+                Capsule()
+                    .fill(Color(uiColor: .tertiaryLabel).opacity(0.6))
+                    .frame(width: 36, height: 4.5)
+                content()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 14)
+            .background {
+                ZStack {
+                    RoundCorners(corners: [.topLeft, .topRight], radius: 20).fill(.regularMaterial)
+                    RoundCorners(corners: [.topLeft, .topRight], radius: 20).fill(Color.white.opacity(0.62))
+                }
+                .shadow(color: .black.opacity(0.12), radius: 14, y: -3)
+                .ignoresSafeArea(edges: .bottom)
+            }
+        }
+    }
+
+    private var planSummaryContent: some View {
         VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text(plant).font(.headline)
@@ -127,9 +172,6 @@ struct PipelineMapScreen: View {
                     }
                 }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(.background)
     }
 
     private func loadMap() async {

@@ -22,10 +22,12 @@ struct DateRangeBar: View {
     private static let dateTime = formatter("yyyy-MM-dd HH:mm")
 
     var body: some View {
-        HStack(spacing: 8) {
-            button(.start, value: start)
-            Text("至").font(.footnote).foregroundColor(C.sub)
-            button(.end, value: end)
+        AdaptiveGlassContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                button(.start, value: start)
+                Text("至").font(.footnote).foregroundColor(C.sub)
+                button(.end, value: end)
+            }
         }
         .frame(maxWidth: includesTime ? 470 : 390)
         .padding(.horizontal, 12)
@@ -39,6 +41,7 @@ struct DateRangeBar: View {
     private func button(_ boundary: Boundary, value: Date) -> some View {
         let text = Self.display(value, includesTime: includesTime)
         return Button {
+            Haptics.selection()
             editing = boundary
         } label: {
             Text(text)
@@ -46,13 +49,12 @@ struct DateRangeBar: View {
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
-                .padding(.horizontal, 5)
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity, minHeight: 42)
                 .foregroundColor(C.text)
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(C.line, lineWidth: 1))
+                .adaptiveInputControl(in: RoundedRectangle(cornerRadius: 12, style: .continuous), legacyCornerRadius: 10)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(AdaptivePressButtonStyle())
         .accessibilityLabel(boundary.rawValue + (includesTime ? "时间" : "日期"))
         .accessibilityValue(text)
     }

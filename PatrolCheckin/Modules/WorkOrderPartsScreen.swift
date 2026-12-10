@@ -46,9 +46,11 @@ struct WorkOrderPartsScreen: View {
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
+            .softScrollEdges(.vertical)
             .refreshable { if let equipment { await load(equipment.id) } }
             .dismissKeyboardOnDrag()
         }
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .push(isPresented: $choosingEquipment) {
@@ -104,6 +106,7 @@ struct WorkOrderPartsScreen: View {
             name = ""
             code = ""
             specification = ""
+            Haptics.success()
             app.show("备件已保存")
             await load(selected.id)
         } catch { self.error = error.localizedDescription }

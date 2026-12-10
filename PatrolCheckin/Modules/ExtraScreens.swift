@@ -78,9 +78,14 @@ struct RoutePickerSheet: View {
                     dismiss()
                 } label: {
                     Text(selectedRoute == nil ? "不指定节点，直接提交" : "确认转交")
-                        .frame(maxWidth: .infinity).padding(.vertical, 14)
-                        .background(C.blue).foregroundColor(.white)
+                        .font(.body.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 34)
                 }
+                .adaptiveGlassButton(prominent: true, tint: C.bar)
+                .controlSize(.large)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
             }
             .background(C.bg)
             .navigationTitle(pass ? "通过并转交" : "驳回并转交")
@@ -195,60 +200,83 @@ struct ScheduleCreateScreen: View {
         VStack(spacing: 0) {
             BlueHeader(title: "调度单申请", back: { if !busy { dismiss() } })
             ScrollView {
-                VStack(spacing: 8) {
+                VStack(spacing: 12) {
                     optionsRow("调度厂区", options: plants, selection: $plant)
-                        .background(Color.white)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(Color.black.opacity(0.045), lineWidth: 0.6)
+                        )
                     VStack(spacing: 0) {
                         optionsRow("调度类型", options: types, selection: $type)
-                        Divider()
+                        Divider().padding(.leading, 12)
                         optionsRow("调度等级", options: (1...3).map {
                             FormOption(id: String($0), name: "\($0)级")
                         }, selection: $level)
-                        Divider()
+                        Divider().padding(.leading, 12)
                         dateRow("开始日期", selection: $start)
-                        Divider()
+                        Divider().padding(.leading, 12)
                         dateRow("结束日期", selection: $end)
-                        Divider()
+                        Divider().padding(.leading, 12)
                         VStack(alignment: .leading, spacing: 8) {
                             Text("调度内容：")
                             ZStack(alignment: .topLeading) {
                                 TextEditor(text: $content)
                                     .frame(minHeight: 92)
+                                    .padding(4)
+                                    .background(
+                                        Color(uiColor: .secondarySystemGroupedBackground),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(Color.black.opacity(0.06), lineWidth: 0.6)
+                                    )
                                     .accessibilityLabel("调度内容")
                                 if content.isEmpty {
                                     Text("填写调度内容").foregroundColor(C.sub)
-                                        .padding(.leading, 5).padding(.top, 8)
+                                        .padding(.leading, 10).padding(.top, 12)
                                         .allowsHitTesting(false)
                                 }
                             }
                         }
                         .padding(12)
-                        Divider()
+                        Divider().padding(.leading, 12)
                         optionsRow("审核人", options: reviewerOptions, selection: Binding(
                             get: { reviewer }, set: { selectedReviewer = $0 }
                         ))
                     }
-                    .background(Color.white)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.045), lineWidth: 0.6)
+                    )
                     Button {
                         Task { await submit() }
                     } label: {
-                        Text(busy ? "提交中…" : "提 交")
-                            .font(.system(size: 19)).foregroundColor(.white)
-                            .frame(maxWidth: .infinity).frame(height: 42)
-                            .background(C.blue).cornerRadius(4)
+                        HStack(spacing: 8) {
+                            if busy { ProgressView().tint(.white) }
+                            Text(busy ? "提交中…" : "提交申请")
+                                .font(.body.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 34)
                     }
+                    .adaptiveGlassButton(prominent: true, tint: C.bar)
+                    .controlSize(.large)
                     .disabled(busy || loadingOptions)
-                    .padding(.horizontal, 12).padding(.top, 14)
+                    .padding(.top, 4)
                     if loadingOptions { ProgressView() }
                     if let message = message {
                         Text(message).font(.footnote).foregroundColor(.red)
                     }
                 }
                 .font(.system(size: 15))
-                .padding(8)
+                .padding(12)
             }
+            .softScrollEdges(.vertical)
+            .dismissKeyboardOnDrag()
         }
-        .background(C.bg)
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .interactiveDismissDisabled(busy)
@@ -343,6 +371,7 @@ struct ScheduleCreateScreen: View {
                 message = Net.message(raw)
                 return
             }
+            Haptics.success()
             app.show("调度已创建")
             dismiss()
         } catch {

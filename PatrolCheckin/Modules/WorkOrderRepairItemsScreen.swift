@@ -75,11 +75,13 @@ struct WorkOrderRepairItemsScreen: View {
                     }
                 }
             }
+            .softScrollEdges(.bottom)
             .disabled(saving)
             .dismissKeyboardOnDrag()
             workOrderSubmit("保存登记", busy: saving) { Task { await save() } }
                 .disabled(saving || loading || loadedDeviceID.isEmpty || loadedDeviceID != selectedID)
         }
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .task { await loadDevices() }
@@ -190,7 +192,10 @@ struct WorkOrderRepairItemsScreen: View {
                 throw APIError.message(Net.message(raw, fallback: "后台未确认保存"))
             }
             await loadDetails(device.id)
-            if message == nil { message = "登记已保存" }
+            if message == nil {
+                Haptics.success()
+                message = "登记已保存"
+            }
         } catch { message = error.localizedDescription }
     }
 }

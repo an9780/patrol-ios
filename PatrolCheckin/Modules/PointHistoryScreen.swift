@@ -53,11 +53,15 @@ struct PointHistoryScreen: View {
                 }
 
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        quickRangeChip("近6小时", hours: 6)
-                        quickRangeChip("近24小时", hours: 24)
-                        quickRangeChip("近3天", hours: 72)
-                        quickRangeChip("近7天", hours: 168)
+                    AdaptiveGlassContainer(spacing: 8) {
+                        HStack(spacing: 8) {
+                            quickRangeChip("近6小时", hours: 6)
+                            quickRangeChip("近24小时", hours: 24)
+                            quickRangeChip("近3天", hours: 72)
+                            quickRangeChip("近7天", hours: 168)
+                        }
+                        .padding(.horizontal, 2)
+                        .padding(.vertical, 5)
                     }
                 }
 
@@ -74,8 +78,7 @@ struct PointHistoryScreen: View {
                 }
             }
             .padding(12)
-            .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
-            .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
+            .elevatedCard(cornerRadius: 14, shadowRadius: 5)
             .padding(.horizontal, 12)
             .padding(.top, 2)
 
@@ -97,8 +100,7 @@ struct PointHistoryScreen: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
-            .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
+            .elevatedCard(cornerRadius: 14, shadowRadius: 5)
             .padding(.horizontal, 12)
             .padding(.bottom, 12)
         }
@@ -124,11 +126,11 @@ struct PointHistoryScreen: View {
             Text(title)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(C.bar)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
-                .background(C.bar.opacity(0.10), in: Capsule())
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .liquidGlassChip(selected: false)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(AdaptivePressButtonStyle())
     }
 
     private func dateControl(_ boundary: DateBoundary, date: Date) -> some View {

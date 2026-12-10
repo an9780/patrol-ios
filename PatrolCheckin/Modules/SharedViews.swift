@@ -28,7 +28,8 @@ struct PhotoStrip: View {
                         ForEach(Array(photos.enumerated()), id: \.offset) { idx, img in
                             ZStack(alignment: .topTrailing) {
                                 Image(uiImage: img).resizable().scaledToFill()
-                                    .frame(width: 86, height: 86).clipped().cornerRadius(6)
+                                    .frame(width: 86, height: 86)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 Button { photos.remove(at: idx) } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .foregroundColor(.white)
@@ -44,8 +45,8 @@ struct PhotoStrip: View {
                             Image(systemName: "camera.fill")
                                 .font(.system(size: 20)).foregroundColor(C.blue)
                                 .frame(width: 86, height: 86)
-                                .background(C.cardBg).cornerRadius(6)
-                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(C.cardBorder, lineWidth: 1))
+                                .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(C.cardBorder, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
                     }
@@ -54,7 +55,12 @@ struct PhotoStrip: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14).background(Color.white).cornerRadius(10)
+        .padding(14)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.black.opacity(0.045), lineWidth: 0.6)
+        )
         .sheet(item: $photoSource) { source in
             CameraPicker(images: $photos, useCamera: source == .camera)
         }
@@ -67,9 +73,11 @@ struct PhotoStrip: View {
                 Text(title).font(.system(size: 11))
             }
             .frame(maxWidth: .infinity).padding(.vertical, 18)
-            .background(C.cardBg).cornerRadius(8)
-            .overlay(RoundedRectangle(cornerRadius: 8)
-                .stroke(C.cardBorder, style: StrokeStyle(lineWidth: 1, dash: [4])))
+            .background(C.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(C.cardBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
+            )
         }
         .buttonStyle(.plain)
     }

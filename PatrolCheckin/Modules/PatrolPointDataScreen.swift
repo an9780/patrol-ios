@@ -29,6 +29,8 @@ struct PatrolPointDataScreen: View {
                 section("自动采集测点", readings)
             }
         }
+        .listStyle(.insetGrouped)
+        .softScrollEdges(.vertical)
         .navigationTitle("巡检点详情")
         .task { await load() }
         .refreshable { await load() }

@@ -41,8 +41,9 @@ struct HomePlantReadings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            MonitoringTabs(titles: Category.allCases.map(\.title), selection: $selection)
-                .padding(.horizontal, 18)
+            MonitoringTabs(titles: Category.allCases.map(\.title), selection: $selection, horizontalPadding: 0)
+                .padding(.horizontal, 14)
+                .padding(.top, 4)
             if loading {
                 ProgressView("读取厂区指标")
                     .frame(maxWidth: .infinity)
@@ -76,9 +77,11 @@ struct HomePlantReadings: View {
                             .padding(.vertical, 2)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         .disabled(row.pointId.isEmpty)
-                        Divider().padding(.leading, 38)
+                        if row.id != rows.last?.id {
+                            Divider().padding(.leading, 38)
+                        }
                     }
                 }
                 .padding(.horizontal, 14)

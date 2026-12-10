@@ -157,26 +157,34 @@ struct HomeScreen: View {
                     currentTaskCard
                         .padding(.horizontal, 14)
                         .padding(.top, -20)
-                        .padding(.bottom, 5)
+                        .padding(.bottom, 10)
 
                     moduleGrid
-                        .padding(.vertical, 10)
+                        .padding(.vertical, 12)
+                        .padding(.horizontal, 6)
                         .frame(maxWidth: .infinity)
-                        .background(Color.white)
+                        .elevatedCard(cornerRadius: 18, shadowOpacity: 0.05, shadowRadius: 8, shadowY: 3)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 12)
 
                     HomePlantReadings(unit: app.unit, refreshTrigger: pullRefreshTick) { row in
                         destination = .pointHistory(id: row.pointId, name: row.name)
                     }
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .elevatedCard(cornerRadius: 18, shadowOpacity: 0.05, shadowRadius: 8, shadowY: 3)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 16)
                 }
             }
         }
+        .softScrollEdges(.bottom)
         .refreshable {
             pullRefreshTick += 1
             if !app.isAggregateUnit {
                 await store.load(unit: app.unit, date: app.date, isAggregate: false)
             }
         }
-        .background(app.isAggregateUnit ? Color(uiColor: .systemGroupedBackground) : Color.white, ignoresSafeAreaEdges: [])
+        .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: [])
         .navigationBarHidden(true)
         .push(item: $destination) { target in
             moduleView(for: target)
@@ -208,8 +216,7 @@ struct HomeScreen: View {
             moduleGrid
                 .padding(.vertical, 12)
                 .padding(.horizontal, 6)
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
-                .shadow(color: .black.opacity(0.06), radius: 8, y: 3)
+                .elevatedCard(cornerRadius: 18, shadowOpacity: 0.06, shadowRadius: 10, shadowY: 4)
                 .padding(.horizontal, 14)
                 .padding(.top, -28)
                 .padding(.bottom, 6)
@@ -250,76 +257,91 @@ struct HomeScreen: View {
     }
 
     private var plantHeader: some View {
-        HStack(spacing: 6) {
-            Menu {
-                if !app.orgUnits.isEmpty {
-                    ForEach(app.orgUnits) { node in
-                        Button {
-                            if app.unit != node.id {
-                                Haptics.selection()
-                                app.unit = node.id
+        AdaptiveGlassContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                Menu {
+                    if !app.orgUnits.isEmpty {
+                        ForEach(app.orgUnits) { node in
+                            Button {
+                                if app.unit != node.id {
+                                    Haptics.selection()
+                                    app.unit = node.id
+                                }
+                            } label: {
+                                let indent = String(repeating: "　", count: min(node.depth, 3))
+                                let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                let title = "\(indent)\(prefix)\(node.name)"
+                                if app.unit == node.id { Label(title, systemImage: "checkmark") }
+                                else { Text(title) }
                             }
-                        } label: {
-                            let indent = String(repeating: "　", count: min(node.depth, 3))
-                            let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                            let title = "\(indent)\(prefix)\(node.name)"
-                            if app.unit == node.id { Label(title, systemImage: "checkmark") }
-                            else { Text(title) }
+                        }
+                    } else {
+                        ForEach(app.plants) { plant in
+                            Button {
+                                if app.unit != plant.id {
+                                    Haptics.selection()
+                                    app.unit = plant.id
+                                }
+                            } label: {
+                                if app.unit == plant.id { Label(plant.name, systemImage: "checkmark") }
+                                else { Text(plant.name) }
+                            }
                         }
                     }
-                } else {
-                    ForEach(app.plants) { plant in
-                        Button {
-                            if app.unit != plant.id {
-                                Haptics.selection()
-                                app.unit = plant.id
+                    if app.orgUnits.isEmpty && app.plants.isEmpty {
+                        Text(app.loadingPlants ? "正在读取厂区" : app.plantError ?? "暂无可选厂区")
+                        if !app.loadingPlants { Button("重新读取") { Task { await app.loadPlants() } } }
+                    }
+                } label: {
+                    HeaderGlassPill(subtlePillOnLegacy: true) {
+                        HStack(spacing: 6) {
+                            Text(app.isAggregateUnit ? "当前单位" : "当前厂区")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.80))
+                            Text(app.unitName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
+                                Text(badge)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.white.opacity(0.22), in: Capsule())
                             }
-                        } label: {
-                            if app.unit == plant.id { Label(plant.name, systemImage: "checkmark") }
-                            else { Text(plant.name) }
+                            Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.90))
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                    }
+                    .frame(minHeight: 44)
+                }
+                .accessibilityLabel("切换厂区")
+                .accessibilityValue(app.unitName)
+                Spacer(minLength: 0)
+                Button {
+                    destination = .pipelineLocation
+                } label: {
+                    if #available(iOS 26.0, *) {
+                        Image("moudle_location").resizable().scaledToFit().frame(width: 20, height: 20)
+                            .frame(width: 36, height: 36)
+                            .liquidGlassVividHeader(in: Circle(), interactive: true, fillOpacity: 0.16)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    } else {
+                        Image("moudle_location").resizable().scaledToFit().frame(width: 22, height: 22)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                 }
-                if app.orgUnits.isEmpty && app.plants.isEmpty {
-                    Text(app.loadingPlants ? "正在读取厂区" : app.plantError ?? "暂无可选厂区")
-                    if !app.loadingPlants { Button("重新读取") { Task { await app.loadPlants() } } }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Text(app.isAggregateUnit ? "当前单位" : "当前厂区")
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.75))
-                    Text(app.unitName)
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
-                        Text(badge)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.white.opacity(0.22), in: Capsule())
-                    }
-                    Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.85))
-                }
-                .padding(.horizontal, 10)
-                .frame(minHeight: 44)
+                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
+                .disabled(app.unit.isEmpty)
+                .accessibilityLabel("查看厂区位置")
             }
-            .accessibilityLabel("切换厂区")
-            .accessibilityValue(app.unitName)
-            Spacer(minLength: 0)
-            Button {
-                destination = .pipelineLocation
-            } label: {
-                Image("moudle_location").resizable().scaledToFit().frame(width: 22, height: 22)
-                    .frame(width: 44, height: 44).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(app.unit.isEmpty)
-            .accessibilityLabel("查看厂区位置")
         }
-        .padding(.trailing, 6)
+        .padding(.horizontal, 10)
     }
 
     private var currentTaskCard: some View {
@@ -336,10 +358,9 @@ struct HomeScreen: View {
                 .accessibilityHint(error)
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white))
-        .shadow(color: .black.opacity(0.10), radius: 3, y: 1)
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 74, alignment: .leading)
+        .elevatedCard(cornerRadius: 16, shadowOpacity: 0.06, shadowRadius: 9, shadowY: 3)
     }
 
     private func taskLine(_ label: String, value: String) -> some View {
@@ -394,7 +415,7 @@ struct HomeScreen: View {
             .frame(maxWidth: .infinity, minHeight: 60)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
     }
 }
 
@@ -574,8 +595,7 @@ private struct HomeAggregateOverview: View {
             }
         }
         .padding(14)
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
-        .shadow(color: .black.opacity(0.05), radius: 8, y: 2)
+        .elevatedCard(cornerRadius: 16, shadowOpacity: 0.05, shadowRadius: 8)
     }
 
     private func kpiTile(icon: String, value: String, title: String, unit: String, accent: Color) -> some View {
@@ -692,15 +712,14 @@ private struct HomeAggregateOverview: View {
             .padding(12)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
-        .shadow(color: .black.opacity(0.05), radius: 7, y: 2)
+        .elevatedCard(cornerRadius: 18, shadowOpacity: 0.05, shadowRadius: 8, shadowY: 3)
 
         return Group {
             if canOpen {
                 Button { onSelectPlant(item.id) } label: {
                     content.contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
             } else {
                 content
             }

@@ -106,7 +106,8 @@ struct DetailFieldList: View {
                 }
             }
         }
-        .padding(14).background(Color.white).cornerRadius(10)
+        .padding(14)
+        .elevatedCard(cornerRadius: 16)
     }
 }
 
@@ -331,8 +332,9 @@ struct HistoryDetailScreen: View {
                 if abnormal && !recordID.isEmpty { WorkOrderAttachments(masterID: recordID, abnormal: true) }
                 if (!abnormal && !loading && error == nil) || !flow.isEmpty { WorkOrderFlowSection(flow: flow) }
             }
+            .softScrollEdges(.vertical)
         }
-        .background(C.bg)
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .task(id: recordID) { await load() }
     }

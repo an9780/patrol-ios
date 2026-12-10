@@ -92,11 +92,16 @@ struct GenericListScreen: View {
                         Spacer()
                         if !r.status.isEmpty { StatusPill(text: "状态 \(r.status)", color: C.sub) }
                     }
-                    .padding(11)
-                    .background(Color.white).cornerRadius(6)
+                    .padding(12)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.045), lineWidth: 0.6)
+                    )
                 }
             }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .task { await reload() }
     }

@@ -9,8 +9,8 @@ options:
 
 settings:
   base:
-    MARKETING_VERSION: "1.18"
-    CURRENT_PROJECT_VERSION: "33"
+    MARKETING_VERSION: "1.19"
+    CURRENT_PROJECT_VERSION: "34"
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
     ENABLE_BITCODE: "NO"
@@ -30,6 +30,9 @@ targets:
     info:
       path: PatrolCheckin/Info.plist
       properties:
+        CFBundleDevelopmentRegion: zh_CN
+        CFBundleLocalizations:
+          - zh-Hans
         CFBundleDisplayName: 运营管理
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
