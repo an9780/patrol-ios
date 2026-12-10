@@ -133,11 +133,13 @@ struct AlarmScreen: View {
         }
     }
     @EnvironmentObject var app: AppState
+    @Environment(\.colorScheme) private var colorScheme
     @StateObject private var store = AlarmStore()
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var level = ""
     @State private var category = Category.all
+    @State private var statusFilter = ""
     @State private var start = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
     @State private var end = Date()
     @State private var alarmToConfirm: String?
@@ -149,6 +151,15 @@ struct AlarmScreen: View {
         let levelOne = Net.str(row, "alarmTypeLv1")
         let code = levelOne.isEmpty ? Net.str(row, "alarmType") : levelOne
         return Category(rawValue: code)?.title ?? code
+    }
+
+    private var unconfirmedCount: Int {
+        store.rows.reduce(0) { $0 + (Net.str($1, "status") == "0" ? 1 : 0) }
+    }
+
+    private var filteredRows: [[String: Any]] {
+        guard !statusFilter.isEmpty else { return store.rows }
+        return store.rows.filter { Net.str($0, "status") == statusFilter }
     }
 
     private func reload() async {
@@ -165,16 +176,30 @@ struct AlarmScreen: View {
                     }
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
-                            .foregroundColor(C.sub)
+                            .foregroundStyle(.white.opacity(0.82))
                             .accessibilityHidden(true)
                         TextField("按测点或报警内容搜索", text: $query)
                             .font(.subheadline)
+                            .foregroundStyle(.white)
+                            .tint(.white)
                             .submitLabel(.search)
                             .onSubmit { Task { await reload() } }
+                        if !query.isEmpty {
+                            Button {
+                                query = ""
+                                Task { await reload() }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.white.opacity(0.75))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清除搜索")
+                        }
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.white.opacity(0.94), in: Capsule())
+                    .padding(.vertical, 7)
+                    .liquidGlassVividHeader(in: Capsule(), interactive: true, fillOpacity: 0.16)
+                    .environment(\.colorScheme, .dark)
                     Button {
                         Task { await reload() }
                     } label: {
@@ -192,39 +217,84 @@ struct AlarmScreen: View {
             }
             .padding(.leading, 6)
             .padding(.trailing, 12)
-            .frame(height: 52)
+            .frame(height: 46)
             .background(
-                LinearGradient(colors: [Color(hex: 0x2F56F6), C.bar], startPoint: .top, endPoint: .bottom),
+                C.headerGradient,
                 ignoresSafeAreaEdges: .top
             )
-            DateRangeBar(start: $start, end: $end, includesTime: true)
-            AdaptiveGlassContainer(spacing: 10) {
-                HStack(spacing: 10) {
-                    Picker("报警类别", selection: $category) {
-                        ForEach(Category.allCases) { item in Text(item.title).tag(item) }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .frame(maxWidth: .infinity, minHeight: 36)
-                    .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
-
-                    Picker("报警级别", selection: $level) {
-                        Text("全部级别").tag("")
-                        ForEach(1...4, id: \.self) { index in
-                            Text(levelName(String(index))).tag(String(index))
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .frame(maxWidth: .infinity, minHeight: 36)
-                    .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+            .overlay(alignment: .bottom) {
+                if colorScheme == .dark {
+                    Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.5)
                 }
             }
+            DateRangeBar(start: $start, end: $end, includesTime: true)
+            HStack(spacing: 8) {
+                if app.orgUnits.count > 1 {
+                    Menu {
+                        ForEach(app.orgUnits) { node in
+                            Button {
+                                if app.unit != node.id {
+                                    Haptics.selection()
+                                    app.unit = node.id
+                                }
+                            } label: {
+                                let indent = String(repeating: "　", count: min(node.depth, 3))
+                                let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                let label = "\(indent)\(prefix)\(node.name)"
+                                if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                                else { Text(label) }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(app.unitName)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .foregroundStyle(C.bar)
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: 118, minHeight: 36)
+                        .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+                    }
+                }
+
+                Picker("报警类别", selection: $category) {
+                    ForEach(Category.allCases) { item in Text(item.title).tag(item) }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+
+                Picker("报警级别", selection: $level) {
+                    Text("全部级别").tag("")
+                    ForEach(1...4, id: \.self) { index in
+                        Text(levelName(String(index))).tag(String(index))
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+            }
             .padding(.horizontal, 12)
-            .padding(.bottom, 8)
+            .padding(.bottom, 6)
             .onChange(of: level) { _ in Task { await reload() } }
             .onChange(of: category) { _ in Task { await reload() } }
             .disabled(store.loading)
+            Picker("报警状态", selection: $statusFilter) {
+                Text("全部").tag("")
+                Text(unconfirmedCount > 0 ? "报警中 \(unconfirmedCount)" : "报警中").tag("0")
+                Text("已确认").tag("1")
+                Text("已恢复").tag("2")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 12)
+            .padding(.bottom, 6)
+            .onChange(of: statusFilter) { _ in Haptics.selection() }
             if let error = store.error, !store.rows.isEmpty {
                 Text(error).font(.footnote).foregroundColor(.red)
             }
@@ -232,15 +302,15 @@ struct AlarmScreen: View {
                 Text(confirmationError).font(.footnote).foregroundStyle(.red).padding(.horizontal)
             }
             PullRefreshScrollView(updatedAt: store.updatedAt,
-                                  centerShortContent: store.rows.isEmpty,
+                                  centerShortContent: filteredRows.isEmpty,
                                   refresh: { await reload() }) {
                 if store.loading && store.rows.isEmpty {
                     ProgressView()
-                } else if store.rows.isEmpty {
+                } else if filteredRows.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "bell.slash").font(.largeTitle)
                             .foregroundColor(C.grayText.opacity(0.6))
-                        Text(store.error ?? "暂无报警记录").font(.system(size: 14))
+                        Text(store.error ?? (statusFilter.isEmpty ? "暂无报警记录" : "当前状态下暂无报警记录")).font(.system(size: 14))
                             .foregroundColor(C.grayText)
                         if store.error != nil {
                             Button("重试") { Task { await reload() } }
@@ -248,10 +318,15 @@ struct AlarmScreen: View {
                     }
                 } else {
                     LazyVStack(spacing: 0) {
-                        ForEach(store.rows.indices, id: \.self) { idx in
-                            let d = store.rows[idx]
+                        ForEach(filteredRows.indices, id: \.self) { idx in
+                            let d = filteredRows[idx]
                             alarmRow(d)
                                 .id(Net.str(d, "id").isEmpty ? "alarm-\(idx)-\(Net.str(d, "alarmTime"))" : Net.str(d, "id"))
+                                .onAppear {
+                                    if statusFilter.isEmpty && store.hasMore && !store.loading && idx >= filteredRows.count - 3 {
+                                        Task { await store.loadMore() }
+                                    }
+                                }
                         }
                         if store.loading {
                             ProgressView().padding()
@@ -302,20 +377,20 @@ struct AlarmScreen: View {
     private func alarmRow(_ d: [String: Any]) -> some View {
         let state = Net.str(d, "status")
         let stateText = ["0": "报警中", "1": "已确认", "2": "已恢复"][state] ?? state
-        let stateColor: Color = state == "0" ? Color(hex: 0xE53935) : (state == "2" ? Color(hex: 0x0E8F4E) : C.bar)
+        let stateColor: Color = state == "0" ? C.dangerRed : (state == "2" ? C.okGreen : C.bar)
         let id = Net.str(d, "id")
         return HStack(alignment: .top, spacing: 10) {
             Image("moudle_alarm_logo")
                 .resizable().scaledToFit()
                 .padding(6)
-                .frame(width: 42, height: 42)
-                .background(stateColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .frame(width: 40, height: 40)
+                .background(stateColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
                     Text(levelName(Net.str(d, "alarmLevel")))
                         .font(.subheadline.weight(.semibold))
-                        .foregroundColor(state == "0" ? Color(hex: 0xE53935) : .primary)
+                        .foregroundColor(state == "0" ? C.dangerRed : .primary)
                     let cat = categoryName(d)
                     if !cat.isEmpty {
                         Text(cat)
@@ -358,10 +433,10 @@ struct AlarmScreen: View {
                 }
             }
         }
-        .padding(12)
+        .padding(11)
         .elevatedCard(
-            cornerRadius: 14,
-            borderColor: state == "0" ? Color(hex: 0xE53935).opacity(0.22) : Color.black.opacity(0.045),
+            cornerRadius: 12,
+            borderColor: state == "0" ? C.dangerRed.opacity(0.32) : C.cardHairline,
             borderWidth: 0.7
         )
         .padding(.horizontal, 12)

@@ -72,19 +72,53 @@ struct ScheduleListScreen: View {
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: "调度单", trailing: AnyView(
-                Button {
-                    creating = true
-                } label: {
-                    HeaderGlassPill {
-                        Text("新增")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
+                HStack(spacing: 6) {
+                    if app.orgUnits.count > 1 {
+                        Menu {
+                            ForEach(app.orgUnits) { node in
+                                Button {
+                                    if app.unit != node.id {
+                                        Haptics.selection()
+                                        app.unit = node.id
+                                    }
+                                } label: {
+                                    let indent = String(repeating: "　", count: min(node.depth, 3))
+                                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                    let label = "\(indent)\(prefix)\(node.name)"
+                                    if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                                    else { Text(label) }
+                                }
+                            }
+                        } label: {
+                            HeaderGlassPill(subtlePillOnLegacy: true) {
+                                HStack(spacing: 3) {
+                                    Text(app.unitName)
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9, weight: .semibold))
+                                }
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                            }
+                            .frame(maxWidth: 86, minHeight: 44)
+                        }
                     }
-                    .frame(minHeight: 44)
+                    Button {
+                        creating = true
+                    } label: {
+                        HeaderGlassPill {
+                            Text("新增")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                        }
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             ), back: { dismiss() })
 
             // 液态玻璃搜索胶囊
@@ -96,6 +130,17 @@ struct ScheduleListScreen: View {
                     .font(.system(size: 14))
                     .submitLabel(.search)
                     .onSubmit { Task { await store.load(unit: app.unit, keyword: keyword) } }
+                if !keyword.isEmpty {
+                    Button {
+                        keyword = ""
+                        Task { await store.load(unit: app.unit, keyword: "") }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
+                }
                 Button("搜索") { Task { await store.load(unit: app.unit, keyword: keyword) } }
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(C.bar)
@@ -136,6 +181,11 @@ struct ScheduleListScreen: View {
                             }
                             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                             .id(Net.str(d, "id").isEmpty ? "sched-\(index)" : Net.str(d, "id"))
+                            .onAppear {
+                                if store.hasMore && !store.loading && index >= store.rows.count - 3 {
+                                    Task { await store.loadMore() }
+                                }
+                            }
                         }
                         if store.loading {
                             ProgressView().padding()
@@ -173,22 +223,22 @@ struct ScheduleListScreen: View {
             .filter { !$0.isEmpty }.joined(separator: "|")
         let company = Net.dict(d["targetCompany"])
         let companyName = Net.str(company, "name")
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
                 Image("moudle_flow")
                     .resizable().scaledToFit()
-                    .frame(width: 20, height: 20)
+                    .frame(width: 18, height: 18)
                 Text([Net.str(d, "typeName"), Net.str(d, "adjustmentLevel").isEmpty ? "" : Net.str(d, "adjustmentLevel") + "级"].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if !status.isEmpty {
-                    StatusPill(text: status, color: status == "已完成" ? Color(hex: 0x0E8F4E) : C.bar)
+                    StatusPill(text: status, color: status == "已完成" ? C.okGreen : C.bar)
                 }
             }
             Text(Net.str(d, "contents"))
-                .font(.body)
+                .font(.subheadline)
                 .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
@@ -211,10 +261,10 @@ struct ScheduleListScreen: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(14)
-        .elevatedCard(cornerRadius: 14)
+        .padding(12)
+        .elevatedCard(cornerRadius: 12)
         .padding(.horizontal, 12)
-        .padding(.vertical, 5)
+        .padding(.vertical, 4)
     }
 
     private func status(for order: [String: Any]) -> String {

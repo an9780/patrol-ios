@@ -11,6 +11,16 @@ enum FaultTab: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    var shortTitle: String {
+        switch self {
+        case .abnormity:    return "上报"
+        case .repairTask:   return "检修"
+        case .maintainTask: return "维修"
+        case .dispose:      return "处置"
+        case .dispatch:     return "调度"
+        }
+    }
+
     var path: String {
         switch self {
         case .abnormity:    return "SIPAIIS_DataCenter/maintenance/abnormity/getList.do"
@@ -138,6 +148,7 @@ final class FaultStore: ObservableObject {
 
 struct FaultScreen: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.colorScheme) private var colorScheme
     @StateObject private var store = FaultStore()
     @State private var tab: FaultTab = .abnormity
     @State private var visitedDispatch = false
@@ -188,7 +199,7 @@ struct FaultScreen: View {
                         }
                     }
                     Text("异常处理")
-                        .font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
+                        .font(.system(size: 16.5, weight: .semibold)).foregroundColor(.white)
                         .frame(maxWidth: .infinity)
                     Button {
                         showHistory = true
@@ -206,19 +217,24 @@ struct FaultScreen: View {
                     .buttonStyle(.plain)
                 }
             }
-            .frame(height: 52)
+            .frame(height: 46)
             .background(
-                LinearGradient(colors: [Color(hex: 0x2F56F6), C.bar], startPoint: .top, endPoint: .bottom),
+                C.headerGradient,
                 ignoresSafeAreaEdges: .top
             )
+            .overlay(alignment: .bottom) {
+                if colorScheme == .dark {
+                    Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.5)
+                }
+            }
 
             // ── 搜索行：轻量胶囊搜索栏 + 上报入口 ──
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    TextField("搜索异常或工单", text: $search)
+                    TextField("搜索\(tab.rawValue)", text: $search)
                         .font(.system(size: 14))
                         .submitLabel(.search)
                         .onSubmit { Task { await reload() } }
@@ -234,7 +250,7 @@ struct FaultScreen: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .frame(height: 38)
+                .frame(height: 36)
                 .adaptiveSearchField()
 
                 Button {
@@ -246,45 +262,30 @@ struct FaultScreen: View {
                 } label: {
                     Label("上报", systemImage: "plus")
                         .font(.caption.weight(.semibold))
-                        .frame(minHeight: 24)
+                        .frame(minHeight: 22)
                 }
                 .adaptiveGlassButton(prominent: true, tint: C.bar)
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 12)
-            .padding(.bottom, 6)
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
 
-            // ── 5 个页签：轻量零离屏着色胶囊条，点击自动居中滚入视口 ──
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(FaultTab.allCases) { t in
-                            let isSelected = tab == t
-                            Button {
-                                guard tab != t else { return }
-                                Haptics.selection()
-                                tab = t
-                                if t == .dispatch { visitedDispatch = true }
-                                withAnimation(.easeOut(duration: 0.20)) {
-                                    proxy.scrollTo(t.id, anchor: .center)
-                                }
-                                if t != .dispatch {
-                                    Task { await reload() }
-                                }
-                            } label: {
-                                Text(t.rawValue)
-                                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
-                                    .foregroundColor(isSelected ? .white : C.bar)
-                                    .padding(.horizontal, 15)
-                                    .frame(height: 34)
-                                    .liquidGlassChip(selected: isSelected, tint: C.bar)
-                            }
-                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-                            .id(t.id)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
+            // ── 5 个页签：原生系统 UISegmentedControl（iOS 26/27 真正 120Hz 可拖动液态玻璃放大镜，无裁切）──
+            Picker("工单分类", selection: $tab) {
+                ForEach(FaultTab.allCases) { item in
+                    Text(item.shortTitle).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            .onChange(of: tab) { newTab in
+                Haptics.selection()
+                if newTab == .dispatch {
+                    visitedDispatch = true
+                } else {
+                    Task { await reload() }
                 }
             }
 
@@ -341,6 +342,11 @@ struct FaultScreen: View {
                             faultRow(row)
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+                        .onAppear {
+                            if store.hasMore && !store.loading && row.id == store.rows.last?.id {
+                                Task { await reload(nextPage: true) }
+                            }
+                        }
                     }
                     if store.loading {
                         ProgressView().padding()
@@ -370,13 +376,13 @@ struct FaultScreen: View {
             Spacer()
             if !r.status.isEmpty {
                 Text(statusText(r.status))
-                    .font(.system(size: 12)).foregroundColor(C.bar)
+                    .font(.system(size: 12, weight: .medium)).foregroundColor(C.bar)
                     .padding(.horizontal, 10).frame(height: 22)
-                    .background(C.doingBg).cornerRadius(11)
+                    .background(C.doingBg, in: Capsule())
             }
         }
-        .padding(14)
-        .elevatedCard(cornerRadius: 14)
+        .padding(12)
+        .elevatedCard(cornerRadius: 12)
     }
 
     private func statusText(_ s: String) -> String {

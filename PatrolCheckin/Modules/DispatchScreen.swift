@@ -233,6 +233,11 @@ struct DispatchScreen: View {
                             card(order)
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+                        .onAppear {
+                            if store.hasMore && !store.loading && order.id == visibleOrders.last?.id {
+                                Task { await store.loadList(nextPage: true) }
+                            }
+                        }
                     }
                     if let error = store.listError {
                         Text(error).font(.footnote).foregroundColor(C.sub)
@@ -262,9 +267,9 @@ struct DispatchScreen: View {
     }
 
     private func card(_ order: DispatchOrder) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
-                Image("moudle_flow").resizable().scaledToFit().frame(width: 18, height: 18)
+                Image("moudle_flow").resizable().scaledToFit().frame(width: 17, height: 17)
                 Text(order.statusText)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
@@ -274,7 +279,7 @@ struct DispatchScreen: View {
                     .foregroundStyle(.tertiary)
             }
             Text(order.contents)
-                .font(.body)
+                .font(.subheadline)
                 .foregroundStyle(.primary)
                 .lineLimit(3)
             Divider()
@@ -289,9 +294,9 @@ struct DispatchScreen: View {
             }
             .font(.caption)
         }
-        .padding(14)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .elevatedCard(cornerRadius: 14)
+        .elevatedCard(cornerRadius: 12)
     }
 }
 

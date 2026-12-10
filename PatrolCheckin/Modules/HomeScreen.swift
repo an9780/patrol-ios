@@ -85,8 +85,11 @@ final class HomeStore: ObservableObject {
             }
             let snap = Snapshot(total: total, unsubmitted: unsubmitted, submitted: submitted,
                                 currentTask: currentTask, duration: duration)
-            if let encoded = try? JSONEncoder().encode(snap) {
-                UserDefaults.standard.set(encoded, forKey: Self.cacheKey(unit: unit, date: date))
+            let key = Self.cacheKey(unit: unit, date: date)
+            DispatchQueue.global(qos: .utility).async {
+                if let encoded = try? JSONEncoder().encode(snap) {
+                    UserDefaults.standard.set(encoded, forKey: key)
+                }
             }
         } catch { if !Task.isCancelled { loadError = error.localizedDescription } }
     }
@@ -136,44 +139,48 @@ struct HomeScreen: View {
                 } else {
                     ZStack(alignment: .top) {
                         VStack(spacing: 0) {
-                            // 当前厂区 30dp
                             plantHeader
-                            .padding(.top, 10)
+                                .padding(.top, 4)
 
-                            // 三个计数 75dp
-                            HStack(spacing: 0) {
-                                stat("今日任务", "moudle_all_count", store.total)
-                                stat("未提交", "moudle_uncom_count", store.unsubmitted)
-                                stat("已提交", "moudle_com_count", store.submitted)
+                            Button {
+                                destination = .patrol
+                            } label: {
+                                HStack(spacing: 0) {
+                                    stat("今日任务", "moudle_all_count", store.total)
+                                    stat("未提交", "moudle_uncom_count", store.unsubmitted)
+                                    stat("已提交", "moudle_com_count", store.submitted)
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(height: 46)
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 12)
-                            .frame(height: 70)
-                            .padding(.top, 6)
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.98))
+                            .padding(.top, 2)
                         }
                     }
-                    .frame(height: 152, alignment: .top)
-                    .background { HeaderArtwork(asset: "moudle_main_title_bg", bottomCornerRadius: 16) }
+                    .frame(height: 110, alignment: .top)
+                    .background { HeaderArtwork(asset: "moudle_main_title_bg", bottomCornerRadius: 14) }
 
                     currentTaskCard
-                        .padding(.horizontal, 14)
-                        .padding(.top, -20)
-                        .padding(.bottom, 10)
+                        .padding(.horizontal, 12)
+                        .padding(.top, -12)
+                        .padding(.bottom, 7)
 
                     moduleGrid
-                        .padding(.vertical, 12)
+                        .padding(.vertical, 6)
                         .padding(.horizontal, 6)
                         .frame(maxWidth: .infinity)
-                        .elevatedCard(cornerRadius: 18, shadowOpacity: 0.05, shadowRadius: 8, shadowY: 3)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 12)
+                        .elevatedCard(cornerRadius: 13, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 8)
 
                     HomePlantReadings(unit: app.unit, refreshTrigger: pullRefreshTick) { row in
                         destination = .pointHistory(id: row.pointId, name: row.name)
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .elevatedCard(cornerRadius: 18, shadowOpacity: 0.05, shadowRadius: 8, shadowY: 3)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 16)
+                    .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .elevatedCard(cornerRadius: 13, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
                 }
             }
         }
@@ -210,16 +217,16 @@ struct HomeScreen: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 6)
             }
-            .frame(height: 118, alignment: .top)
-            .background { HeaderArtwork(asset: "moudle_main_title_bg", bottomCornerRadius: 22) }
+            .frame(height: 106, alignment: .top)
+            .background { HeaderArtwork(asset: "moudle_main_title_bg", bottomCornerRadius: 18) }
 
             moduleGrid
-                .padding(.vertical, 12)
+                .padding(.vertical, 6)
                 .padding(.horizontal, 6)
-                .elevatedCard(cornerRadius: 18, shadowOpacity: 0.06, shadowRadius: 10, shadowY: 4)
-                .padding(.horizontal, 14)
-                .padding(.top, -28)
-                .padding(.bottom, 6)
+                .elevatedCard(cornerRadius: 13, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                .padding(.horizontal, 12)
+                .padding(.top, -18)
+                .padding(.bottom, 4)
         }
         .background(Color(uiColor: .systemGroupedBackground))
     }
@@ -228,7 +235,7 @@ struct HomeScreen: View {
         LazyVGrid(columns: Array(
             repeating: GridItem(.flexible(), spacing: 6),
             count: dynamicTypeSize.isAccessibilitySize ? 2 : 4
-        ), spacing: 10) {
+        ), spacing: 7) {
             module("巡检任务", "moudle_fg_main_patrol", target: .patrol)
             module("异常上报", "moudle_fg_main_fault", target: .faultReport)
             module("调度申请", "moudle_fg_main_data", target: .schedule)
@@ -320,6 +327,29 @@ struct HomeScreen: View {
                 }
                 .accessibilityLabel("切换厂区")
                 .accessibilityValue(app.unitName)
+                if !app.isAggregateUnit, let topAggregate = app.topAggregateUnit {
+                    Button {
+                        Haptics.selection()
+                        app.unit = topAggregate.id
+                    } label: {
+                        HeaderGlassPill(subtlePillOnLegacy: true) {
+                            HStack(spacing: 3) {
+                                Image(systemName: "square.grid.2x2")
+                                    .font(.caption2.weight(.semibold))
+                                Text("总览")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 8)
+                        }
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                    .accessibilityLabel("返回\(topAggregate.name)多厂区总览")
+                }
                 Spacer(minLength: 0)
                 Button {
                     destination = .pipelineLocation
@@ -345,9 +375,28 @@ struct HomeScreen: View {
     }
 
     private var currentTaskCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            taskLine("当前任务", value: store.duration.isEmpty ? "暂无" : store.duration)
-            taskLine("任务", value: store.currentTask.isEmpty ? "暂无任务" : store.currentTask)
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                destination = .patrol
+            } label: {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if store.duration.isEmpty && store.currentTask.isEmpty {
+                            taskLine("当前任务", value: "暂无")
+                        } else {
+                            taskLine("当前时段", value: store.duration.isEmpty ? "暂无" : store.duration)
+                            taskLine("任务名称", value: store.currentTask.isEmpty ? "暂无任务" : store.currentTask)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+
             if let error = store.loadError {
                 Button {
                     Task { await store.load(unit: app.unit, date: app.date) }
@@ -358,39 +407,37 @@ struct HomeScreen: View {
                 .accessibilityHint(error)
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, minHeight: 74, alignment: .leading)
-        .elevatedCard(cornerRadius: 16, shadowOpacity: 0.06, shadowRadius: 9, shadowY: 3)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .elevatedCard(cornerRadius: 12, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
     }
 
     private func taskLine(_ label: String, value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
             Text(label + "：").foregroundColor(C.text)
             Text(value).foregroundColor(C.sub)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .font(.subheadline)
+        .font(.footnote)
     }
 
     private func stat(_ title: String, _ icon: String, _ value: Int) -> some View {
-        HStack(spacing: 0) {
-            VStack(spacing: 0) {
+        HStack(spacing: 4) {
+            VStack(spacing: 1) {
                 Image(icon).resizable().scaledToFit()
-                    .padding(.horizontal, 5).padding(.top, 8)
-                    .frame(height: 55)
+                    .frame(height: 26)
                 Text(title)
-                    .font(.system(size: 12)).foregroundColor(.white)
-                    .frame(height: 15)
+                    .font(.system(size: 12, weight: .medium)).foregroundColor(.white.opacity(0.92))
             }
             .frame(maxWidth: .infinity)
             Text(store.loadError == nil ? String(value) : "—")
-                .font(.system(size: 26, weight: .semibold))
+                .font(.system(size: 20, weight: .semibold))
                 .monospacedDigit()
                 .foregroundColor(.white)
-                .padding(.leading, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(height: 70)
+        .frame(height: 44)
         .frame(maxWidth: .infinity)
     }
 
@@ -402,9 +449,9 @@ struct HomeScreen: View {
             }
             destination = target
         } label: {
-            VStack(spacing: 4) {
+            VStack(spacing: 3) {
                 Image(icon).resizable().scaledToFit()
-                    .frame(width: 38, height: 38)
+                    .frame(width: 30, height: 30)
                     .accessibilityHidden(true)
                 Text(title)
                     .font(.caption)
@@ -412,7 +459,7 @@ struct HomeScreen: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, minHeight: 60)
+            .frame(maxWidth: .infinity, minHeight: 48)
             .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
@@ -460,25 +507,28 @@ private struct HomeAggregateOverview: View {
     @State private var runOverview: RunOverview?
     @State private var plants: [PlantSummary] = []
     @State private var sortOrder: SortOrder = .original
+    @State private var plantQuery = ""
     @State private var loading = false
     @State private var error: String?
 
     private var sortedPlants: [PlantSummary] {
+        let q = plantQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = q.isEmpty ? plants : plants.filter { $0.name.localizedCaseInsensitiveContains(q) }
         switch sortOrder {
-        case .original: return plants
-        case .loadDesc: return plants.sorted { $0.loadRate > $1.loadRate }
-        case .flowDesc: return plants.sorted { $0.flowValue > $1.flowValue }
+        case .original: return base
+        case .loadDesc: return base.sorted { $0.loadRate > $1.loadRate }
+        case .flowDesc: return base.sorted { $0.flowValue > $1.flowValue }
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             if showsRunOverview {
                 runOverviewCard
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 12)
             }
 
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Label("下属厂区运行监测", systemImage: "building.2.fill")
                         .font(.subheadline.weight(.semibold))
@@ -516,11 +566,35 @@ private struct HomeAggregateOverview: View {
                             .foregroundStyle(C.bar)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
-                            .background(Color.white, in: Capsule())
+                            .background(C.surface, in: Capsule())
                         }
                     }
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
+
+                if plants.count > 5 {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        TextField("快速搜索下属厂区", text: $plantQuery)
+                            .font(.system(size: 14))
+                            .submitLabel(.done)
+                        if !plantQuery.isEmpty {
+                            Button {
+                                plantQuery = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 34)
+                    .adaptiveSearchField()
+                    .padding(.horizontal, 12)
+                }
 
                 if loading && plants.isEmpty {
                     ProgressView("正在读取各厂区运行数据")
@@ -534,24 +608,24 @@ private struct HomeAggregateOverview: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 24)
-                } else if plants.isEmpty {
-                    Text("暂无下属厂区运行数据")
+                } else if sortedPlants.isEmpty {
+                    Text(plantQuery.isEmpty ? "暂无下属厂区运行数据" : "未找到匹配「\(plantQuery)」的厂区")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 24)
                 } else {
-                    LazyVStack(spacing: 12) {
+                    LazyVStack(spacing: 10) {
                         ForEach(sortedPlants) { item in
                             plantCard(item)
                         }
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 12)
                 }
             }
-            .padding(.bottom, 20)
+            .padding(.bottom, 16)
         }
-        .padding(.top, 8)
+        .padding(.top, 6)
         .background(Color(uiColor: .systemGroupedBackground))
         .task(id: [unit, String(showsRunOverview), String(app.foregroundRefresh), String(refreshTrigger)]) {
             await load()
@@ -583,19 +657,19 @@ private struct HomeAggregateOverview: View {
                     value: runOverview?.yesterdayTenThousand ?? "—",
                     title: "昨日处理",
                     unit: "万吨",
-                    accent: Color(hex: 0x00897B)
+                    accent: C.infoTeal
                 )
                 kpiTile(
                     icon: "calendar",
                     value: runOverview?.monthTenThousand ?? "—",
                     title: "本月累计",
                     unit: "万吨",
-                    accent: Color(hex: 0x5E35B1)
+                    accent: Color.purple
                 )
             }
         }
-        .padding(14)
-        .elevatedCard(cornerRadius: 16, shadowOpacity: 0.05, shadowRadius: 8)
+        .padding(12)
+        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 6)
     }
 
     private func kpiTile(icon: String, value: String, title: String, unit: String, accent: Color) -> some View {
@@ -620,8 +694,8 @@ private struct HomeAggregateOverview: View {
                 .foregroundStyle(accent.opacity(0.9))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 10)
-        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .padding(.horizontal, 9)
         .background(
             LinearGradient(
                 colors: [accent.opacity(0.11), accent.opacity(0.04)],
@@ -635,11 +709,11 @@ private struct HomeAggregateOverview: View {
         let canOpen = !item.id.isEmpty && selectablePlantIDs.contains(item.id)
         let isOverload = item.loadRate > 100
         let isHighLoad = item.loadRate >= 90 && !isOverload
-        let rateColor: Color = isOverload ? Color(hex: 0xE53935) : (isHighLoad ? Color(hex: 0xFB8C00) : C.bar)
+        let rateColor: Color = isOverload ? C.dangerRed : (isHighLoad ? C.warnOrange : C.bar)
         let rateGradient = LinearGradient(
             colors: isOverload
-                ? [Color(hex: 0xFF7043), Color(hex: 0xE53935)]
-                : (isHighLoad ? [Color(hex: 0xFFB74D), Color(hex: 0xFB8C00)] : [Color(hex: 0x419DE4), C.bar]),
+                ? [Color(hex: 0xFF7043), C.dangerRed]
+                : (isHighLoad ? [Color(hex: 0xFFB74D), C.warnOrange] : [C.blue, C.bar]),
             startPoint: .leading, endPoint: .trailing
         )
         let statusLabel = isOverload ? "超负荷" : (isHighLoad ? "高负荷" : "运行正常")
@@ -651,7 +725,7 @@ private struct HomeAggregateOverview: View {
                 .padding(.vertical, 12)
                 .padding(.leading, 6)
 
-            VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Text(item.name)
                         .font(.subheadline.weight(.semibold))
@@ -705,14 +779,14 @@ private struct HomeAggregateOverview: View {
                     Divider().frame(height: 22).padding(.horizontal, 8)
                     metricCell("当前负荷", value: "\(item.loadRateText)%", valueColor: rateColor)
                 }
-                .padding(.vertical, 8)
+                .padding(.vertical, 7)
                 .padding(.horizontal, 10)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
             }
-            .padding(12)
+            .padding(11)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .elevatedCard(cornerRadius: 18, shadowOpacity: 0.05, shadowRadius: 8, shadowY: 3)
+        .elevatedCard(cornerRadius: 13, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
 
         return Group {
             if canOpen {
@@ -769,8 +843,11 @@ private struct HomeAggregateOverview: View {
             plants = list
             if let overview { runOverview = overview }
             let payload = CachePayload(runOverview: runOverview, plants: list)
-            if let data = try? JSONEncoder().encode(payload) {
-                UserDefaults.standard.set(data, forKey: Self.cacheKey(unit: unit))
+            let key = Self.cacheKey(unit: unit)
+            DispatchQueue.global(qos: .utility).async {
+                if let data = try? JSONEncoder().encode(payload) {
+                    UserDefaults.standard.set(data, forKey: key)
+                }
             }
         } catch {
             if !Task.isCancelled {

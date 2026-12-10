@@ -109,30 +109,28 @@ struct HistoryListScreen: View {
 
             if abnormal {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    AdaptiveGlassContainer(spacing: 8) {
-                        HStack(spacing: 8) {
-                            ForEach(AbnormalHistoryStatus.allCases) { option in
-                                let selected = status == option
-                                Button {
-                                    Haptics.selection()
-                                    status = option
-                                } label: {
-                                    Text(option.title)
-                                        .font(.caption.weight(selected ? .semibold : .medium))
-                                        .foregroundStyle(selected ? .white : .primary)
-                                        .padding(.horizontal, 13)
-                                        .padding(.vertical, 7)
-                                        .liquidGlassChip(selected: selected)
-                                }
-                                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-                                .accessibilityAddTraits(selected ? .isSelected : [])
+                    HStack(spacing: 8) {
+                        ForEach(AbnormalHistoryStatus.allCases) { option in
+                            let selected = status == option
+                            Button {
+                                Haptics.selection()
+                                status = option
+                            } label: {
+                                Text(option.title)
+                                    .font(.caption.weight(selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? .white : .primary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .liquidGlassChip(selected: selected)
                             }
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                            .accessibilityAddTraits(selected ? .isSelected : [])
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
                 }
-                .padding(.top, 4)
+                .padding(.top, 2)
             }
 
             records
@@ -169,9 +167,14 @@ struct HistoryListScreen: View {
                                 HistoryTaskRow(id: displayNumber(d), status: "已完成", fields: fields(d))
                             }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         .disabled(Net.str(d, "id").isEmpty)
                         .id(Net.str(d, "id").isEmpty ? "hist-\(idx)" : Net.str(d, "id"))
+                        .onAppear {
+                            if store.hasMore && !store.loading && idx >= store.rows.count - 3 {
+                                Task { await reload(nextPage: true) }
+                            }
+                        }
                     }
                     if store.loading { ProgressView().padding() }
                     if let error = store.error {
@@ -244,13 +247,13 @@ struct HistoryListScreen: View {
                     .foregroundColor(C.bar)
             }
             .font(.caption)
-            .padding(.horizontal, 14)
-            .frame(minHeight: 36)
-            .background(Color(hex: 0xF5F7FB))
+            .padding(.horizontal, 12)
+            .frame(minHeight: 34)
+            .background(Color(uiColor: .tertiarySystemGroupedBackground))
         }
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .elevatedCard(cornerRadius: 14)
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .elevatedCard(cornerRadius: 13)
+        .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
     }

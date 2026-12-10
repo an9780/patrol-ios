@@ -35,71 +35,75 @@ struct HomePlantReadings: View {
     @State private var displayedUnit = ""
     @State private var loadID = UUID()
 
-    private var refreshWaterVolume: Bool {
-        app.tab == 0 && scenePhase == .active && Category.allCases[selection] == .flow
+    private var flowRefreshEnabled: Bool {
+        scenePhase == .active && Category.allCases[selection] == .flow && !unit.isEmpty
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             MonitoringTabs(titles: Category.allCases.map(\.title), selection: $selection, horizontalPadding: 0)
-                .padding(.horizontal, 14)
-                .padding(.top, 4)
+                .padding(.horizontal, 12)
+                .padding(.top, 3)
             if loading {
                 ProgressView("读取厂区指标")
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 36)
+                    .padding(.vertical, 32)
             } else if let error = error {
                 VStack(spacing: 8) {
                     Text(error).foregroundColor(.secondary)
                     Button("重试") { Task { await load() } }
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 24)
+                .padding(.vertical, 20)
             } else if let rows = readings[Category.allCases[selection]], !rows.isEmpty {
                 LazyVStack(spacing: 0) {
                     ForEach(rows) { row in
                         Button {
                             onSelectReading?(row)
                         } label: {
-                            HStack(spacing: 9) {
+                            HStack(spacing: 8) {
                                 PlantReadingIcon(name: row.name, isWaterVolume: Category.allCases[selection] == .flow)
                                 Text(row.name)
                                     .foregroundColor(C.text)
                                     .fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: 12)
+                                Spacer(minLength: 10)
                                 PlantReadingValue(name: row.name, value: row.value, digital: row.digital,
                                                   valueColor: C.text)
                                     .multilineTextAlignment(.trailing)
                                     .frame(minWidth: 68, alignment: .trailing)
                             }
                             .font(.subheadline)
-                            .frame(minHeight: 48)
-                            .padding(.vertical, 2)
+                            .frame(minHeight: 38)
+                            .padding(.vertical, 1)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         .disabled(row.pointId.isEmpty)
                         if row.id != rows.last?.id {
-                            Divider().padding(.leading, 38)
+                            Divider().padding(.leading, 36)
                         }
                     }
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .transaction { $0.animation = nil }
             } else {
                 Text("暂无指标").foregroundColor(.secondary).padding(16)
             }
         }
-        .background(Color.white)
-        .task(id: [unit, String(app.foregroundRefresh), String(refreshTrigger)]) { await load(quiet: refreshTrigger > 0 && displayedUnit == unit) }
-        .task(id: [unit, String(refreshWaterVolume)]) {
-            guard refreshWaterVolume, !unit.isEmpty else { return }
-            if displayedUnit == unit && !loading { await load(quiet: true) }
-            while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
+        .background(C.surface)
+        .background(
+            TabScopedPoller(
+                tabRouter: app.tabRouter,
+                activeTab: 0,
+                enabled: flowRefreshEnabled,
+                key: unit,
+                intervalSeconds: 30,
+                runImmediately: displayedUnit == unit && !loading
+            ) {
                 if !loading { await load(quiet: true) }
             }
-        }
+        )
+        .task(id: [unit, String(app.foregroundRefresh), String(refreshTrigger)]) { await load(quiet: refreshTrigger > 0 && displayedUnit == unit) }
     }
 
     private static func readingsCacheKey(unit: String) -> String {
@@ -121,10 +125,13 @@ struct HomePlantReadings: View {
 
     private static func saveCachedReadings(_ map: [Category: [Reading]], unit: String) {
         guard !unit.isEmpty, !map.isEmpty else { return }
-        var raw: [String: [Reading]] = [:]
-        for (k, v) in map { raw[k.rawValue] = v }
-        if let data = try? JSONEncoder().encode(raw) {
-            UserDefaults.standard.set(data, forKey: readingsCacheKey(unit: unit))
+        let key = readingsCacheKey(unit: unit)
+        DispatchQueue.global(qos: .utility).async {
+            var raw: [String: [Reading]] = [:]
+            for (k, v) in map { raw[k.rawValue] = v }
+            if let data = try? JSONEncoder().encode(raw) {
+                UserDefaults.standard.set(data, forKey: key)
+            }
         }
     }
 

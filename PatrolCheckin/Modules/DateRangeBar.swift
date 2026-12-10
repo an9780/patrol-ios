@@ -22,16 +22,14 @@ struct DateRangeBar: View {
     private static let dateTime = formatter("yyyy-MM-dd HH:mm")
 
     var body: some View {
-        AdaptiveGlassContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                button(.start, value: start)
-                Text("至").font(.footnote).foregroundColor(C.sub)
-                button(.end, value: end)
-            }
+        HStack(spacing: 8) {
+            button(.start, value: start)
+            Text("至").font(.footnote).foregroundColor(C.sub)
+            button(.end, value: end)
         }
         .frame(maxWidth: includesTime ? 470 : 390)
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity)
         .sheet(item: $editing) { boundary in
             picker(boundary)
@@ -50,9 +48,9 @@ struct DateRangeBar: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
                 .padding(.horizontal, 8)
-                .frame(maxWidth: .infinity, minHeight: 42)
+                .frame(maxWidth: .infinity, minHeight: 38)
                 .foregroundColor(C.text)
-                .adaptiveInputControl(in: RoundedRectangle(cornerRadius: 12, style: .continuous), legacyCornerRadius: 10)
+                .adaptiveInputControl(in: RoundedRectangle(cornerRadius: 11, style: .continuous), legacyCornerRadius: 10)
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
         .accessibilityLabel(boundary.rawValue + (includesTime ? "时间" : "日期"))

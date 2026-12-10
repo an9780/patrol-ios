@@ -39,6 +39,37 @@ struct AdaptivePressButtonStyle: ButtonStyle {
     }
 }
 
+/// Hardware-accelerated elevated content card:
+/// - Light Mode: crisp surface + primitive path shadow + subtle hairline border.
+/// - Dark Mode: skips invisible black drop-shadows completely (zero GPU shadow pass!) and relies on crisp rim hairline (WeChat-grade OLED smoothness).
+private struct ElevatedCardModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    let fill: Color
+    let cornerRadius: CGFloat
+    let borderColor: Color
+    let borderWidth: CGFloat
+    let shadowOpacity: Double
+    let shadowRadius: CGFloat
+    let shadowY: CGFloat
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background {
+                if colorScheme == .dark {
+                    shape.fill(fill)
+                } else {
+                    shape
+                        .fill(fill)
+                        .shadow(color: Color.black.opacity(shadowOpacity), radius: shadowRadius, x: 0, y: shadowY)
+                }
+            }
+            .overlay {
+                shape.strokeBorder(borderColor, lineWidth: borderWidth)
+            }
+    }
+}
+
 /// Tactile press feedback across ALL iOS versions (15–27) for non-glass content cards,
 /// list rows, and plain buttons placed inside a Liquid Glass container.
 struct TactilePressButtonStyle: ButtonStyle {
@@ -81,9 +112,9 @@ private struct LiquidGlassChromeModifier<S: InsettableShape>: ViewModifier {
                                 } else {
                                     shape.fill(.regularMaterial)
                                 }
-                                shape.fill(Color.white.opacity(clear ? 0.16 : 0.45))
+                                shape.fill(Color(uiColor: .systemBackground).opacity(clear ? 0.14 : 0.34))
                                 if let tint {
-                                    shape.fill(tint.opacity(0.14))
+                                    shape.fill(tint.opacity(0.16))
                                 }
                             }
                         }
@@ -91,55 +122,60 @@ private struct LiquidGlassChromeModifier<S: InsettableShape>: ViewModifier {
                     .shadow(color: Color.black.opacity(shadowOpacity), radius: 10, x: 0, y: 4)
                 }
                 .overlay {
-                    shape.strokeBorder(Color.black.opacity(0.07), lineWidth: 0.5)
+                    shape.strokeBorder(C.cardHairline, lineWidth: 0.6)
                 }
         }
     }
 }
 
-/// Search field surface: Crisp capsule on iOS 26/27; classic 12pt rounded white field on iOS 15–25.
-/// Intentionally solid (zero live backdrop shader) to keep typing and scrolling locked at 120fps.
+/// Search field surface: Crisp capsule on iOS 26/27; classic 12pt rounded field on iOS 15–25.
+/// Adapts seamlessly to Light & Dark Mode with zero live backdrop shader overhead.
 private struct AdaptiveSearchFieldModifier: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
-                .background(Color.white, in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.black.opacity(0.07), lineWidth: 0.6))
+                .background(C.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.6))
         } else {
             content
                 .background(
-                    Color.white,
+                    C.surface,
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.6)
+                        .strokeBorder(C.cardHairline, lineWidth: 0.6)
                 )
         }
     }
 }
 
 /// Input/Picker button chrome (DateRangeBar, Alarm/Monitoring dropdowns):
-/// Lightweight solid capsule/rounded surface (zero backdrop refraction pass inside content areas).
+/// Lightweight adaptive surface (zero backdrop refraction pass inside content areas).
 private struct AdaptiveInputControlModifier<S: InsettableShape>: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
     let shape: S
     let legacyCornerRadius: CGFloat
 
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
-                .background(Color.white, in: shape)
-                .overlay(shape.strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.6))
+                .background(C.surface, in: shape)
+                .overlay(shape.strokeBorder(C.cardHairline, lineWidth: 0.6))
         } else {
+            let rounded = RoundedRectangle(cornerRadius: legacyCornerRadius, style: .continuous)
             content
                 .background {
-                    RoundedRectangle(cornerRadius: legacyCornerRadius, style: .continuous)
-                        .fill(Color.white)
-                        .shadow(color: Color.black.opacity(0.03), radius: 2, x: 0, y: 1)
+                    if colorScheme == .dark {
+                        rounded.fill(C.surface)
+                    } else {
+                        rounded
+                            .fill(C.surface)
+                            .shadow(color: Color.black.opacity(0.03), radius: 2, x: 0, y: 1)
+                    }
                 }
                 .overlay {
-                    RoundedRectangle(cornerRadius: legacyCornerRadius, style: .continuous)
-                        .strokeBorder(Color(uiColor: .separator).opacity(0.55), lineWidth: 0.65)
+                    rounded.strokeBorder(C.cardHairline, lineWidth: 0.65)
                 }
         }
     }
@@ -219,10 +255,10 @@ private struct LiquidGlassChipModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .background(selected ? tint : Color.white, in: Capsule())
+            .background(selected ? tint : C.surface, in: Capsule())
             .overlay {
                 Capsule().strokeBorder(
-                    selected ? Color.clear : Color.black.opacity(0.08),
+                    selected ? Color.clear : C.cardHairline,
                     lineWidth: 0.65
                 )
             }
@@ -266,7 +302,7 @@ struct HeaderGlassCircleButton: View {
                 Image(systemName: systemName)
                     .font(.system(size: fontSize, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 34)
                     .liquidGlassVividHeader(in: Circle(), interactive: true, fillOpacity: 0.16)
                     .frame(width: hitWidth, height: 44)
                     .contentShape(Rectangle())
@@ -314,9 +350,9 @@ extension View {
     /// Frosted dark Liquid Glass over dark/variable media on iOS 26/27; authentic dark frosted AVPlayer glass on iOS 15–25.
     func liquidGlassMedia<S: InsettableShape>(
         in shape: S,
-        tint: Color? = Color.black.opacity(0.38),
+        tint: Color? = Color.black.opacity(0.24),
         interactive: Bool = true,
-        fallbackFill: Color = Color.black.opacity(0.48)
+        fallbackFill: Color = Color.black.opacity(0.46)
     ) -> some View {
         modifier(LiquidGlassMediaModifier(
             shape: shape,
@@ -345,27 +381,26 @@ extension View {
         modifier(LiquidGlassChipModifier(selected: selected, tint: tint))
     }
 
-    /// Hardware-accelerated elevated content card: shadows ONLY the primitive rounded-rect fill
-    /// inside `.background`, eliminating expensive offscreen alpha-mask compositing during scrolling.
+    /// Hardware-accelerated elevated content card: adapts cleanly to Light & Dark Mode
+    /// and shadows ONLY the primitive rounded-rect fill inside `.background` (zero offscreen compositing).
     func elevatedCard(
-        fill: Color = .white,
+        fill: Color = C.surface,
         cornerRadius: CGFloat = 14,
-        borderColor: Color = Color.black.opacity(0.045),
+        borderColor: Color = C.cardHairline,
         borderWidth: CGFloat = 0.6,
         shadowOpacity: Double = 0.04,
         shadowRadius: CGFloat = 6,
         shadowY: CGFloat = 2
     ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        return self
-            .background {
-                shape
-                    .fill(fill)
-                    .shadow(color: Color.black.opacity(shadowOpacity), radius: shadowRadius, x: 0, y: shadowY)
-            }
-            .overlay {
-                shape.strokeBorder(borderColor, lineWidth: borderWidth)
-            }
+        modifier(ElevatedCardModifier(
+            fill: fill,
+            cornerRadius: cornerRadius,
+            borderColor: borderColor,
+            borderWidth: borderWidth,
+            shadowOpacity: shadowOpacity,
+            shadowRadius: shadowRadius,
+            shadowY: shadowY
+        ))
     }
 
     /// Hides the native `TabView` tab bar on pushed detail destinations (iOS 16–27).
@@ -395,16 +430,6 @@ extension View {
     func softScrollEdges(_ edges: Edge.Set = .vertical) -> some View {
         if #available(iOS 26.0, *) {
             scrollEdgeEffectStyle(.soft, for: edges)
-        } else {
-            self
-        }
-    }
-
-    /// Associates a morphing Liquid Glass identity on iOS 26/27 within a shared `AdaptiveGlassContainer`.
-    @ViewBuilder
-    func adaptiveGlassID<ID: Hashable & Sendable>(_ id: ID, in namespace: Namespace.ID) -> some View {
-        if #available(iOS 26.0, *) {
-            glassEffectID(id, in: namespace)
         } else {
             self
         }

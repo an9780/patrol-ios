@@ -230,11 +230,11 @@ struct FormView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                .padding(14)
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(12)
+                .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.black.opacity(0.045), lineWidth: 0.6)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(C.cardHairline, lineWidth: 0.6)
                 )
             }
             .padding(12)
@@ -263,12 +263,12 @@ struct FormView: View {
                     .font(.system(size: 15))
                     .padding(.horizontal, 12).padding(.vertical, 11)
                     .background(
-                        Color(uiColor: .secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        C.cardBg,
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.6)
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(C.cardHairline, lineWidth: 0.6)
                     )
 
             case .multiline:
@@ -285,12 +285,12 @@ struct FormView: View {
                     }
                 }
                 .background(
-                    Color(uiColor: .secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    C.cardBg,
+                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.6)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(C.cardHairline, lineWidth: 0.6)
                 )
 
             case .picker:
@@ -311,12 +311,12 @@ struct FormView: View {
                     }
                     .padding(.horizontal, 12).padding(.vertical, 11)
                     .background(
-                        Color(uiColor: .secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        C.cardBg,
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.6)
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(C.cardHairline, lineWidth: 0.6)
                     )
                 }
 
@@ -327,11 +327,11 @@ struct FormView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(12)
+        .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.black.opacity(0.045), lineWidth: 0.6)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(C.cardHairline, lineWidth: 0.6)
         )
     }
 
@@ -402,11 +402,11 @@ struct FormView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(12)
+        .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.black.opacity(0.045), lineWidth: 0.6)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(C.cardHairline, lineWidth: 0.6)
         )
     }
 

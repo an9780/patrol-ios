@@ -48,7 +48,7 @@ struct EquipmentCardScreen: View {
         let running = field("runningStatus")
         let model = field("equipmentmodelname")
         let configuredType = field("equipmentTypeNumber", "name")
-        let properties = equipmentRows("equipmentCardPropList")
+        let properties = configuredSpecs(from: equipmentRows("equipmentCardPropList"))
         let statusLabel = equipmentStatuses[status] ?? status
         let runningLabel = runningStatuses[running] ?? running
         return VStack(spacing: 10) {
@@ -63,11 +63,11 @@ struct EquipmentCardScreen: View {
                         statusPill(runningLabel, color: runningStatusColor(running))
                     }
                     if !statusLabel.isEmpty {
-                        statusPill(statusLabel, color: status == "1" ? Color(hex: 0x00897B) : .secondary)
+                        statusPill(statusLabel, color: status == "1" ? C.infoTeal : .secondary)
                     }
                 }
-                .padding(14)
-                Divider().padding(.leading, 14)
+                .padding(12)
+                Divider().padding(.leading, 12)
                 detailRow("设备编号", field("equipmentcardid"))
                 detailRow("规格型号", model.isEmpty ? "暂未配置" : model)
                 detailRow("ABC分类", field("equipmentLevel", "levelname"))
@@ -75,26 +75,114 @@ struct EquipmentCardScreen: View {
                 detailRow("工艺位置", field("processSection", "name"))
                 detailRow("所属厂区", field("unit", "name"), showDivider: false)
             }
-            .elevatedCard(cornerRadius: 14, shadowRadius: 5)
+            .elevatedCard(cornerRadius: 13, shadowRadius: 5)
 
             if !properties.isEmpty {
                 VStack(spacing: 0) {
+                    HStack {
+                        Text("技术参数")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    Divider().padding(.leading, 12)
                     ForEach(properties.indices, id: \.self) { idx in
-                        let property = properties[idx]
-                        let name = value(property, "propName")
-                        let reading = value(property, "propValue")
-                        let unit = value(property, "propUnit")
-                        if !name.isEmpty {
-                            readingRow(name, showDivider: idx < properties.count - 1) {
-                                Text(reading.isEmpty ? unit : PlantReadingValue.displayValue(PlantReadingValue.withUnit(reading, unit: unit)))
-                                    .foregroundColor(.secondary)
-                            }
-                        }
+                        let spec = properties[idx]
+                        detailRow(spec.label, spec.value, showDivider: idx < properties.count - 1)
                     }
                 }
-                .elevatedCard(cornerRadius: 14, shadowRadius: 5)
+                .elevatedCard(cornerRadius: 13, shadowRadius: 5)
             }
         }
+    }
+
+    private struct SpecItem {
+        let label: String
+        let value: String
+    }
+
+    private func configuredSpecs(from rows: [[String: Any]]) -> [SpecItem] {
+        rows.compactMap { property in
+            let reading = value(property, "propValue")
+            guard !reading.isEmpty else { return nil }
+            let rawUnit = value(property, "propUnit")
+                .replacingOccurrences(of: "KW", with: "kW")
+                .replacingOccurrences(of: "m3", with: "m³", options: .caseInsensitive)
+            let label = localizedPropLabel(property, unit: rawUnit)
+            guard !label.isEmpty else { return nil }
+            let formatted = PlantReadingValue.displayValue(PlantReadingValue.withUnit(reading, unit: rawUnit))
+            return SpecItem(label: label, value: formatted)
+        }
+    }
+
+    private func localizedPropLabel(_ property: [String: Any], unit: String) -> String {
+        for key in ["propDesc", "propCnName", "propTitle", "propLabel", "cnName", "displayName", "title", "label", "remark"] {
+            let candidate = value(property, key)
+            if !candidate.isEmpty { return candidate }
+        }
+        let rawName = value(property, "propName")
+        guard !rawName.isEmpty else { return "" }
+        let normalized = rawName.lowercased()
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        let unitLower = unit.lowercased()
+        let map: [String: String] = [
+            "flow": "额定流量",
+            "flow1": "主流量",
+            "flow2": "副流量",
+            "ratedflow": (unitLower == "kw" || unitLower == "w") ? "额定功率" : "额定流量",
+            "frequency": "额定频率",
+            "ratedfrequency": "额定频率",
+            "freq": "额定频率",
+            "rateda": "额定电流",
+            "ratedcurrent": "额定电流",
+            "current": "额定电流",
+            "ratedv": "额定电压",
+            "ratedvoltage": "额定电压",
+            "voltage": "额定电压",
+            "ratedp": "额定功率",
+            "ratedpower": "额定功率",
+            "power": "额定功率",
+            "motorpower": "电机功率",
+            "ratedrspeed": "额定转速",
+            "ratedspeed": "额定转速",
+            "rspeed": "额定转速",
+            "speed": "额定转速",
+            "ratedrspeed2": "副额定转速",
+            "ratedspeed2": "副额定转速",
+            "rspeed2": "副额定转速",
+            "head": "额定扬程",
+            "ratedhead": "额定扬程",
+            "lift": "额定扬程",
+            "ratedlift": "额定扬程",
+            "pressure": "额定压力",
+            "ratedpressure": "额定压力",
+            "workpressure": "工作压力",
+            "caliber": "口径",
+            "diameter": "口径",
+            "dn": "公称直径",
+            "inletdn": "进水口径",
+            "outletdn": "出水口径",
+            "capacity": "容积",
+            "volume": "容积",
+            "weight": "重量",
+            "temperature": "工作温度",
+            "temp": "工作温度",
+            "efficiency": "效率",
+            "protection": "防护等级",
+            "ip": "防护等级",
+            "iplevel": "防护等级",
+            "insulation": "绝缘等级",
+            "material": "材质",
+            "phase": "相数",
+            "poles": "极数",
+            "size": "外形尺寸",
+            "dimension": "外形尺寸"
+        ]
+        return map[normalized] ?? rawName
     }
 
     private func statusPill(_ title: String, color: Color) -> some View {
@@ -108,9 +196,9 @@ struct EquipmentCardScreen: View {
 
     private func runningStatusColor(_ code: String) -> Color {
         switch code {
-        case "1": return Color(hex: 0x00897B)
-        case "2": return Color(hex: 0xE53935)
-        case "3": return Color(hex: 0xFB8C00)
+        case "1": return C.infoTeal
+        case "2": return C.dangerRed
+        case "3": return C.warnOrange
         default:  return .secondary
         }
     }
@@ -126,10 +214,10 @@ struct EquipmentCardScreen: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .font(.subheadline)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
             if showDivider {
-                Divider().padding(.leading, 14)
+                Divider().padding(.leading, 12)
             }
         }
     }
@@ -220,10 +308,10 @@ struct EquipmentCardScreen: View {
                 reading()
             }
             .font(.subheadline)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
             if showDivider {
-                Divider().padding(.leading, 50)
+                Divider().padding(.leading, 48)
             }
         }
         .contentShape(Rectangle())

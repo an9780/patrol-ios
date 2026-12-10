@@ -1,20 +1,6 @@
 import SwiftUI
 
-// MARK: - 原版列表行组件（逐条对应 APK 的 item_*.xml）
-
-/// item_equipment_class.xml：16sp 文本，padding 5，下方 0.2dp #9FA2A3 分隔线
-struct SimpleTextRow: View {
-    let text: String
-    var body: some View {
-        VStack(spacing: 0) {
-            Text(text)
-                .font(.system(size: 16)).foregroundColor(.black)
-                .padding(5)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Rectangle().fill(Color(hex: 0x9FA2A3)).frame(height: 0.2)
-        }
-    }
-}
+// MARK: - 通用列表行组件
 
 /// 树形分类行
 struct TreeRow: View {
@@ -29,7 +15,7 @@ struct TreeRow: View {
                 .rotationEffect(.degrees(expanded ? 90 : 0))
                 .animation(.spring(response: 0.24, dampingFraction: 0.8), value: expanded)
             Text(title)
-                .font(.system(size: 16, weight: .medium)).foregroundStyle(.primary)
+                .font(.system(size: 15, weight: .medium)).foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 14)
@@ -53,10 +39,10 @@ struct HistoryTaskRow: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Text(status)
                     .font(.caption.weight(.semibold))
-                    .foregroundColor(Color(hex: 0x0E8F4E))
+                    .foregroundColor(C.okGreen)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
-                    .background(Color(hex: 0xE6F7EE), in: Capsule())
+                    .background(C.okGreen.opacity(0.14), in: Capsule())
             }
             Divider()
 
@@ -73,10 +59,10 @@ struct HistoryTaskRow: View {
                 }
             }
         }
-        .padding(14)
-        .elevatedCard(cornerRadius: 14)
+        .padding(12)
+        .elevatedCard(cornerRadius: 13)
         .padding(.horizontal, 12)
-        .padding(.vertical, 5)
+        .padding(.vertical, 4)
     }
 }
 
@@ -98,9 +84,9 @@ struct SelectableGreenRow: View {
         .padding(.horizontal, 16)
         .frame(minHeight: 50)
         .elevatedCard(
-            fill: checked ? C.bar.opacity(0.08) : Color.white,
-            cornerRadius: 14,
-            borderColor: checked ? C.bar.opacity(0.32) : Color.black.opacity(0.05),
+            fill: checked ? C.bar.opacity(0.14) : C.surface,
+            cornerRadius: 13,
+            borderColor: checked ? C.bar.opacity(0.38) : C.cardHairline,
             borderWidth: checked ? 1 : 0.6,
             shadowOpacity: 0.03,
             shadowRadius: 4,
@@ -108,38 +94,5 @@ struct SelectableGreenRow: View {
         )
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
-    }
-}
-
-/// item_measurepoint.xml：48dp 行，图标 45dp，名称 15sp（权重 6）/ 值 15sp（权重 3）/ 按钮（权重 3）
-struct MeasurePointRow: View {
-    let name: String
-    let value: String
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                Image("iv_cod")
-                    .resizable().scaledToFit()
-                    .padding(8).frame(width: 45, height: 45)
-                HStack(spacing: 0) {
-                    Text(name)
-                        .font(.system(size: 15)).foregroundColor(.black)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .layoutPriority(6)
-                    Text(value)
-                        .font(.system(size: 15)).foregroundColor(.black)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .layoutPriority(3)
-                    Image("green_btn")
-                        .resizable().scaledToFit()
-                        .padding(9).frame(maxWidth: .infinity, maxHeight: 45)
-                        .layoutPriority(3)
-                }
-                .frame(height: 45)
-            }
-            .frame(height: 45)
-            Rectangle().fill(Color(hex: 0xDADDE2)).frame(height: 0.7)
-        }
-        .frame(height: 48)
     }
 }

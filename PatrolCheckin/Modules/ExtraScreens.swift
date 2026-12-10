@@ -9,166 +9,6 @@ struct RouteOption: Identifiable {
     let name: String
 }
 
-struct RoutePickerSheet: View {
-    let taskId: String
-    let businessId: String
-    let pass: Bool
-    var onConfirm: (RouteOption?, [FormOption]) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var routes: [RouteOption] = []
-    @State private var users: [FormOption] = []
-    @State private var selectedRoute: RouteOption?
-    @State private var selectedUsers: Set<String> = []
-    @State private var loading = false
-    @State private var error: String?
-
-    var body: some View {
-        StackNavigation {
-            VStack(spacing: 0) {
-                if loading {
-                    ProgressView().padding(.top, 50); Spacer()
-                } else if routes.isEmpty {
-                    EmptyHint(text: error ?? "没有可选节点，可直接提交")
-                    Spacer()
-                } else {
-                    List {
-                        Section(header: Text("下一节点")) {
-                            ForEach(routes) { r in
-                                Button {
-                                    selectedRoute = r
-                                    Task { await loadUsers(route: r) }
-                                } label: {
-                                    HStack {
-                                        Text(r.name).foregroundColor(C.text)
-                                        Spacer()
-                                        if selectedRoute?.id == r.id {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .foregroundColor(C.blue)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if !users.isEmpty {
-                            Section(header: Text("选择处理人")) {
-                                ForEach(users) { u in
-                                    Button {
-                                        if selectedUsers.contains(u.id) { selectedUsers.remove(u.id) }
-                                        else { selectedUsers.insert(u.id) }
-                                    } label: {
-                                        HStack {
-                                            Text(u.name).foregroundColor(C.text)
-                                            Spacer()
-                                            if selectedUsers.contains(u.id) {
-                                                Image(systemName: "checkmark.circle.fill")
-                                                    .foregroundColor(C.blue)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .listStyle(.insetGrouped)
-                }
-
-                Button {
-                    onConfirm(selectedRoute, users.filter { selectedUsers.contains($0.id) })
-                    dismiss()
-                } label: {
-                    Text(selectedRoute == nil ? "不指定节点，直接提交" : "确认转交")
-                        .font(.body.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 34)
-                }
-                .adaptiveGlassButton(prominent: true, tint: C.bar)
-                .controlSize(.large)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
-            }
-            .background(C.bg)
-            .navigationTitle(pass ? "通过并转交" : "驳回并转交")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-            }
-            .task { await loadRoutes() }
-        }
-    }
-
-    private func loadRoutes() async {
-        loading = true
-        do {
-            let raw = try await Net.shared.query(
-                "SIPAIIS_Base/activiti/workflow/getRoutesForSelect2.do",
-                ["id": businessId, "taskId": taskId, "passFlag": pass ? "true" : "false"])
-            var arr: [[String: Any]] = []
-            if let a = raw as? [[String: Any]] { arr = a }
-            else if let d = raw as? [String: Any] {
-                for k in ["result", "rows", "data", "list"] {
-                    if let a = d[k] as? [[String: Any]] { arr = a; break }
-                    if let sub = d[k] as? [String: Any],
-                       let a = sub["rows"] as? [[String: Any]] { arr = a; break }
-                }
-            }
-            routes = arr.compactMap {
-                let id = Net.str($0, "id")
-                let name = Net.str($0, "name")
-                guard !id.isEmpty else { return nil }
-                return RouteOption(id: id, name: name.isEmpty ? id : name)
-            }
-        } catch {
-            self.error = error.localizedDescription
-        }
-        loading = false
-    }
-
-    private func loadUsers(route: RouteOption) async {
-        do {
-            let raw = try await Net.shared.query(
-                "SIPAIIS_Base/user/getUnitForTree_User.do",
-                ["taskId": taskId, "processInstanceId": "", "unitId": ""])
-            var arr: [[String: Any]] = []
-            if let a = raw as? [[String: Any]] { arr = a }
-            else if let d = raw as? [String: Any] {
-                for k in ["result", "rows", "data"] {
-                    if let a = d[k] as? [[String: Any]] { arr = a; break }
-                }
-            }
-            users = flattenUsers(arr)
-        } catch {
-            users = []
-        }
-    }
-
-    /// 树形结果拍平，只取 type == "U" 的节点
-    private func flattenUsers(_ nodes: [[String: Any]]) -> [FormOption] {
-        var out: [FormOption] = []
-        func walk(_ list: [[String: Any]]) {
-            for n in list {
-                if Net.str(n, "type") == "U" {
-                    let id = Net.str(n, "id")
-                    let label = Net.str(n, "label")
-                    if !id.isEmpty {
-                        out.append(FormOption(id: id, name: label.isEmpty ? id : label))
-                    }
-                }
-                if let ch = n["children"] as? [[String: Any]] { walk(ch) }
-            }
-        }
-        walk(nodes)
-        return out
-    }
-}
-
-// MARK: - 维保填报
-// 接口：SIPAIIS_Equipment/maintenance/insetMaintenanceDetailNoFlow.do
-
-// MaintainFillScreen is in WorkOrderScreens.swift.
-
 // MARK: - 新建排班
 // 接口：processAdjustment/dostart.do { id }
 
@@ -202,10 +42,10 @@ struct ScheduleCreateScreen: View {
             ScrollView {
                 VStack(spacing: 12) {
                     optionsRow("调度厂区", options: plants, selection: $plant)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(Color.black.opacity(0.045), lineWidth: 0.6)
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(C.cardHairline, lineWidth: 0.6)
                         )
                     VStack(spacing: 0) {
                         optionsRow("调度类型", options: types, selection: $type)
@@ -223,14 +63,15 @@ struct ScheduleCreateScreen: View {
                             ZStack(alignment: .topLeading) {
                                 TextEditor(text: $content)
                                     .frame(minHeight: 92)
+                                    .hideScrollBackground()
                                     .padding(4)
                                     .background(
-                                        Color(uiColor: .secondarySystemGroupedBackground),
+                                        C.cardBg,
                                         in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                                     )
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(Color.black.opacity(0.06), lineWidth: 0.6)
+                                            .strokeBorder(C.cardHairline, lineWidth: 0.6)
                                     )
                                     .accessibilityLabel("调度内容")
                                 if content.isEmpty {
@@ -246,10 +87,10 @@ struct ScheduleCreateScreen: View {
                             get: { reviewer }, set: { selectedReviewer = $0 }
                         ))
                     }
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(Color.black.opacity(0.045), lineWidth: 0.6)
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(C.cardHairline, lineWidth: 0.6)
                     )
                     Button {
                         Task { await submit() }
@@ -376,46 +217,6 @@ struct ScheduleCreateScreen: View {
             dismiss()
         } catch {
             message = error.localizedDescription
-        }
-    }
-}
-
-// MARK: - 测点趋势（简单折线，兼容 iOS 15）
-
-
-struct LineChart: View {
-    let samples: [(Date, Double)]
-
-    var body: some View {
-        GeometryReader { geo in
-            let vals = samples.map { $0.1 }
-            let lo = vals.min() ?? 0
-            let hi = vals.max() ?? 1
-            let span = max(hi - lo, 0.0001)
-            let w = geo.size.width
-            let h = geo.size.height
-
-            ZStack {
-                // 网格
-                ForEach(0..<4) { i in
-                    Path { p in
-                        let y = h * CGFloat(i) / 3
-                        p.move(to: CGPoint(x: 0, y: y))
-                        p.addLine(to: CGPoint(x: w, y: y))
-                    }
-                    .stroke(Color.gray.opacity(0.12), lineWidth: 1)
-                }
-                // 折线
-                Path { p in
-                    for (i, s) in samples.enumerated() {
-                        let x = samples.count <= 1 ? 0 : w * CGFloat(i) / CGFloat(samples.count - 1)
-                        let y = h - h * CGFloat((s.1 - lo) / span)
-                        if i == 0 { p.move(to: CGPoint(x: x, y: y)) }
-                        else { p.addLine(to: CGPoint(x: x, y: y)) }
-                    }
-                }
-                .stroke(C.blue, style: StrokeStyle(lineWidth: 2, lineJoin: .round))
-            }
         }
     }
 }

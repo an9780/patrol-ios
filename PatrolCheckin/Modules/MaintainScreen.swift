@@ -123,32 +123,19 @@ struct MaintainScreen: View {
                 back: { dismiss() }
             )
 
-            VStack(spacing: 6) {
+            VStack(spacing: 4) {
                 DateRangeBar(start: $start, end: $end)
-                AdaptiveGlassContainer(spacing: 8) {
-                    HStack(spacing: 8) {
-                        ForEach(["", "1", "2", "3"], id: \.self) { value in
-                            let title = value.isEmpty ? "全部状态" : statusText(value)
-                            let selected = status == value
-                            Button {
-                                Haptics.selection()
-                                status = value
-                            } label: {
-                                Text(title)
-                                    .font(.caption.weight(selected ? .semibold : .medium))
-                                    .foregroundStyle(selected ? .white : .primary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .liquidGlassChip(selected: selected)
-                            }
-                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-                        }
-                        Spacer()
-                    }
-                    .padding(.vertical, 4)
+                Picker("工单状态", selection: $status) {
+                    Text("全部").tag("")
+                    Text("已开始").tag("1")
+                    Text("处理中").tag("2")
+                    Text("已完成").tag("3")
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
                 .padding(.horizontal, 12)
-                .padding(.bottom, 4)
+                .padding(.bottom, 6)
+                .onChange(of: status) { _ in Haptics.selection() }
             }
 
             if let error = store.error, !store.rows.isEmpty {
@@ -175,7 +162,12 @@ struct MaintainScreen: View {
                             } label: {
                                 maintainCard(r)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+                            .onAppear {
+                                if store.hasMore && !store.loading && r.id == store.rows.last?.id {
+                                    Task { await reload(nextPage: true) }
+                                }
+                            }
                         }
                         if store.loading {
                             ProgressView().padding()
@@ -234,16 +226,16 @@ struct MaintainScreen: View {
                     .foregroundStyle(.tertiary)
             }
         }
-        .padding(14)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .elevatedCard(cornerRadius: 14, shadowRadius: 5)
+        .elevatedCard(cornerRadius: 12, shadowRadius: 5)
     }
 
     private func statusColor(_ s: String) -> Color {
         switch s {
         case "1": return C.bar
-        case "2": return Color(hex: 0xFB8C00)
-        case "3": return Color(hex: 0x00897B)
+        case "2": return C.warnOrange
+        case "3": return C.infoTeal
         default:  return .secondary
         }
     }

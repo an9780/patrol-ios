@@ -53,16 +53,14 @@ struct PointHistoryScreen: View {
                 }
 
                 ScrollView(.horizontal, showsIndicators: false) {
-                    AdaptiveGlassContainer(spacing: 8) {
-                        HStack(spacing: 8) {
-                            quickRangeChip("近6小时", hours: 6)
-                            quickRangeChip("近24小时", hours: 24)
-                            quickRangeChip("近3天", hours: 72)
-                            quickRangeChip("近7天", hours: 168)
-                        }
-                        .padding(.horizontal, 2)
-                        .padding(.vertical, 5)
+                    HStack(spacing: 8) {
+                        quickRangeChip("近6小时", hours: 6)
+                        quickRangeChip("近24小时", hours: 24)
+                        quickRangeChip("近3天", hours: 72)
+                        quickRangeChip("近7天", hours: 168)
                     }
+                    .padding(.horizontal, 2)
+                    .padding(.vertical, 4)
                 }
 
                 HStack(spacing: 6) {
@@ -144,7 +142,8 @@ struct PointHistoryScreen: View {
                 .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, minHeight: 34)
                 .padding(.horizontal, 6)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+                .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(C.cardHairline, lineWidth: 0.6))
                 .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
@@ -319,8 +318,8 @@ private struct HistorySummaryBar: View {
             }
         }
         .padding(.vertical, 6)
-        .background(Color.white)
-        .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.gray.opacity(0.24), lineWidth: 0.5))
+        .background(C.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(C.cardHairline, lineWidth: 0.6))
     }
 
     private func metric(_ title: String, _ value: String, highlight: Bool = false) -> some View {
@@ -383,7 +382,7 @@ private struct HistoryChart: View {
                 grid.addLine(to: CGPoint(x: plot.maxX, y: y))
                 context.stroke(grid, with: .color(.gray.opacity(0.28)), style: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
                 let value = bottom + (top - bottom) * fraction
-                context.draw(Text(String(format: "%.4g", value)).font(.system(size: 9)).foregroundColor(C.sub),
+                context.draw(Text(String(format: "%.4g", value)).font(.system(size: 10)).foregroundColor(C.sub),
                              at: CGPoint(x: plot.minX - 5, y: y), anchor: .trailing)
             }
             var axes = Path()
@@ -398,7 +397,7 @@ private struct HistoryChart: View {
                 let time = first.addingTimeInterval(duration * fraction)
                 let x = plot.minX + plot.width * fraction
                 let anchor: UnitPoint = index == 0 ? .topLeading : index == labelCount ? .topTrailing : .top
-                context.draw(Text(Self.axisDate.string(from: time)).font(.system(size: 8)).foregroundColor(C.sub),
+                context.draw(Text(Self.axisDate.string(from: time)).font(.system(size: 9.5)).foregroundColor(C.sub),
                              at: CGPoint(x: x, y: plot.maxY + 4), anchor: anchor)
             }
             context.draw(Text("■ 值").font(.system(size: 10)).foregroundColor(.green),

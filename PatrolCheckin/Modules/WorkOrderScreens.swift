@@ -69,11 +69,14 @@ struct FaultDetailScreen: View {
                 .disabled(busy)
                 if let message { Text(message).font(.footnote).foregroundStyle(.red) }
             }
-            .softScrollEdges(.vertical)
+            .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
-            workOrderSubmit("生成缺陷", busy: busy) { Task { await createDefect() } }
-                .disabled(solver == nil || busy)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                workOrderSubmit("生成缺陷", busy: busy) { Task { await createDefect() } }
+                    .disabled(solver == nil || busy)
+            }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .sheet(item: $activeSheet) { sheet in
@@ -302,9 +305,12 @@ struct FaultAuditScreen: View {
                     }
                 }
             }
-            .softScrollEdges(.vertical)
-            if showsForm { workflowSubmitBar }
+            .softScrollEdges(.bottom)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if showsForm { workflowSubmitBar }
+            }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
@@ -328,11 +334,7 @@ struct FaultAuditScreen: View {
             }
         }
         .fullScreenCover(item: $photoPreview) { photo in
-            VStack(spacing: 0) {
-                BlueHeader(title: "附件预览", back: { photoPreview = nil })
-                Image(uiImage: photo.image).resizable().scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+            ZoomableImageViewer(image: photo.image) { photoPreview = nil }
         }
         .push(isPresented: $choosingParts) {
             WorkOrderPartsScreen()
@@ -369,7 +371,6 @@ struct FaultAuditScreen: View {
             .disabled(busy || (!canClaim && (!isMine || readingRoutes || destination == nil || (requiresHandler && handler == nil))))
             .accessibilityIdentifier("work-order-submit")
         }
-        .background(Color(uiColor: .systemGroupedBackground))
     }
 
     private var submitTitle: String {
@@ -995,12 +996,15 @@ private struct MaintainResultScreen: View {
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
-            .softScrollEdges(.vertical)
+            .softScrollEdges(.bottom)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)
-            workOrderSubmit("提交保养结果", busy: busy) { Task { await submit() } }
-                .disabled(busy || result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                workOrderSubmit("提交保养结果", busy: busy) { Task { await submit() } }
+                    .disabled(busy || result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
@@ -1084,12 +1088,15 @@ struct MaintainFillScreen: View {
                 }
                 if let error { Text(error).font(.footnote).foregroundStyle(.red) }
             }
-            .softScrollEdges(.vertical)
+            .softScrollEdges(.bottom)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)
-            workOrderSubmit("提交保养明细", busy: busy) { Task { await submit() } }
-                .disabled(busy || !ready)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                workOrderSubmit("提交保养明细", busy: busy) { Task { await submit() } }
+                    .disabled(busy || !ready)
+            }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
@@ -1162,8 +1169,9 @@ func workOrderValue(_ name: String, _ value: String) -> some View {
     .listRowSeparatorTint(Color(uiColor: .separator))
 }
 
+@ViewBuilder
 func workOrderSubmit(_ title: String, busy: Bool, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
+    let button = Button(action: action) {
         HStack(spacing: 8) {
             if busy { ProgressView().tint(.white) }
             Text(busy ? "提交中…" : title)
@@ -1174,6 +1182,15 @@ func workOrderSubmit(_ title: String, busy: Bool, action: @escaping () -> Void) 
     .adaptiveGlassButton(prominent: true, tint: C.bar)
     .controlSize(.large)
     .padding(.horizontal, 16)
-    .padding(.vertical, 10)
-    .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
+    .padding(.vertical, 8)
+
+    if #available(iOS 26.0, *) {
+        button
+    } else {
+        VStack(spacing: 0) {
+            Divider()
+            button
+        }
+        .background(.ultraThinMaterial, ignoresSafeAreaEdges: .bottom)
+    }
 }

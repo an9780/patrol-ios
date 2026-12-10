@@ -90,8 +90,8 @@ struct PipelineMapScreen: View {
             // iOS 26 / 27: Detached floating Liquid Glass map panel.
             content()
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(14)
-                .liquidGlassChrome(in: RoundedRectangle(cornerRadius: 22, style: .continuous), shadowOpacity: 0.14)
+                .padding(12)
+                .liquidGlassChrome(in: RoundedRectangle(cornerRadius: 18, style: .continuous), shadowOpacity: 0.14)
                 .padding(.horizontal, 12)
                 .padding(.bottom, 10)
         } else {
@@ -109,7 +109,7 @@ struct PipelineMapScreen: View {
             .background {
                 ZStack {
                     RoundCorners(corners: [.topLeft, .topRight], radius: 20).fill(.regularMaterial)
-                    RoundCorners(corners: [.topLeft, .topRight], radius: 20).fill(Color.white.opacity(0.62))
+                    RoundCorners(corners: [.topLeft, .topRight], radius: 20).fill(Color(uiColor: .systemBackground).opacity(0.45))
                 }
                 .shadow(color: .black.opacity(0.12), radius: 14, y: -3)
                 .ignoresSafeArea(edges: .bottom)

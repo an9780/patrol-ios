@@ -393,10 +393,10 @@ struct PatrolScreen: View {
         store.shifts.filter { $0.isTemporary == (tabIndex == 1) }
     }
     @State private var tabIndex = 0        // 0=日常 1=临时
+    @State private var tabDragOffset: CGFloat = 0
     @State private var listVisible = false
     @State private var didPullToRefresh = false
     @State private var selectedShiftID: String?
-    @Namespace private var patrolTabNS
 
     var body: some View {
         Group {
@@ -531,55 +531,83 @@ struct PatrolScreen: View {
 
     @ViewBuilder
     private var patrolSegmentedBar: some View {
-        Group {
-            if #available(iOS 26.0, *) {
-                AdaptiveGlassContainer(spacing: 6) {
-                    HStack(spacing: 4) {
-                        patrolTabButton(title: "日   常", index: 0, id: "dailyTab", isGlass: true)
-                        patrolTabButton(title: "临   时", index: 1, id: "temporaryTab", isGlass: true)
+        GeometryReader { geo in
+            let inset: CGFloat = 3
+            let halfWidth = max(1, (geo.size.width - inset * 2) / 2)
+            let baseOffset: CGFloat = tabIndex == 0 ? 0 : halfWidth
+            let clampedOffset = min(max(baseOffset + tabDragOffset, 0), halfWidth)
+            let dragSwitch = DragGesture(minimumDistance: 6)
+                .onChanged { value in
+                    tabDragOffset = value.translation.width
+                }
+                .onEnded { value in
+                    let projected = baseOffset + value.predictedEndTranslation.width * 0.45
+                    let next = projected >= halfWidth * 0.5 ? 1 : 0
+                    withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
+                        tabDragOffset = 0
+                        if tabIndex != next {
+                            Haptics.selection()
+                            tabIndex = next
+                        }
                     }
-                    .padding(4)
-                    .liquidGlassChrome(in: Capsule(), shadowOpacity: 0.06)
                 }
-            } else {
-                HStack(spacing: 2) {
-                    patrolTabButton(title: "日   常", index: 0, id: "dailyTab", isGlass: false)
-                    patrolTabButton(title: "临   时", index: 1, id: "temporaryTab", isGlass: false)
+
+            ZStack(alignment: .leading) {
+                if #available(iOS 26.0, *) {
+                    Capsule().fill(Color(uiColor: .secondarySystemFill))
+                } else {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(uiColor: .secondarySystemFill))
                 }
-                .padding(3)
-                .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                // Single persistent sliding Liquid Glass thumb (zero view teardown -> locked 120Hz)
+                Group {
+                    if #available(iOS 26.0, *) {
+                        AdaptiveGlassContainer(spacing: 0) {
+                            Color.clear
+                                .frame(width: halfWidth, height: 32)
+                                .liquidGlassChrome(in: Capsule(), tint: C.bar.opacity(0.68), interactive: true)
+                        }
+                    } else {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(C.surface)
+                            .frame(width: halfWidth, height: 32)
+                    }
+                }
+                .padding(.leading, inset)
+                .offset(x: clampedOffset)
+                .allowsHitTesting(false)
+
+                HStack(spacing: 0) {
+                    patrolTabButton(title: "日   常", index: 0, id: "dailyTab")
+                    patrolTabButton(title: "临   时", index: 1, id: "temporaryTab")
+                }
+                .padding(inset)
             }
+            .simultaneousGesture(dragSwitch)
+            .animation(.interactiveSpring(response: 0.24, dampingFraction: 0.86), value: tabIndex)
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: tabIndex)
+        .frame(height: 38)
     }
 
-    private func patrolTabButton(title: String, index: Int, id: String, isGlass: Bool) -> some View {
+    private func patrolTabButton(title: String, index: Int, id: String) -> some View {
         let selected = tabIndex == index
+        let useLightText: Bool = {
+            if #available(iOS 26.0, *) { return selected }
+            return false
+        }()
         return Button {
             guard tabIndex != index else { return }
             Haptics.selection()
             tabIndex = index
         } label: {
             Text(title)
-                .font(.system(size: 14.5, weight: selected ? .semibold : .medium))
-                .foregroundColor(selected ? (isGlass ? .white : C.bar) : C.tabUnsel)
-                .frame(maxWidth: .infinity).frame(height: 34)
-                .background {
-                    if selected {
-                        if isGlass {
-                            Capsule().fill(C.bar)
-                                .matchedGeometryEffect(id: "patrolTabPill", in: patrolTabNS)
-                        } else {
-                            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                                .fill(Color.white)
-                                .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
-                                .matchedGeometryEffect(id: "patrolTabPill", in: patrolTabNS)
-                        }
-                    }
-                }
+                .font(.system(size: 14, weight: selected ? .semibold : .medium))
+                .foregroundColor(useLightText ? .white : (selected ? C.bar : C.tabUnsel))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+        .buttonStyle(.plain)
         .accessibilityIdentifier(id)
     }
 
@@ -604,9 +632,9 @@ struct PatrolScreen: View {
             HStack(spacing: 0) {
                 Text(s.name)
                     .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(.black)
+                    .foregroundColor(C.text)
                     .padding(.leading, 12)
-                    .frame(height: 32, alignment: .leading)
+                    .frame(height: 30, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(phase.rawValue)
@@ -614,46 +642,45 @@ struct PatrolScreen: View {
                     .foregroundColor(accent)
                     .frame(height: 22)
                     .padding(.horizontal, 10)
-                    .background(accent.opacity(0.11))
-                    .cornerRadius(11)
+                    .background(accent.opacity(0.14), in: Capsule())
                     .padding(.trailing, 10)
             }
-            .padding(.top, 6)
+            .padding(.top, 5)
 
             Text("任务时限：" + s.rangeText)
-                .font(.system(size: 13))
+                .font(.system(size: 12.5))
                 .foregroundColor(C.sub)
                 .padding(.leading, 12)
-                .frame(height: 22, alignment: .leading)
+                .frame(height: 20, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             Text(s.content.isEmpty ? "生产巡检" : s.content)
-                .font(.system(size: 14))
-                .foregroundColor(.black)
+                .font(.system(size: 13.5))
+                .foregroundColor(C.text)
                 .padding(.horizontal, 12)
                 .padding(.top, 2)
-                .padding(.bottom, 12)
+                .padding(.bottom, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .elevatedCard(cornerRadius: 14, borderColor: Color.black.opacity(0.05), shadowOpacity: 0.05, shadowRadius: 7)
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .elevatedCard(cornerRadius: 13, borderColor: C.cardHairline, shadowOpacity: 0.04, shadowRadius: 6)
     }
 
     private func statusBand(_ phase: Shift.Phase, trailing: Bool) -> Color {
         switch phase {
-        case .done: return Color(hex: 0x70D9EF)
-        case .partial: return trailing ? Color(hex: 0xFF666B) : C.bar
+        case .done: return C.doneBand
+        case .partial: return trailing ? C.expiredBand : C.bar
         case .active: return C.bar
-        case .expired: return Color(hex: 0xE95660)
-        default: return Color(hex: 0xBDBDBD)
+        case .expired: return C.expiredBand
+        default: return Color(uiColor: .systemGray3)
         }
     }
 
     private func statusColor(_ phase: Shift.Phase) -> Color {
         switch phase {
-        case .done: return Color(hex: 0x338DA0)
-        case .partial: return Color(hex: 0x9A4B09)
-        case .expired: return Color(hex: 0xBB3947)
+        case .done: return C.doneText
+        case .partial: return C.partialText
+        case .expired: return C.expiredText
         case .active: return C.bar
         default: return C.sub
         }
@@ -680,6 +707,7 @@ struct PatrolDetailScreen: View {
     @State private var equipmentPoint: Point?
     @State private var isVisible = false
     @State private var draftRemarksPreview = ""
+    @State private var showUncheckedOnly = false
 
     private var shift: Shift? { store.shifts.first { $0.id == shiftId } }
     private var submittingShift: Bool { store.submittingShiftID == shiftId }
@@ -699,8 +727,8 @@ struct PatrolDetailScreen: View {
                     .disabled(submittingShift)
                     Spacer()
                     Text("任务详情")
-                        .font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
-                        .frame(height: 52)
+                        .font(.system(size: 16.5, weight: .semibold)).foregroundColor(.white)
+                        .frame(height: 46)
                     Spacer()
                     Color.clear.frame(width: 50, height: 44)
                 }
@@ -760,12 +788,51 @@ struct PatrolDetailScreen: View {
                 }
             }
             .background(
-                LinearGradient(colors: [Color(hex: 0x2F56F6), C.bar], startPoint: .top, endPoint: .bottom),
+                C.headerGradient,
                 ignoresSafeAreaEdges: .top
             )
 
-            // 白色点位区（顶部圆角 10，支持下拉刷新协同点位）
+            // 点位区（顶部圆角 14，深色/浅色自适应）
             ScrollView {
+                if let s, !s.points.isEmpty {
+                    let remaining = max(0, s.points.count - s.doneCount)
+                    let ratio = Double(s.doneCount) / Double(max(1, s.points.count))
+                    VStack(spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(remaining == 0 ? "全部 \(s.points.count) 个点位已巡检完成" : "已完成 \(s.doneCount)/\(s.points.count) · 待检 \(remaining) 个")
+                                .font(.caption.weight(.medium))
+                                .monospacedDigit()
+                                .foregroundStyle(remaining == 0 ? C.okGreen : C.sub)
+                            Spacer()
+                            if remaining > 0 && s.doneCount > 0 {
+                                Button {
+                                    Haptics.selection()
+                                    showUncheckedOnly.toggle()
+                                } label: {
+                                    Text(showUncheckedOnly ? "显示全部" : "仅看未检")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(showUncheckedOnly ? .white : C.bar)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .liquidGlassChip(selected: showUncheckedOnly)
+                                }
+                                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                            }
+                        }
+                        GeometryReader { barGeo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color(uiColor: .systemGray5))
+                                Capsule()
+                                    .fill(remaining == 0 ? C.okGreen : C.bar)
+                                    .frame(width: max(ratio > 0 ? 6 : 0, barGeo.size.width * CGFloat(ratio)))
+                            }
+                        }
+                        .frame(height: 4)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                    .padding(.bottom, 2)
+                }
                 if loadingDetails {
                     ProgressView().padding()
                 } else if let error = detailsError {
@@ -773,28 +840,29 @@ struct PatrolDetailScreen: View {
                 } else if s?.points.isEmpty != false {
                     EmptyHint(text: "暂无巡检点")
                 }
+                let displayedPoints = (s?.points ?? []).filter { !showUncheckedOnly || !$0.isDone }
                 LazyVGrid(columns: cols, spacing: 0) {
-                    ForEach(s?.points ?? []) { p in
+                    ForEach(displayedPoints) { p in
                         pointCard(p)
                             .padding(.leading, 5).padding(.trailing, 5)
-                            .padding(.top, 8).padding(.bottom, 4)
+                            .padding(.top, 7).padding(.bottom, 3)
                     }
                 }
                 .padding(.horizontal, 5)
-                .padding(.top, 15)
+                .padding(.top, 6)
             }
             .refreshable { await loadDetails() }
             .softScrollEdges(.bottom)
             .background(
                 RoundCorners(corners: [.topLeft, .topRight], radius: 14)
-                    .fill(Color.white)
+                    .fill(C.bg)
             )
             .padding(.top, -15)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 patrolBottomBar(shift: s)
             }
         }
-        .background(Color.white, ignoresSafeAreaEdges: .bottom)
+        .background(C.bg, ignoresSafeAreaEdges: .bottom)
         .navigationBarHidden(true)
         .onAppear {
             isVisible = true
@@ -937,7 +1005,7 @@ struct PatrolDetailScreen: View {
                     }
                     Text(p.name)
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.black)
+                        .foregroundColor(C.text)
                         .lineLimit(1)
                 }
                 .padding(.top, 6)
@@ -946,11 +1014,11 @@ struct PatrolDetailScreen: View {
 
                 HStack(spacing: 4) {
                     Text(p.area)
-                        .font(.system(size: 11.5)).foregroundColor(C.pointArea)
+                        .font(.system(size: 12)).foregroundColor(C.pointArea)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
                     Text(p.isDone && !p.worker.isEmpty ? p.worker : "暂无")
-                        .font(.system(size: 11.5)).foregroundColor(C.pointArea)
+                        .font(.system(size: 12)).foregroundColor(C.pointArea)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
                 }
@@ -960,7 +1028,7 @@ struct PatrolDetailScreen: View {
                 HStack(spacing: 5) {
                     if submitting { ProgressView().scaleEffect(0.65) }
                     Text(submitting ? "正在打卡…" : (p.isDone || canCheckIn ? p.dateLine : pointStatus))
-                        .font(.system(size: 11.5, weight: p.isDone ? .medium : .regular))
+                        .font(.system(size: 12, weight: p.isDone ? .medium : .regular))
                         .foregroundColor(p.isDone ? C.bar : C.pointArea)
                         .lineLimit(1)
                 }
@@ -969,8 +1037,8 @@ struct PatrolDetailScreen: View {
 
                 if let reason = pointErrors[p.id] {
                     Text(reason)
-                        .font(.system(size: 11))
-                        .foregroundColor(Color(hex: 0xA82D3A))
+                        .font(.system(size: 12))
+                        .foregroundColor(C.errorText)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 4)
                         .padding(.bottom, 4)
@@ -978,14 +1046,14 @@ struct PatrolDetailScreen: View {
             }
             .padding(6)
             .elevatedCard(
-                fill: p.isDone ? C.pointCom : submitting ? C.doingBg : Color.white,
-                cornerRadius: 14,
-                borderColor: p.isDone ? C.bar.opacity(0.24) : Color.black.opacity(0.06),
+                fill: p.isDone ? C.pointCom : submitting ? C.doingBg : C.surface,
+                cornerRadius: 13,
+                borderColor: p.isDone ? C.bar.opacity(0.32) : C.cardHairline,
                 borderWidth: 0.75,
-                shadowOpacity: 0.05,
-                shadowRadius: 6
+                shadowOpacity: 0.04,
+                shadowRadius: 5
             )
-            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
         .buttonStyle(PatrolPointCardStyle())
         .disabled(loadingDetails || p.isDone || submitting || submittingShift || shift?.isSubmitted == true)
@@ -1001,7 +1069,7 @@ struct PatrolDetailScreen: View {
                 if let submissionMessage {
                     Text(submissionMessage)
                         .font(.footnote)
-                        .foregroundColor(s?.isSubmitted == true ? C.text : Color(hex: 0xA82D3A))
+                        .foregroundColor(s?.isSubmitted == true ? C.text : C.errorText)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
@@ -1015,7 +1083,7 @@ struct PatrolDetailScreen: View {
                         }
                         .padding(.horizontal, 6)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 58)
+                        .frame(height: 46)
                         .liquidGlassChrome(in: Capsule(), shadowOpacity: 0.12)
 
                         Button { prepareSubmission() } label: {
@@ -1023,13 +1091,13 @@ struct PatrolDetailScreen: View {
                                 if submittingShift { ProgressView().tint(.white) }
                                 Text(submittingShift ? (store.locatingForSubmission ? "定位中…" : "提交中…")
                                      : s?.isSubmitted == true ? "已提交" : "完成")
-                                    .font(.system(size: 15, weight: .semibold))
+                                    .font(.system(size: 14.5, weight: .semibold))
                             }
                             .foregroundColor(.white)
-                            .frame(width: 104, height: 58)
+                            .frame(width: 84, height: 46)
                             .liquidGlassChrome(
                                 in: Capsule(),
-                                tint: (s?.isSubmitted == true ? C.sub : C.bar).opacity(0.88),
+                                tint: (s?.isSubmitted == true ? C.sub : C.bar).opacity(0.72),
                                 interactive: true,
                                 shadowOpacity: 0.12
                             )
@@ -1049,14 +1117,14 @@ struct PatrolDetailScreen: View {
                 if let submissionMessage {
                     Text(submissionMessage)
                         .font(.footnote)
-                        .foregroundColor(s?.isSubmitted == true ? C.text : Color(hex: 0xA82D3A))
+                        .foregroundColor(s?.isSubmitted == true ? C.text : C.errorText)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .background(Color(uiColor: .secondarySystemGroupedBackground))
                 }
                 Rectangle()
-                    .fill(Color.black.opacity(0.09))
+                    .fill(C.line)
                     .frame(height: 0.5)
                 HStack(spacing: 8) {
                     HStack(spacing: 2) {
@@ -1088,7 +1156,7 @@ struct PatrolDetailScreen: View {
             .background {
                 ZStack {
                     Rectangle().fill(.regularMaterial)
-                    Rectangle().fill(Color.white.opacity(0.55))
+                    Rectangle().fill(Color(uiColor: .systemBackground).opacity(0.42))
                 }
                 .ignoresSafeArea(edges: .bottom)
             }
@@ -1120,8 +1188,8 @@ struct PatrolDetailScreen: View {
                 .resizable().scaledToFit()
                 .frame(height: 20)
             Text(title)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundColor(Color(hex: 0x5C6470))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(C.sub)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
         }

@@ -138,6 +138,8 @@ struct VideoCatalogScreen: View {
     @State private var favoriteKeys: Set<String> = []
     @State private var recentKeys: [String] = []
     @State private var showFavoritesOnly = false
+    @State private var catalogCache: [String: [GenericRow]] = [:]
+    @State private var totalCache: [String: Int] = [:]
 
     private var activeUnitID: String {
         selectedUnitID ?? app.unit
@@ -175,6 +177,10 @@ struct VideoCatalogScreen: View {
     private func loadLocalPrefs() {
         favoriteKeys = CameraUserPreferences.favoriteKeys()
         recentKeys = CameraUserPreferences.recentKeys()
+    }
+
+    static func prewarmPlayer() {
+        CameraStreamPlayer.prewarm()
     }
 
     private func toggleFavorite(_ camera: GenericRow) {
@@ -222,23 +228,24 @@ struct VideoCatalogScreen: View {
                                 HStack(spacing: 12) {
                                     ZStack(alignment: .bottomTrailing) {
                                         Image(systemName: fav ? "star.circle.fill" : "video.fill")
+                                            .font(.subheadline)
                                             .foregroundStyle(fav ? Color.orange : Color.accentColor)
-                                            .frame(width: 34, height: 34)
+                                            .frame(width: 30, height: 30)
                                             .background(
                                                 (fav ? Color.orange : Color.accentColor).opacity(0.11),
-                                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                             )
                                         if let onlineState {
                                             Circle()
                                                 .fill(onlineState ? Color.green : Color.gray)
                                                 .frame(width: 9, height: 9)
-                                                .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                                                .overlay(Circle().stroke(C.surface, lineWidth: 1.5))
                                                 .offset(x: 2, y: 2)
                                         }
                                     }
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(camera.title)
-                                            .font(.body.weight(.medium))
+                                            .font(.subheadline.weight(.medium))
                                             .foregroundStyle(.primary)
                                             .multilineTextAlignment(.leading)
                                         HStack(spacing: 6) {
@@ -353,69 +360,65 @@ struct VideoCatalogScreen: View {
 
     private var recentCamerasBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            AdaptiveGlassContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    Text("最近")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    ForEach(recentCameras) { camera in
-                        Button {
-                            Haptics.selection()
-                            openCamera(camera)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "clock.arrow.circlepath")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(C.bar)
-                                Text(camera.title)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .liquidGlassChip(selected: false)
+            HStack(spacing: 8) {
+                Text("最近")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(recentCameras) { camera in
+                    Button {
+                        Haptics.selection()
+                        openCamera(camera)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(C.bar)
+                            Text(camera.title)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
                         }
-                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .liquidGlassChip(selected: false)
                     }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 4)
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
         }
         .background(Color(uiColor: .systemGroupedBackground))
     }
 
     private var unitFilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            AdaptiveGlassContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    ForEach(app.orgUnits) { node in
-                        let isSelected = activeUnitID == node.id
-                        Button {
-                            guard activeUnitID != node.id else { return }
-                            Haptics.selection()
-                            selectedUnitID = node.id
-                        } label: {
-                            HStack(spacing: 4) {
-                                if node.isAggregate {
-                                    Text("全部·")
-                                        .font(.caption.weight(.semibold))
-                                }
-                                Text(node.name)
-                                    .font(.caption.weight(isSelected ? .semibold : .regular))
+            HStack(spacing: 8) {
+                ForEach(app.orgUnits) { node in
+                    let isSelected = activeUnitID == node.id
+                    Button {
+                        guard activeUnitID != node.id else { return }
+                        Haptics.selection()
+                        selectedUnitID = node.id
+                    } label: {
+                        HStack(spacing: 4) {
+                            if node.isAggregate {
+                                Text("全部·")
+                                    .font(.caption.weight(.semibold))
                             }
-                            .foregroundStyle(isSelected ? .white : .primary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .liquidGlassChip(selected: isSelected)
+                            Text(node.name)
+                                .font(.caption.weight(isSelected ? .semibold : .regular))
                         }
-                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                        .foregroundStyle(isSelected ? .white : .primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .liquidGlassChip(selected: isSelected)
                     }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
         }
         .padding(.bottom, 2)
         .background(Color(uiColor: .systemGroupedBackground))
@@ -434,48 +437,46 @@ struct VideoCatalogScreen: View {
     }
 
     private var searchBar: some View {
-        AdaptiveGlassContainer(spacing: 10) {
-            HStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    TextField("搜索摄像头", text: $query)
-                        .submitLabel(.search)
-                        .disableAutocorrection(true)
-                    if !query.isEmpty {
-                        Button {
-                            query = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清除搜索")
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("搜索摄像头", text: $query)
+                    .submitLabel(.search)
+                    .disableAutocorrection(true)
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .adaptiveSearchField()
-
-                Button {
-                    Haptics.selection()
-                    showFavoritesOnly.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: showFavoritesOnly ? "star.fill" : "star")
-                            .font(.subheadline)
-                        Text(loadedFavoriteCount > 0 ? "收藏 \(loadedFavoriteCount)" : "收藏")
-                            .font(.caption.weight(.semibold))
-                            .monospacedDigit()
-                    }
-                    .foregroundStyle(showFavoritesOnly ? .white : .orange)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 9)
-                    .liquidGlassChip(selected: showFavoritesOnly, tint: .orange)
-                }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-                .accessibilityLabel(showFavoritesOnly ? "显示全部摄像头" : "只看收藏摄像头")
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .adaptiveSearchField()
+
+            Button {
+                Haptics.selection()
+                showFavoritesOnly.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: showFavoritesOnly ? "star.fill" : "star")
+                        .font(.subheadline)
+                    Text(loadedFavoriteCount > 0 ? "收藏 \(loadedFavoriteCount)" : "收藏")
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                }
+                .foregroundStyle(showFavoritesOnly ? .white : .orange)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 9)
+                .liquidGlassChip(selected: showFavoritesOnly, tint: .orange)
+            }
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+            .accessibilityLabel(showFavoritesOnly ? "显示全部摄像头" : "只看收藏摄像头")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -491,17 +492,24 @@ struct VideoCatalogScreen: View {
         guard first || !busy else { return }
         let id = UUID()
         loadID = id
-        busy = true
         defer { if loadID == id { busy = false } }
         error = nil
         let next = first ? 1 : page + 1
         let unit = activeUnitID
         let search = first ? query.trimmingCharacters(in: .whitespacesAndNewlines) : loadedQuery
+        let cacheKey = "\(unit)|\(search)"
         if first && (unit != loadedUnit || search != loadedQuery) {
-            rows = []
-            totalCount = nil
+            if let cached = catalogCache[cacheKey], !cached.isEmpty {
+                rows = cached
+                totalCount = totalCache[cacheKey]
+            } else {
+                rows = []
+                totalCount = nil
+            }
             hasMore = false
         }
+        let hasInstantCache = first && !rows.isEmpty
+        if !hasInstantCache { busy = true }
         do {
             let raw = try await Net.shared.query("SIPAIIS_Visual/work/camera/getStatusList.do",
                 ["unitId": unit, "page": String(next), "rows": "30",
@@ -523,9 +531,13 @@ struct VideoCatalogScreen: View {
             page = next
             let total = response["total"] != nil ? Net.int(response, "total") : nil
             totalCount = total
+            if first {
+                catalogCache[cacheKey] = results
+                if let total { totalCache[cacheKey] = total }
+            }
             hasMore = total == nil ? data.count == 30 : next * 30 < (total ?? 0)
         } catch {
-            if !Task.isCancelled, loadID == id { self.error = error.localizedDescription }
+            if !Task.isCancelled, loadID == id, !hasInstantCache || rows.isEmpty { self.error = error.localizedDescription }
         }
     }
 }
@@ -1096,7 +1108,7 @@ private struct CameraDetail: View {
                 Button { startPlayback() } label: {
                     VStack(spacing: 10) {
                         Image(systemName: "play.circle.fill")
-                            .font(.system(size: 52))
+                            .font(.system(size: 44))
                             .foregroundStyle(.white.opacity(0.92))
                         Text(mode == .live ? "点击画面播放监控" : "选好时段后点此播放录像")
                             .font(.subheadline)
@@ -1353,9 +1365,9 @@ private struct CameraDetail: View {
                     .frame(height: 40)
                     .liquidGlassMedia(
                         in: Capsule(),
-                        tint: Color.black.opacity(0.38),
-                        interactive: false,
-                        fallbackFill: Color.black.opacity(0.52)
+                        tint: Color.black.opacity(0.24),
+                        interactive: true,
+                        fallbackFill: Color.black.opacity(0.46)
                     )
 
                     Spacer()
@@ -1369,9 +1381,9 @@ private struct CameraDetail: View {
                             .frame(width: 40, height: 40)
                             .liquidGlassMedia(
                                 in: Circle(),
-                                tint: Color.black.opacity(0.38),
+                                tint: Color.black.opacity(0.24),
                                 interactive: true,
-                                fallbackFill: Color.black.opacity(0.52)
+                                fallbackFill: Color.black.opacity(0.46)
                             )
                     }
                     .buttonStyle(AdaptivePressButtonStyle())
@@ -1521,7 +1533,7 @@ private struct CameraDetail: View {
                         .padding(.vertical, 8)
                         .liquidGlassMedia(
                             in: Capsule(),
-                            tint: Color.black.opacity(0.26),
+                            tint: Color.black.opacity(0.24),
                             interactive: true,
                             fallbackFill: Color.black.opacity(0.46)
                         )
@@ -1567,13 +1579,13 @@ private struct CameraDetail: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
-                            .background(mode == .live ? Color.green.opacity(0.80) : Color.blue.opacity(0.82), in: Capsule())
+                            .background(mode == .live ? Color.green.opacity(0.82) : Color.blue.opacity(0.84), in: Capsule())
 
                         if !streamMetricsText.isEmpty {
                             Text(streamMetricsText)
                                 .font(.caption2.weight(.medium))
                                 .monospacedDigit()
-                                .foregroundStyle(.white.opacity(0.82))
+                                .foregroundStyle(.white.opacity(0.84))
                                 .lineLimit(1)
                         }
                     }
@@ -1583,7 +1595,7 @@ private struct CameraDetail: View {
                         in: Capsule(),
                         tint: Color.black.opacity(0.24),
                         interactive: canSwitchCameras,
-                        fallbackFill: Color.black.opacity(0.42)
+                        fallbackFill: Color.black.opacity(0.46)
                     )
 
                     Spacer()
@@ -1628,13 +1640,13 @@ private struct CameraDetail: View {
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
                         .accessibilityLabel("锁定全屏防误触")
                     }
-                    .padding(.horizontal, 6)
-                    .frame(height: 38)
+                    .padding(.horizontal, 5)
+                    .frame(height: 34)
                     .liquidGlassMedia(
                         in: Capsule(),
-                        tint: Color.black.opacity(0.42),
-                        interactive: false,
-                        fallbackFill: Color.black.opacity(0.56)
+                        tint: Color.black.opacity(0.24),
+                        interactive: true,
+                        fallbackFill: Color.black.opacity(0.46)
                     )
 
                     if controller.zoomScale > 1.05 {
@@ -1644,13 +1656,13 @@ private struct CameraDetail: View {
                             Text(String(format: "%.1f× 还原", controller.zoomScale))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .frame(height: 38)
+                                .padding(.horizontal, 11)
+                                .frame(height: 34)
                                 .liquidGlassMedia(
                                     in: Capsule(),
-                                    tint: Color.black.opacity(0.42),
+                                    tint: Color.black.opacity(0.24),
                                     interactive: true,
-                                    fallbackFill: Color.black.opacity(0.56)
+                                    fallbackFill: Color.black.opacity(0.46)
                                 )
                         }
                         .buttonStyle(AdaptivePressButtonStyle())
@@ -1661,7 +1673,7 @@ private struct CameraDetail: View {
             .padding(.top, 10)
             .padding(.bottom, 10)
             .background(
-                LinearGradient(colors: [.black.opacity(0.32), .clear], startPoint: .top, endPoint: .bottom)
+                LinearGradient(colors: [.black.opacity(0.42), .clear], startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea(edges: [.top, .horizontal])
             )
 
@@ -1712,18 +1724,18 @@ private struct CameraDetail: View {
                                 scheduleHUDHide()
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .frame(height: 44)
+                        .padding(.horizontal, 8)
+                        .frame(height: 40)
                         .liquidGlassMedia(
                             in: Capsule(),
-                            tint: Color.black.opacity(0.42),
-                            interactive: false,
-                            fallbackFill: Color.black.opacity(0.56)
+                            tint: Color.black.opacity(0.24),
+                            interactive: true,
+                            fallbackFill: Color.black.opacity(0.46)
                         )
 
                         Spacer(minLength: 8)
 
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Button {
                                 toggleFullscreenStretch()
                             } label: {
@@ -1732,8 +1744,8 @@ private struct CameraDetail: View {
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(.white)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
                                     .background(
                                         fillFullscreen ? Color.white.opacity(0.24) : Color.white.opacity(0.08),
                                         in: Capsule()
@@ -1750,34 +1762,34 @@ private struct CameraDetail: View {
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(.white.opacity(0.92))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
                                     .background(Color.white.opacity(0.12), in: Capsule())
                             }
                             .buttonStyle(TactilePressButtonStyle())
                             .accessibilityLabel("切换视频解码模式")
                         }
-                        .padding(.horizontal, 8)
-                        .frame(height: 44)
+                        .padding(.horizontal, 6)
+                        .frame(height: 40)
                         .liquidGlassMedia(
                             in: Capsule(),
-                            tint: Color.black.opacity(0.42),
-                            interactive: false,
-                            fallbackFill: Color.black.opacity(0.56)
+                            tint: Color.black.opacity(0.24),
+                            interactive: true,
+                            fallbackFill: Color.black.opacity(0.46)
                         )
 
                         Button {
                             exitFullscreen()
                         } label: {
                             Image(systemName: "arrow.down.right.and.arrow.up.left")
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(.white)
-                                .frame(width: 44, height: 44)
+                                .frame(width: 40, height: 40)
                                 .liquidGlassMedia(
                                     in: Circle(),
-                                    tint: Color.black.opacity(0.42),
+                                    tint: Color.black.opacity(0.24),
                                     interactive: true,
-                                    fallbackFill: Color.black.opacity(0.56)
+                                    fallbackFill: Color.black.opacity(0.46)
                                 )
                         }
                         .buttonStyle(AdaptivePressButtonStyle())
@@ -1805,9 +1817,9 @@ private struct CameraDetail: View {
     private func hudButton(_ systemName: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(minWidth: 36, minHeight: 36)
+                .frame(minWidth: 34, minHeight: 34)
                 .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
@@ -2044,40 +2056,38 @@ private struct CameraDetail: View {
 
     private var replayQuickPresets: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            AdaptiveGlassContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    presetChip("最近15分") {
-                        let now = Date()
-                        applyReplayPreset(start: now.addingTimeInterval(-15 * 60), end: now)
-                    }
-                    presetChip("最近1小时") {
-                        let now = Date()
-                        applyReplayPreset(start: now.addingTimeInterval(-60 * 60), end: now)
-                    }
-                    presetChip("最近6小时") {
-                        let now = Date()
-                        applyReplayPreset(start: now.addingTimeInterval(-6 * 3600), end: now)
-                    }
-                    presetChip("今天") {
-                        let now = Date()
-                        var cal = Calendar(identifier: .gregorian)
-                        cal.timeZone = DateRangeBar.zone
-                        let dayStart = cal.startOfDay(for: now)
-                        applyReplayPreset(start: dayStart, end: now)
-                    }
-                    presetChip("昨天") {
-                        let now = Date()
-                        var cal = Calendar(identifier: .gregorian)
-                        cal.timeZone = DateRangeBar.zone
-                        let todayStart = cal.startOfDay(for: now)
-                        if let yesterdayStart = cal.date(byAdding: .day, value: -1, to: todayStart) {
-                            applyReplayPreset(start: yesterdayStart, end: todayStart.addingTimeInterval(-1))
-                        }
+            HStack(spacing: 8) {
+                presetChip("最近15分") {
+                    let now = Date()
+                    applyReplayPreset(start: now.addingTimeInterval(-15 * 60), end: now)
+                }
+                presetChip("最近1小时") {
+                    let now = Date()
+                    applyReplayPreset(start: now.addingTimeInterval(-60 * 60), end: now)
+                }
+                presetChip("最近6小时") {
+                    let now = Date()
+                    applyReplayPreset(start: now.addingTimeInterval(-6 * 3600), end: now)
+                }
+                presetChip("今天") {
+                    let now = Date()
+                    var cal = Calendar(identifier: .gregorian)
+                    cal.timeZone = DateRangeBar.zone
+                    let dayStart = cal.startOfDay(for: now)
+                    applyReplayPreset(start: dayStart, end: now)
+                }
+                presetChip("昨天") {
+                    let now = Date()
+                    var cal = Calendar(identifier: .gregorian)
+                    cal.timeZone = DateRangeBar.zone
+                    let todayStart = cal.startOfDay(for: now)
+                    if let yesterdayStart = cal.date(byAdding: .day, value: -1, to: todayStart) {
+                        applyReplayPreset(start: yesterdayStart, end: todayStart.addingTimeInterval(-1))
                     }
                 }
-                .padding(.horizontal, 2)
-                .padding(.vertical, 5)
             }
+            .padding(.horizontal, 2)
+            .padding(.vertical, 5)
         }
     }
 

@@ -1,32 +1,63 @@
 import SwiftUI
 import UIKit
 
-// MARK: - 配色（全部取自 APK res/values/colors.xml）
+// MARK: - 配色（支持浅色 / 深色模式自动适配）
 
 enum C {
-    static let bar = Color(hex: 0x2748F1)          // bar_color / task_top_blue / pro_task_tab_sel
-    static let blue = Color(hex: 0x419DE4)         // blue / colorPrimary
-    static let gradStart = Color(hex: 0x4C76F8)    // bg_patrol_task_detail 渐变起
-    static let gradEnd = Color(hex: 0x2541EF)      // 渐变止
-    static let pointUncom = Color(hex: 0xF9F9F9)   // bg_patrol_point_uncom
-    static let pointCom = Color(hex: 0xE2EDFB)
-    static let pointArea = Color(hex: 0x828585)    // bg_patrol_point_area
-    static let errorYellow = Color(hex: 0xFF8400)  // error_yellow
-    static let grayText = Color(hex: 0xA8A8A8)     // gray_text
-    static let tabSel = Color(hex: 0x2748F1)       // pro_task_tab_sel
-    static let tabUnsel = Color(hex: 0x797979)     // pro_task_tab_unsel
-    static let doingBg = Color(hex: 0xE5F0FF)      // bg_task_doing
-    static let tabTextGray = Color(hex: 0xD4DAE0)  // tab_text_gray
-    static let line = Color(hex: 0xE5E5E5)
-    static let text = Color.black
-    static let sub = Color(hex: 0x666666)
-    static let bg = Color(hex: 0xF6F6F6)
+    private static func adaptive(light: UInt32, dark: UInt32, lightAlpha: CGFloat = 1, darkAlpha: CGFloat = 1) -> Color {
+        Color(UIColor { traits in
+            let hex = traits.userInterfaceStyle == .dark ? dark : light
+            let alpha = traits.userInterfaceStyle == .dark ? darkAlpha : lightAlpha
+            return UIColor(
+                red: CGFloat((hex >> 16) & 0xFF) / 255,
+                green: CGFloat((hex >> 8) & 0xFF) / 255,
+                blue: CGFloat(hex & 0xFF) / 255,
+                alpha: alpha
+            )
+        })
+    }
+
+    static let bar = adaptive(light: 0x2748F1, dark: 0x3D6EF7)
+    static let headerTop = adaptive(light: 0x2F56F6, dark: 0x0C0C0E)
+    static let headerBottom = adaptive(light: 0x2748F1, dark: 0x000000)
+    static var headerGradient: LinearGradient {
+        LinearGradient(colors: [headerTop, headerBottom], startPoint: .top, endPoint: .bottom)
+    }
+    static let blue = adaptive(light: 0x419DE4, dark: 0x58B4F8)
+    static let gradStart = adaptive(light: 0x4C76F8, dark: 0x16181D)
+    static let gradEnd = adaptive(light: 0x2541EF, dark: 0x000000)
+    static let surface = Color(uiColor: .secondarySystemGroupedBackground)
+    static let pointUncom = Color(uiColor: .secondarySystemGroupedBackground)
+    static let pointCom = adaptive(light: 0xE2EDFB, dark: 0x1B2B45)
+    static let pointArea = Color(uiColor: .secondaryLabel)
+    static let errorYellow = Color(hex: 0xFF8400)
+    static let grayText = Color(uiColor: .tertiaryLabel)
+    static let tabSel = bar
+    static let tabUnsel = Color(uiColor: .secondaryLabel)
+    static let doingBg = adaptive(light: 0xE5F0FF, dark: 0x1B2C4A)
+    static let tabTextGray = Color(uiColor: .tertiaryLabel)
+    static let line = Color(uiColor: .separator)
+    static let text = Color(uiColor: .label)
+    static let sub = Color(uiColor: .secondaryLabel)
+    static let bg = Color(uiColor: .systemGroupedBackground)
     // 兼容旧代码里的名字
-    static let cyan = Color(hex: 0x419DE4)
-    static let greenBar = Color(hex: 0x2748F1)
-    static let cardBg = Color(hex: 0xF9F9F9)
-    static let cardBorder = Color(hex: 0xE5E5E5)
-    static let blueDark = Color(hex: 0x2541EF)
+    static let cyan = blue
+    static let greenBar = bar
+    static let cardBg = Color(uiColor: .tertiarySystemGroupedBackground)
+    static let cardBorder = Color(uiColor: .separator)
+    static let cardHairline = adaptive(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.055, darkAlpha: 0.10)
+    static let blueDark = headerBottom
+    // Semantic status accents (high-contrast in both Light & Dark Mode)
+    static let okGreen = adaptive(light: 0x0E8F4E, dark: 0x32D74B)
+    static let infoTeal = adaptive(light: 0x00897B, dark: 0x40C8E0)
+    static let warnOrange = adaptive(light: 0xD97706, dark: 0xFF9F0A)
+    static let dangerRed = adaptive(light: 0xD92D20, dark: 0xFF453A)
+    static let doneText = adaptive(light: 0x247A8C, dark: 0x64D2FF)
+    static let partialText = adaptive(light: 0x9A4B09, dark: 0xFFB340)
+    static let expiredText = adaptive(light: 0xBB3947, dark: 0xFF6961)
+    static let errorText = adaptive(light: 0xA82D3A, dark: 0xFF6961)
+    static let doneBand = adaptive(light: 0x5CCAE0, dark: 0x38B6D8)
+    static let expiredBand = adaptive(light: 0xE95660, dark: 0xFF5A65)
 }
 
 extension Color {
@@ -39,10 +70,73 @@ extension Color {
     }
 }
 
+// MARK: - 独立隔离的高频状态（切换 Tab / Toast 绝不触发四个主页面重绘，确保 120Hz 满帧滑动）
+
+@MainActor
+final class TabRouter: ObservableObject {
+    @Published var selected = 0
+}
+
+/// Runs a periodic background refresh ONLY while a specific root tab is active,
+/// without making the host screen observe `TabRouter` (so dragging across tabs triggers 0 screen redraws).
+struct TabScopedPoller<Key: Equatable>: View {
+    @ObservedObject var tabRouter: TabRouter
+    let activeTab: Int
+    let enabled: Bool
+    let key: Key
+    let intervalSeconds: UInt64
+    var runImmediately: Bool = false
+    let action: @MainActor () async -> Void
+
+    private struct PollToken: Equatable {
+        let active: Bool
+        let key: Key
+    }
+
+    var body: some View {
+        let token = PollToken(active: enabled && tabRouter.selected == activeTab, key: key)
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task(id: token) {
+                guard token.active else { return }
+                if runImmediately {
+                    await action()
+                }
+                while !Task.isCancelled {
+                    do { try await Task.sleep(nanoseconds: intervalSeconds * 1_000_000_000) } catch { return }
+                    guard !Task.isCancelled else { return }
+                    await action()
+                }
+            }
+    }
+}
+
+@MainActor
+final class ToastCenter: ObservableObject {
+    @Published var message: String?
+
+    func show(_ text: String) {
+        message = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+            if self?.message == text { self?.message = nil }
+        }
+    }
+}
+
 // MARK: - 全局状态
 
 @MainActor
 final class AppState: ObservableObject {
+    let tabRouter = TabRouter()
+    let toastCenter = ToastCenter()
+
+    var tab: Int {
+        get { tabRouter.selected }
+        set { if tabRouter.selected != newValue { tabRouter.selected = newValue } }
+    }
+
     @Published var loggedIn = false
     @Published var caption = ""
     @Published private(set) var totalLoginHours = ""
@@ -68,6 +162,7 @@ final class AppState: ObservableObject {
     var showsRunOverview: Bool { currentOrgUnit?.showsRunOverview == true }
     var isGroupCompanyUnit: Bool { currentOrgUnit?.isGroupCompany == true }
     var hasMultipleUnits: Bool { orgUnits.count > 1 }
+    var topAggregateUnit: OrgUnit? { orgUnits.first(where: \.isAggregate) }
     @Published var user: String
     var currentUserName: String { caption.isEmpty ? user : caption }
     var currentUserOption: FormOption? {
@@ -78,8 +173,6 @@ final class AppState: ObservableObject {
     @Published private(set) var recentAccounts: [String]
     @Published var date: String
     @Published var busy = false
-    @Published var toast: String?
-    @Published var tab = 0
     @Published private(set) var rememberPassword: Bool
     @Published private(set) var autoLogin: Bool
     @Published private(set) var foregroundRefresh = 0
@@ -161,10 +254,7 @@ final class AppState: ObservableObject {
     }
 
     func show(_ m: String) {
-        toast = m
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
-            if self?.toast == m { self?.toast = nil }
-        }
+        toastCenter.show(m)
     }
 
     func setRememberPassword(_ enabled: Bool) {
@@ -377,26 +467,54 @@ struct PatrolCheckinApp: App {
     }
 }
 
+enum AppAppearanceMode: Int, CaseIterable, Identifiable {
+    case system = 0
+    case light = 1
+    case dark = 2
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .system: return "自动"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
 struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("appAppearanceMode") private var appearanceModeRaw = 0
     @StateObject private var app = AppState()
     @State private var wasInBackground = false
 
+    private var preferredAppearance: ColorScheme? {
+        AppAppearanceMode(rawValue: appearanceModeRaw)?.colorScheme
+    }
+
     var body: some View {
         Group {
-            if app.loggedIn { MainTabView().environmentObject(app) }
-            else { LoginView().environmentObject(app) }
-        }
-        .overlay(alignment: .bottom) {
-            if let t = app.toast {
-                toastBanner(t)
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, toastBottomPadding)
-                    .allowsHitTesting(false)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            if app.loggedIn {
+                MainTabView(tabRouter: app.tabRouter)
+                    .environmentObject(app)
+                    .preferredColorScheme(preferredAppearance)
+            } else {
+                LoginView().environmentObject(app)
             }
         }
-        .animation(.spring(response: 0.32, dampingFraction: 0.85), value: app.toast)
+        .overlay(alignment: .bottom) {
+            ToastOverlay(toastCenter: app.toastCenter, loggedIn: app.loggedIn)
+                .preferredColorScheme(app.loggedIn ? preferredAppearance : .dark)
+        }
         .onChange(of: scenePhase) { phase in
             if phase == .background {
                 wasInBackground = true
@@ -406,12 +524,30 @@ struct RootView: View {
             }
         }
     }
+}
+
+private struct ToastOverlay: View {
+    @ObservedObject var toastCenter: ToastCenter
+    let loggedIn: Bool
+
+    var body: some View {
+        Group {
+            if let message = toastCenter.message {
+                toastBanner(message)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, toastBottomPadding)
+                    .allowsHitTesting(false)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: toastCenter.message)
+    }
 
     private var toastBottomPadding: CGFloat {
         if #available(iOS 26.0, *) {
-            return app.loggedIn ? 92 : 40
+            return loggedIn ? 92 : 40
         } else {
-            return app.loggedIn ? 74 : 36
+            return loggedIn ? 74 : 36
         }
     }
 
@@ -423,7 +559,7 @@ struct RootView: View {
                 .foregroundStyle(.primary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 18)
-                .padding(.vertical, 12)
+                .padding(.vertical, 11)
                 .liquidGlassChrome(in: Capsule(), shadowOpacity: 0.14)
         } else {
             Text(message)
@@ -431,7 +567,7 @@ struct RootView: View {
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 18)
-                .padding(.vertical, 11)
+                .padding(.vertical, 10)
                 .background {
                     ZStack {
                         Capsule().fill(.ultraThinMaterial).environment(\.colorScheme, .dark)
@@ -719,16 +855,20 @@ struct LoginView: View {
 
 struct MainTabView: View {
     @EnvironmentObject var app: AppState
+    @ObservedObject var tabRouter: TabRouter
 
     var body: some View {
         tabScaffold
             .tint(C.bar)
-            .onChange(of: app.tab) { _ in
+            .onChange(of: tabRouter.selected) { _ in
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                                  to: nil, from: nil, for: nil)
             }
             .task {
                 await app.loadPlants()
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled else { return }
+                VideoCatalogScreen.prewarmPlayer()
             }
     }
 
@@ -736,7 +876,7 @@ struct MainTabView: View {
     private var tabScaffold: some View {
         if #available(iOS 18.0, *) {
             // iOS 18–27: Modern SwiftUI `Tab` API -> genuine native iOS 26/27 draggable Liquid Glass TabBar!
-            TabView(selection: $app.tab) {
+            TabView(selection: $tabRouter.selected) {
                 Tab("主页", systemImage: "house", value: 0) {
                     tabNav { HomeScreen() }
                 }
@@ -752,7 +892,7 @@ struct MainTabView: View {
             }
         } else if #available(iOS 16.0, *) {
             // iOS 16–17: Native TabView with per-tab NavigationStack & classic frosted UITabBar.
-            TabView(selection: $app.tab) {
+            TabView(selection: $tabRouter.selected) {
                 tabNav { HomeScreen() }
                     .tabItem { Label("主页", systemImage: "house") }
                     .tag(0)
@@ -769,7 +909,7 @@ struct MainTabView: View {
         } else {
             // iOS 15: Outer NavigationView hides native UITabBar cleanly on push without iOS 16 toolbar API.
             StackNavigation {
-                TabView(selection: $app.tab) {
+                TabView(selection: $tabRouter.selected) {
                     HomeScreen()
                         .navigationBarHidden(true)
                         .tabItem { Label("主页", systemImage: "house") }
@@ -799,7 +939,7 @@ struct MainTabView: View {
             content()
                 .navigationBarHidden(true)
                 .background(alignment: .top) {
-                    Color.clear.frame(height: 1).background(C.bar, ignoresSafeAreaEdges: .top)
+                    Color.clear.frame(height: 1).background(C.headerTop, ignoresSafeAreaEdges: .top)
                 }
                 .background(NavigationTransitionBackground())
         }
@@ -819,7 +959,7 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
             var responder: UIResponder? = self
             while let current = responder {
                 if let navigation = (current as? UINavigationController) ?? (current as? UIViewController)?.navigationController {
-                    navigation.view.backgroundColor = .systemBackground
+                    navigation.view.backgroundColor = .systemGroupedBackground
                     attachedNavigation = navigation
                     navigation.interactivePopGestureRecognizer?.isEnabled = true
                     navigation.interactivePopGestureRecognizer?.delegate = self
@@ -985,22 +1125,40 @@ private struct RetainedNavigationLink<Item, Destination: View>: View {
 // MARK: - 通用组件
 
 struct HeaderArtwork: View {
+    @Environment(\.colorScheme) private var colorScheme
     let asset: String
     var bottomCornerRadius: CGFloat = 0
 
     var body: some View {
         GeometryReader { bounds in
             ZStack {
-                C.bar
-                Image(asset)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: bounds.size.width, height: bounds.size.height)
-                    .clipped()
-                    .mask(LinearGradient(stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black, location: 0.42)
-                    ], startPoint: .top, endPoint: .bottom))
+                if colorScheme == .dark {
+                    LinearGradient(
+                        colors: [Color(hex: 0x12141A), Color(hex: 0x050507)],
+                        startPoint: .top, endPoint: .bottom
+                    )
+                    Image(asset)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: bounds.size.width, height: bounds.size.height)
+                        .clipped()
+                        .opacity(0.16)
+                        .mask(LinearGradient(stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: .black, location: 0.45)
+                        ], startPoint: .top, endPoint: .bottom))
+                } else {
+                    C.headerTop
+                    Image(asset)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: bounds.size.width, height: bounds.size.height)
+                        .clipped()
+                        .mask(LinearGradient(stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: .black, location: 0.42)
+                        ], startPoint: .top, endPoint: .bottom))
+                }
             }
             .clipShape(RoundCorners(corners: [.bottomLeft, .bottomRight], radius: bottomCornerRadius))
         }
@@ -1009,14 +1167,15 @@ struct HeaderArtwork: View {
 }
 
 struct BlueHeader: View {
+    @Environment(\.colorScheme) private var colorScheme
     let title: String
     var subtitle: String? = nil
     var trailing: AnyView? = nil
     var back: (() -> Void)? = nil
 
     private var barHeight: CGFloat {
-        if #available(iOS 26.0, *) { return 52 }
-        return 48
+        if #available(iOS 26.0, *) { return 46 }
+        return 44
     }
 
     var body: some View {
@@ -1042,13 +1201,16 @@ struct BlueHeader: View {
         }
         .frame(height: barHeight)
         .background(
-            LinearGradient(
-                colors: [Color(hex: 0x2F56F6), C.bar],
-                startPoint: .top,
-                endPoint: .bottom
-            ),
+            C.headerGradient,
             ignoresSafeAreaEdges: .top
         )
+        .overlay(alignment: .bottom) {
+            if colorScheme == .dark {
+                Rectangle()
+                    .fill(Color.white.opacity(0.08))
+                    .frame(height: 0.5)
+            }
+        }
     }
 }
 
@@ -1069,18 +1231,18 @@ struct StatusPill: View {
 struct EmptyHint: View {
     let text: String
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             Image("blankpage_ico_default")
                 .resizable().scaledToFit()
-                .frame(width: 76, height: 76)
-                .opacity(0.88)
+                .frame(width: 64, height: 64)
+                .opacity(0.86)
             Text(text)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 24)
         }
-        .frame(maxWidth: .infinity).padding(.vertical, 56)
+        .frame(maxWidth: .infinity).padding(.vertical, 40)
     }
 }
 

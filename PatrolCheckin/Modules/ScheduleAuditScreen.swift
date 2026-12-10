@@ -122,9 +122,12 @@ struct ScheduleAuditScreen: View {
                     }
                 }
             }
-            if !loading && loadError == nil { submitBar }
+            .softScrollEdges(.bottom)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if !loading && loadError == nil { submitBar }
+            }
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
@@ -139,11 +142,7 @@ struct ScheduleAuditScreen: View {
             else { CameraPicker(images: $photos, useCamera: true) }
         }
         .fullScreenCover(item: $preview) { item in
-            VStack(spacing: 0) {
-                BlueHeader(title: "附件预览", back: { preview = nil })
-                Image(uiImage: item.image).resizable().scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+            ZoomableImageViewer(image: item.image) { preview = nil }
         }
         .push(item: $selecting) { selection in
             userPicker(selection, selected: selection == .recipients ? recipientSelection : $copies)
@@ -151,22 +150,10 @@ struct ScheduleAuditScreen: View {
     }
 
     private var submitBar: some View {
-        Button {
+        workOrderSubmit("提交审核", busy: busy) {
             Task { await submit() }
-        } label: {
-            HStack(spacing: 8) {
-                if busy { ProgressView().tint(.white) }
-                Text(busy ? "提交中…" : "提交审核")
-                    .font(.body.weight(.semibold))
-            }
-            .frame(maxWidth: .infinity, minHeight: 34)
         }
-        .adaptiveGlassButton(prominent: true, tint: C.bar)
-        .controlSize(.large)
         .disabled(busy || previewOnly)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
     }
 
     private var details: some View {
@@ -191,8 +178,8 @@ struct ScheduleAuditScreen: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
+                    .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(C.cardHairline, lineWidth: 0.6))
             }
         }
         .listRowSeparatorTint(Color(uiColor: .separator))
@@ -238,10 +225,11 @@ struct ScheduleAuditScreen: View {
                 ZStack(alignment: .topLeading) {
                     TextEditor(text: $opinion)
                         .frame(minHeight: 72)
+                        .hideScrollBackground()
                         .padding(4)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground),
+                        .background(Color(uiColor: .tertiarySystemGroupedBackground),
                                     in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(C.cardHairline, lineWidth: 0.6))
                     if opinion.isEmpty {
                         Text(pass ? "无照片时可在此打字说明处理情况…" : "请输入驳回原因…")
                             .font(.body)

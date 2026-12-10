@@ -87,38 +87,36 @@ struct TaskRemarksDialog: View {
                         .allowsHitTesting(false)
                 }
             }
-            .background(Color(uiColor: .secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(Color(uiColor: .tertiarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.black.opacity(0.06), lineWidth: 0.6)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(C.cardHairline, lineWidth: 0.6)
             )
 
-            HStack(spacing: 10) {
-                Button {
-                    dismissDialog()
-                } label: {
-                    Text("取消")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .frame(maxWidth: .infinity, minHeight: 42)
-                        .background(Color(uiColor: .secondarySystemFill), in: Capsule())
-                }
-                .buttonStyle(TactilePressButtonStyle())
+            AdaptiveGlassContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    Button {
+                        dismissDialog()
+                    } label: {
+                        Text("取消")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                    }
+                    .adaptiveGlassButton(prominent: false)
 
-                Button {
-                    save()
-                } label: {
-                    Text("保存备注")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity, minHeight: 42)
-                        .background(C.bar, in: Capsule())
+                    Button {
+                        save()
+                    } label: {
+                        Text("保存备注")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                    }
+                    .adaptiveGlassButton(prominent: true, tint: C.bar)
                 }
-                .buttonStyle(TactilePressButtonStyle())
             }
         }
-        .padding(18)
+        .padding(16)
 
         if #available(iOS 26.0, *) {
             card.liquidGlassChrome(in: RoundedRectangle(cornerRadius: 24, style: .continuous), shadowOpacity: 0.22)
@@ -126,7 +124,7 @@ struct TaskRemarksDialog: View {
             card
                 .elevatedCard(
                     cornerRadius: 20,
-                    borderColor: Color.black.opacity(0.06),
+                    borderColor: C.cardHairline,
                     shadowOpacity: 0.20,
                     shadowRadius: 22,
                     shadowY: 10

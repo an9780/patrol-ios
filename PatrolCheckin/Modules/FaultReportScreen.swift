@@ -74,101 +74,99 @@ struct FaultReportScreen: View {
             CameraPicker(images: $photos, useCamera: source == .camera)
         }
         .fullScreenCover(isPresented: $showPreview) {
-            VStack {
-                BlueHeader(title: "附件预览", back: { showPreview = false })
-                if let image = preview {
-                    Image(uiImage: image).resizable().scaledToFit()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+            if let image = preview {
+                ZoomableImageViewer(image: image) { showPreview = false }
             }
         }
         .task { await loadSections() }
     }
 
     private var reportForm: some View {
-        VStack(spacing: 0) {
-            Form {
-                Section("上报信息") {
-                    workOrderValue("所属厂区", app.unitName)
-                    workOrderValue("上报人", app.caption)
-                    Button { showSectionPicker = true } label: {
-                        HStack {
-                            Text("工艺段").foregroundStyle(.primary)
-                            Spacer()
-                            Text(sections.first { $0.id == sectionId }?.name ?? "请选择")
-                            Image(systemName: "chevron.right").font(.footnote)
-                        }
-                    }
-                    .disabled(loadingSections || sections.isEmpty)
-                    if loadingSections { ProgressView("正在读取工艺段") }
-                    if let sectionsError {
-                        Text(sectionsError).font(.footnote).foregroundStyle(.red)
-                        Button("重新读取") { Task { await loadSections() } }
+        Form {
+            Section("上报信息") {
+                workOrderValue("所属厂区", app.unitName)
+                workOrderValue("上报人", app.caption)
+                Button { showSectionPicker = true } label: {
+                    HStack {
+                        Text("工艺段").foregroundStyle(.primary)
+                        Spacer()
+                        Text(sections.first { $0.id == sectionId }?.name ?? "请选择")
+                        Image(systemName: "chevron.right").font(.footnote)
                     }
                 }
-                Section("异常描述") {
-                    ZStack(alignment: .topLeading) {
-                        TextEditor(text: $description).frame(minHeight: 100)
-                            .accessibilityLabel("异常描述")
-                        if description.isEmpty {
-                            Text("填写异常描述").foregroundStyle(.secondary)
-                                .padding(.top, 8).padding(.leading, 5).allowsHitTesting(false)
-                        }
+                .disabled(loadingSections || sections.isEmpty)
+                if loadingSections { ProgressView("正在读取工艺段") }
+                if let sectionsError {
+                    Text(sectionsError).font(.footnote).foregroundStyle(.red)
+                    Button("重新读取") { Task { await loadSections() } }
+                }
+            }
+            Section("异常描述") {
+                ZStack(alignment: .topLeading) {
+                    TextEditor(text: $description)
+                        .frame(minHeight: 100)
+                        .hideScrollBackground()
+                        .accessibilityLabel("异常描述")
+                    if description.isEmpty {
+                        Text("填写异常描述").foregroundStyle(.secondary)
+                            .padding(.top, 8).padding(.leading, 5).allowsHitTesting(false)
                     }
                 }
-                Section("故障设备") {
-                    Button { showEquPicker = true } label: {
-                        Label(equipmentId.isEmpty ? "选择故障设备" : "更换故障设备",
-                              systemImage: "wrench.and.screwdriver")
-                    }
-                    .disabled(sectionId.isEmpty)
-                    if !equipmentId.isEmpty {
-                        workOrderValue("设备名称", equipmentName)
-                        workOrderValue("设备编号", equipmentCode)
-                    }
+            }
+            Section("故障设备") {
+                Button { showEquPicker = true } label: {
+                    Label(equipmentId.isEmpty ? "选择故障设备" : "更换故障设备",
+                          systemImage: "wrench.and.screwdriver")
                 }
-                Section("附件") {
-                    if !photos.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(photos.indices, id: \.self) { index in
-                                    Button {
-                                        preview = photos[index]
-                                        showPreview = true
-                                    } label: {
-                                        Image(uiImage: photos[index]).resizable().scaledToFill()
-                                            .frame(width: 64, height: 64)
-                                            .clipShape(RoundedRectangle(cornerRadius: 9))
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .accessibilityLabel("查看附件 \(index + 1)")
-                                    .contextMenu {
-                                        if !saved {
-                                            Button("删除附件", role: .destructive) {
-                                                if photos.indices.contains(index) { photos.remove(at: index) }
-                                            }
+                .disabled(sectionId.isEmpty)
+                if !equipmentId.isEmpty {
+                    workOrderValue("设备名称", equipmentName)
+                    workOrderValue("设备编号", equipmentCode)
+                }
+            }
+            Section("附件") {
+                if !photos.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(photos.indices, id: \.self) { index in
+                                Button {
+                                    preview = photos[index]
+                                    showPreview = true
+                                } label: {
+                                    Image(uiImage: photos[index]).resizable().scaledToFill()
+                                        .frame(width: 64, height: 64)
+                                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("查看附件 \(index + 1)")
+                                .contextMenu {
+                                    if !saved {
+                                        Button("删除附件", role: .destructive) {
+                                            if photos.indices.contains(index) { photos.remove(at: index) }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    Menu {
-                        Button { photoSource = .library } label: {
-                            Label("从相册选择", systemImage: "photo.on.rectangle")
-                        }
-                        if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                            Button { photoSource = .camera } label: { Label("拍照", systemImage: "camera") }
-                        }
-                    } label: {
-                        Label("添加附件", systemImage: "plus.circle")
-                            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
-                    }
                 }
-                if let message { Text(message).font(.footnote).foregroundStyle(.red) }
+                Menu {
+                    Button { photoSource = .library } label: {
+                        Label("从相册选择", systemImage: "photo.on.rectangle")
+                    }
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                        Button { photoSource = .camera } label: { Label("拍照", systemImage: "camera") }
+                    }
+                } label: {
+                    Label("添加附件", systemImage: "plus.circle")
+                        .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                }
             }
-            .softScrollEdges(.bottom)
-            .disabled(busy || saved)
+            if let message { Text(message).font(.footnote).foregroundStyle(.red) }
+        }
+        .softScrollEdges(.bottom)
+        .disabled(busy || saved)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             workOrderSubmit(saved ? "重试上传附件" : "提交上报", busy: busy) { Task { await submit() } }
                 .disabled(busy || (!saved && (description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                                || sectionId.isEmpty)))

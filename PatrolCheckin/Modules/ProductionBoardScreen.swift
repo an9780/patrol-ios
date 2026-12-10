@@ -221,12 +221,13 @@ struct ProductionBoardScreen: View {
                 ForEach(ProductionBoardKind.allCases) { item in Text(item.rawValue).tag(item) }
             }
             .pickerStyle(.segmented)
-            .padding()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .onChange(of: kind) { _ in Haptics.selection() }
             if kind == .flow {
                 Text("历史曲线与累计差值查询时段").font(.footnote).foregroundStyle(.secondary)
                 DateRangeBar(start: $start, end: $end, includesTime: false)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, 4)
             }
             List {
                 if !app.unit.isEmpty {

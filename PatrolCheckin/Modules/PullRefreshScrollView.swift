@@ -8,12 +8,45 @@ struct PullRefreshScrollView<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        GeometryReader { viewport in
+        if #available(iOS 17.0, *) {
+            // iOS 17–27: Pure native 120Hz ScrollView + `.refreshable` (zero GeometryReader, zero UIKit ScrollProbe).
+            // Cooperates directly with iOS 26/27 TabView soft scroll-edge Liquid Glass blending.
             ScrollView {
-                page(height: viewport.size.height + 1)
-                    .background(RefreshControlHost(updatedAt: updatedAt, refresh: refresh))
+                if centerShortContent {
+                    VStack(spacing: 0, content: content)
+                        .frame(maxWidth: .infinity)
+                        .containerRelativeFrame(.vertical, alignment: .center)
+                } else {
+                    VStack(spacing: 0, content: content)
+                        .frame(maxWidth: .infinity, alignment: .top)
+                }
             }
             .softScrollEdges(.vertical)
+            .refreshable { await refresh() }
+        } else if #available(iOS 16.0, *) {
+            if centerShortContent {
+                GeometryReader { viewport in
+                    ScrollView {
+                        VStack(spacing: 0, content: content)
+                            .frame(maxWidth: .infinity, minHeight: viewport.size.height, alignment: .center)
+                    }
+                    .refreshable { await refresh() }
+                }
+            } else {
+                ScrollView {
+                    VStack(spacing: 0, content: content)
+                        .frame(maxWidth: .infinity, alignment: .top)
+                }
+                .refreshable { await refresh() }
+            }
+        } else {
+            // iOS 15 fallback: SwiftUI ScrollView `.refreshable` requires iOS 16+, so attach UIRefreshControl cleanly.
+            GeometryReader { viewport in
+                ScrollView {
+                    page(height: viewport.size.height + 1)
+                        .background(RefreshControlHost(updatedAt: updatedAt, refresh: refresh))
+                }
+            }
         }
     }
 
@@ -52,17 +85,24 @@ private struct RefreshControlHost: UIViewRepresentable {
 
     final class ScrollProbe: UIView {
         var connect: ((UIScrollView) -> Void)?
+        private weak var attachedScroll: UIScrollView?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            findScrollView()
+            if window == nil {
+                attachedScroll = nil
+            } else {
+                findScrollView()
+            }
         }
 
         func findScrollView() {
             guard window != nil else { return }
+            if let attachedScroll, attachedScroll.window === window { return }
             var ancestor = superview
             while let view = ancestor {
                 if let scroll = view as? UIScrollView {
+                    attachedScroll = scroll
                     connect?(scroll)
                     return
                 }
