@@ -124,7 +124,7 @@ struct HistoryListScreen: View {
                                         .padding(.vertical, 7)
                                         .liquidGlassChip(selected: selected)
                                 }
-                                .buttonStyle(AdaptivePressButtonStyle())
+                                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                                 .accessibilityAddTraits(selected ? .isSelected : [])
                             }
                         }

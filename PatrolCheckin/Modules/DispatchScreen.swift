@@ -220,12 +220,14 @@ struct DispatchScreen: View {
                                 DispatchDetailScreen(orderId: order.businessId, previewContents: order.contents,
                                                      previewOrder: order.previewOrder,
                                                      previewStatus: order.statusText)
+                                    .hideTabBar()
                             } else {
                                 ScheduleAuditScreen(taskId: order.taskId, businessId: order.businessId,
                                                     previewContents: order.contents, previewOrder: order.previewOrder,
                                                     onSubmitted: {
                                     Task { await store.loadList() }
                                 })
+                                .hideTabBar()
                             }
                         } label: {
                             card(order)

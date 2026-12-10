@@ -54,7 +54,7 @@ struct DateRangeBar: View {
                 .foregroundColor(C.text)
                 .adaptiveInputControl(in: RoundedRectangle(cornerRadius: 12, style: .continuous), legacyCornerRadius: 10)
         }
-        .buttonStyle(AdaptivePressButtonStyle())
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
         .accessibilityLabel(boundary.rawValue + (includesTime ? "时间" : "日期"))
         .accessibilityValue(text)
     }

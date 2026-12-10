@@ -97,12 +97,14 @@ private struct LiquidGlassChromeModifier<S: InsettableShape>: ViewModifier {
     }
 }
 
-/// Search field surface: Capsule Liquid Glass on iOS 26/27; crisp classic iOS 15–25 rounded white field.
+/// Search field surface: Crisp capsule on iOS 26/27; classic 12pt rounded white field on iOS 15–25.
+/// Intentionally solid (zero live backdrop shader) to keep typing and scrolling locked at 120fps.
 private struct AdaptiveSearchFieldModifier: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
-                .glassEffect(.regular, in: Capsule())
+                .background(Color.white, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.black.opacity(0.07), lineWidth: 0.6))
         } else {
             content
                 .background(
@@ -118,7 +120,7 @@ private struct AdaptiveSearchFieldModifier: ViewModifier {
 }
 
 /// Input/Picker button chrome (DateRangeBar, Alarm/Monitoring dropdowns):
-/// Interactive Liquid Glass capsule/rounded rect on iOS 26/27; crisp white classic iOS control on iOS 15–25.
+/// Lightweight solid capsule/rounded surface (zero backdrop refraction pass inside content areas).
 private struct AdaptiveInputControlModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     let legacyCornerRadius: CGFloat
@@ -126,7 +128,8 @@ private struct AdaptiveInputControlModifier<S: InsettableShape>: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
-                .glassEffect(.regular.interactive(), in: shape)
+                .background(Color.white, in: shape)
+                .overlay(shape.strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.6))
         } else {
             content
                 .background {
@@ -206,38 +209,22 @@ private struct LiquidGlassVividHeaderModifier<S: InsettableShape>: ViewModifier 
     }
 }
 
-/// Interactive filter / preset pill chip:
-/// iOS 26/27 uses tinted/regular Liquid Glass; iOS 15–25 uses crisp classic flat/white capsule with subtle hairline.
+/// Interactive filter / preset pill chip inside scrollable content areas.
+/// Uses crisp lightweight capsule fills (never live backdrop `.glassEffect` inside scroll rows)
+/// so horizontal chip bars stay locked at 120fps on iOS 26/27 and iOS 15–25 alike.
 private struct LiquidGlassChipModifier: ViewModifier {
     let selected: Bool
     let tint: Color
 
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            let glass: Glass = selected
-                ? .regular.tint(tint.opacity(0.88)).interactive()
-                : .regular.interactive()
-            content
-                .glassEffect(glass, in: Capsule())
-        } else {
-            content
-                .background {
-                    Capsule()
-                        .fill(selected ? tint : Color.white)
-                        .shadow(
-                            color: selected ? tint.opacity(0.20) : Color.black.opacity(0.03),
-                            radius: selected ? 4 : 1.5,
-                            x: 0,
-                            y: 1
-                        )
-                }
-                .overlay {
-                    Capsule().strokeBorder(
-                        selected ? Color.clear : Color.black.opacity(0.09),
-                        lineWidth: 0.65
-                    )
-                }
-        }
+        content
+            .background(selected ? tint : Color.white, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(
+                    selected ? Color.clear : Color.black.opacity(0.08),
+                    lineWidth: 0.65
+                )
+            }
     }
 }
 
@@ -378,6 +365,18 @@ extension View {
             .overlay {
                 shape.strokeBorder(borderColor, lineWidth: borderWidth)
             }
+    }
+
+    /// Hides the native `TabView` tab bar on pushed detail destinations (iOS 16–27).
+    @ViewBuilder
+    func hideTabBar() -> some View {
+        if #available(iOS 18.0, *) {
+            toolbarVisibility(.hidden, for: .tabBar)
+        } else if #available(iOS 16.0, *) {
+            toolbar(.hidden, for: .tabBar)
+        } else {
+            self
+        }
     }
 
     /// Hides the default opaque `List`/`Form` backdrop on iOS 16+ so custom grouped gray backgrounds show cleanly.

@@ -85,6 +85,7 @@ struct HomePlantReadings: View {
                     }
                 }
                 .padding(.horizontal, 14)
+                .transaction { $0.animation = nil }
             } else {
                 Text("暂无指标").foregroundColor(.secondary).padding(16)
             }

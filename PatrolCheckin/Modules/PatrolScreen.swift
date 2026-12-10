@@ -512,6 +512,7 @@ struct PatrolScreen: View {
                 .listStyle(.plain)
                 .hideScrollBackground()
                 .softScrollEdges(.vertical)
+                .transaction { $0.animation = nil }
                 .refreshable { await refreshTasks() }
                 .accessibilityIdentifier("patrol-task-list")
                 .background(Color(uiColor: .systemGroupedBackground))
@@ -1026,7 +1027,12 @@ struct PatrolDetailScreen: View {
                             }
                             .foregroundColor(.white)
                             .frame(width: 104, height: 58)
-                            .liquidGlassChip(selected: true, tint: s?.isSubmitted == true ? C.sub : C.bar)
+                            .liquidGlassChrome(
+                                in: Capsule(),
+                                tint: (s?.isSubmitted == true ? C.sub : C.bar).opacity(0.88),
+                                interactive: true,
+                                shadowOpacity: 0.12
+                            )
                         }
                         .buttonStyle(AdaptivePressButtonStyle())
                         .disabled(submittingShift || s?.isSubmitted == true)

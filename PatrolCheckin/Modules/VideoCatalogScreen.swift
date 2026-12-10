@@ -376,7 +376,7 @@ struct VideoCatalogScreen: View {
                             .padding(.vertical, 6)
                             .liquidGlassChip(selected: false)
                         }
-                        .buttonStyle(AdaptivePressButtonStyle())
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                     }
                 }
                 .padding(.horizontal, 16)
@@ -410,7 +410,7 @@ struct VideoCatalogScreen: View {
                             .padding(.vertical, 7)
                             .liquidGlassChip(selected: isSelected)
                         }
-                        .buttonStyle(AdaptivePressButtonStyle())
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                     }
                 }
                 .padding(.horizontal, 16)
@@ -473,7 +473,7 @@ struct VideoCatalogScreen: View {
                     .padding(.vertical, 9)
                     .liquidGlassChip(selected: showFavoritesOnly, tint: .orange)
                 }
-                .buttonStyle(AdaptivePressButtonStyle())
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                 .accessibilityLabel(showFavoritesOnly ? "显示全部摄像头" : "只看收藏摄像头")
             }
         }
@@ -2038,7 +2038,7 @@ private struct CameraDetail: View {
                 .padding(.vertical, 7)
                 .liquidGlassChip(selected: false)
         }
-        .buttonStyle(AdaptivePressButtonStyle())
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
     }
 
     private func applyReplayPreset(start newStart: Date, end newEnd: Date) {

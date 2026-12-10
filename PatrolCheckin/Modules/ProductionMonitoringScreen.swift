@@ -4,6 +4,7 @@ struct ProductionMonitoringScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.scenePhase) private var scenePhase
     @State private var tab = 0
+    @State private var visitedAllPoints = false
     @State private var groups: [FormOption] = []
     @State private var group = ""
     @State private var centralPoints: [Reading] = []
@@ -63,7 +64,7 @@ struct ProductionMonitoringScreen: View {
         VStack(spacing: 0) {
             BlueHeader(title: "生产监视", trailing: AnyView(
                 NavigationLink {
-                    ProductionBoardScreen()
+                    ProductionBoardScreen().hideTabBar()
                 } label: {
                     HeaderGlassPill {
                         Text("生产看板")
@@ -76,60 +77,24 @@ struct ProductionMonitoringScreen: View {
                 }
             ))
             MonitoringTabs(titles: ["集控监视", "所有点"], selection: $tab)
-            if tab == 0 {
+            ZStack {
                 centralMonitoring
-            } else {
-                AdaptiveGlassContainer(spacing: 10) {
-                    HStack(spacing: 10) {
-                        Picker("工艺段", selection: $sectionCode) {
-                            if sections.isEmpty { Text("工艺段").tag("") }
-                            ForEach(sections) { section in Text(section.name).tag(section.id) }
-                        }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
-                        .accessibilityLabel("工艺段")
-                        .frame(maxWidth: .infinity, minHeight: 38)
-                        .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+                    .opacity(tab == 0 ? 1 : 0)
+                    .allowsHitTesting(tab == 0)
+                    .accessibilityHidden(tab != 0)
+                    .zIndex(tab == 0 ? 1 : 0)
 
-                        Picker("信号类型", selection: $signal) {
-                            Text("全部信号").tag("")
-                            ForEach(["AI", "DI", "AO", "DO"], id: \.self) { type in
-                                Text(type).tag(type)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
-                        .accessibilityLabel("信号类型")
-                        .frame(maxWidth: .infinity, minHeight: 38)
-                        .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
-                    }
+                if tab == 1 || visitedAllPoints {
+                    allPointsMonitoring
+                        .opacity(tab == 1 ? 1 : 0)
+                        .allowsHitTesting(tab == 1)
+                        .accessibilityHidden(tab != 1)
+                        .zIndex(tab == 1 ? 1 : 0)
                 }
-                .padding(.horizontal, 14)
-                .padding(.bottom, 8)
-                .disabled(!sectionsLoaded)
-                List {
-                    if let sectionError = sectionError {
-                        Text(sectionError).foregroundColor(.red)
-                        Button("重试读取工艺段") { Task { await loadSections() } }
-                    }
-                    if let error = error {
-                        Text(error).foregroundColor(.red)
-                        Button("重试") { Task { await load(page: 1) } }
-                    } else if sectionsLoaded && points.isEmpty && !loading {
-                        Text("暂无测点").foregroundColor(.secondary)
-                    }
-                    ForEach(points) { point in
-                        readingLink(point)
-                    }
-                    if loading { ProgressView() }
-                    if more && !loading {
-                        Button("加载更多") { Task { await load(page: page + 1) } }
-                    }
-                }
-                .listStyle(.plain)
-                .softScrollEdges(.vertical)
-                .refreshable { await load(page: 1) }
-                .task(id: filter) { await load(page: 1) }
+            }
+            .transaction { $0.animation = nil }
+            .onChange(of: tab) { newTab in
+                if newTab == 1 { visitedAllPoints = true }
             }
         }
         .task(id: app.unit) {
@@ -159,6 +124,61 @@ struct ProductionMonitoringScreen: View {
         }
         .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
+    }
+
+    private var allPointsMonitoring: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Picker("工艺段", selection: $sectionCode) {
+                    if sections.isEmpty { Text("工艺段").tag("") }
+                    ForEach(sections) { section in Text(section.name).tag(section.id) }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .accessibilityLabel("工艺段")
+                .frame(maxWidth: .infinity, minHeight: 38)
+                .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+
+                Picker("信号类型", selection: $signal) {
+                    Text("全部信号").tag("")
+                    ForEach(["AI", "DI", "AO", "DO"], id: \.self) { type in
+                        Text(type).tag(type)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .accessibilityLabel("信号类型")
+                .frame(maxWidth: .infinity, minHeight: 38)
+                .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
+            .disabled(!sectionsLoaded)
+
+            List {
+                if let sectionError = sectionError {
+                    Text(sectionError).foregroundColor(.red)
+                    Button("重试读取工艺段") { Task { await loadSections() } }
+                }
+                if let error = error {
+                    Text(error).foregroundColor(.red)
+                    Button("重试") { Task { await load(page: 1) } }
+                } else if sectionsLoaded && points.isEmpty && !loading {
+                    Text("暂无测点").foregroundColor(.secondary)
+                }
+                ForEach(points) { point in
+                    readingLink(point)
+                }
+                if loading { ProgressView() }
+                if more && !loading {
+                    Button("加载更多") { Task { await load(page: page + 1) } }
+                }
+            }
+            .listStyle(.plain)
+            .softScrollEdges(.vertical)
+            .refreshable { await load(page: 1) }
+        }
+        .task(id: filter) { await load(page: 1) }
     }
 
     private var centralMonitoring: some View {
@@ -191,7 +211,7 @@ struct ProductionMonitoringScreen: View {
 
     private func readingLink(_ point: Reading) -> some View {
         NavigationLink {
-            PointHistoryScreen(pointId: point.id, pointName: point.name)
+            PointHistoryScreen(pointId: point.id, pointName: point.name).hideTabBar()
         } label: {
             HStack(spacing: 9) {
                 PlantReadingIcon(name: point.name)
@@ -355,74 +375,18 @@ struct MonitoringTabs: View {
     let titles: [String]
     @Binding var selection: Int
     var horizontalPadding: CGFloat = 14
-    @Namespace private var tabNamespace
 
     var body: some View {
-        Group {
-            if #available(iOS 26.0, *) {
-                // iOS 26 / 27: Liquid Glass capsule segmented control.
-                AdaptiveGlassContainer(spacing: 6) {
-                    HStack(spacing: 4) {
-                        ForEach(titles.indices, id: \.self) { index in
-                            let isSelected = index == selection
-                            Button {
-                                guard selection != index else { return }
-                                Haptics.selection()
-                                selection = index
-                            } label: {
-                                Text(titles[index])
-                                    .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                                    .foregroundColor(isSelected ? .white : .secondary)
-                                    .frame(maxWidth: .infinity, minHeight: 34)
-                                    .background {
-                                        if isSelected {
-                                            Capsule()
-                                                .fill(C.bar)
-                                                .matchedGeometryEffect(id: "monitoringTab", in: tabNamespace)
-                                        }
-                                    }
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
-                            .accessibilityAddTraits(isSelected ? .isSelected : [])
-                        }
-                    }
-                    .padding(4)
-                    .liquidGlassChrome(in: Capsule(), shadowOpacity: 0.06)
-                }
-            } else {
-                // iOS 15–25: Classic Apple native UISegmentedControl aesthetic (soft gray track + crisp elevated white thumb).
-                HStack(spacing: 2) {
-                    ForEach(titles.indices, id: \.self) { index in
-                        let isSelected = index == selection
-                        Button {
-                            guard selection != index else { return }
-                            Haptics.selection()
-                            selection = index
-                        } label: {
-                            Text(titles[index])
-                                .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                                .foregroundColor(isSelected ? C.bar : .secondary)
-                                .frame(maxWidth: .infinity, minHeight: 32)
-                                .background {
-                                    if isSelected {
-                                        RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                                            .fill(Color.white)
-                                            .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
-                                            .matchedGeometryEffect(id: "monitoringTab", in: tabNamespace)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    }
-                }
-                .padding(3)
-                .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        // Native Apple UISegmentedControl:
+        // - iOS 26 / 27: Genuine 120Hz draggable Liquid Glass magnifying thumb (render-server driven, zero stall).
+        // - iOS 15 – 25: Authentic classic Apple segmented control.
+        Picker("", selection: $selection) {
+            ForEach(titles.indices, id: \.self) { index in
+                Text(titles[index]).tag(index)
             }
         }
-        .animation(.spring(response: 0.26, dampingFraction: 0.84), value: selection)
+        .pickerStyle(.segmented)
+        .labelsHidden()
         .padding(.horizontal, horizontalPadding)
         .padding(.vertical, 8)
     }

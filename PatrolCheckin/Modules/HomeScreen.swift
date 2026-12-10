@@ -184,7 +184,7 @@ struct HomeScreen: View {
                 await store.load(unit: app.unit, date: app.date, isAggregate: false)
             }
         }
-        .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: [])
+        .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
         .navigationBarHidden(true)
         .push(item: $destination) { target in
             moduleView(for: target)

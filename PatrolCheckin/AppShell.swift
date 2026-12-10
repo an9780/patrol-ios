@@ -352,6 +352,14 @@ struct PatrolCheckinApp: App {
             UIScrollView.appearance().keyboardDismissMode = .onDrag
             UITextView.appearance().backgroundColor = .clear
         }
+        // Preserve classic docked frosted UITabBar on iOS 15–25; leave UITabBar completely untouched
+        // on iOS 26/27 so Apple's native 120Hz draggable Liquid Glass magnifying lens runs pure.
+        if #unavailable(iOS 26.0) {
+            let tabAppearance = UITabBarAppearance()
+            tabAppearance.configureWithDefaultBackground()
+            UITabBar.appearance().standardAppearance = tabAppearance
+            UITabBar.appearance().scrollEdgeAppearance = tabAppearance
+        }
     }
 
     var body: some Scene {
@@ -707,167 +715,93 @@ struct LoginView: View {
 
 }
 
-// MARK: - 主框架（照 activity_main_app.xml 还原：4 个 Tab，50dp 高）
-
-struct TabItem {
-    let title: String
-    let iconFull: String
-    let iconEmpty: String
-}
+// MARK: - 主框架（原生系统 TabView：iOS 26/27 真正 120Hz 可拖动液态玻璃放大镜；iOS 15–25 原生经典底栏）
 
 struct MainTabView: View {
     @EnvironmentObject var app: AppState
-    @State private var visitedTabs: Set<Int> = []
-    @Namespace private var tabBarNamespace
-
-    private let tabs = [
-        TabItem(title: "主页", iconFull: "moudle_tab_main_full", iconEmpty: "moudle_tab_main_empty"),
-        TabItem(title: "异常处理", iconFull: "moudle_tab_fault_full", iconEmpty: "moudle_tab_fault_empty"),
-        TabItem(title: "生产监视", iconFull: "moudle_tab_pro_full", iconEmpty: "moudle_tab_pro_empty"),
-        TabItem(title: "我的", iconFull: "moudle_tab_self_full", iconEmpty: "moudle_tab_self_empty"),
-    ]
 
     var body: some View {
-        ZStack(alignment: .top) {
-            Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
-            C.bar.frame(height: 1).background(C.bar, ignoresSafeAreaEdges: .top)
+        tabScaffold
+            .tint(C.bar)
+            .onChange(of: app.tab) { _ in
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                                 to: nil, from: nil, for: nil)
+            }
+            .task {
+                await app.loadPlants()
+            }
+    }
+
+    @ViewBuilder
+    private var tabScaffold: some View {
+        if #available(iOS 18.0, *) {
+            // iOS 18–27: Modern SwiftUI `Tab` API -> genuine native iOS 26/27 draggable Liquid Glass TabBar!
+            TabView(selection: $app.tab) {
+                Tab("主页", systemImage: "house", value: 0) {
+                    tabNav { HomeScreen() }
+                }
+                Tab("异常处理", systemImage: "wrench.and.screwdriver", value: 1) {
+                    tabNav { FaultScreen() }
+                }
+                Tab("生产监视", systemImage: "chart.bar", value: 2) {
+                    tabNav { ProductionMonitoringScreen() }
+                }
+                Tab("我的", systemImage: "person", value: 3) {
+                    tabNav { MyScreen() }
+                }
+            }
+        } else if #available(iOS 16.0, *) {
+            // iOS 16–17: Native TabView with per-tab NavigationStack & classic frosted UITabBar.
+            TabView(selection: $app.tab) {
+                tabNav { HomeScreen() }
+                    .tabItem { Label("主页", systemImage: "house") }
+                    .tag(0)
+                tabNav { FaultScreen() }
+                    .tabItem { Label("异常处理", systemImage: "wrench.and.screwdriver") }
+                    .tag(1)
+                tabNav { ProductionMonitoringScreen() }
+                    .tabItem { Label("生产监视", systemImage: "chart.bar") }
+                    .tag(2)
+                tabNav { MyScreen() }
+                    .tabItem { Label("我的", systemImage: "person") }
+                    .tag(3)
+            }
+        } else {
+            // iOS 15: Outer NavigationView hides native UITabBar cleanly on push without iOS 16 toolbar API.
             StackNavigation {
-                tabContent.navigationBarHidden(true)
-                    .background(NavigationTransitionBackground())
-            }
-        }
-        .task {
-            await app.loadPlants()
-        }
-    }
-
-    private var tabContent: some View {
-        ZStack {
-            ForEach(tabs.indices, id: \.self) { index in
-                if index == app.tab || visitedTabs.contains(index) {
-                    let isActive = index == app.tab
-                    tabScreen(index)
-                        .opacity(isActive ? 1 : 0)
-                        .allowsHitTesting(isActive)
-                        .accessibilityHidden(!isActive)
-                        .zIndex(isActive ? 1 : 0)
+                TabView(selection: $app.tab) {
+                    HomeScreen()
+                        .navigationBarHidden(true)
+                        .tabItem { Label("主页", systemImage: "house") }
+                        .tag(0)
+                    FaultScreen()
+                        .navigationBarHidden(true)
+                        .tabItem { Label("异常处理", systemImage: "wrench.and.screwdriver") }
+                        .tag(1)
+                    ProductionMonitoringScreen()
+                        .navigationBarHidden(true)
+                        .tabItem { Label("生产监视", systemImage: "chart.bar") }
+                        .tag(2)
+                    MyScreen()
+                        .navigationBarHidden(true)
+                        .tabItem { Label("我的", systemImage: "person") }
+                        .tag(3)
                 }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .softScrollEdges(.bottom)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            floatingTabBar
-        }
-        .ignoresSafeArea(.keyboard, edges: .bottom)
-        .background(alignment: .top) {
-            Color.clear.frame(height: 1).background(C.bar, ignoresSafeAreaEdges: .top)
-        }
-    }
-
-    private var floatingTabBar: some View {
-        Group {
-            if #available(iOS 26.0, *) {
-                // iOS 26 / 27: Floating Liquid Glass Capsule Tab Bar with sliding selection lens.
-                AdaptiveGlassContainer(spacing: 8) {
-                    HStack(spacing: 2) {
-                        ForEach(0..<4) { i in
-                            let selected = app.tab == i
-                            Button {
-                                switchTab(to: i)
-                            } label: {
-                                VStack(spacing: 2) {
-                                    Image(selected ? tabs[i].iconFull : tabs[i].iconEmpty)
-                                        .resizable().scaledToFit()
-                                        .frame(height: 22)
-                                        .padding(.horizontal, 4)
-                                    Text(tabs[i].title)
-                                        .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
-                                        .foregroundColor(selected ? C.bar : Color(hex: 0x5C6470))
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.85)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 48)
-                                .background {
-                                    if selected {
-                                        Capsule()
-                                            .fill(C.bar.opacity(0.13))
-                                            .matchedGeometryEffect(id: "activeTabPill", in: tabBarNamespace)
-                                    }
-                                }
-                                .contentShape(Capsule())
-                            }
-                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
-                            .accessibilityAddTraits(selected ? .isSelected : [])
-                        }
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 5)
-                    .liquidGlassChrome(in: Capsule(), interactive: true, shadowOpacity: 0.12)
-                }
-                .animation(.spring(response: 0.28, dampingFraction: 0.82), value: app.tab)
-                .padding(.horizontal, 16)
-                .padding(.top, 6)
-                .padding(.bottom, 6)
-            } else {
-                // iOS 15–25: Classic full-width docked frosted UITabBar style with hairline top separator.
-                VStack(spacing: 0) {
-                    Rectangle()
-                        .fill(Color.black.opacity(0.10))
-                        .frame(height: 0.5)
-                    HStack(spacing: 0) {
-                        ForEach(0..<4) { i in
-                            let selected = app.tab == i
-                            Button {
-                                switchTab(to: i)
-                            } label: {
-                                VStack(spacing: 2) {
-                                    Image(selected ? tabs[i].iconFull : tabs[i].iconEmpty)
-                                        .resizable().scaledToFit()
-                                        .frame(height: 23)
-                                    Text(tabs[i].title)
-                                        .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
-                                        .foregroundColor(selected ? C.bar : Color(hex: 0x66707D))
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.85)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 49)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.93))
-                            .accessibilityAddTraits(selected ? .isSelected : [])
-                        }
-                    }
-                    .padding(.top, 2)
-                }
-                .background {
-                    ZStack {
-                        Rectangle().fill(.ultraThinMaterial)
-                        Rectangle().fill(Color.white.opacity(0.52))
-                    }
-                    .ignoresSafeArea(edges: .bottom)
-                }
+                .navigationBarHidden(true)
+                .background(NavigationTransitionBackground())
             }
         }
     }
 
-    private func switchTab(to index: Int) {
-        guard app.tab != index else { return }
-        Haptics.selection()
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
-                                         to: nil, from: nil, for: nil)
-        visitedTabs.insert(app.tab)
-        app.tab = index
-    }
-
-    @ViewBuilder private func tabScreen(_ index: Int) -> some View {
-        switch index {
-        case 0: HomeScreen()
-        case 1: FaultScreen()
-        case 3: MyScreen()
-        default: ProductionMonitoringScreen()
+    @ViewBuilder
+    private func tabNav<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        StackNavigation {
+            content()
+                .navigationBarHidden(true)
+                .background(alignment: .top) {
+                    Color.clear.frame(height: 1).background(C.bar, ignoresSafeAreaEdges: .top)
+                }
+                .background(NavigationTransitionBackground())
         }
     }
 }
@@ -944,7 +878,9 @@ extension View {
     func push<Destination: View>(isPresented: Binding<Bool>,
                                  @ViewBuilder destination: @escaping () -> Destination) -> some View {
         if #available(iOS 16.0, *) {
-            navigationDestination(isPresented: isPresented, destination: destination)
+            navigationDestination(isPresented: isPresented) {
+                destination().hideTabBar()
+            }
         } else {
             background {
                 NavigationLink(isActive: isPresented) { destination() } label: { EmptyView() }
@@ -1010,9 +946,12 @@ private struct NavigationDestinationItemModifier<Item, Destination: View>: ViewM
     func body(content: Content) -> some View {
         content
             .navigationDestination(isPresented: isPresented) {
-                if let selected = item ?? lastItem {
-                    destination(selected)
+                Group {
+                    if let selected = item ?? lastItem {
+                        destination(selected)
+                    }
                 }
+                .hideTabBar()
             }
             .onChange(of: item != nil) { active in
                 if active { lastItem = item }

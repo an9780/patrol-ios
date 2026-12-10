@@ -130,7 +130,7 @@ struct PointHistoryScreen: View {
                 .padding(.vertical, 7)
                 .liquidGlassChip(selected: false)
         }
-        .buttonStyle(AdaptivePressButtonStyle())
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
     }
 
     private func dateControl(_ boundary: DateBoundary, date: Date) -> some View {

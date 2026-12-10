@@ -56,8 +56,9 @@ final class FaultStore: ObservableObject {
     private let pageSize = 20
     private var requestNumber = 0
     private var filter: Filter?
+    private var cache: [Filter: [GenericRow]] = [:]
 
-    private struct Filter: Equatable {
+    private struct Filter: Equatable, Hashable {
         let tab: FaultTab
         let unit: String
         let search: String
@@ -73,8 +74,8 @@ final class FaultStore: ObservableObject {
         }
         if !sameFilter {
             filter = next
-            rows = []
-            page = 0
+            rows = cache[next] ?? []
+            page = rows.isEmpty ? 0 : 1
             hasMore = false
             updatedAt = nil
         }
@@ -96,6 +97,7 @@ final class FaultStore: ObservableObject {
                 rows.append(contentsOf: decoded.filter { seen.insert($0.id).inserted })
             } else {
                 rows = decoded
+                cache[next] = decoded
                 updatedAt = Date()
             }
             page = requestedPage
@@ -138,6 +140,7 @@ struct FaultScreen: View {
     @EnvironmentObject var app: AppState
     @StateObject private var store = FaultStore()
     @State private var tab: FaultTab = .abnormity
+    @State private var visitedDispatch = false
     @State private var search = ""
     @State private var showHistory = false
     @State private var showReport = false
@@ -209,72 +212,75 @@ struct FaultScreen: View {
                 ignoresSafeAreaEdges: .top
             )
 
-            // ── 搜索行：液态玻璃搜索胶囊 + 异常上报 ──
-            AdaptiveGlassContainer(spacing: 10) {
-                HStack(spacing: 10) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        TextField("搜索异常或工单", text: $search)
-                            .font(.system(size: 14))
-                            .submitLabel(.search)
-                            .onSubmit { Task { await reload() } }
-                        if !search.isEmpty {
-                            Button {
-                                search = ""
-                                Task { await reload() }
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
+            // ── 搜索行：轻量胶囊搜索栏 + 上报入口 ──
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    TextField("搜索异常或工单", text: $search)
+                        .font(.system(size: 14))
+                        .submitLabel(.search)
+                        .onSubmit { Task { await reload() } }
+                    if !search.isEmpty {
+                        Button {
+                            search = ""
+                            Task { await reload() }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
                         }
+                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 12)
-                    .frame(height: 38)
-                    .adaptiveSearchField()
-
-                    Button {
-                        if app.isAggregateUnit {
-                            app.show("非厂级单位，请先在顶部切换至具体厂区后再上报异常")
-                        } else {
-                            showReport = true
-                        }
-                    } label: {
-                        Text("异常上报")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 14)
-                            .frame(height: 38)
-                            .liquidGlassChip(selected: true, tint: C.bar)
-                    }
-                    .buttonStyle(AdaptivePressButtonStyle())
                 }
+                .padding(.horizontal, 12)
+                .frame(height: 38)
+                .adaptiveSearchField()
+
+                Button {
+                    if app.isAggregateUnit {
+                        app.show("非厂级单位，请先在顶部切换至具体厂区后再上报异常")
+                    } else {
+                        showReport = true
+                    }
+                } label: {
+                    Label("上报", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 24)
+                }
+                .adaptiveGlassButton(prominent: true, tint: C.bar)
             }
             .padding(.horizontal, 14)
             .padding(.top, 12)
             .padding(.bottom, 6)
 
-            // ── 5 个页签：横向滚动液态玻璃胶囊（预留上下光晕空间，不裁切阴影与折射边缘） ──
-            ScrollView(.horizontal, showsIndicators: false) {
-                AdaptiveGlassContainer(spacing: 8) {
+            // ── 5 个页签：轻量零离屏着色胶囊条，点击自动居中滚入视口 ──
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(FaultTab.allCases) { t in
                             let isSelected = tab == t
                             Button {
+                                guard tab != t else { return }
                                 Haptics.selection()
                                 tab = t
-                                Task { await reload() }
+                                if t == .dispatch { visitedDispatch = true }
+                                withAnimation(.easeOut(duration: 0.20)) {
+                                    proxy.scrollTo(t.id, anchor: .center)
+                                }
+                                if t != .dispatch {
+                                    Task { await reload() }
+                                }
                             } label: {
                                 Text(t.rawValue)
                                     .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
                                     .foregroundColor(isSelected ? .white : C.bar)
-                                    .padding(.horizontal, 16)
+                                    .padding(.horizontal, 15)
                                     .frame(height: 34)
                                     .liquidGlassChip(selected: isSelected, tint: C.bar)
                             }
-                            .buttonStyle(AdaptivePressButtonStyle())
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                            .id(t.id)
                         }
                     }
                     .padding(.horizontal, 14)
@@ -282,12 +288,24 @@ struct FaultScreen: View {
                 }
             }
 
-            // ── 列表区：左右 9，上 8 ──
-            if tab == .dispatch {
-                DispatchScreen(keyword: search).environmentObject(app)
-            } else {
+            // ── 列表区：保留调度单实例避免切换重建卡顿 ──
+            ZStack {
                 faultList
+                    .opacity(tab == .dispatch ? 0 : 1)
+                    .allowsHitTesting(tab != .dispatch)
+                    .accessibilityHidden(tab == .dispatch)
+                    .zIndex(tab == .dispatch ? 0 : 1)
+
+                if tab == .dispatch || visitedDispatch {
+                    DispatchScreen(keyword: search)
+                        .environmentObject(app)
+                        .opacity(tab == .dispatch ? 1 : 0)
+                        .allowsHitTesting(tab == .dispatch)
+                        .accessibilityHidden(tab != .dispatch)
+                        .zIndex(tab == .dispatch ? 1 : 0)
+                }
             }
+            .transaction { $0.animation = nil }
         }
         .background(C.bg, ignoresSafeAreaEdges: .bottom)
         .navigationBarHidden(true)
@@ -318,7 +336,7 @@ struct FaultScreen: View {
                     }
                     ForEach(store.rows) { row in
                         NavigationLink {
-                            destination(for: row)
+                            destination(for: row).hideTabBar()
                         } label: {
                             faultRow(row)
                         }
