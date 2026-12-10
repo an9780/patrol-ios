@@ -934,7 +934,7 @@ struct MainTabView: View {
     }
 
     @ViewBuilder
-    private func tabNav<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    private func tabNav<Content: View>(@ViewBuilder _ content: @escaping () -> Content) -> some View {
         StackNavigation {
             content()
                 .navigationBarHidden(true)
