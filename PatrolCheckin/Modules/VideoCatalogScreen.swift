@@ -1329,40 +1329,57 @@ private struct CameraDetail: View {
             }
             .padding(10)
             Spacer()
-            AdaptiveGlassContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    hudButton(controller.isPaused ? "play.fill" : "pause.fill", label: controller.isPaused ? "继续播放" : "暂停") {
-                        togglePlayPause()
-                        scheduleHUDHide()
+            AdaptiveGlassContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    HStack(spacing: 2) {
+                        hudButton(controller.isPaused ? "play.fill" : "pause.fill", label: controller.isPaused ? "继续播放" : "暂停") {
+                            togglePlayPause()
+                            scheduleHUDHide()
+                        }
+                        hudButton(controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", label: controller.isMuted ? "取消静音" : "静音") {
+                            toggleMute()
+                            scheduleHUDHide()
+                        }
+                        hudButton("camera.fill", label: "截图") {
+                            takeSnapshot()
+                            scheduleHUDHide()
+                        }
+                        hudButton(controller.zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放") {
+                            cycleZoom()
+                            scheduleHUDHide()
+                        }
                     }
-                    hudButton(controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", label: controller.isMuted ? "取消静音" : "静音") {
-                        toggleMute()
-                        scheduleHUDHide()
-                    }
-                    hudButton("camera.fill", label: "截图") {
-                        takeSnapshot()
-                        scheduleHUDHide()
-                    }
-                    hudButton(controller.zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放") {
-                        cycleZoom()
-                        scheduleHUDHide()
-                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 40)
+                    .liquidGlassMedia(
+                        in: Capsule(),
+                        tint: Color.black.opacity(0.38),
+                        interactive: false,
+                        fallbackFill: Color.black.opacity(0.52)
+                    )
+
                     Spacer()
-                    hudButton("arrow.up.left.and.arrow.down.right", label: "全屏播放") {
+
+                    Button {
                         enterFullscreen()
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .liquidGlassMedia(
+                                in: Circle(),
+                                tint: Color.black.opacity(0.38),
+                                interactive: true,
+                                fallbackFill: Color.black.opacity(0.52)
+                            )
                     }
+                    .buttonStyle(AdaptivePressButtonStyle())
+                    .accessibilityLabel("全屏播放")
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .liquidGlassMedia(
-                    in: RoundedRectangle(cornerRadius: hudControlCornerRadius(portrait: true), style: .continuous),
-                    tint: Color.black.opacity(0.28),
-                    interactive: false,
-                    fallbackFill: Color.black.opacity(0.42)
-                )
             }
             .padding(.horizontal, 10)
-            .padding(.bottom, 8)
+            .padding(.bottom, 10)
         }
         .environment(\.colorScheme, .dark)
     }
@@ -1571,21 +1588,16 @@ private struct CameraDetail: View {
 
                     Spacer()
 
-                    if canSwitchCameras {
-                        HStack(spacing: 8) {
+                    HStack(spacing: 4) {
+                        if canSwitchCameras {
                             Button { stepCamera(by: -1) } label: {
                                 Image(systemName: "backward.end.fill")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.white)
                                     .frame(width: 34, height: 34)
-                                    .liquidGlassMedia(
-                                        in: Circle(),
-                                        tint: Color.black.opacity(0.26),
-                                        interactive: true,
-                                        fallbackFill: Color.black.opacity(0.46)
-                                    )
+                                    .contentShape(Circle())
                             }
-                            .buttonStyle(AdaptivePressButtonStyle())
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
                             .accessibilityLabel("上一个摄像头")
 
                             Button { stepCamera(by: 1) } label: {
@@ -1593,34 +1605,37 @@ private struct CameraDetail: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.white)
                                     .frame(width: 34, height: 34)
-                                    .liquidGlassMedia(
-                                        in: Circle(),
-                                        tint: Color.black.opacity(0.26),
-                                        interactive: true,
-                                        fallbackFill: Color.black.opacity(0.46)
-                                    )
+                                    .contentShape(Circle())
                             }
-                            .buttonStyle(AdaptivePressButtonStyle())
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
                             .accessibilityLabel("下一个摄像头")
-                        }
-                    }
 
-                    Button {
-                        toggleFullscreenLock()
-                    } label: {
-                        Image(systemName: "lock.open.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
-                            .liquidGlassMedia(
-                                in: Circle(),
-                                tint: Color.black.opacity(0.26),
-                                interactive: true,
-                                fallbackFill: Color.black.opacity(0.46)
-                            )
+                            Rectangle()
+                                .fill(Color.white.opacity(0.22))
+                                .frame(width: 0.75, height: 16)
+                                .padding(.horizontal, 2)
+                        }
+
+                        Button {
+                            toggleFullscreenLock()
+                        } label: {
+                            Image(systemName: "lock.open.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 34, height: 34)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
+                        .accessibilityLabel("锁定全屏防误触")
                     }
-                    .buttonStyle(AdaptivePressButtonStyle())
-                    .accessibilityLabel("锁定全屏防误触")
+                    .padding(.horizontal, 6)
+                    .frame(height: 38)
+                    .liquidGlassMedia(
+                        in: Capsule(),
+                        tint: Color.black.opacity(0.42),
+                        interactive: false,
+                        fallbackFill: Color.black.opacity(0.56)
+                    )
 
                     if controller.zoomScale > 1.05 {
                         Button {
@@ -1629,13 +1644,13 @@ private struct CameraDetail: View {
                             Text(String(format: "%.1f× 还原", controller.zoomScale))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 7)
+                                .padding(.horizontal, 12)
+                                .frame(height: 38)
                                 .liquidGlassMedia(
                                     in: Capsule(),
-                                    tint: Color.black.opacity(0.26),
+                                    tint: Color.black.opacity(0.42),
                                     interactive: true,
-                                    fallbackFill: Color.black.opacity(0.46)
+                                    fallbackFill: Color.black.opacity(0.56)
                                 )
                         }
                         .buttonStyle(AdaptivePressButtonStyle())
@@ -1646,97 +1661,134 @@ private struct CameraDetail: View {
             .padding(.top, 10)
             .padding(.bottom, 10)
             .background(
-                LinearGradient(colors: [.black.opacity(0.26), .clear], startPoint: .top, endPoint: .bottom)
+                LinearGradient(colors: [.black.opacity(0.32), .clear], startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea(edges: [.top, .horizontal])
             )
 
             Spacer()
 
-            AdaptiveGlassContainer(spacing: 10) {
-                VStack(spacing: 10) {
-                    if mode == .replay {
-                        replayTimelineBar(darkBackground: true)
-                    }
-                    HStack(spacing: mode == .replay ? 6 : 10) {
-                        hudButton(controller.isPaused ? "play.fill" : "pause.fill", label: controller.isPaused ? "继续播放" : "暂停") {
-                            togglePlayPause()
-                            scheduleHUDHide()
-                        }
-                        if mode == .replay {
-                            hudButton("gobackward.15", label: "快退15秒") {
-                                jumpReplay(by: -15)
+            VStack(spacing: 10) {
+                if mode == .replay {
+                    replayTimelineBar(darkBackground: true)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .liquidGlassMedia(
+                            in: RoundedRectangle(cornerRadius: hudControlCornerRadius(portrait: false), style: .continuous),
+                            tint: Color.black.opacity(0.42),
+                            interactive: false,
+                            fallbackFill: Color.black.opacity(0.56)
+                        )
+                }
+
+                // Compact split Apple AVPlayer-style glass capsules — zero empty stretched glass void!
+                AdaptiveGlassContainer(spacing: 10) {
+                    HStack(spacing: 10) {
+                        HStack(spacing: mode == .replay ? 2 : 4) {
+                            hudButton(controller.isPaused ? "play.fill" : "pause.fill", label: controller.isPaused ? "继续播放" : "暂停") {
+                                togglePlayPause()
                                 scheduleHUDHide()
                             }
-                            hudButton("goforward.15", label: "快进15秒") {
-                                jumpReplay(by: 15)
+                            if mode == .replay {
+                                hudButton("gobackward.15", label: "快退15秒") {
+                                    jumpReplay(by: -15)
+                                    scheduleHUDHide()
+                                }
+                                hudButton("goforward.15", label: "快进15秒") {
+                                    jumpReplay(by: 15)
+                                    scheduleHUDHide()
+                                }
+                                speedMenu(lightText: true)
+                            }
+                            hudButton(controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", label: controller.isMuted ? "取消静音" : "静音") {
+                                toggleMute()
                                 scheduleHUDHide()
                             }
-                            speedMenu(lightText: true)
+                            hudButton("camera.fill", label: "截图") {
+                                takeSnapshot()
+                                scheduleHUDHide()
+                            }
+                            hudButton(controller.zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放") {
+                                cycleZoom()
+                                scheduleHUDHide()
+                            }
                         }
-                        hudButton(controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", label: controller.isMuted ? "取消静音" : "静音") {
-                            toggleMute()
-                            scheduleHUDHide()
+                        .padding(.horizontal, 10)
+                        .frame(height: 44)
+                        .liquidGlassMedia(
+                            in: Capsule(),
+                            tint: Color.black.opacity(0.42),
+                            interactive: false,
+                            fallbackFill: Color.black.opacity(0.56)
+                        )
+
+                        Spacer(minLength: 8)
+
+                        HStack(spacing: 6) {
+                            Button {
+                                toggleFullscreenStretch()
+                            } label: {
+                                Text(fillFullscreen ? "铺满" : "原比例")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        fillFullscreen ? Color.white.opacity(0.24) : Color.white.opacity(0.08),
+                                        in: Capsule()
+                                    )
+                            }
+                            .buttonStyle(TactilePressButtonStyle())
+                            .accessibilityLabel(fillFullscreen ? "切换为原始比例" : "切换为拉伸全屏")
+
+                            Button {
+                                toggleDecoderProfile()
+                            } label: {
+                                Text((request?.profile ?? preferredProfile) == .rtspTCPSoftware ? "软解" : "硬解")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color.white.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(TactilePressButtonStyle())
+                            .accessibilityLabel("切换视频解码模式")
                         }
-                        hudButton("camera.fill", label: "截图") {
-                            takeSnapshot()
-                            scheduleHUDHide()
-                        }
-                        hudButton(controller.zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放") {
-                            cycleZoom()
-                            scheduleHUDHide()
-                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 44)
+                        .liquidGlassMedia(
+                            in: Capsule(),
+                            tint: Color.black.opacity(0.42),
+                            interactive: false,
+                            fallbackFill: Color.black.opacity(0.56)
+                        )
+
                         Button {
-                            toggleFullscreenStretch()
+                            exitFullscreen()
                         } label: {
-                            Text(fillFullscreen ? "拉伸铺满" : "原始比例")
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
+                            Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, mode == .replay ? 8 : 11)
-                                .padding(.vertical, 6)
-                                .background(
-                                    fillFullscreen ? C.bar.opacity(0.92) : Color.white.opacity(0.20),
-                                    in: Capsule()
+                                .frame(width: 44, height: 44)
+                                .liquidGlassMedia(
+                                    in: Circle(),
+                                    tint: Color.black.opacity(0.42),
+                                    interactive: true,
+                                    fallbackFill: Color.black.opacity(0.56)
                                 )
                         }
-                        .buttonStyle(TactilePressButtonStyle())
-                        .accessibilityLabel(fillFullscreen ? "切换为原始比例" : "切换为拉伸全屏")
-
-                        Button {
-                            toggleDecoderProfile()
-                        } label: {
-                            Text((request?.profile ?? preferredProfile) == .rtspTCPSoftware ? "软解" : "硬解")
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, mode == .replay ? 8 : 10)
-                                .padding(.vertical, 6)
-                                .background(Color.white.opacity(0.20), in: Capsule())
-                        }
-                        .buttonStyle(TactilePressButtonStyle())
-                        .accessibilityLabel("切换视频解码模式")
-
-                        Spacer()
-                        hudButton("arrow.down.right.and.arrow.up.left", label: "退出全屏") {
-                            exitFullscreen()
-                        }
+                        .buttonStyle(AdaptivePressButtonStyle())
+                        .accessibilityLabel("退出全屏")
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .liquidGlassMedia(
-                    in: RoundedRectangle(cornerRadius: hudControlCornerRadius(portrait: false), style: .continuous),
-                    tint: Color.black.opacity(0.30),
-                    interactive: false,
-                    fallbackFill: Color.black.opacity(0.46)
-                )
             }
             .padding(.horizontal, 14)
-            .padding(.bottom, 8)
+            .padding(.bottom, 10)
             .background(
-                LinearGradient(colors: [.clear, .black.opacity(0.24)], startPoint: .top, endPoint: .bottom)
+                LinearGradient(colors: [.clear, .black.opacity(0.30)], startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea(edges: [.bottom, .horizontal])
             )
         }

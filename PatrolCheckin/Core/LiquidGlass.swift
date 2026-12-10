@@ -146,7 +146,8 @@ private struct AdaptiveInputControlModifier<S: InsettableShape>: ViewModifier {
 }
 
 /// Media overlay controls (live camera HUDs):
-/// iOS 26/27 uses Apple's `.clear` Liquid Glass over dark media; iOS 15–25 uses authentic dark frosted AVPlayer glass.
+/// iOS 26/27 uses Apple's dark frosted `.regular` Liquid Glass (clean diffusion without harsh wavy distortion over high-contrast CCTV lines);
+/// iOS 15–25 uses authentic dark frosted AVPlayer glass.
 private struct LiquidGlassMediaModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let shape: S
@@ -156,7 +157,7 @@ private struct LiquidGlassMediaModifier<S: InsettableShape>: ViewModifier {
 
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            let base: Glass = .clear
+            let base: Glass = .regular
             let tinted: Glass = tint.map { base.tint($0) } ?? base
             let configured: Glass = interactive ? tinted.interactive() : tinted
             content
@@ -310,12 +311,12 @@ extension View {
         modifier(AdaptiveInputControlModifier(shape: shape, legacyCornerRadius: legacyCornerRadius))
     }
 
-    /// Clear Liquid Glass over dark/variable media on iOS 26/27; authentic dark frosted AVPlayer glass on iOS 15–25.
+    /// Frosted dark Liquid Glass over dark/variable media on iOS 26/27; authentic dark frosted AVPlayer glass on iOS 15–25.
     func liquidGlassMedia<S: InsettableShape>(
         in shape: S,
-        tint: Color? = Color.black.opacity(0.30),
+        tint: Color? = Color.black.opacity(0.38),
         interactive: Bool = true,
-        fallbackFill: Color = Color.black.opacity(0.36)
+        fallbackFill: Color = Color.black.opacity(0.48)
     ) -> some View {
         modifier(LiquidGlassMediaModifier(
             shape: shape,
