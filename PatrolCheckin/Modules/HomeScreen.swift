@@ -112,31 +112,9 @@ final class HomeStore: ObservableObject {
 }
 
 struct HomeScreen: View {
-    private enum ModuleDestination: Identifiable {
-        case patrol, faultReport, schedule, equipment, alarm, maintain, pipeline, pipelineLocation, video, digitalPlant
-        case pointHistory(id: String, name: String)
-
-        var id: String {
-            switch self {
-            case .patrol: return "patrol"
-            case .faultReport: return "faultReport"
-            case .schedule: return "schedule"
-            case .equipment: return "equipment"
-            case .alarm: return "alarm"
-            case .maintain: return "maintain"
-            case .pipeline: return "pipeline"
-            case .pipelineLocation: return "pipelineLocation"
-            case .video: return "video"
-            case .digitalPlant: return "digitalPlant"
-            case let .pointHistory(id, name): return "pointHistory:\(id):\(name)"
-            }
-        }
-    }
-
     @EnvironmentObject var app: AppState
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @StateObject private var store = HomeStore()
-    @State private var destination: ModuleDestination?
     @State private var pullRefreshTick = 0
     @State private var lastLoadedHomeKey = ""
     @State private var showCommandCenter = false
@@ -164,7 +142,7 @@ struct HomeScreen: View {
                                 .padding(.top, 4)
 
                             Button {
-                                destination = .patrol
+                                app.pushRoot(.patrol)
                             } label: {
                                 HStack(spacing: 0) {
                                     stat("今日任务", "moudle_all_count", store.total)
@@ -200,7 +178,7 @@ struct HomeScreen: View {
                         .padding(.bottom, 9)
 
                     HomePlantReadings(unit: app.unit, refreshTrigger: pullRefreshTick) { row in
-                        destination = .pointHistory(id: row.pointId, name: row.name)
+                        app.pushRoot(.pointHistory(id: row.pointId, name: row.name))
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
                     .elevatedCard(cornerRadius: 13, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
@@ -220,9 +198,6 @@ struct HomeScreen: View {
         }
         .background(C.bg, ignoresSafeAreaEdges: .bottom)
         .hideSystemNavBar()
-        .push(item: $destination) { target in
-            moduleView(for: target)
-        }
         .sheet(item: $aiContext) { ctx in
             AICopilotSheet(context: ctx)
         }
@@ -287,23 +262,6 @@ struct HomeScreen: View {
         }
     }
 
-    @ViewBuilder
-    private func moduleView(for target: ModuleDestination) -> some View {
-        switch target {
-        case .patrol: PatrolScreen()
-        case .faultReport: FaultReportScreen()
-        case .schedule: ScheduleListScreen()
-        case .equipment: EquipmentSearchScreen()
-        case .alarm: AlarmScreen()
-        case .maintain: MaintainScreen()
-        case .pipeline: PipelineMapScreen(unit: app.unit, plant: app.unitName, date: app.date)
-        case .pipelineLocation: PipelineMapScreen(unit: app.unit, plant: app.unitName, date: app.date, locationOnly: true)
-        case .video: VideoCatalogScreen()
-        case .digitalPlant: DigitalPlantScreen()
-        case let .pointHistory(id, name): PointHistoryScreen(pointId: id, pointName: name)
-        }
-    }
-
     private var smartOpsStrip: some View {
         HStack(spacing: 8) {
             Button {
@@ -336,7 +294,7 @@ struct HomeScreen: View {
             if !app.isAggregateUnit {
                 Button {
                     Haptics.selection()
-                    destination = .digitalPlant
+                    app.pushRoot(.digitalPlant)
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "aqi.medium")
@@ -549,7 +507,7 @@ struct HomeScreen: View {
                     accessibilityLabel: "查看厂区位置",
                     fontSize: 16
                 ) {
-                    destination = .pipelineLocation
+                    app.pushRoot(.pipelineLocation)
                 }
                 .disabled(app.unit.isEmpty)
             }
@@ -560,7 +518,7 @@ struct HomeScreen: View {
     private var currentTaskCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                destination = .patrol
+                app.pushRoot(.patrol)
             } label: {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -630,13 +588,13 @@ struct HomeScreen: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func module(_ title: String, _ icon: String, target: ModuleDestination) -> some View {
+    private func module(_ title: String, _ icon: String, target: RootDestination) -> some View {
         Button {
             if case .faultReport = target, app.isAggregateUnit {
                 app.show("非厂级单位，请先在顶部切换至具体厂区后再上报异常")
                 return
             }
-            destination = target
+            app.pushRoot(target)
         } label: {
             VStack(spacing: 5) {
                 Image(icon).resizable().scaledToFit()

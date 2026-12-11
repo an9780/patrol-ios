@@ -403,16 +403,11 @@ extension View {
         ))
     }
 
-    /// Hides the native `TabView` tab bar on pushed detail destinations (iOS 16–27).
-    @ViewBuilder
+    /// Retained as a safe no-op: `MainTabView` places `NavigationStack` outside `TabView` (WeChat architecture),
+    /// so pushed views organically slide over the root `UITabBarController` without triggering iOS 18–26
+    /// `.toolbarVisibility(.hidden, for: .tabBar)` delayed pop-in glitches.
     func hideTabBar() -> some View {
-        if #available(iOS 18.0, *) {
-            toolbarVisibility(.hidden, for: .tabBar)
-        } else if #available(iOS 16.0, *) {
-            toolbar(.hidden, for: .tabBar)
-        } else {
-            self
-        }
+        self
     }
 
     /// Consistently hides the system navigation bar using modern toolbar API on iOS 16–27 (avoids mixing deprecated `.navigationBarHidden(true)` with `.toolbarVisibility` on iOS 26/27).

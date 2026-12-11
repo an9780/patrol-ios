@@ -78,9 +78,30 @@ extension Color {
 
 // MARK: - 独立隔离的高频状态（切换 Tab / Toast 绝不触发四个主页面重绘，确保 120Hz 满帧滑动）
 
+enum RootDestination: Hashable {
+    case patrol
+    case faultReport
+    case historyList(abnormal: Bool)
+    case schedule
+    case equipment
+    case alarm
+    case maintain
+    case pipeline
+    case pipelineLocation
+    case video
+    case digitalPlant
+    case pointHistory(id: String, name: String)
+    case about
+    case knowledge
+    case changePwd
+    case aiSettings
+    case aiHistory
+}
+
 @MainActor
 final class TabRouter: ObservableObject {
     @Published var selected = 0
+    @Published var rootDestination: RootDestination? = nil
 }
 
 /// Runs a periodic background refresh ONLY while a specific root tab is active,
@@ -141,6 +162,10 @@ final class AppState: ObservableObject {
     var tab: Int {
         get { tabRouter.selected }
         set { if tabRouter.selected != newValue { tabRouter.selected = newValue } }
+    }
+
+    func pushRoot(_ destination: RootDestination) {
+        tabRouter.rootDestination = destination
     }
 
     @Published var loggedIn = false
@@ -223,6 +248,7 @@ final class AppState: ObservableObject {
         attemptedAutoLogin = true
         PersistedSession.clear()
         Net.shared.clear()
+        tabRouter.rootDestination = nil
         tab = 0
         loggedIn = false
         show("登录会话已过期，请重新登录")
@@ -398,6 +424,7 @@ final class AppState: ObservableObject {
             UserDefaults.standard.removeObject(forKey: Self.orgUnitsCacheKey(userid: Net.shared.userid))
         }
         PersistedSession.clear()
+        tabRouter.rootDestination = nil
         tab = 0
         orgUnits = []
         plants = []
@@ -929,86 +956,108 @@ struct MainTabView: View {
 
     @ViewBuilder
     private var tabScaffold: some View {
-        if #available(iOS 18.0, *) {
-            // iOS 18–27: Modern SwiftUI `Tab` API -> genuine native iOS 26/27 draggable Liquid Glass TabBar,
-            // slimmed down with compact 2-char titles & lightweight 16pt outline icons (WeChat proportions).
-            TabView(selection: $tabRouter.selected) {
-                Tab(value: 0) {
-                    tabNav { HomeScreen() }
-                } label: {
-                    tabLabel("主页", systemName: "house")
-                }
-                Tab(value: 1) {
-                    tabNav { FaultScreen() }
-                } label: {
-                    tabLabel("异常", systemName: "wrench")
-                }
-                Tab(value: 2) {
-                    tabNav { ProductionMonitoringScreen() }
-                } label: {
-                    tabLabel("监视", systemName: "chart.bar")
-                }
-                Tab(value: 3) {
-                    tabNav { MyScreen() }
-                } label: {
-                    tabLabel("我的", systemName: "person")
-                }
-            }
-        } else if #available(iOS 16.0, *) {
-            // iOS 16–17: Native TabView with per-tab NavigationStack & classic frosted UITabBar.
-            TabView(selection: $tabRouter.selected) {
-                tabNav { HomeScreen() }
-                    .tabItem { tabLabel("主页", systemName: "house") }
-                    .tag(0)
-                tabNav { FaultScreen() }
-                    .tabItem { tabLabel("异常", systemName: "wrench") }
-                    .tag(1)
-                tabNav { ProductionMonitoringScreen() }
-                    .tabItem { tabLabel("监视", systemName: "chart.bar") }
-                    .tag(2)
-                tabNav { MyScreen() }
-                    .tabItem { tabLabel("我的", systemName: "person") }
-                    .tag(3)
-            }
-        } else {
-            // iOS 15: Outer NavigationView hides native UITabBar cleanly on push without iOS 16 toolbar API.
-            StackNavigation {
-                TabView(selection: $tabRouter.selected) {
-                    HomeScreen()
-                        .navigationBarHidden(true)
-                        .tabItem { tabLabel("主页", systemName: "house") }
-                        .tag(0)
-                    FaultScreen()
-                        .navigationBarHidden(true)
-                        .tabItem { tabLabel("异常", systemName: "wrench") }
-                        .tag(1)
-                    ProductionMonitoringScreen()
-                        .navigationBarHidden(true)
-                        .tabItem { tabLabel("监视", systemName: "chart.bar") }
-                        .tag(2)
-                    MyScreen()
-                        .navigationBarHidden(true)
-                        .tabItem { tabLabel("我的", systemName: "person") }
-                        .tag(3)
-                }
-                .navigationBarHidden(true)
-                .background(alignment: .top) {
-                    Color.clear.frame(height: 1).background(C.headerTop, ignoresSafeAreaEdges: .top)
-                }
-                .background(NavigationTransitionBackground())
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func tabNav<Content: View>(@ViewBuilder _ content: @escaping () -> Content) -> some View {
+        // Outer NavigationStack wrapping native TabView (identical to WeChat's UINavigationController -> UITabBarController):
+        // - Root 4 tabs display the genuine 120Hz draggable Liquid Glass TabBar on iOS 26/27 & native UITabBar on iOS 15–25.
+        // - Pushing ANY subpage slides the root TabView + TabBar off to the left together as one 120Hz layer.
+        // - Interactive edge-swipe back slides the TabBar smoothly back in locked pixel-for-pixel to your finger (0ms delay, zero pop-in, zero leak onto subpages).
         StackNavigation {
-            content()
+            tabBarRoot
                 .hideSystemNavBar()
                 .background(alignment: .top) {
                     Color.clear.frame(height: 1).background(C.headerTop, ignoresSafeAreaEdges: .top)
                 }
                 .background(NavigationTransitionBackground())
+                .push(item: $tabRouter.rootDestination) { target in
+                    rootDestinationView(for: target)
+                        .id(target)
+                }
+        }
+    }
+
+    @ViewBuilder
+    private var tabBarRoot: some View {
+        if #available(iOS 18.0, *) {
+            TabView(selection: $tabRouter.selected) {
+                Tab(value: 0) {
+                    HomeScreen().hideSystemNavBar()
+                } label: {
+                    tabLabel("主页", systemName: "house")
+                }
+                Tab(value: 1) {
+                    FaultScreen().hideSystemNavBar()
+                } label: {
+                    tabLabel("异常", systemName: "wrench")
+                }
+                Tab(value: 2) {
+                    ProductionMonitoringScreen().hideSystemNavBar()
+                } label: {
+                    tabLabel("监视", systemName: "chart.bar")
+                }
+                Tab(value: 3) {
+                    MyScreen().hideSystemNavBar()
+                } label: {
+                    tabLabel("我的", systemName: "person")
+                }
+            }
+        } else {
+            TabView(selection: $tabRouter.selected) {
+                HomeScreen()
+                    .hideSystemNavBar()
+                    .tabItem { tabLabel("主页", systemName: "house") }
+                    .tag(0)
+                FaultScreen()
+                    .hideSystemNavBar()
+                    .tabItem { tabLabel("异常", systemName: "wrench") }
+                    .tag(1)
+                ProductionMonitoringScreen()
+                    .hideSystemNavBar()
+                    .tabItem { tabLabel("监视", systemName: "chart.bar") }
+                    .tag(2)
+                MyScreen()
+                    .hideSystemNavBar()
+                    .tabItem { tabLabel("我的", systemName: "person") }
+                    .tag(3)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func rootDestinationView(for target: RootDestination) -> some View {
+        switch target {
+        case .patrol:
+            PatrolScreen().environmentObject(app)
+        case .faultReport:
+            FaultReportScreen().environmentObject(app)
+        case let .historyList(abnormal):
+            HistoryListScreen(abnormal: abnormal).environmentObject(app)
+        case .schedule:
+            ScheduleListScreen().environmentObject(app)
+        case .equipment:
+            EquipmentSearchScreen().environmentObject(app)
+        case .alarm:
+            AlarmScreen().environmentObject(app)
+        case .maintain:
+            MaintainScreen().environmentObject(app)
+        case .pipeline:
+            PipelineMapScreen(unit: app.unit, plant: app.unitName, date: app.date).environmentObject(app)
+        case .pipelineLocation:
+            PipelineMapScreen(unit: app.unit, plant: app.unitName, date: app.date, locationOnly: true).environmentObject(app)
+        case .video:
+            VideoCatalogScreen().environmentObject(app)
+        case .digitalPlant:
+            DigitalPlantScreen().environmentObject(app)
+        case let .pointHistory(id, name):
+            PointHistoryScreen(pointId: id, pointName: name).environmentObject(app)
+        case .about:
+            AboutScreen()
+        case .knowledge:
+            KnowledgeTreeScreen().environmentObject(app)
+        case .changePwd:
+            ChangePasswordScreen().environmentObject(app)
+        case .aiSettings:
+            AISettingsScreen()
+        case .aiHistory:
+            AIHistoryScreen()
         }
     }
 }

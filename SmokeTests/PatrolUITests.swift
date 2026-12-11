@@ -67,6 +67,9 @@ final class PatrolUITests: XCTestCase {
         XCTAssertTrue(playback.waitForExistence(timeout: 20), "退出后重新打开时未显示 RTSP 画面")
         app.buttons["camera-start"].tap()
         XCTAssertTrue(playback.waitForExistence(timeout: 20), "重新连接后未恢复 RTSP 画面")
+        if app.buttons["停止播放"].exists {
+            app.buttons["停止播放"].tap()
+        }
     }
 
     func testScheduleAttachmentMenuIsInForm() {

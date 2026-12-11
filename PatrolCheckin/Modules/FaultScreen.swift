@@ -153,8 +153,6 @@ struct FaultScreen: View {
     @State private var tab: FaultTab = .abnormity
     @State private var visitedDispatch = false
     @State private var search = ""
-    @State private var showHistory = false
-    @State private var showReport = false
     @State private var lastLoadedKey = ""
 
     var body: some View {
@@ -203,7 +201,7 @@ struct FaultScreen: View {
                         .font(.system(size: 17.5, weight: .semibold)).foregroundColor(.white)
                         .frame(maxWidth: .infinity)
                     Button {
-                        showHistory = true
+                        app.pushRoot(.historyList(abnormal: tab == .abnormity))
                     } label: {
                         HeaderGlassPill {
                             Text("历史记录")
@@ -258,7 +256,7 @@ struct FaultScreen: View {
                     if app.isAggregateUnit {
                         app.show("非厂级单位，请先在顶部切换至具体厂区后再上报异常")
                     } else {
-                        showReport = true
+                        app.pushRoot(.faultReport)
                     }
                 } label: {
                     Label("上报", systemImage: "plus")
@@ -313,12 +311,6 @@ struct FaultScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
-        .push(isPresented: $showReport) {
-            FaultReportScreen().environmentObject(app)
-        }
-        .push(isPresented: $showHistory) {
-            HistoryListScreen(abnormal: tab == .abnormity).environmentObject(app)
-        }
         .task(id: [app.unit, String(app.foregroundRefresh)]) {
             let key = "\(app.unit)|\(app.foregroundRefresh)"
             if !store.rows.isEmpty && lastLoadedKey == key { return }

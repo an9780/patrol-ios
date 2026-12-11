@@ -3,17 +3,11 @@ import SwiftUI
 // MARK: - 我的（照 res/layout/fragment_fifth.xml 还原）
 
 struct MyScreen: View {
-    private enum MyDestination: Identifiable {
-        case about, knowledge, changePwd, aiSettings, aiHistory
-        var id: Self { self }
-    }
-
     @EnvironmentObject var app: AppState
     @ObservedObject private var aiConfig = AIConfigStore.shared
     @ObservedObject private var aiHistory = AIHistoryStore.shared
     @AppStorage("alarmSoundEnabled") private var voiceOn = true
     @AppStorage("appAppearanceMode") private var appearanceModeRaw = 0
-    @State private var destination: MyDestination?
     @State private var confirmExit = false
     @State private var confirmClearCache = false
     @State private var cacheSizeText = "计算中…"
@@ -81,13 +75,13 @@ struct MyScreen: View {
                     .padding(.top, -12)
 
                     VStack(spacing: 0) {
-                        menuRow("关于软件", "moudle_about", showArrow: true) { destination = .about }
+                        menuRow("关于软件", "moudle_about", showArrow: true) { app.pushRoot(.about) }
                         divider
-                        menuRow("知识库", "moudle_doc", showArrow: true) { destination = .knowledge }
+                        menuRow("知识库", "moudle_doc", showArrow: true) { app.pushRoot(.knowledge) }
                         divider
                         Button {
                             Haptics.selection()
-                            destination = .aiSettings
+                            app.pushRoot(.aiSettings)
                         } label: {
                             HStack(spacing: 0) {
                                 Image(systemName: "sparkles")
@@ -118,7 +112,7 @@ struct MyScreen: View {
                         divider
                         Button {
                             Haptics.selection()
-                            destination = .aiHistory
+                            app.pushRoot(.aiHistory)
                         } label: {
                             HStack(spacing: 0) {
                                 Image(systemName: "clock.arrow.circlepath")
@@ -144,7 +138,7 @@ struct MyScreen: View {
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         divider
-                        menuRow("修改密码", "moudle_switch", showArrow: true) { destination = .changePwd }
+                        menuRow("修改密码", "moudle_switch", showArrow: true) { app.pushRoot(.changePwd) }
                         divider
 
                         HStack(spacing: 0) {
@@ -238,20 +232,6 @@ struct MyScreen: View {
             Button("退出登录", role: .destructive) { app.logout() }
         } message: {
             Text("是否确认退出当前账号？")
-        }
-        .push(item: $destination) { target in
-            switch target {
-            case .about:
-                AboutScreen()
-            case .knowledge:
-                KnowledgeTreeScreen().environmentObject(app)
-            case .changePwd:
-                ChangePasswordScreen().environmentObject(app)
-            case .aiSettings:
-                AISettingsScreen()
-            case .aiHistory:
-                AIHistoryScreen()
-            }
         }
     }
 
