@@ -345,17 +345,19 @@ final class PatrolAndSessionTests: XCTestCase {
         let onlineCam = GenericRow(id: "c1", title: "二沉池", subtitle: "", status: "", raw: ["online": "1"])
         let offlineZero = GenericRow(id: "c2", title: "泵站1", subtitle: "", status: "", raw: ["online": "0"])
         let offlineText = GenericRow(id: "c3", title: "泵站2", subtitle: "", status: "", raw: ["statusName": "离线"])
-        let activeOnline = GenericRow(id: "c5", title: "周界1", subtitle: "", status: "", raw: ["active": 1])
+        let activeEnabledOnly = GenericRow(id: "c5", title: "周界1", subtitle: "", status: "", raw: ["active": 1, "cameraIndexCode": "cam-1"])
         let activeOffline = GenericRow(id: "c6", title: "泵站3", subtitle: "", status: "", raw: ["active": 0])
         let activeBoolOff = GenericRow(id: "c7", title: "泵站4", subtitle: "", status: "", raw: ["active": false])
+        let httpOnlyCam = GenericRow(id: "c8", title: "泵站5", subtitle: "", status: "", raw: ["active": 1, "url": "http://example.invalid/live"])
         let unknownCam = GenericRow(id: "c4", title: "配电房", subtitle: "", status: "", raw: [:])
 
         XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(onlineCam), true)
         XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(offlineZero), false)
         XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(offlineText), false)
-        XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(activeOnline), true)
+        XCTAssertNil(VideoCatalogScreen.resolveOnlineState(activeEnabledOnly))
         XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(activeOffline), false)
         XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(activeBoolOff), false)
+        XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(httpOnlyCam), false)
         XCTAssertNil(VideoCatalogScreen.resolveOnlineState(unknownCam))
     }
 

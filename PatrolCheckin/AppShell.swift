@@ -476,7 +476,11 @@ final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
             for scene in UIApplication.shared.connectedScenes {
                 if let windowScene = scene as? UIWindowScene {
                     for window in windowScene.windows {
-                        window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                        var vc = window.rootViewController
+                        while let current = vc {
+                            current.setNeedsUpdateOfSupportedInterfaceOrientations()
+                            vc = current.presentedViewController
+                        }
                     }
                     windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
                 }

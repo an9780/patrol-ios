@@ -383,26 +383,25 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
 
         func applyLayout() {
             guard let rv = renderView, bounds.width > 1, bounds.height > 1 else { return }
-            let center = CGPoint(x: bounds.width * 0.5, y: bounds.height * 0.5)
-            let vw = videoSize.width > 0 ? videoSize.width : 16
-            let vh = videoSize.height > 0 ? videoSize.height : 9
-            let boxAspect = bounds.width / bounds.height
-            let vidAspect = vw / vh
-            let sx = boxAspect > vidAspect ? min(1.5, boxAspect / vidAspect) : 1.0
-            let sy = vidAspect > boxAspect ? min(1.5, vidAspect / boxAspect) : 1.0
-            UIView.performWithoutAnimation {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
+            let apply = {
                 rv.transform = .identity
-                rv.bounds = CGRect(origin: .zero, size: bounds.size)
-                rv.center = center
+                rv.clipsToBounds = true
+                rv.frame = self.bounds
                 for glView in rv.subviews {
+                    glView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                     glView.frame = rv.bounds
-                    glView.setNeedsLayout()
                 }
                 rv.layoutIfNeeded()
-                rv.transform = CGAffineTransform(scaleX: sx, y: sy)
-                CATransaction.commit()
+            }
+            if UIView.inheritedAnimationDuration > 0 {
+                apply()
+            } else {
+                UIView.performWithoutAnimation {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    apply()
+                    CATransaction.commit()
+                }
             }
         }
     }
