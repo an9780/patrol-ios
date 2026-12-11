@@ -103,7 +103,7 @@ struct PointHistoryScreen: View {
             .padding(.bottom, 12)
         }
         .environment(\.timeZone, Self.zone)
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .task(id: [reloadCount, app.foregroundRefresh]) { await load(window: query) }
         .sheet(item: $editingDate) { boundary in
@@ -142,7 +142,7 @@ struct PointHistoryScreen: View {
                 .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, minHeight: 34)
                 .padding(.horizontal, 6)
-                .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+                .background(C.cardBg, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(C.cardHairline, lineWidth: 0.6))
                 .contentShape(RoundedRectangle(cornerRadius: 8))
         }

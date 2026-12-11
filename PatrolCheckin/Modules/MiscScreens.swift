@@ -278,7 +278,7 @@ struct AboutScreen: View {
             }
             .softScrollEdges(.top)
         }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+        .background(C.bg.ignoresSafeArea())
     }
 
     @ViewBuilder private var closeButton: some View {
@@ -765,7 +765,7 @@ struct EquipmentSearchScreen: View {
                 .padding(.bottom, 16)
             }
         }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()

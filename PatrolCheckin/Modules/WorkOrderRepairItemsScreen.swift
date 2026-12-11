@@ -75,13 +75,15 @@ struct WorkOrderRepairItemsScreen: View {
                     }
                 }
             }
+            .hideScrollBackground()
+            .background(C.bg)
             .softScrollEdges(.bottom)
             .disabled(saving)
             .dismissKeyboardOnDrag()
             workOrderSubmit("保存登记", busy: saving) { Task { await save() } }
                 .disabled(saving || loading || loadedDeviceID.isEmpty || loadedDeviceID != selectedID)
         }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .task { await loadDevices() }

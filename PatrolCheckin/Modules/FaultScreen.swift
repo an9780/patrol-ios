@@ -199,7 +199,7 @@ struct FaultScreen: View {
                         }
                     }
                     Text("异常处理")
-                        .font(.system(size: 16.5, weight: .semibold)).foregroundColor(.white)
+                        .font(.system(size: 17.5, weight: .semibold)).foregroundColor(.white)
                         .frame(maxWidth: .infinity)
                     Button {
                         showHistory = true
@@ -235,7 +235,7 @@ struct FaultScreen: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     TextField("搜索\(tab.rawValue)", text: $search)
-                        .font(.system(size: 14))
+                        .font(.system(size: 15))
                         .submitLabel(.search)
                         .onSubmit { Task { await reload() } }
                     if !search.isEmpty {
@@ -367,10 +367,10 @@ struct FaultScreen: View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 5) {
                 Text(r.title)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(C.text).lineLimit(2)
                 if !r.subtitle.isEmpty {
-                    Text(r.subtitle).font(.system(size: 12)).foregroundColor(C.sub)
+                    Text(r.subtitle).font(.system(size: 12.5)).foregroundColor(C.sub)
                 }
             }
             Spacer()

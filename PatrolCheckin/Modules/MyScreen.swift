@@ -18,24 +18,25 @@ struct MyScreen: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            Color(uiColor: .systemGroupedBackground).ignoresSafeArea(.container, edges: .bottom)
+            C.bg.ignoresSafeArea(.container, edges: .bottom)
             ScrollView {
                 VStack(spacing: 0) {
                     ZStack(alignment: .topLeading) {
                         Image("moudle_ic_default_man")
                             .resizable().scaledToFill()
-                            .frame(width: 44, height: 44)
+                            .frame(width: 52, height: 52)
                             .clipShape(Circle())
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
                             .padding(.leading, 16)
-                            .padding(.top, 16)
+                            .padding(.top, 14)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 76, alignment: .topLeading)
+                    .frame(maxWidth: .infinity, minHeight: 84, alignment: .topLeading)
                     .background { HeaderArtwork(asset: "moudle_fifth_fg_bg") }
 
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
                             Text(app.caption.isEmpty ? app.user : app.caption)
-                                .font(.headline)
+                                .font(.system(size: 20, weight: .bold))
                                 .foregroundColor(C.text)
                             if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
                                 Text(badge)
@@ -57,17 +58,18 @@ struct MyScreen: View {
                         }
                         if !app.unitName.isEmpty {
                             Label(app.unitName, systemImage: app.isAggregateUnit ? "building.2" : "building")
-                                .font(.footnote.weight(.medium))
+                                .font(.system(size: 14, weight: .medium))
                                 .foregroundStyle(C.bar)
                         }
-                        Divider().padding(.vertical, 1)
+                        Divider().padding(.vertical, 2)
                         Text("登录时长：  " + (app.totalLoginHours.isEmpty ? "—" : app.totalLoginHours + " 小时"))
+                            .font(.system(size: 13))
                         Text("上次登录：  " + (app.lastLogin.isEmpty ? "—" : app.lastLogin))
+                            .font(.system(size: 13))
                     }
-                    .font(.footnote)
                     .foregroundColor(C.sub)
-                    .padding(.vertical, 10)
-                    .padding(.horizontal, 12)
+                    .padding(.vertical, 13)
+                    .padding(.horizontal, 14)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .elevatedCard(cornerRadius: 13, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                     .padding(.horizontal, 12)
@@ -83,11 +85,11 @@ struct MyScreen: View {
 
                         HStack(spacing: 0) {
                             Image(systemName: "circle.lefthalf.filled")
-                                .font(.system(size: 16, weight: .medium))
+                                .font(.system(size: 18, weight: .medium))
                                 .foregroundStyle(C.bar)
-                                .frame(width: 38, height: 38)
+                                .frame(width: 44, height: 44)
                             Text("外观模式")
-                                .font(.system(size: 15)).foregroundColor(titleColor)
+                                .font(.system(size: 16.5)).foregroundColor(titleColor)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Picker("外观模式", selection: $appearanceModeRaw) {
                                 ForEach(AppAppearanceMode.allCases) { mode in
@@ -96,26 +98,26 @@ struct MyScreen: View {
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()
-                            .frame(width: 146)
-                            .padding(.trailing, 12)
+                            .frame(width: 152)
+                            .padding(.trailing, 14)
                             .onChange(of: appearanceModeRaw) { _ in Haptics.selection() }
                         }
-                        .frame(height: 45)
+                        .frame(height: 52)
                         divider
 
                         HStack(spacing: 0) {
                             Image("moudle_ic_voice")
                                 .resizable().scaledToFit()
-                                .padding(10).frame(width: 38, height: 38)
+                                .padding(11).frame(width: 44, height: 44)
                             Text("报警声音")
-                                .font(.system(size: 15)).foregroundColor(titleColor)
+                                .font(.system(size: 16.5)).foregroundColor(titleColor)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Toggle("", isOn: $voiceOn)
                                 .labelsHidden()
                                 .tint(C.bar)
                                 .padding(.trailing, 14)
                         }
-                        .frame(height: 45)
+                        .frame(height: 52)
                         divider
 
                         Button {
@@ -123,14 +125,14 @@ struct MyScreen: View {
                         } label: {
                             HStack(spacing: 0) {
                                 Image(systemName: "trash")
-                                    .font(.system(size: 15, weight: .medium))
+                                    .font(.system(size: 17, weight: .medium))
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 38, height: 38)
+                                    .frame(width: 44, height: 44)
                                 Text("清理缓存")
-                                    .font(.system(size: 15)).foregroundColor(titleColor)
+                                    .font(.system(size: 16.5)).foregroundColor(titleColor)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 Text(cacheSizeText)
-                                    .font(.caption.monospacedDigit())
+                                    .font(.system(size: 13).monospacedDigit())
                                     .foregroundStyle(.secondary)
                                     .padding(.trailing, 6)
                                 Image(systemName: "chevron.right")
@@ -138,7 +140,7 @@ struct MyScreen: View {
                                     .foregroundStyle(.tertiary)
                                     .padding(.trailing, 14)
                             }
-                            .frame(height: 45)
+                            .frame(height: 52)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
@@ -148,7 +150,7 @@ struct MyScreen: View {
                     }
                     .elevatedCard(cornerRadius: 13, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                     .padding(.horizontal, 12)
-                    .padding(.top, 9)
+                    .padding(.top, 10)
 
                     Spacer(minLength: 30)
                 }
@@ -157,13 +159,17 @@ struct MyScreen: View {
         }
         .navigationBarHidden(true)
         .onAppear { refreshCacheSize() }
-        .confirmationDialog("清理本地临时缓存与下载附件？不会退出登录或清除监控收藏。", isPresented: $confirmClearCache, titleVisibility: .visible) {
+        .alert("清理缓存", isPresented: $confirmClearCache) {
+            Button("取消", role: .cancel) {}
             Button("立即清理", role: .destructive) { clearLocalCache() }
-            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清理本地临时缓存与下载附件，不会退出登录或清除监控收藏。")
         }
-        .confirmationDialog("是否确认退出当前账号？", isPresented: $confirmExit, titleVisibility: .visible) {
-            Button("退出登录", role: .destructive) { app.logout() }
+        .alert("退出登录", isPresented: $confirmExit) {
             Button("取消", role: .cancel) {}
+            Button("退出登录", role: .destructive) { app.logout() }
+        } message: {
+            Text("是否确认退出当前账号？")
         }
         .push(isPresented: $showAbout) {
             AboutScreen().navigationBarHidden(true)
@@ -177,7 +183,7 @@ struct MyScreen: View {
     }
 
     private var divider: some View {
-        Rectangle().fill(lineColor.opacity(0.75)).frame(height: 0.5).padding(.leading, 44)
+        Rectangle().fill(lineColor.opacity(0.65)).frame(height: 0.5).padding(.leading, 48)
     }
 
     private func menuRow(_ title: String, _ icon: String,
@@ -186,9 +192,9 @@ struct MyScreen: View {
             HStack(spacing: 0) {
                 Image(icon)
                     .resizable().scaledToFit()
-                    .padding(10).frame(width: 38, height: 38)
+                    .padding(11).frame(width: 44, height: 44)
                 Text(title)
-                    .font(.system(size: 15)).foregroundColor(titleColor)
+                    .font(.system(size: 16.5)).foregroundColor(titleColor)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if showArrow {
                     Image(systemName: "chevron.right")
@@ -197,7 +203,7 @@ struct MyScreen: View {
                         .padding(.trailing, 14)
                 }
             }
-            .frame(height: 45)
+            .frame(height: 52)
             .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))

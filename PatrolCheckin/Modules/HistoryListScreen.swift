@@ -249,7 +249,7 @@ struct HistoryListScreen: View {
             .font(.caption)
             .padding(.horizontal, 12)
             .frame(minHeight: 34)
-            .background(Color(uiColor: .tertiarySystemGroupedBackground))
+            .background(C.cardBg)
         }
         .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         .elevatedCard(cornerRadius: 13)

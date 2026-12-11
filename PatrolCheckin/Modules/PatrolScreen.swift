@@ -480,7 +480,7 @@ struct PatrolScreen: View {
             patrolSegmentedBar
                 .padding(.horizontal, 28)
                 .padding(.vertical, 8)
-                .background(Color(uiColor: .systemGroupedBackground))
+                .background(C.bg)
 
             // 列表
             TimelineView(.everyMinute) { clock in
@@ -515,17 +515,17 @@ struct PatrolScreen: View {
                 .transaction { $0.animation = nil }
                 .refreshable { await refreshTasks() }
                 .accessibilityIdentifier("patrol-task-list")
-                .background(Color(uiColor: .systemGroupedBackground))
+                .background(C.bg)
             }
         }
-        .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
+        .background(C.bg, ignoresSafeAreaEdges: .bottom)
     }
 
     private var shiftListRowBackground: Color {
         if #available(iOS 16.0, *) {
             return .clear
         } else {
-            return Color(uiColor: .systemGroupedBackground)
+            return C.bg
         }
     }
 
@@ -631,10 +631,10 @@ struct PatrolScreen: View {
 
             HStack(spacing: 0) {
                 Text(s.name)
-                    .font(.system(size: 15, weight: .bold))
+                    .font(.system(size: 16.5, weight: .bold))
                     .foregroundColor(C.text)
                     .padding(.leading, 12)
-                    .frame(height: 30, alignment: .leading)
+                    .frame(height: 32, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(phase.rawValue)
@@ -698,8 +698,19 @@ struct PatrolDetailScreen: View {
     @State private var showReport = false
     @State private var detailsError: String?
     @State private var loadingDetails = true
+    private enum QuickPhotoSource: String, Identifiable {
+        case camera, library
+        var id: String { rawValue }
+    }
+
     @State private var showRemarks = false
-    @State private var showImages = false
+    @State private var quickPhotoSource: QuickPhotoSource?
+    @State private var cameraCapturedPhotos: [UIImage] = []
+    @State private var uploadingPhotos = false
+    @State private var uploadingPhotoCount = 0
+    @State private var uploadedPhotoCount = 0
+    @State private var failedUploadPhotos: [UIImage] = []
+    @State private var photoUploadError: String?
     @State private var confirmSubmission = false
     @State private var pendingRemarks = ""
     @State private var submissionMessage: String?
@@ -727,17 +738,17 @@ struct PatrolDetailScreen: View {
                     .disabled(submittingShift)
                     Spacer()
                     Text("任务详情")
-                        .font(.system(size: 16.5, weight: .semibold)).foregroundColor(.white)
+                        .font(.system(size: 17.5, weight: .semibold)).foregroundColor(.white)
                         .frame(height: 46)
                     Spacer()
                     Color.clear.frame(width: 50, height: 44)
                 }
 
                 Text(s?.name ?? "")
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundColor(.white)
                     .padding(.horizontal, 24)
-                    .frame(height: 28, alignment: .leading)
+                    .frame(height: 30, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text("任务时间：" + (s?.rangeText ?? ""))
@@ -884,8 +895,21 @@ struct PatrolDetailScreen: View {
         .push(isPresented: $showReport) {
             FaultReportScreen(patrolRecordID: shiftId).environmentObject(app)
         }
-        .push(isPresented: $showImages) {
-            RemarkImageScreen(recordId: shiftId).environmentObject(app)
+        .sheet(item: $quickPhotoSource, onDismiss: {
+            if !cameraCapturedPhotos.isEmpty {
+                let batch = cameraCapturedPhotos
+                cameraCapturedPhotos = []
+                Task { await uploadSupplementPhotos(batch) }
+            }
+        }) { source in
+            if source == .camera {
+                CameraPicker(images: $cameraCapturedPhotos, useCamera: true)
+            } else {
+                MultiPhotoLibraryPicker { picked in
+                    guard !picked.isEmpty else { return }
+                    Task { await uploadSupplementPhotos(picked) }
+                }
+            }
         }
         .push(item: $equipmentPoint) { point in
             if let shift {
@@ -1004,7 +1028,7 @@ struct PatrolDetailScreen: View {
                             .foregroundColor(C.bar)
                     }
                     Text(p.name)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(C.text)
                         .lineLimit(1)
                 }
@@ -1062,10 +1086,93 @@ struct PatrolDetailScreen: View {
     }
 
     @ViewBuilder
+    private var photoUploadStatusBanner: some View {
+        if uploadingPhotos {
+            HStack(spacing: 8) {
+                ProgressView().scaleEffect(0.8)
+                Text("正在上传 \(max(1, uploadingPhotoCount)) 张现场照片…")
+                    .font(.footnote.weight(.medium))
+                    .foregroundColor(C.text)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(C.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(C.cardHairline, lineWidth: 0.6))
+            .padding(.horizontal, 12)
+        } else if !failedUploadPhotos.isEmpty {
+            HStack(spacing: 10) {
+                if let thumb = failedUploadPhotos.first {
+                    Image(uiImage: thumb)
+                        .resizable().scaledToFill()
+                        .frame(width: 34, height: 34)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(failedUploadPhotos.count) 张照片上传失败")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(C.errorText)
+                    if let photoUploadError {
+                        Text(photoUploadError)
+                            .font(.caption2)
+                            .foregroundColor(C.sub)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                Button("重试") {
+                    let retryBatch = failedUploadPhotos
+                    Task { await uploadSupplementPhotos(retryBatch) }
+                }
+                .font(.footnote.weight(.semibold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(C.bar, in: Capsule())
+                Button {
+                    failedUploadPhotos = []
+                    photoUploadError = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundColor(C.sub)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除待传照片")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(C.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(C.dangerRed.opacity(0.35), lineWidth: 0.7))
+            .padding(.horizontal, 12)
+        }
+    }
+
+    private func uploadSupplementPhotos(_ batch: [UIImage]) async {
+        guard !uploadingPhotos, !batch.isEmpty, !shiftId.isEmpty else { return }
+        uploadingPhotos = true
+        uploadingPhotoCount = batch.count
+        photoUploadError = nil
+        defer { uploadingPhotos = false }
+        do {
+            try await PatrolPhotoUploader.upload(batch, recordId: shiftId)
+            uploadedPhotoCount += batch.count
+            failedUploadPhotos = []
+            photoUploadError = nil
+            Haptics.success()
+            app.show("已补充 \(batch.count) 张现场照片 ✓")
+        } catch {
+            failedUploadPhotos = batch
+            photoUploadError = error.localizedDescription
+            app.show("照片上传失败，可一键重试")
+        }
+    }
+
+    @ViewBuilder
     private func patrolBottomBar(shift s: Shift?) -> some View {
         if #available(iOS 26.0, *) {
             // iOS 26 / 27: 分体式悬浮双胶囊液态玻璃工具栏
             VStack(spacing: 6) {
+                photoUploadStatusBanner
                 if let submissionMessage {
                     Text(submissionMessage)
                         .font(.footnote)
@@ -1114,6 +1221,8 @@ struct PatrolDetailScreen: View {
         } else {
             // iOS 15–25: 经典全宽贴底磨砂工具栏（顶部 0.5pt 细分隔线 + 右侧圆角主按钮）
             VStack(spacing: 0) {
+                photoUploadStatusBanner
+                    .padding(.bottom, (uploadingPhotos || !failedUploadPhotos.isEmpty) ? 6 : 0)
                 if let submissionMessage {
                     Text(submissionMessage)
                         .font(.footnote)
@@ -1121,7 +1230,7 @@ struct PatrolDetailScreen: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground))
+                        .background(C.surface)
                 }
                 Rectangle()
                     .fill(C.line)
@@ -1170,11 +1279,49 @@ struct PatrolDetailScreen: View {
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
         .disabled(store.demonstration)
-        Button { showImages = true } label: {
-            bottomItem("图片补充", "add_iv")
+        Menu {
+            if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                Button {
+                    cameraCapturedPhotos = []
+                    quickPhotoSource = .camera
+                } label: {
+                    Label("拍照直接上传", systemImage: "camera")
+                }
+            }
+            Button {
+                quickPhotoSource = .library
+            } label: {
+                Label("从相册选择上传", systemImage: "photo.on.rectangle.angled")
+            }
+            if !failedUploadPhotos.isEmpty {
+                Divider()
+                Button {
+                    let retryBatch = failedUploadPhotos
+                    Task { await uploadSupplementPhotos(retryBatch) }
+                } label: {
+                    Label("重试失败的 \(failedUploadPhotos.count) 张照片", systemImage: "arrow.clockwise")
+                }
+            }
+        } label: {
+            if uploadingPhotos {
+                VStack(spacing: 2) {
+                    ProgressView().scaleEffect(0.75).frame(height: 20)
+                    Text("上传中…")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(C.bar)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Capsule())
+            } else {
+                bottomItem(
+                    uploadedPhotoCount > 0 ? "已传\(uploadedPhotoCount)张" : "图片补充",
+                    "add_iv",
+                    highlight: uploadedPhotoCount > 0
+                )
+            }
         }
-        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
-        .disabled(store.demonstration)
+        .disabled(store.demonstration || uploadingPhotos)
         Button { showRemarks = true } label: {
             bottomItem("填写备注", "moudle_patrol_task_remark")
         }
@@ -1182,14 +1329,15 @@ struct PatrolDetailScreen: View {
         .disabled(store.demonstration)
     }
 
-    private func bottomItem(_ title: String, _ image: String) -> some View {
+    private func bottomItem(_ title: String, _ image: String, highlight: Bool = false) -> some View {
         VStack(spacing: 2) {
             Image(image)
+                .renderingMode(.original)
                 .resizable().scaledToFit()
                 .frame(height: 20)
             Text(title)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(C.sub)
+                .font(.system(size: 11, weight: highlight ? .semibold : .medium))
+                .foregroundColor(highlight ? C.bar : C.sub)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
         }

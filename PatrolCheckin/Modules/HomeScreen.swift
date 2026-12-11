@@ -151,28 +151,28 @@ struct HomeScreen: View {
                                     stat("已提交", "moudle_com_count", store.submitted)
                                 }
                                 .padding(.horizontal, 12)
-                                .frame(height: 46)
+                                .frame(height: 50)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.98))
                             .padding(.top, 2)
                         }
                     }
-                    .frame(height: 110, alignment: .top)
+                    .frame(height: 118, alignment: .top)
                     .background { HeaderArtwork(asset: "moudle_main_title_bg", bottomCornerRadius: 14) }
 
                     currentTaskCard
                         .padding(.horizontal, 12)
                         .padding(.top, -12)
-                        .padding(.bottom, 7)
+                        .padding(.bottom, 8)
 
                     moduleGrid
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 9)
                         .padding(.horizontal, 6)
                         .frame(maxWidth: .infinity)
                         .elevatedCard(cornerRadius: 13, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                         .padding(.horizontal, 12)
-                        .padding(.bottom, 8)
+                        .padding(.bottom, 9)
 
                     HomePlantReadings(unit: app.unit, refreshTrigger: pullRefreshTick) { row in
                         destination = .pointHistory(id: row.pointId, name: row.name)
@@ -191,7 +191,7 @@ struct HomeScreen: View {
                 await store.load(unit: app.unit, date: app.date, isAggregate: false)
             }
         }
-        .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
+        .background(C.bg, ignoresSafeAreaEdges: .bottom)
         .navigationBarHidden(true)
         .push(item: $destination) { target in
             moduleView(for: target)
@@ -228,7 +228,7 @@ struct HomeScreen: View {
                 .padding(.top, -18)
                 .padding(.bottom, 4)
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(C.bg)
     }
 
     private var moduleGrid: some View {
@@ -303,10 +303,10 @@ struct HomeScreen: View {
                     HeaderGlassPill(subtlePillOnLegacy: true) {
                         HStack(spacing: 6) {
                             Text(app.isAggregateUnit ? "当前单位" : "当前厂区")
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.80))
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.76))
                             Text(app.unitName)
-                                .font(.subheadline.weight(.semibold))
+                                .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
                             if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
@@ -379,18 +379,33 @@ struct HomeScreen: View {
             Button {
                 destination = .patrol
             } label: {
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
                         if store.duration.isEmpty && store.currentTask.isEmpty {
-                            taskLine("当前任务", value: "暂无")
+                            Text("当前暂无进行中的巡检任务")
+                                .font(.system(size: 15.5, weight: .medium))
+                                .foregroundColor(C.text)
+                            Text("点击进入今日巡检任务列表")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(C.sub)
                         } else {
-                            taskLine("当前时段", value: store.duration.isEmpty ? "暂无" : store.duration)
-                            taskLine("任务名称", value: store.currentTask.isEmpty ? "暂无任务" : store.currentTask)
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(C.bar)
+                                    .frame(width: 7, height: 7)
+                                Text(store.currentTask.isEmpty ? "当前巡检任务" : store.currentTask)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundColor(C.text)
+                                    .lineLimit(1)
+                            }
+                            Text("当前时段  " + (store.duration.isEmpty ? "—" : store.duration))
+                                .font(.system(size: 13).monospacedDigit())
+                                .foregroundColor(C.sub)
                         }
                     }
                     Spacer(minLength: 4)
                     Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(.tertiary)
                 }
                 .contentShape(Rectangle())
@@ -407,37 +422,28 @@ struct HomeScreen: View {
                 .accessibilityHint(error)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .elevatedCard(cornerRadius: 12, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
-    }
-
-    private func taskLine(_ label: String, value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
-            Text(label + "：").foregroundColor(C.text)
-            Text(value).foregroundColor(C.sub)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .font(.footnote)
+        .elevatedCard(cornerRadius: 13, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
     }
 
     private func stat(_ title: String, _ icon: String, _ value: Int) -> some View {
-        HStack(spacing: 4) {
-            VStack(spacing: 1) {
+        HStack(spacing: 5) {
+            VStack(spacing: 2) {
                 Image(icon).resizable().scaledToFit()
                     .frame(height: 26)
                 Text(title)
-                    .font(.system(size: 12, weight: .medium)).foregroundColor(.white.opacity(0.92))
+                    .font(.system(size: 12, weight: .medium)).foregroundColor(.white.opacity(0.88))
             }
             .frame(maxWidth: .infinity)
             Text(store.loadError == nil ? String(value) : "—")
-                .font(.system(size: 20, weight: .semibold))
+                .font(.system(size: 24, weight: .bold))
                 .monospacedDigit()
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(height: 44)
+        .frame(height: 48)
         .frame(maxWidth: .infinity)
     }
 
@@ -449,17 +455,17 @@ struct HomeScreen: View {
             }
             destination = target
         } label: {
-            VStack(spacing: 3) {
+            VStack(spacing: 5) {
                 Image(icon).resizable().scaledToFit()
-                    .frame(width: 30, height: 30)
+                    .frame(width: 34, height: 34)
                     .accessibilityHidden(true)
                 Text(title)
-                    .font(.caption)
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(C.text)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, minHeight: 48)
+            .frame(maxWidth: .infinity, minHeight: 54)
             .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
@@ -531,7 +537,7 @@ private struct HomeAggregateOverview: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Label("下属厂区运行监测", systemImage: "building.2.fill")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(C.text)
                     if !plants.isEmpty {
                         Text("\(plants.count) 座")
@@ -626,7 +632,7 @@ private struct HomeAggregateOverview: View {
             .padding(.bottom, 16)
         }
         .padding(.top, 6)
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(C.bg)
         .task(id: [unit, String(showsRunOverview), String(app.foregroundRefresh), String(refreshTrigger)]) {
             await load()
         }
@@ -636,7 +642,7 @@ private struct HomeAggregateOverview: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("运行总览", systemImage: "waveform.path.ecg")
-                    .font(.subheadline.weight(.semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(C.text)
                 Spacer()
                 Text("实时汇总")
@@ -684,7 +690,7 @@ private struct HomeAggregateOverview: View {
                     .lineLimit(1)
             }
             Text(value)
-                .font(.system(size: 18, weight: .bold))
+                .font(.system(size: 21, weight: .bold))
                 .monospacedDigit()
                 .foregroundStyle(.primary)
                 .lineLimit(1)
@@ -728,15 +734,15 @@ private struct HomeAggregateOverview: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Text(item.name)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 16.5, weight: .semibold))
+                        .foregroundStyle(C.text)
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     HStack(spacing: 3) {
                         Image(systemName: "drop.fill")
                             .font(.system(size: 10))
                         Text("\(item.flow) m³/h")
-                            .font(.caption.weight(.semibold))
+                            .font(.system(size: 13, weight: .semibold))
                             .monospacedDigit()
                     }
                     .foregroundStyle(C.bar)
@@ -781,7 +787,7 @@ private struct HomeAggregateOverview: View {
                 }
                 .padding(.vertical, 7)
                 .padding(.horizontal, 10)
-                .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10))
             }
             .padding(11)
         }

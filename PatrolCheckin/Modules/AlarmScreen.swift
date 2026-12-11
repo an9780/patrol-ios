@@ -344,11 +344,13 @@ struct AlarmScreen: View {
         .task(id: [app.unit, String(app.foregroundRefresh)]) { await reload() }
         .onChange(of: start) { _ in Task { await reload() } }
         .onChange(of: end) { _ in Task { await reload() } }
-        .confirmationDialog("确认这条报警？", isPresented: $showConfirmation, titleVisibility: .visible) {
+        .alert("确认报警", isPresented: $showConfirmation) {
+            Button("取消", role: .cancel) {}
             Button("确认报警") {
                 if let id = alarmToConfirm { Task { await confirmAlarm(id) } }
             }
-            Button("取消", role: .cancel) {}
+        } message: {
+            Text("确认将这条报警标记为已确认？")
         }
     }
 
@@ -389,8 +391,8 @@ struct AlarmScreen: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
                     Text(levelName(Net.str(d, "alarmLevel")))
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(state == "0" ? C.dangerRed : .primary)
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundColor(state == "0" ? C.dangerRed : C.text)
                     let cat = categoryName(d)
                     if !cat.isEmpty {
                         Text(cat)
@@ -405,8 +407,8 @@ struct AlarmScreen: View {
 
                 Text(Net.str(d, "describe").isEmpty
                      ? Net.str(d, "content") : Net.str(d, "describe"))
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 15.5))
+                    .foregroundStyle(C.text)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 HStack {

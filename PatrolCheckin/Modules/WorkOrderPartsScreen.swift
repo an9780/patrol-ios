@@ -39,18 +39,22 @@ struct WorkOrderPartsScreen: View {
                                       || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                     .disabled(saving)
-                    .confirmationDialog("将备件登记到\(equipment.name)？", isPresented: $confirmSave) {
-                        Button("确认保存") { Task { await save(for: equipment) } }
+                    .alert("登记备件", isPresented: $confirmSave) {
                         Button("取消", role: .cancel) {}
+                        Button("确认保存") { Task { await save(for: equipment) } }
+                    } message: {
+                        Text("确认将备件登记到「\(equipment.name)」？")
                     }
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
+            .hideScrollBackground()
+            .background(C.bg)
             .softScrollEdges(.vertical)
             .refreshable { if let equipment { await load(equipment.id) } }
             .dismissKeyboardOnDrag()
         }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .push(isPresented: $choosingEquipment) {

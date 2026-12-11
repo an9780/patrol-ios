@@ -209,7 +209,7 @@ struct ProductionMonitoringScreen: View {
                 }
             }
         )
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
@@ -269,6 +269,8 @@ struct ProductionMonitoringScreen: View {
                 }
             }
             .listStyle(.plain)
+            .hideScrollBackground()
+            .background(C.bg)
             .softScrollEdges(.vertical)
             .refreshable { await load(page: 1) }
         }
@@ -297,6 +299,8 @@ struct ProductionMonitoringScreen: View {
                 ForEach(filteredCentralPoints) { readingLink($0) }
             }
             .listStyle(.plain)
+            .hideScrollBackground()
+            .background(C.bg)
             .softScrollEdges(.vertical)
             .refreshable { await loadGroupPoints() }
         }
@@ -307,16 +311,17 @@ struct ProductionMonitoringScreen: View {
         NavigationLink {
             PointHistoryScreen(pointId: point.id, pointName: point.name).hideTabBar()
         } label: {
-            HStack(spacing: 9) {
+            HStack(spacing: 10) {
                 PlantReadingIcon(name: point.name)
                 Text(point.name)
-                    .font(.subheadline)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundColor(C.text)
                 Spacer()
                 PlantReadingValue(name: point.name, value: point.value, digital: point.digital)
-                    .font(.subheadline)
             }
-            .frame(minHeight: 36)
+            .frame(minHeight: 46)
         }
+        .listRowBackground(C.surface)
     }
 
     private func loadGroups() async {

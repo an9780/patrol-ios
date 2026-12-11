@@ -30,7 +30,7 @@ ditto "$app" "$stage/Payload/PatrolCheckin.app"
 (cd "$stage" && /usr/bin/zip -qr -y "$stage/current.ipa" Payload)
 unzip -tq "$stage/current.ipa"
 cp "$stage/current.ipa" "$out/PatrolCheckin-unsigned.ipa"
-(cd "$out" && /usr/bin/zip -q -0 Operations-Management-1.20.zip PatrolCheckin-unsigned.ipa)
+(cd "$out" && /usr/bin/zip -q -0 Operations-Management-1.21.zip PatrolCheckin-unsigned.ipa)
 ditto -c -k --keepParent PatrolCheckin.xcodeproj "$out/XcodeProject.zip"
 (cd "$out" && shasum -a 256 PatrolCheckin-unsigned.ipa > SHA256.txt)
 printf '%s\n' "$revision" > "$out/commit.txt"

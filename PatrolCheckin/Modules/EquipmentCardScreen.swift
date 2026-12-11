@@ -36,9 +36,9 @@ struct EquipmentCardScreen: View {
                 .padding(.top, 10)
                 .padding(.bottom, 20)
             }
-            .background(Color(uiColor: .systemGroupedBackground))
+            .background(C.bg)
         }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .task(id: [equipmentId, String(app.foregroundRefresh)]) { await reload() }
     }
@@ -207,15 +207,17 @@ struct EquipmentCardScreen: View {
         VStack(spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(label)
-                    .foregroundColor(.secondary)
+                    .font(.system(size: 14))
+                    .foregroundColor(C.sub)
                     .frame(minWidth: 78, alignment: .leading)
                 Text(value.isEmpty ? "—" : value)
+                    .font(.system(size: 15.5))
+                    .foregroundColor(C.text)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .font(.subheadline)
             .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .padding(.vertical, 11)
             if showDivider {
                 Divider().padding(.leading, 12)
             }
@@ -233,16 +235,16 @@ struct EquipmentCardScreen: View {
                         let problem = value(record, "problemcontent")
                         let result = value(record, "problemresult")
                         Text(problem.isEmpty ? value(record, "contents") : problem)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundStyle(C.text)
                         if !result.isEmpty {
                             Text(result)
-                                .font(.footnote)
-                                .foregroundColor(.secondary)
+                                .font(.system(size: 13.5))
+                                .foregroundColor(C.sub)
                         }
                         Text(value(record, "insdt"))
                             .font(.caption)
-                            .foregroundColor(.secondary)
+                            .foregroundColor(C.sub)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
@@ -304,14 +306,17 @@ struct EquipmentCardScreen: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 PlantReadingIcon(name: name)
-                Text(name).frame(maxWidth: .infinity, alignment: .leading)
+                Text(name)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundColor(C.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 reading()
             }
-            .font(.subheadline)
             .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .padding(.vertical, 11)
+            .frame(minHeight: 48)
             if showDivider {
-                Divider().padding(.leading, 48)
+                Divider().padding(.leading, 54)
             }
         }
         .contentShape(Rectangle())

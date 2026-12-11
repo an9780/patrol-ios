@@ -18,34 +18,39 @@ enum C {
     }
 
     static let bar = adaptive(light: 0x2748F1, dark: 0x3D6EF7)
-    static let headerTop = adaptive(light: 0x2F56F6, dark: 0x0C0C0E)
-    static let headerBottom = adaptive(light: 0x2748F1, dark: 0x000000)
+    static let headerTop = adaptive(light: 0x2F56F6, dark: 0x19191B)
+    static let headerBottom = adaptive(light: 0x2748F1, dark: 0x111111)
     static var headerGradient: LinearGradient {
         LinearGradient(colors: [headerTop, headerBottom], startPoint: .top, endPoint: .bottom)
     }
     static let blue = adaptive(light: 0x419DE4, dark: 0x58B4F8)
-    static let gradStart = adaptive(light: 0x4C76F8, dark: 0x16181D)
-    static let gradEnd = adaptive(light: 0x2541EF, dark: 0x000000)
-    static let surface = Color(uiColor: .secondarySystemGroupedBackground)
-    static let pointUncom = Color(uiColor: .secondarySystemGroupedBackground)
-    static let pointCom = adaptive(light: 0xE2EDFB, dark: 0x1B2B45)
+    static let gradStart = adaptive(light: 0x4C76F8, dark: 0x1E2026)
+    static let gradEnd = adaptive(light: 0x2541EF, dark: 0x111111)
+    static let bgUIColor = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 17/255, green: 17/255, blue: 17/255, alpha: 1) // #111111 WeChat matte dark charcoal
+            : .systemGroupedBackground
+    }
+    static let surface = adaptive(light: 0xFFFFFF, dark: 0x191919)
+    static let pointUncom = surface
+    static let pointCom = adaptive(light: 0xE2EDFB, dark: 0x1E2E48)
     static let pointArea = Color(uiColor: .secondaryLabel)
     static let errorYellow = Color(hex: 0xFF8400)
     static let grayText = Color(uiColor: .tertiaryLabel)
     static let tabSel = bar
     static let tabUnsel = Color(uiColor: .secondaryLabel)
-    static let doingBg = adaptive(light: 0xE5F0FF, dark: 0x1B2C4A)
+    static let doingBg = adaptive(light: 0xE5F0FF, dark: 0x1D2E4C)
     static let tabTextGray = Color(uiColor: .tertiaryLabel)
     static let line = Color(uiColor: .separator)
-    static let text = Color(uiColor: .label)
-    static let sub = Color(uiColor: .secondaryLabel)
-    static let bg = Color(uiColor: .systemGroupedBackground)
+    static let text = adaptive(light: 0x1C1C1E, dark: 0xEAEAEF)
+    static let sub = adaptive(light: 0x6C6C70, dark: 0x8E8E93)
+    static let bg = Color(uiColor: bgUIColor)
     // 兼容旧代码里的名字
     static let cyan = blue
     static let greenBar = bar
-    static let cardBg = Color(uiColor: .tertiarySystemGroupedBackground)
+    static let cardBg = adaptive(light: 0xF2F2F7, dark: 0x242426)
     static let cardBorder = Color(uiColor: .separator)
-    static let cardHairline = adaptive(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.055, darkAlpha: 0.10)
+    static let cardHairline = adaptive(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.055, darkAlpha: 0.075)
     static let blueDark = headerBottom
     // Semantic status accents (high-contrast in both Light & Dark Mode)
     static let okGreen = adaptive(light: 0x0E8F4E, dark: 0x32D74B)
@@ -447,6 +452,13 @@ struct PatrolCheckinApp: App {
         if #unavailable(iOS 26.0) {
             let tabAppearance = UITabBarAppearance()
             tabAppearance.configureWithDefaultBackground()
+            let fontAttrs: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 10, weight: .medium)]
+            for layout in [tabAppearance.stackedLayoutAppearance, tabAppearance.inlineLayoutAppearance, tabAppearance.compactInlineLayoutAppearance] {
+                layout.normal.titleTextAttributes = fontAttrs
+                layout.selected.titleTextAttributes = fontAttrs
+                layout.normal.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -2)
+                layout.selected.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -2)
+            }
             UITabBar.appearance().standardAppearance = tabAppearance
             UITabBar.appearance().scrollEdgeAppearance = tabAppearance
         }
@@ -872,38 +884,67 @@ struct MainTabView: View {
             }
     }
 
+    private static let compactTabIcons: [String: UIImage] = {
+        let config = UIImage.SymbolConfiguration(pointSize: 16, weight: .regular, scale: .medium)
+        var map: [String: UIImage] = [:]
+        for name in ["house", "wrench", "chart.bar", "person"] {
+            if let img = UIImage(systemName: name, withConfiguration: config)?.withRenderingMode(.alwaysTemplate) {
+                map[name] = img
+            }
+        }
+        return map
+    }()
+
+    private func tabLabel(_ title: String, systemName: String) -> Label<Text, Image> {
+        Label {
+            Text(title)
+        } icon: {
+            Image(uiImage: Self.compactTabIcons[systemName] ?? UIImage())
+                .renderingMode(.template)
+        }
+    }
+
     @ViewBuilder
     private var tabScaffold: some View {
         if #available(iOS 18.0, *) {
-            // iOS 18–27: Modern SwiftUI `Tab` API -> genuine native iOS 26/27 draggable Liquid Glass TabBar!
+            // iOS 18–27: Modern SwiftUI `Tab` API -> genuine native iOS 26/27 draggable Liquid Glass TabBar,
+            // slimmed down with compact 2-char titles & lightweight 16pt outline icons (WeChat proportions).
             TabView(selection: $tabRouter.selected) {
-                Tab("主页", systemImage: "house", value: 0) {
+                Tab(value: 0) {
                     tabNav { HomeScreen() }
+                } label: {
+                    tabLabel("主页", systemName: "house")
                 }
-                Tab("异常处理", systemImage: "wrench.and.screwdriver", value: 1) {
+                Tab(value: 1) {
                     tabNav { FaultScreen() }
+                } label: {
+                    tabLabel("异常", systemName: "wrench")
                 }
-                Tab("生产监视", systemImage: "chart.bar", value: 2) {
+                Tab(value: 2) {
                     tabNav { ProductionMonitoringScreen() }
+                } label: {
+                    tabLabel("监视", systemName: "chart.bar")
                 }
-                Tab("我的", systemImage: "person", value: 3) {
+                Tab(value: 3) {
                     tabNav { MyScreen() }
+                } label: {
+                    tabLabel("我的", systemName: "person")
                 }
             }
         } else if #available(iOS 16.0, *) {
             // iOS 16–17: Native TabView with per-tab NavigationStack & classic frosted UITabBar.
             TabView(selection: $tabRouter.selected) {
                 tabNav { HomeScreen() }
-                    .tabItem { Label("主页", systemImage: "house") }
+                    .tabItem { tabLabel("主页", systemName: "house") }
                     .tag(0)
                 tabNav { FaultScreen() }
-                    .tabItem { Label("异常处理", systemImage: "wrench.and.screwdriver") }
+                    .tabItem { tabLabel("异常", systemName: "wrench") }
                     .tag(1)
                 tabNav { ProductionMonitoringScreen() }
-                    .tabItem { Label("生产监视", systemImage: "chart.bar") }
+                    .tabItem { tabLabel("监视", systemName: "chart.bar") }
                     .tag(2)
                 tabNav { MyScreen() }
-                    .tabItem { Label("我的", systemImage: "person") }
+                    .tabItem { tabLabel("我的", systemName: "person") }
                     .tag(3)
             }
         } else {
@@ -912,19 +953,19 @@ struct MainTabView: View {
                 TabView(selection: $tabRouter.selected) {
                     HomeScreen()
                         .navigationBarHidden(true)
-                        .tabItem { Label("主页", systemImage: "house") }
+                        .tabItem { tabLabel("主页", systemName: "house") }
                         .tag(0)
                     FaultScreen()
                         .navigationBarHidden(true)
-                        .tabItem { Label("异常处理", systemImage: "wrench.and.screwdriver") }
+                        .tabItem { tabLabel("异常", systemName: "wrench") }
                         .tag(1)
                     ProductionMonitoringScreen()
                         .navigationBarHidden(true)
-                        .tabItem { Label("生产监视", systemImage: "chart.bar") }
+                        .tabItem { tabLabel("监视", systemName: "chart.bar") }
                         .tag(2)
                     MyScreen()
                         .navigationBarHidden(true)
-                        .tabItem { Label("我的", systemImage: "person") }
+                        .tabItem { tabLabel("我的", systemName: "person") }
                         .tag(3)
                 }
                 .navigationBarHidden(true)
@@ -959,7 +1000,7 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
             var responder: UIResponder? = self
             while let current = responder {
                 if let navigation = (current as? UINavigationController) ?? (current as? UIViewController)?.navigationController {
-                    navigation.view.backgroundColor = .systemGroupedBackground
+                    navigation.view.backgroundColor = C.bgUIColor
                     attachedNavigation = navigation
                     navigation.interactivePopGestureRecognizer?.isEnabled = true
                     navigation.interactivePopGestureRecognizer?.delegate = self
@@ -1134,7 +1175,7 @@ struct HeaderArtwork: View {
             ZStack {
                 if colorScheme == .dark {
                     LinearGradient(
-                        colors: [Color(hex: 0x12141A), Color(hex: 0x050507)],
+                        colors: [C.headerTop, Color(hex: 0x16171B), Color(hex: 0x111111)],
                         startPoint: .top, endPoint: .bottom
                     )
                     Image(asset)
@@ -1142,10 +1183,12 @@ struct HeaderArtwork: View {
                         .scaledToFill()
                         .frame(width: bounds.size.width, height: bounds.size.height)
                         .clipped()
-                        .opacity(0.16)
+                        .saturation(0.25)
+                        .opacity(0.08)
                         .mask(LinearGradient(stops: [
                             .init(color: .clear, location: 0),
-                            .init(color: .black, location: 0.45)
+                            .init(color: .black, location: 0.48),
+                            .init(color: .clear, location: 1.0)
                         ], startPoint: .top, endPoint: .bottom))
                 } else {
                     C.headerTop
@@ -1181,7 +1224,7 @@ struct BlueHeader: View {
     var body: some View {
         ZStack {
             Text(title)
-                .font(.system(size: 16.5, weight: .semibold)).foregroundColor(.white)
+                .font(.system(size: 17.5, weight: .semibold)).foregroundColor(.white)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 .padding(.horizontal, 56)

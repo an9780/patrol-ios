@@ -181,7 +181,7 @@ struct MaintainScreen: View {
                 }
             }
         }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .task(id: "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)") {
             await reload()
@@ -196,8 +196,8 @@ struct MaintainScreen: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text(name.isEmpty ? (row.subtitle.isEmpty ? row.title : row.subtitle) : name)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(C.text)
                     .lineLimit(1)
                 Spacer(minLength: 6)
                 Text(statusText(row.status))

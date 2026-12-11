@@ -131,9 +131,11 @@ private struct PipelineAssetForm: View {
                     .disabled(edits.isEmpty || saving)
             }
         }
-        .confirmationDialog("保存对「\(asset.name)」的修改？", isPresented: $confirming, titleVisibility: .visible) {
-            Button("确认保存") { Task { await save() } }
+        .alert("保存修改", isPresented: $confirming) {
             Button("取消", role: .cancel) {}
+            Button("确认保存") { Task { await save() } }
+        } message: {
+            Text("确认保存对「\(asset.name)」的修改？")
         }
     }
 

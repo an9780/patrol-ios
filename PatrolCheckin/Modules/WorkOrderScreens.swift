@@ -69,7 +69,9 @@ struct FaultDetailScreen: View {
                 .disabled(busy)
                 if let message { Text(message).font(.footnote).foregroundStyle(.red) }
             }
-            .softScrollEdges(.bottom)
+            .hideScrollBackground()
+        .background(C.bg)
+        .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 workOrderSubmit("生成缺陷", busy: busy) { Task { await createDefect() } }
@@ -305,7 +307,9 @@ struct FaultAuditScreen: View {
                     }
                 }
             }
-            .softScrollEdges(.bottom)
+            .hideScrollBackground()
+        .background(C.bg)
+        .softScrollEdges(.bottom)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if showsForm { workflowSubmitBar }
             }
@@ -938,10 +942,12 @@ struct MaintainDetailScreen: View {
                     }
                 }
             }
-            .softScrollEdges(.vertical)
+            .hideScrollBackground()
+        .background(C.bg)
+        .softScrollEdges(.vertical)
             .refreshable { await load() }
         }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .task(id: order.id) { await load() }
         .push(isPresented: $showEntryForm) {
@@ -996,7 +1002,9 @@ private struct MaintainResultScreen: View {
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
-            .softScrollEdges(.bottom)
+            .hideScrollBackground()
+        .background(C.bg)
+        .softScrollEdges(.bottom)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -1088,7 +1096,9 @@ struct MaintainFillScreen: View {
                 }
                 if let error { Text(error).font(.footnote).foregroundStyle(.red) }
             }
-            .softScrollEdges(.bottom)
+            .hideScrollBackground()
+        .background(C.bg)
+        .softScrollEdges(.bottom)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)
             .safeAreaInset(edge: .bottom, spacing: 0) {

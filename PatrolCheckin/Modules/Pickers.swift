@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -71,6 +72,8 @@ struct UserPickerScreen: View {
                         }
                     }
                     .listStyle(.plain)
+                    .hideScrollBackground()
+                    .background(C.bg)
                     .softScrollEdges(.vertical)
                     .dismissKeyboardOnDrag()
                 }
@@ -88,7 +91,7 @@ struct UserPickerScreen: View {
                     .controlSize(.large)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
+                    .background(C.bg, ignoresSafeAreaEdges: .bottom)
                 }
             }
             .background(C.bg)
@@ -141,93 +144,76 @@ struct UserPickerScreen: View {
     }
 }
 
-// MARK: - 图片补充（AddRemarkImageActivity）
+// MARK: - 巡检照片直传 & 多选相册选择器
 
-struct RemarkImageScreen: View {
-    @EnvironmentObject var app: AppState
-    let recordId: String
-    @State private var uploadError: String?
+enum PatrolPhotoUploader {
+    @MainActor
+    static func upload(_ photos: [UIImage], recordId: String) async throws {
+        guard !recordId.isEmpty, !photos.isEmpty else { return }
+        let images = try await UIImage.uploadJPEGs(photos, quality: 0.72)
+        let timestamp = Int(Date().timeIntervalSince1970)
+        let files = images.enumerated().map { index, data in
+            Net.UploadFile(field: "filelist", filename: "IMG_\(timestamp)_\(index).jpg",
+                           mime: "image/jpeg", data: data)
+        }
+        let raw = try await Net.shared.upload(
+            "SIPAIIS_Base/base/updateFile.do",
+            fields: ["masterId": recordId, "tbName": "TB_TimeEfficiency_PatrolRecord_file",
+                     "nameSpace": "patrolrecordfile"],
+            files: files)
+        guard Net.isOK(raw) else {
+            throw APIError.message("上传未获确认：" + Net.message(raw))
+        }
+    }
+}
 
-    @State private var photos: [UIImage] = []
-    @State private var busy = false
+struct MultiPhotoLibraryPicker: UIViewControllerRepresentable {
+    var selectionLimit: Int = 0
+    let onPick: ([UIImage]) -> Void
     @Environment(\.dismiss) private var dismiss
 
-    var body: some View {
-        VStack(spacing: 0) {
-            BlueHeader(title: "补充图片", back: {
-                if !busy { dismiss() }
-            })
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label("点击下方添加或拍摄现场巡检照片", systemImage: "photo.on.rectangle.angled")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.secondary)
-
-                        PhotoGrid(photos: $photos)
-                            .frame(minHeight: 120)
-                            .disabled(busy)
-                    }
-                    .padding(14)
-                    .elevatedCard(cornerRadius: 16)
-
-                    if let error = uploadError {
-                        Text(error)
-                            .font(.footnote)
-                            .foregroundColor(.red)
-                            .padding(.horizontal, 4)
-                    }
-
-                    Button {
-                        Task { await submit() }
-                    } label: {
-                        HStack(spacing: 8) {
-                            if busy { ProgressView().tint(.white) }
-                            Text(busy ? "上传中…" : "提交照片")
-                                .font(.body.weight(.semibold))
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 34)
-                    }
-                    .adaptiveGlassButton(prominent: true, tint: C.bar)
-                    .controlSize(.large)
-                    .disabled(busy || photos.isEmpty)
-                }
-                .padding(14)
-            }
-            .softScrollEdges(.vertical)
-        }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var config = PHPickerConfiguration()
+        config.filter = .images
+        config.selectionLimit = selectionLimit
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = context.coordinator
+        return picker
     }
 
-    private func submit() async {
-        guard !busy, !recordId.isEmpty, !photos.isEmpty else { return }
-        busy = true
-        defer { busy = false }
-        uploadError = nil
-        do {
-            let selected = photos
-            let images = try await UIImage.uploadJPEGs(selected, quality: 0.72)
-            let timestamp = Int(Date().timeIntervalSince1970)
-            let files = images.enumerated().map { index, data in
-                Net.UploadFile(field: "filelist", filename: "IMG_\(timestamp)_\(index).jpg",
-                               mime: "image/jpeg", data: data)
-            }
-            let raw = try await Net.shared.upload(
-                "SIPAIIS_Base/base/updateFile.do",
-                fields: ["masterId": recordId, "tbName": "TB_TimeEfficiency_PatrolRecord_file",
-                         "nameSpace": "patrolrecordfile"],
-                files: files)
-            guard Net.isOK(raw) else {
-                uploadError = "上传未获确认：" + Net.message(raw)
+    func updateUIViewController(_ picker: PHPickerViewController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let parent: MultiPhotoLibraryPicker
+        init(parent: MultiPhotoLibraryPicker) { self.parent = parent }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            let providers = results.map(\.itemProvider).filter { $0.canLoadObject(ofClass: UIImage.self) }
+            guard !providers.isEmpty else {
+                parent.dismiss()
                 return
             }
-            Haptics.success()
-            app.show("图片已补充 ✓")
-            dismiss()
-        } catch {
-            uploadError = error.localizedDescription
+            Task { @MainActor in
+                var loaded: [UIImage] = []
+                for provider in providers {
+                    let image: UIImage? = await withCheckedContinuation { continuation in
+                        _ = provider.loadObject(ofClass: UIImage.self) { object, _ in
+                            continuation.resume(returning: object as? UIImage)
+                        }
+                    }
+                    if let image {
+                        let resized = await Task.detached(priority: .userInitiated) {
+                            image.resized(maxSide: 1600)
+                        }.value
+                        loaded.append(resized)
+                    }
+                }
+                parent.dismiss()
+                if !loaded.isEmpty {
+                    parent.onPick(loaded)
+                }
+            }
         }
     }
 }
@@ -240,7 +226,6 @@ struct PhotoGrid: View {
     }
 
     @Binding var photos: [UIImage]
-    @State private var chooseSource = false
     @State private var photoSource: Source?
 
     var body: some View {
@@ -262,12 +247,25 @@ struct PhotoGrid: View {
                         .buttonStyle(.plain)
                     }
                 }
-                Button { chooseSource = true } label: {
+                Menu {
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                        Button {
+                            photoSource = .camera
+                        } label: {
+                            Label("拍照", systemImage: "camera")
+                        }
+                    }
+                    Button {
+                        photoSource = .library
+                    } label: {
+                        Label("从相册选择", systemImage: "photo.on.rectangle")
+                    }
+                } label: {
                     Image(systemName: "camera.fill")
                         .font(.system(size: 24)).foregroundColor(C.blue)
                         .frame(width: 100, height: 100)
                         .background(
-                            Color(uiColor: .secondarySystemGroupedBackground),
+                            C.surface,
                             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                         )
                         .overlay(
@@ -275,18 +273,17 @@ struct PhotoGrid: View {
                                 .strokeBorder(C.cardBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
                         )
                 }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 8)
         }
-        .confirmationDialog("添加图片", isPresented: $chooseSource) {
-            if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                Button("拍照") { photoSource = .camera }
-            }
-            Button("从相册选择") { photoSource = .library }
-        }
         .sheet(item: $photoSource) { source in
-            CameraPicker(images: $photos, useCamera: source == .camera)
+            if source == .camera {
+                CameraPicker(images: $photos, useCamera: true)
+            } else {
+                MultiPhotoLibraryPicker { picked in
+                    photos.append(contentsOf: picked)
+                }
+            }
         }
     }
 }

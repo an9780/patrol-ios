@@ -61,26 +61,26 @@ struct HomePlantReadings: View {
                         Button {
                             onSelectReading?(row)
                         } label: {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 10) {
                                 PlantReadingIcon(name: row.name, isWaterVolume: Category.allCases[selection] == .flow)
                                 Text(row.name)
+                                    .font(.system(size: 16, weight: .medium))
                                     .foregroundColor(C.text)
                                     .fixedSize(horizontal: false, vertical: true)
                                 Spacer(minLength: 10)
                                 PlantReadingValue(name: row.name, value: row.value, digital: row.digital,
                                                   valueColor: C.text)
                                     .multilineTextAlignment(.trailing)
-                                    .frame(minWidth: 68, alignment: .trailing)
+                                    .frame(minWidth: 74, alignment: .trailing)
                             }
-                            .font(.subheadline)
-                            .frame(minHeight: 38)
-                            .padding(.vertical, 1)
+                            .frame(minHeight: 48)
+                            .padding(.vertical, 2)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         .disabled(row.pointId.isEmpty)
                         if row.id != rows.last?.id {
-                            Divider().padding(.leading, 36)
+                            Divider().padding(.leading, 42)
                         }
                     }
                 }
@@ -238,7 +238,7 @@ struct PlantReadingValue: View {
     let name: String
     let value: String
     let digital: Bool
-    var valueColor: Color = .secondary
+    var valueColor: Color = C.text
 
     nonisolated static func clean(_ value: String) -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -279,13 +279,46 @@ struct PlantReadingValue: View {
         return code == 0 || code == -1 ? .red : .green
     }
 
+    private static func splitNumberAndUnit(_ formatted: String) -> (number: String, unit: String) {
+        let numberPattern = #"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"#
+        guard let range = formatted.range(of: numberPattern, options: .regularExpression) else {
+            return (formatted, "")
+        }
+        let num = String(formatted[range])
+        let unit = String(formatted[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+        if let first = unit.first, first.isNumber || ["-", "+", ":", "."].contains(first) {
+            return (formatted, "")
+        }
+        return (num, unit)
+    }
+
     var body: some View {
         if digital {
             Circle().fill(lamp).frame(width: 22, height: 22)
                 .accessibilityLabel(Text(value.isEmpty ? "无状态" : "状态 " + value))
+        } else if value.isEmpty {
+            Text("—")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundColor(C.sub)
         } else {
-            Text(value.isEmpty ? "—" : Self.displayValue(value))
-                .monospacedDigit().foregroundColor(valueColor)
+            let formatted = Self.displayValue(value)
+            let parts = Self.splitNumberAndUnit(formatted)
+            if parts.unit.isEmpty {
+                Text(parts.number)
+                    .font(.system(size: 17.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundColor(valueColor)
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Text(parts.number)
+                        .font(.system(size: 17.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundColor(valueColor)
+                    Text(parts.unit)
+                        .font(.system(size: 12.5, weight: .regular))
+                        .foregroundColor(C.sub)
+                }
+            }
         }
     }
 }
@@ -311,7 +344,7 @@ struct PlantReadingIcon: View {
 
     var body: some View {
         Image(asset).resizable().scaledToFit()
-            .frame(width: 29, height: 29)
+            .frame(width: 32, height: 32)
             .accessibilityHidden(true)
     }
 }

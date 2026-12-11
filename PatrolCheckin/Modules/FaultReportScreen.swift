@@ -46,7 +46,7 @@ struct FaultReportScreen: View {
 
             reportForm
         }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
@@ -164,6 +164,8 @@ struct FaultReportScreen: View {
             }
             if let message { Text(message).font(.footnote).foregroundStyle(.red) }
         }
+        .hideScrollBackground()
+        .background(C.bg)
         .softScrollEdges(.bottom)
         .disabled(busy || saved)
         .safeAreaInset(edge: .bottom, spacing: 0) {

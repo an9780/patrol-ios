@@ -287,16 +287,20 @@ struct ProductionBoardScreen: View {
                                     )
                                 } label: {
                                     HStack(spacing: 8) {
-                                        Text(row.label).foregroundStyle(.primary)
+                                        Text(row.label)
+                                            .font(.system(size: 15.5, weight: .medium))
+                                            .foregroundStyle(C.text)
                                         Spacer(minLength: 12)
                                         Text(row.value)
+                                            .font(.system(size: 16.5, weight: .semibold))
                                             .monospacedDigit()
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(C.text)
                                             .multilineTextAlignment(.trailing)
                                         Image(systemName: "chevron.right")
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(.tertiary)
                                     }
+                                    .frame(minHeight: 36)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
@@ -316,10 +320,12 @@ struct ProductionBoardScreen: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .hideScrollBackground()
+            .background(C.bg)
             .softScrollEdges(.vertical)
             .refreshable { await load() }
         }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .push(item: $selectedHistory) { target in
             PointHistoryScreen(pointId: target.pointID, pointName: target.label, initialInterval: target.interval)

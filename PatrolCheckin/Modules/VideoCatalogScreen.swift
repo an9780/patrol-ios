@@ -325,11 +325,13 @@ struct VideoCatalogScreen: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .hideScrollBackground()
+            .background(C.bg)
             .softScrollEdges(.vertical)
             .refreshable { await load(first: true) }
             .dismissKeyboardOnDrag()
         }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .keyboardDoneToolbar()
         .push(item: $selectedCamera) { camera in
@@ -388,7 +390,7 @@ struct VideoCatalogScreen: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 4)
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(C.bg)
     }
 
     private var unitFilterBar: some View {
@@ -421,7 +423,7 @@ struct VideoCatalogScreen: View {
             .padding(.vertical, 6)
         }
         .padding(.bottom, 2)
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(C.bg)
     }
 
     private func cameraPlantName(_ camera: GenericRow) -> String? {
@@ -480,7 +482,7 @@ struct VideoCatalogScreen: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(C.bg)
     }
 
     private struct Search: Equatable {
@@ -838,7 +840,7 @@ private struct CameraDetail: View {
 
     var body: some View {
         ZStack {
-            (isFullscreen ? Color.black : Color(uiColor: .systemGroupedBackground))
+            (isFullscreen ? Color.black : C.bg)
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {

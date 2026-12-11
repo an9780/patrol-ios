@@ -60,10 +60,12 @@ struct KnowledgeAttachmentScreen: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .hideScrollBackground()
+            .background(C.bg)
             .softScrollEdges(.vertical)
             .refreshable { await load() }
         }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .bottom))
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationBarHidden(true)
         .task { await load() }
         .quickLookPreview($preview)

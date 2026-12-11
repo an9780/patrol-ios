@@ -87,7 +87,7 @@ struct TaskRemarksDialog: View {
                         .allowsHitTesting(false)
                 }
             }
-            .background(Color(uiColor: .tertiarySystemGroupedBackground),
+            .background(C.cardBg,
                         in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)

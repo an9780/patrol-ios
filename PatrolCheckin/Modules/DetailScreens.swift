@@ -160,6 +160,8 @@ struct HistoryDetailScreen: View {
                 if abnormal && !recordID.isEmpty { WorkOrderAttachments(masterID: recordID, abnormal: true) }
                 if (!abnormal && !loading && error == nil) || !flow.isEmpty { WorkOrderFlowSection(flow: flow) }
             }
+            .hideScrollBackground()
+            .background(C.bg)
             .softScrollEdges(.vertical)
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))

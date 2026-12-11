@@ -122,6 +122,8 @@ struct ScheduleAuditScreen: View {
                     }
                 }
             }
+            .hideScrollBackground()
+            .background(C.bg)
             .softScrollEdges(.bottom)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if !loading && loadError == nil { submitBar }
@@ -178,7 +180,7 @@ struct ScheduleAuditScreen: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
-                    .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(C.cardHairline, lineWidth: 0.6))
             }
         }
@@ -227,7 +229,7 @@ struct ScheduleAuditScreen: View {
                         .frame(minHeight: 72)
                         .hideScrollBackground()
                         .padding(4)
-                        .background(Color(uiColor: .tertiarySystemGroupedBackground),
+                        .background(C.cardBg,
                                     in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(C.cardHairline, lineWidth: 0.6))
                     if opinion.isEmpty {
@@ -356,7 +358,7 @@ struct ScheduleAuditScreen: View {
             .controlSize(.large)
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(Color(uiColor: .systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
+            .background(C.bg, ignoresSafeAreaEdges: .bottom)
         }
         .task { if users.isEmpty { await loadUsers() } }
     }
