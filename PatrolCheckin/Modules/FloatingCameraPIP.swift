@@ -17,32 +17,42 @@ final class FloatingCameraPIPManager: ObservableObject {
         let revision: UUID
     }
 
-    struct FaultDraft: Identifiable {
-        let id = UUID()
-        let text: String
-        let image: UIImage?
-        let unitId: String
-        let plantName: String
-    }
-
-    struct ScanTarget: Identifiable {
-        let id = UUID()
-        let image: UIImage
-        let unitId: String
-        let plantName: String
-        let cameraName: String
-    }
+    private static let widthFractionKey = "com.patrol.checkin.pip.widthFraction"
 
     @Published var activeStream: ActiveStream? = nil
     @Published var isMuted: Bool = true
-    @Published var isExpanded: Bool = false
+    @Published var widthFraction: CGFloat = {
+        let saved = UserDefaults.standard.double(forKey: widthFractionKey)
+        if saved >= 0.42 && saved <= 0.96 { return CGFloat(saved) }
+        return 0.66
+    }() {
+        didSet {
+            UserDefaults.standard.set(Double(widthFraction), forKey: Self.widthFractionKey)
+        }
+    }
     @Published var isPlaying: Bool = false
     @Published var statusText: String = "连接中…"
     @Published var softwareDecode: Bool = false
-    @Published var hudScanTarget: ScanTarget? = nil
-    @Published var pendingFaultDraft: FaultDraft? = nil
 
-    fileprivate var snapshotAction: ((@escaping (UIImage?) -> Void) -> Void)?
+    var sizePresetLabel: String {
+        if widthFraction < 0.54 { return "小" }
+        if widthFraction < 0.82 { return "中" }
+        return "大"
+    }
+
+    func cycleSizePreset() {
+        if widthFraction < 0.54 {
+            widthFraction = 0.68
+        } else if widthFraction < 0.82 {
+            widthFraction = 0.94
+        } else {
+            widthFraction = 0.46
+        }
+    }
+
+    func clampWidthFraction(_ value: CGFloat) -> CGFloat {
+        min(0.96, max(0.42, value))
+    }
 
     private init() {}
 
@@ -63,24 +73,9 @@ final class FloatingCameraPIPManager: ObservableObject {
     }
 
     func dismiss() {
-        snapshotAction = nil
         activeStream = nil
         isPlaying = false
         statusText = ""
-    }
-
-    func triggerAIScan() {
-        guard let action = snapshotAction, let stream = activeStream else { return }
-        Haptics.light()
-        let unitId = stream.unitId
-        let plantName = stream.plantName
-        let cameraName = stream.cameraName
-        action { [weak self] img in
-            Task { @MainActor [weak self] in
-                guard let self, let img else { return }
-                self.hudScanTarget = ScanTarget(image: img, unitId: unitId, plantName: plantName, cameraName: cameraName)
-            }
-        }
     }
 }
 
@@ -92,6 +87,8 @@ struct FloatingCameraPIPOverlay: View {
 
     @State private var anchorCorner: Corner = .topTrailing
     @State private var dragOffset: CGSize = .zero
+    @State private var pinchScale: CGFloat = 1.0
+    @State private var cornerResizeDeltaW: CGFloat = 0
     @State private var showControls = true
     @State private var hideControlsTask: Task<Void, Never>?
 
@@ -100,9 +97,11 @@ struct FloatingCameraPIPOverlay: View {
     }
 
     private func pipSize(in screen: CGSize) -> CGSize {
-        let w = manager.isExpanded
-            ? min(252, max(204, floor(screen.width * 0.62)))
-            : min(184, max(156, floor(screen.width * 0.45)))
+        let baseW = screen.width * manager.widthFraction
+        let scaledW = baseW * pinchScale + cornerResizeDeltaW
+        let minW = max(156, floor(screen.width * 0.42))
+        let maxW = max(minW, floor(screen.width * 0.96))
+        let w = clamp(floor(scaledW), min: minW, max: maxW)
         let h = floor(w * 9.0 / 16.0)
         return CGSize(width: w, height: h)
     }
@@ -113,7 +112,7 @@ struct FloatingCameraPIPOverlay: View {
                 GeometryReader { geo in
                     let size = pipSize(in: geo.size)
                     let targetPos = position(for: anchorCorner, in: geo.size, pipSize: size)
-                    pipCard(stream: stream)
+                    pipCard(stream: stream, screenWidth: geo.size.width)
                         .frame(width: size.width, height: size.height)
                         .position(
                             x: clamp(targetPos.x + dragOffset.width, min: size.width / 2 + 8, max: geo.size.width - size.width / 2 - 8),
@@ -143,42 +142,29 @@ struct FloatingCameraPIPOverlay: View {
                                     }
                                 }
                         )
+                        .simultaneousGesture(
+                            MagnificationGesture()
+                                .onChanged { value in
+                                    pinchScale = value
+                                }
+                                .onEnded { value in
+                                    let next = manager.clampWidthFraction(manager.widthFraction * value)
+                                    Haptics.selection()
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                        manager.widthFraction = next
+                                        pinchScale = 1.0
+                                    }
+                                    scheduleControlAutoHide()
+                                }
+                        )
                         .transition(.scale(scale: 0.82).combined(with: .opacity))
                 }
                 .ignoresSafeArea(.keyboard)
             }
         }
-        .fullScreenCover(item: $manager.hudScanTarget) { target in
-            IronManHUDScanView(
-                image: target.image,
-                unitId: target.unitId,
-                plantName: target.plantName,
-                sourceTitle: target.cameraName,
-                contextHint: "来自悬浮监控画中画实时抓拍",
-                onApplyFaultReport: { text, snap in
-                    manager.pendingFaultDraft = FloatingCameraPIPManager.FaultDraft(
-                        text: text,
-                        image: snap,
-                        unitId: target.unitId,
-                        plantName: target.plantName
-                    )
-                }
-            )
-        }
-        .sheet(item: $manager.pendingFaultDraft) { draft in
-            StackNavigation {
-                FaultReportScreen(
-                    initialDescription: draft.text,
-                    initialPhotos: draft.image.map { [$0] } ?? [],
-                    unitOverride: draft.unitId,
-                    unitNameOverride: draft.plantName
-                )
-                .environmentObject(app)
-            }
-        }
     }
 
-    private func pipCard(stream: FloatingCameraPIPManager.ActiveStream) -> some View {
+    private func pipCard(stream: FloatingCameraPIPManager.ActiveStream, screenWidth: CGFloat) -> some View {
         ZStack {
             Color.black
 
@@ -196,9 +182,6 @@ struct FloatingCameraPIPOverlay: View {
                         manager.softwareDecode = true
                         manager.statusText = "切换软解重连…"
                     }
-                },
-                onBindSnapshot: { action in
-                    manager.snapshotAction = action
                 }
             )
 
@@ -215,12 +198,12 @@ struct FloatingCameraPIPOverlay: View {
 
             // 顶部点位名与关闭
             VStack(spacing: 0) {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Circle()
                         .fill(manager.isPlaying ? Color(hex: 0x34D399) : Color(hex: 0xFBBF24))
                         .frame(width: 6, height: 6)
                     Text(stream.cameraName)
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
                     Spacer(minLength: 2)
@@ -231,12 +214,12 @@ struct FloatingCameraPIPOverlay: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(.white)
-                            .frame(width: 22, height: 22)
+                            .frame(width: 24, height: 24)
                             .background(Color.black.opacity(0.55), in: Circle())
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 7)
                 .padding(.top, 5)
                 .background(
                     LinearGradient(colors: [Color.black.opacity(0.65), .clear], startPoint: .top, endPoint: .bottom)
@@ -244,8 +227,8 @@ struct FloatingCameraPIPOverlay: View {
 
                 Spacer()
 
-                if showControls {
-                    HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    if showControls {
                         Button {
                             Haptics.selection()
                             manager.isMuted.toggle()
@@ -254,61 +237,85 @@ struct FloatingCameraPIPOverlay: View {
                             Image(systemName: manager.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(.white)
-                                .frame(width: 24, height: 24)
-                                .background(Color.black.opacity(0.55), in: Circle())
+                                .frame(width: 26, height: 26)
+                                .background(Color.black.opacity(0.58), in: Circle())
                         }
                         .buttonStyle(.plain)
-
-                        Button {
-                            manager.triggerAIScan()
-                        } label: {
-                            HStack(spacing: 2) {
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: 10, weight: .bold))
-                                Text("AI")
-                                    .font(.system(size: 10, weight: .bold))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 7)
-                            .frame(height: 24)
-                            .background(Color(hex: 0x0EA5E9).opacity(0.88), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!manager.isPlaying)
-
-                        Spacer(minLength: 2)
 
                         Button {
                             Haptics.selection()
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                                manager.isExpanded.toggle()
+                                manager.cycleSizePreset()
                             }
                             scheduleControlAutoHide()
                         } label: {
-                            Image(systemName: manager.isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 24, height: 24)
-                                .background(Color.black.opacity(0.55), in: Circle())
+                            HStack(spacing: 3) {
+                                Image(systemName: manager.widthFraction >= 0.82 ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                Text(manager.sizePresetLabel)
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .frame(height: 26)
+                            .background(Color.black.opacity(0.58), in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("切换小中大尺寸")
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.bottom, 5)
-                    .background(
-                        LinearGradient(colors: [.clear, Color.black.opacity(0.68)], startPoint: .top, endPoint: .bottom)
-                    )
-                    .transition(.opacity)
+
+                    Spacer(minLength: 2)
+
+                    // 常驻右下角单指拖拽无级缩放手柄（单手随时拉大拉小）
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white.opacity(showControls ? 0.92 : 0.65))
+                        .frame(width: 26, height: 26)
+                        .background(Color.black.opacity(showControls ? 0.62 : 0.36), in: Circle())
+                        .contentShape(Rectangle())
+                        .highPriorityGesture(
+                            DragGesture(minimumDistance: 2)
+                                .onChanged { value in
+                                    let isRightSide = (anchorCorner == .topTrailing || anchorCorner == .bottomTrailing) && manager.widthFraction < 0.80
+                                    let isBottom = (anchorCorner == .bottomLeading || anchorCorner == .bottomTrailing)
+                                    let dx = isRightSide ? -value.translation.width : value.translation.width
+                                    let dy = (isBottom ? -value.translation.height : value.translation.height) * 1.4
+                                    cornerResizeDeltaW = abs(dx) >= abs(dy) ? dx : dy
+                                }
+                                .onEnded { _ in
+                                    let curW = screenWidth * manager.widthFraction + cornerResizeDeltaW
+                                    let next = manager.clampWidthFraction(curW / max(1, screenWidth))
+                                    Haptics.selection()
+                                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                                        manager.widthFraction = next
+                                        cornerResizeDeltaW = 0
+                                    }
+                                    scheduleControlAutoHide()
+                                }
+                        )
+                        .accessibilityLabel("拖拽缩放画中画大小")
                 }
+                .padding(.horizontal, 7)
+                .padding(.bottom, 6)
+                .background(
+                    LinearGradient(colors: [.clear, Color.black.opacity(showControls ? 0.68 : 0.22)], startPoint: .top, endPoint: .bottom)
+                )
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.26), lineWidth: 1)
+                .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(0.36), radius: 12, x: 0, y: 6)
+        .shadow(color: Color.black.opacity(0.38), radius: 14, x: 0, y: 6)
         .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            Haptics.selection()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                manager.cycleSizePreset()
+            }
+            scheduleControlAutoHide()
+        }
         .onTapGesture {
             withAnimation(.easeInOut(duration: 0.18)) {
                 showControls.toggle()
@@ -331,14 +338,15 @@ struct FloatingCameraPIPOverlay: View {
     private func position(for corner: Corner, in size: CGSize, pipSize: CGSize) -> CGPoint {
         let halfW = pipSize.width / 2
         let halfH = pipSize.height / 2
-        let padX: CGFloat = 12
-        let topPad: CGFloat = 62
-        let bottomPad: CGFloat = 104
+        let padX: CGFloat = 10
+        let topPad: CGFloat = 58
+        let bottomPad: CGFloat = 102
+        let centerWide = pipSize.width >= size.width * 0.80
         switch corner {
-        case .topLeading:     return CGPoint(x: halfW + padX, y: halfH + topPad)
-        case .topTrailing:    return CGPoint(x: size.width - halfW - padX, y: halfH + topPad)
-        case .bottomLeading:  return CGPoint(x: halfW + padX, y: size.height - halfH - bottomPad)
-        case .bottomTrailing: return CGPoint(x: size.width - halfW - padX, y: size.height - halfH - bottomPad)
+        case .topLeading:     return CGPoint(x: centerWide ? size.width * 0.5 : (halfW + padX), y: halfH + topPad)
+        case .topTrailing:    return CGPoint(x: centerWide ? size.width * 0.5 : (size.width - halfW - padX), y: halfH + topPad)
+        case .bottomLeading:  return CGPoint(x: centerWide ? size.width * 0.5 : (halfW + padX), y: size.height - halfH - bottomPad)
+        case .bottomTrailing: return CGPoint(x: centerWide ? size.width * 0.5 : (size.width - halfW - padX), y: size.height - halfH - bottomPad)
         }
     }
 
@@ -357,41 +365,52 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
     let muted: Bool
     let onStateChange: @MainActor (Bool, String) -> Void
     let onRequestSoftwareFallback: @MainActor () -> Void
-    let onBindSnapshot: @MainActor (@escaping (@escaping (UIImage?) -> Void) -> Void) -> Void
 
     fileprivate final class PIPVideoHostView: UIView {
         weak var renderView: UIView?
+        private var lastBoundsSize: CGSize = .zero
         var videoSize: CGSize = CGSize(width: 16, height: 9) {
-            didSet { if oldValue != videoSize { setNeedsLayout() } }
+            didSet { if oldValue != videoSize { applyLayout() } }
         }
 
         override func layoutSubviews() {
             super.layoutSubviews()
+            guard bounds.width > 1, bounds.height > 1 else { return }
+            guard bounds.size != lastBoundsSize else { return }
+            lastBoundsSize = bounds.size
+            applyLayout()
+        }
+
+        func applyLayout() {
             guard let rv = renderView, bounds.width > 1, bounds.height > 1 else { return }
             let center = CGPoint(x: bounds.width * 0.5, y: bounds.height * 0.5)
-            rv.transform = .identity
-            rv.bounds = CGRect(origin: .zero, size: bounds.size)
-            rv.center = center
-            for glView in rv.subviews {
-                glView.frame = rv.bounds
-                glView.setNeedsLayout()
-            }
-            rv.layoutIfNeeded()
             let vw = videoSize.width > 0 ? videoSize.width : 16
             let vh = videoSize.height > 0 ? videoSize.height : 9
             let boxAspect = bounds.width / bounds.height
             let vidAspect = vw / vh
-            let sx = boxAspect > vidAspect ? min(2.0, boxAspect / vidAspect) : 1.0
-            let sy = vidAspect > boxAspect ? min(2.0, vidAspect / boxAspect) : 1.0
-            rv.transform = CGAffineTransform(scaleX: sx, y: sy)
+            let sx = boxAspect > vidAspect ? min(1.5, boxAspect / vidAspect) : 1.0
+            let sy = vidAspect > boxAspect ? min(1.5, vidAspect / boxAspect) : 1.0
+            UIView.performWithoutAnimation {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                rv.transform = .identity
+                rv.bounds = CGRect(origin: .zero, size: bounds.size)
+                rv.center = center
+                for glView in rv.subviews {
+                    glView.frame = rv.bounds
+                    glView.setNeedsLayout()
+                }
+                rv.layoutIfNeeded()
+                rv.transform = CGAffineTransform(scaleX: sx, y: sy)
+                CATransaction.commit()
+            }
         }
     }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onStateChange: onStateChange,
-            onRequestSoftwareFallback: onRequestSoftwareFallback,
-            onBindSnapshot: onBindSnapshot
+            onRequestSoftwareFallback: onRequestSoftwareFallback
         )
     }
 
@@ -406,7 +425,6 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.configure(url: url, revision: revision, softwareDecode: softwareDecode, muted: muted)
-        uiView.setNeedsLayout()
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
@@ -426,7 +444,6 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
 
         private let onStateChange: @MainActor (Bool, String) -> Void
         private let onRequestSoftwareFallback: @MainActor () -> Void
-        private let onBindSnapshot: @MainActor (@escaping (@escaping (UIImage?) -> Void) -> Void) -> Void
 
         private weak var containerView: PIPVideoHostView?
         private var activeRenderView: UIView?
@@ -441,12 +458,10 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
 
         init(
             onStateChange: @escaping @MainActor (Bool, String) -> Void,
-            onRequestSoftwareFallback: @escaping @MainActor () -> Void,
-            onBindSnapshot: @escaping @MainActor (@escaping (@escaping (UIImage?) -> Void) -> Void) -> Void
+            onRequestSoftwareFallback: @escaping @MainActor () -> Void
         ) {
             self.onStateChange = onStateChange
             self.onRequestSoftwareFallback = onRequestSoftwareFallback
-            self.onBindSnapshot = onBindSnapshot
         }
 
         func attach(to view: PIPVideoHostView) {
@@ -479,7 +494,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             renderView.isUserInteractionEnabled = false
             host.addSubview(renderView)
             host.renderView = renderView
-            host.setNeedsLayout()
+            host.applyLayout()
             activeRenderView = renderView
 
             let flag = StopFlag()
@@ -490,9 +505,6 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.onStateChange(false, softwareDecode ? "软解连接中…" : "连接中…")
-                self.onBindSnapshot { [weak self] completion in
-                    self?.captureSnapshot(completion: completion)
-                }
             }
 
             Self.setupQueue.async { [weak self] in

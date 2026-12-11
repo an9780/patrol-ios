@@ -79,8 +79,8 @@ struct ProductionMonitoringScreen: View {
     private var singlePlantBody: some View {
         VStack(spacing: 0) {
             BlueHeader(title: "生产监视", trailing: AnyView(
-                NavigationLink {
-                    ProductionBoardScreen().hideTabBar()
+                Button {
+                    app.pushRoot(.productionBoard)
                 } label: {
                     HeaderGlassPill {
                         Text("生产看板")
@@ -91,6 +91,7 @@ struct ProductionMonitoringScreen: View {
                     }
                     .frame(minHeight: 44)
                 }
+                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
             ))
             .overlay(alignment: .leading) {
                 if app.orgUnits.count > 1 {
@@ -226,7 +227,7 @@ struct ProductionMonitoringScreen: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Picker("工艺段", selection: $sectionCode) {
-                    if sections.isEmpty { Text("工艺段").tag("") }
+                    Text(sections.isEmpty ? "工艺段" : "请选择工艺段").tag("")
                     ForEach(sections) { section in Text(section.name).tag(section.id) }
                 }
                 .pickerStyle(.menu)
@@ -263,6 +264,37 @@ struct ProductionMonitoringScreen: View {
                         .listRowBackground(C.bg)
                     Button("重试") { Task { await load(page: 1) } }
                         .listRowBackground(C.bg)
+                } else if sectionsLoaded && sectionCode.isEmpty && !sections.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("请选择工艺段查看测点")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 98), spacing: 8)], spacing: 8) {
+                            ForEach(sections) { sec in
+                                Button {
+                                    Haptics.selection()
+                                    sectionCode = sec.id
+                                } label: {
+                                    Text(sec.name)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(C.text)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 9)
+                                        .background(C.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(C.cardHairline, lineWidth: 0.7)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 8)
+                    .listRowBackground(C.bg)
+                    .listRowSeparator(.hidden)
                 } else if sectionsLoaded && filteredAllPoints.isEmpty && !loading {
                     Text(searchText.isEmpty ? "暂无测点" : "未找到匹配「\(searchText)」的测点").foregroundColor(.secondary)
                         .listRowBackground(C.bg)
@@ -339,8 +371,8 @@ struct ProductionMonitoringScreen: View {
     }
 
     private func readingLink(_ point: Reading) -> some View {
-        NavigationLink {
-            PointHistoryScreen(pointId: point.id, pointName: point.name).hideTabBar()
+        Button {
+            app.pushRoot(.pointHistory(id: point.id, name: point.name))
         } label: {
             HStack(spacing: 9) {
                 PlantReadingIcon(name: point.name, size: 28)
@@ -357,9 +389,14 @@ struct ProductionMonitoringScreen: View {
                     unitSize: 11.5,
                     numberWeight: .medium
                 )
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
             .frame(minHeight: 42)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .listRowBackground(C.surface)
     }
 
@@ -442,7 +479,15 @@ struct ProductionMonitoringScreen: View {
 
     private func load(page requestedPage: Int, quiet: Bool = false) async {
         let current = filter
-        guard !current.section.isEmpty, requestedPage == 1 || !loading else { return }
+        guard !current.section.isEmpty else {
+            points = []
+            page = 0
+            more = false
+            loading = false
+            error = nil
+            return
+        }
+        guard requestedPage == 1 || !loading else { return }
         requestNumber += 1
         let request = requestNumber
         if requestedPage == 1 && !quiet {
@@ -507,7 +552,10 @@ struct ProductionMonitoringScreen: View {
                 return FormOption(id: code, name: name)
             }
             if !sections.contains(where: { $0.id == sectionCode }) {
-                sectionCode = sections.first?.id ?? ""
+                sectionCode = ""
+                points = []
+                page = 0
+                more = false
             }
             sectionsLoaded = true
             if sections.isEmpty { sectionError = "后台未返回可用工艺段。" }

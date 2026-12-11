@@ -200,15 +200,6 @@ struct PipelineMapScreen: View {
     @State private var plantDatum: PlantCoordinateDatum = .wgs84
     @State private var navTarget: MapNavigationTarget?
     @State private var showNavChooser = false
-    private struct PipelineAIFaultDraft: Identifiable {
-        let id = UUID()
-        let text: String
-        let image: UIImage
-    }
-    @State private var aiPipelinePhotoPicker: QuickPhotoSource? = nil
-    @State private var aiPipelinePickedPhotos: [UIImage] = []
-    @State private var aiPipelineHUDImage: UIImage? = nil
-    @State private var aiPipelineReportDraft: PipelineAIFaultDraft? = nil
 
     private let patrolRoot = "SIPAIIS_Patrol/timeEfficiency"
 
@@ -472,37 +463,6 @@ struct PipelineMapScreen: View {
             uploadedPhotoCount = 0
             await loadRecords(for: planID)
         }
-        .sheet(item: $aiPipelinePhotoPicker, onDismiss: {
-            if let first = aiPipelinePickedPhotos.first {
-                aiPipelinePickedPhotos = []
-                aiPipelineHUDImage = first
-            }
-        }) { source in
-            CameraPicker(images: $aiPipelinePickedPhotos, useCamera: source == .camera)
-        }
-        .fullScreenCover(isPresented: Binding(get: { aiPipelineHUDImage != nil }, set: { if !$0 { aiPipelineHUDImage = nil } })) {
-            if let img = aiPipelineHUDImage {
-                let targetName = selectedFeature?.name ?? activePlant
-                IronManHUDScanView(
-                    image: img,
-                    unitId: activeUnit,
-                    plantName: activePlant,
-                    sourceTitle: "管网巡检 · \(targetName)",
-                    contextHint: "市政污水管网破损、冒溢、沉陷或检查井隐患拍图定级与抢修机具建议（请列出建议调配机具如吸污车/高压清洗车/封堵气囊/发电机/潜水泵）",
-                    onApplyFaultReport: { text, snap in
-                        aiPipelineReportDraft = PipelineAIFaultDraft(text: text, image: snap)
-                    }
-                )
-            }
-        }
-        .push(item: $aiPipelineReportDraft) { draft in
-            FaultReportScreen(
-                initialDescription: draft.text,
-                initialPhotos: [draft.image],
-                unitOverride: activeUnit,
-                unitNameOverride: activePlant
-            )
-        }
     }
 
     // MARK: - 顶栏右侧操作
@@ -620,34 +580,6 @@ struct PipelineMapScreen: View {
                 }
                 .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
                 .accessibilityLabel("定位到当前位置")
-
-                if !locationOnly {
-                    Menu {
-                        if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                            Button { aiPipelinePhotoPicker = .camera } label: {
-                                Label("拍照 AI 管网定级", systemImage: "camera")
-                            }
-                        }
-                        Button { aiPipelinePhotoPicker = .library } label: {
-                            Label("选图 AI 管网定级", systemImage: "photo.on.rectangle")
-                        }
-                    } label: {
-                        VStack(spacing: 2) {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 13.5, weight: .bold))
-                            Text("AI定级")
-                                .font(.system(size: 9, weight: .bold))
-                        }
-                        .foregroundColor(.white)
-                        .frame(width: 40, height: 42)
-                        .background(
-                            LinearGradient(colors: [Color(hex: 0x3B82F6), Color(hex: 0x4F46E5)], startPoint: .topLeading, endPoint: .bottomTrailing),
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        )
-                        .shadow(color: Color(hex: 0x4F46E5).opacity(0.35), radius: 5, y: 2)
-                    }
-                    .accessibilityLabel("AI 管网破损冒溢拍图定级")
-                }
 
                 Button {
                     Haptics.selection()

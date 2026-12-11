@@ -78,7 +78,7 @@ extension Color {
 
 // MARK: - 独立隔离的高频状态（切换 Tab / Toast 绝不触发四个主页面重绘，确保 120Hz 满帧滑动）
 
-enum RootDestination: Hashable {
+enum RootDestination: Identifiable {
     case patrol
     case faultReport
     case historyList(abnormal: Bool)
@@ -89,13 +89,33 @@ enum RootDestination: Hashable {
     case pipeline
     case pipelineLocation
     case video
-    case digitalPlant
-    case pointHistory(id: String, name: String)
+    case productionBoard
+    case pointHistory(id: String, name: String, interval: DateInterval? = nil)
     case about
     case knowledge
     case changePwd
-    case aiSettings
-    case aiHistory
+    case custom(id: UUID, build: () -> AnyView)
+
+    var id: String {
+        switch self {
+        case .patrol: return "patrol"
+        case .faultReport: return "faultReport"
+        case let .historyList(abnormal): return "historyList:\(abnormal)"
+        case .schedule: return "schedule"
+        case .equipment: return "equipment"
+        case .alarm: return "alarm"
+        case .maintain: return "maintain"
+        case .pipeline: return "pipeline"
+        case .pipelineLocation: return "pipelineLocation"
+        case .video: return "video"
+        case .productionBoard: return "productionBoard"
+        case let .pointHistory(id, name, _): return "pointHistory:\(id):\(name)"
+        case .about: return "about"
+        case .knowledge: return "knowledge"
+        case .changePwd: return "changePwd"
+        case let .custom(id, _): return "custom:\(id.uuidString)"
+        }
+    }
 }
 
 @MainActor
@@ -166,6 +186,10 @@ final class AppState: ObservableObject {
 
     func pushRoot(_ destination: RootDestination) {
         tabRouter.rootDestination = destination
+    }
+
+    func pushRootView<V: View>(@ViewBuilder _ content: @escaping () -> V) {
+        tabRouter.rootDestination = .custom(id: UUID(), build: { AnyView(content()) })
     }
 
     @Published var loggedIn = false
@@ -969,7 +993,7 @@ struct MainTabView: View {
                 .background(NavigationTransitionBackground())
                 .push(item: $tabRouter.rootDestination) { target in
                     rootDestinationView(for: target)
-                        .id(target)
+                        .id(target.id)
                 }
         }
     }
@@ -1044,20 +1068,18 @@ struct MainTabView: View {
             PipelineMapScreen(unit: app.unit, plant: app.unitName, date: app.date, locationOnly: true).environmentObject(app)
         case .video:
             VideoCatalogScreen().environmentObject(app)
-        case .digitalPlant:
-            DigitalPlantScreen().environmentObject(app)
-        case let .pointHistory(id, name):
-            PointHistoryScreen(pointId: id, pointName: name).environmentObject(app)
+        case .productionBoard:
+            ProductionBoardScreen().environmentObject(app)
+        case let .pointHistory(id, name, interval):
+            PointHistoryScreen(pointId: id, pointName: name, initialInterval: interval).environmentObject(app)
         case .about:
             AboutScreen()
         case .knowledge:
             KnowledgeTreeScreen().environmentObject(app)
         case .changePwd:
             ChangePasswordScreen().environmentObject(app)
-        case .aiSettings:
-            AISettingsScreen()
-        case .aiHistory:
-            AIHistoryScreen()
+        case let .custom(_, build):
+            build().environmentObject(app)
         }
     }
 }

@@ -334,8 +334,10 @@ struct FaultScreen: View {
                         Text(error).font(.footnote).foregroundColor(C.sub)
                     }
                     ForEach(store.rows) { row in
-                        NavigationLink {
-                            destination(for: row).hideTabBar()
+                        Button {
+                            app.pushRootView {
+                                destination(for: row)
+                            }
                         } label: {
                             faultRow(row)
                         }

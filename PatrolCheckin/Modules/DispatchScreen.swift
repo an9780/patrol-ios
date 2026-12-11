@@ -216,19 +216,19 @@ struct DispatchScreen: View {
                         EmptyHint(text: store.orders.isEmpty ? "暂无工单" : "暂无匹配工单")
                     }
                     ForEach(visibleOrders) { order in
-                        NavigationLink {
-                            if order.taskId.isEmpty {
-                                DispatchDetailScreen(orderId: order.businessId, previewContents: order.contents,
-                                                     previewOrder: order.previewOrder,
-                                                     previewStatus: order.statusText)
-                                    .hideTabBar()
-                            } else {
-                                ScheduleAuditScreen(taskId: order.taskId, businessId: order.businessId,
-                                                    previewContents: order.contents, previewOrder: order.previewOrder,
-                                                    onSubmitted: {
-                                    Task { await store.loadList() }
-                                })
-                                .hideTabBar()
+                        Button {
+                            app.pushRootView {
+                                if order.taskId.isEmpty {
+                                    DispatchDetailScreen(orderId: order.businessId, previewContents: order.contents,
+                                                         previewOrder: order.previewOrder,
+                                                         previewStatus: order.statusText)
+                                } else {
+                                    ScheduleAuditScreen(taskId: order.taskId, businessId: order.businessId,
+                                                        previewContents: order.contents, previewOrder: order.previewOrder,
+                                                        onSubmitted: {
+                                        Task { await store.loadList() }
+                                    })
+                                }
                             }
                         } label: {
                             card(order)

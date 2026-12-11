@@ -107,7 +107,6 @@ struct PointHistoryScreen: View {
     @State private var showCustomLimitSheet = false
     @State private var customLowerText = ""
     @State private var customUpperText = ""
-    @State private var aiContext: AICopilotContext? = nil
 
     private enum DateBoundary: String, Identifiable {
         case start = "开始时间"
@@ -207,27 +206,6 @@ struct PointHistoryScreen: View {
                         .foregroundStyle(.primary)
                         .lineLimit(2)
                     Spacer(minLength: 4)
-                    if !samples.isEmpty {
-                        Button {
-                            Haptics.selection()
-                            openCurveAICopilot()
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "sparkles")
-                                    .font(.caption2.weight(.bold))
-                                Text("AI 诊断")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(
-                                LinearGradient(colors: [Color(hex: 0x3B82F6), Color(hex: 0x4F46E5)], startPoint: .leading, endPoint: .trailing),
-                                in: Capsule()
-                            )
-                        }
-                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
-                    }
                     limitMenuButton
                 }
 
@@ -321,56 +299,6 @@ struct PointHistoryScreen: View {
         .sheet(isPresented: $showCustomLimitSheet) {
             customLimitEditorSheet
         }
-        .sheet(item: $aiContext) { ctx in
-            AICopilotSheet(context: ctx)
-        }
-    }
-
-    private func openCurveAICopilot() {
-        var reports: [String] = []
-        var offlineWarnings: [String] = []
-
-        let primaryReport = AIOfflineRuleAnalyzer.detectCurveAnomalies(
-            seriesName: pointName,
-            samples: samples.map { ($0.time, $0.value) },
-            limit: activeLimit ?? availablePresets.first
-        )
-        reports.append(contentsOf: primaryReport.summaryLines)
-        if primaryReport.hasDeadFlatline { offlineWarnings.append("\(pointName) 疑似死数/通讯卡死") }
-        if primaryReport.hasSharpSpike { offlineWarnings.append("\(pointName) 存在突变阶跃") }
-        if primaryReport.exceedanceCount > 0 { offlineWarnings.append("\(pointName) 超标 \(primaryReport.exceedanceCount) 次") }
-
-        for target in compareTargets {
-            let list = compareSamples[target.id] ?? []
-            let rep = AIOfflineRuleAnalyzer.detectCurveAnomalies(
-                seriesName: target.name,
-                samples: list.map { ($0.time, $0.value) },
-                limit: SCADALimitPresets.presets(for: target.name).first
-            )
-            reports.append(contentsOf: rep.summaryLines)
-            if rep.hasDeadFlatline { offlineWarnings.append("\(target.name) 疑似死数") }
-            if rep.hasSharpSpike { offlineWarnings.append("\(target.name) 存在突跳") }
-        }
-
-        let rangeStr = "\(Self.minuteTimestamp.string(from: query.start)) 至 \(Self.minuteTimestamp.string(from: query.end))"
-        let structured = "厂区：\(app.unitName)\n分析时段：\(rangeStr)\n" + reports.joined(separator: "\n")
-        let offlineMsg = offlineWarnings.isEmpty
-            ? "本机算法初筛：未发现明显死数卡死或剧烈突跳，点击上方按钮让 AI 结合工艺做深度根因分析。"
-            : "⚠️ 本机死数/异常猎手初筛发现：" + offlineWarnings.joined(separator: "；")
-
-        aiContext = AICopilotContext(
-            unitId: app.unit,
-            plantName: app.unitName,
-            sceneTitle: "AI 曲线根因 & 死数猎手",
-            structuredData: structured,
-            offlinePreviewText: offlineMsg,
-            quickActions: [
-                AIQuickAction(title: "多曲线根因诊断", icon: "waveform.path.ecg", prompt: "请结合上述主测点与叠加对比测点的波动统计、峰值与趋势，分析指标波动的工艺根因并给出调控方案。"),
-                AIQuickAction(title: "死数/探头漂移猎手", icon: "antenna.radiowaves.left.and.right", prompt: "请重点研判上述曲线是否存在在线监测探头漂移、管路堵塞、清洗异常或数采仪通讯死数，并给出仪表现场校核步骤。"),
-                AIQuickAction(title: "达标风险预判", icon: "checkmark.shield.fill", prompt: "按当前趋势推演未来 6~12 小时是否存在 GB 18918 超标风险，是否需要提前干预？")
-            ],
-            autoRunActionIndex: 0
-        )
     }
 
     // MARK: - 警戒线选择菜单与自定义面板

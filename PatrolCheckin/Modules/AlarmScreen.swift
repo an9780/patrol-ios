@@ -156,7 +156,6 @@ struct AlarmScreen: View {
     @State private var showConfirmation = false
     @State private var confirmingID: String?
     @State private var confirmationError: String?
-    @State private var aiContext: AICopilotContext? = nil
 
     private func categoryName(_ row: [String: Any]) -> String {
         let levelOne = Net.str(row, "alarmTypeLv1")
@@ -302,37 +301,6 @@ struct AlarmScreen: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 6)
             .onChange(of: statusFilter) { _ in Haptics.selection() }
-            if !store.rows.isEmpty {
-                Button {
-                    Haptics.selection()
-                    openAlarmAICopilot()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "sparkles")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 22, height: 22)
-                            .background(
-                                LinearGradient(colors: [Color(hex: 0x3B82F6), Color(hex: 0x4F46E5)], startPoint: .topLeading, endPoint: .bottomTrailing),
-                                in: Circle()
-                            )
-                        Text("AI 刷屏归因 & 处置优先级排序（当前 \(filteredRows.count) 条）")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(C.text)
-                            .lineLimit(1)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-                    .elevatedCard(cornerRadius: 11, shadowRadius: 3)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 6)
-                }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.98))
-            }
             if let error = store.error, !store.rows.isEmpty {
                 Text(error).font(.footnote).foregroundColor(.red)
             }
@@ -405,46 +373,6 @@ struct AlarmScreen: View {
         } message: {
             Text("确认将这条报警标记为已确认？")
         }
-        .sheet(item: $aiContext) { ctx in
-            AICopilotSheet(context: ctx)
-        }
-    }
-
-    private func openAlarmAICopilot() {
-        let targetRows = Array(filteredRows.prefix(40))
-        var freqMap: [String: Int] = [:]
-        var sampleLines: [String] = []
-        for row in targetRows {
-            let desc = Net.str(row, "describe").isEmpty ? Net.str(row, "content") : Net.str(row, "describe")
-            let st = ["0": "报警中", "1": "已确认", "2": "已恢复"][Net.str(row, "status")] ?? ""
-            let lvl = levelName(Net.str(row, "alarmLevel"))
-            let tm = String(AlarmStore.displayTime(row).prefix(16))
-            freqMap[desc, default: 0] += 1
-            if sampleLines.count < 24 {
-                sampleLines.append("· [\(tm)] [\(lvl)/\(st)] \(desc)")
-            }
-        }
-        let topRepeats = freqMap.sorted { $0.value > $1.value }.prefix(6)
-            .map { "\($0.key)（重复 \($0.value) 次）" }.joined(separator: "；")
-        let structured = """
-厂区：\(app.unitName)
-当前报警总数：\(filteredRows.count) 条（其中报警中未确认：\(unconfirmedCount) 条）
-高频重复项：\(topRepeats)
-最新明细（前 \(sampleLines.count) 条）：
-\(sampleLines.joined(separator: "\n"))
-"""
-        aiContext = AICopilotContext(
-            unitId: app.unit,
-            plantName: app.unitName,
-            sceneTitle: "AI 报警刷屏归因 & 分级排序",
-            structuredData: structured,
-            offlinePreviewText: "本机聚合去重完成：\(filteredRows.count) 条报警归纳为 \(freqMap.count) 类独立事件，其中未确认 \(unconfirmedCount) 条。",
-            quickActions: [
-                AIQuickAction(title: "刷屏归因 & P0/P1/P2排序", icon: "list.number", prompt: "请对上述报警做连锁归因合并（识别哪些是同一主因引发的伴生刷屏），并严格按 P0(立即停机/防超标) > P1(当班必查) > P2(误报/通讯抖动) 排出处置顺序。"),
-                AIQuickAction(title: "一键生成报警汇报", icon: "paperplane.fill", prompt: "请把上述报警归纳成一段简洁的微信群报警情况说明与处置进展模板。")
-            ],
-            autoRunActionIndex: 0
-        )
     }
 
     private func confirmAlarm(_ id: String) async {

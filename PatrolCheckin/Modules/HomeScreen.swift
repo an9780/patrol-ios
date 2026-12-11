@@ -117,9 +117,6 @@ struct HomeScreen: View {
     @StateObject private var store = HomeStore()
     @State private var pullRefreshTick = 0
     @State private var lastLoadedHomeKey = ""
-    @State private var showCommandCenter = false
-    @State private var aiContext: AICopilotContext? = nil
-    @State private var preparingAI = false
 
     var body: some View {
         ScrollView {
@@ -165,10 +162,6 @@ struct HomeScreen: View {
                         .padding(.top, -12)
                         .padding(.bottom, 8)
 
-                    smartOpsStrip
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 8)
-
                     moduleGrid
                         .padding(.vertical, 9)
                         .padding(.horizontal, 6)
@@ -198,12 +191,6 @@ struct HomeScreen: View {
         }
         .background(C.bg, ignoresSafeAreaEdges: .bottom)
         .hideSystemNavBar()
-        .sheet(item: $aiContext) { ctx in
-            AICopilotSheet(context: ctx)
-        }
-        .fullScreenCover(isPresented: $showCommandCenter) {
-            CommandCenterScreen().environmentObject(app)
-        }
         .task(id: [app.unit, String(app.foregroundRefresh), String(app.isAggregateUnit)]) {
             guard !app.isAggregateUnit else { return }
             let key = "\(app.unit)|\(app.foregroundRefresh)|\(app.date)"
@@ -238,10 +225,6 @@ struct HomeScreen: View {
                 .padding(.horizontal, 12)
                 .padding(.top, -18)
                 .padding(.bottom, 6)
-
-            smartOpsStrip
-                .padding(.horizontal, 12)
-                .padding(.bottom, 4)
         }
         .background(C.bg)
     }
@@ -260,156 +243,6 @@ struct HomeScreen: View {
             module("管网巡检", "moudle_fg_main_file", target: .pipeline)
             module("视频监控", "moudle_fg_main_video", target: .video)
         }
-    }
-
-    private var smartOpsStrip: some View {
-        HStack(spacing: 8) {
-            Button {
-                Haptics.selection()
-                Task { await openHomeAICopilot() }
-            } label: {
-                HStack(spacing: 5) {
-                    if preparingAI {
-                        ProgressView().tint(.white).scaleEffect(0.72)
-                    } else {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 13, weight: .bold))
-                    }
-                    Text("AI 随身厂长")
-                        .font(.system(size: 13, weight: .semibold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
-                }
-                .padding(.horizontal, 6)
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity, minHeight: 38)
-                .background(
-                    LinearGradient(colors: [Color(hex: 0x3B82F6), Color(hex: 0x4F46E5)], startPoint: .leading, endPoint: .trailing),
-                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                )
-            }
-            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-            .disabled(preparingAI)
-
-            if !app.isAggregateUnit {
-                Button {
-                    Haptics.selection()
-                    app.pushRoot(.digitalPlant)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "aqi.medium")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(C.infoTeal)
-                        Text("活体水厂")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(C.text)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.82)
-                    }
-                    .padding(.horizontal, 6)
-                    .frame(maxWidth: .infinity, minHeight: 38)
-                    .elevatedCard(cornerRadius: 11, shadowOpacity: 0.03, shadowRadius: 4, shadowY: 1)
-                }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-            }
-
-            Button {
-                Haptics.selection()
-                showCommandCenter = true
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: app.isAggregateUnit ? "globe.asia.australia.fill" : "rectangle.on.rectangle.angled")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(C.bar)
-                    Text("战情大屏")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(C.text)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
-                }
-                .padding(.horizontal, 6)
-                .frame(maxWidth: .infinity, minHeight: 38)
-                .elevatedCard(cornerRadius: 11, shadowOpacity: 0.03, shadowRadius: 4, shadowY: 1)
-            }
-            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-        }
-    }
-
-    private func openHomeAICopilot() async {
-        guard !preparingAI else { return }
-        preparingAI = true
-        defer { preparingAI = false }
-
-        if app.isAggregateUnit {
-            var lines: [String] = ["当前管辖单位：\(app.unitName)（共 \(app.plants.count) 座厂区）"]
-            let cachedPlants = HomeAggregateOverview.loadCachedPlants(unit: app.unit)
-            if !cachedPlants.isEmpty {
-                for p in cachedPlants.prefix(20) {
-                    lines.append("· \(p.name)：实时流量 \(p.flow) m³/h，负荷率 \(p.loadRateText)%")
-                }
-            } else if let raw = try? await Net.shared.getQuery("SIPAIIS_DataCenter/zone/monitorInfo4Visual.do", ["unitId": app.unit]) {
-                let packed = Net.dict(raw)["result"] ?? Net.dict(raw)["data"] ?? raw
-                let rows = Net.objectRows(packed) ?? []
-                for row in rows.prefix(20) {
-                    let name = Net.str(row, "name")
-                    let flow = PlantReadingValue.clean(Net.str(row, "flow"))
-                    let rate = PlantReadingValue.clean(Net.str(row, "rate"))
-                    if !name.isEmpty {
-                        lines.append("· \(name)：实时流量 \(flow.isEmpty ? "—" : flow) m³/h，负荷率 \(rate.isEmpty ? "—" : rate)%")
-                    }
-                }
-            }
-            aiContext = AICopilotContext(
-                unitId: app.unit,
-                plantName: app.unitName,
-                sceneTitle: "AI 随身厂长 · 片区总览",
-                structuredData: lines.joined(separator: "\n"),
-                quickActions: [
-                    AIQuickAction(title: "多厂区风险点名榜", icon: "flame.fill", prompt: "请对照下属各厂区流量和负荷率，排出一份【Top 3 重点风险关注厂区点名榜】，并给每个厂写一句调度建议。"),
-                    AIQuickAction(title: "60秒语音片区早报", icon: "speaker.wave.2.fill", prompt: "请用播音口吻写一段约150字的《片区今日水务早报》，包含总运行态势、高负荷厂区与今日管控重点。", autoSpeak: true),
-                    AIQuickAction(title: "微信群领导汇报稿", icon: "paperplane.fill", prompt: "请整理一份可直接发微信工作群的片区早/晚班运行简报。")
-                ]
-            )
-            return
-        }
-
-        // Instant 0ms open using cached live readings; only hit network when cache is empty!
-        let cached = HomePlantReadings.loadCachedReadings(unit: app.unit)
-        let readings: [HomePlantReadings.Category: [HomePlantReadings.Reading]]
-        if let cached, !cached.isEmpty {
-            readings = cached
-        } else {
-            readings = (try? await HomePlantReadings.fetch(unit: app.unit)) ?? [:]
-        }
-        let health = AIOfflineRuleAnalyzer.analyzePlantReadings(plantName: app.unitName, readings: readings)
-        let patrolLine = "今日巡检：总任务 \(store.total) 项，已提交 \(store.submitted)，未提交 \(store.unsubmitted)" + (store.currentTask.isEmpty ? "" : "（当前时段：\(store.currentTask) \(store.duration)）")
-        let fullData = health.structuredSummary + "\n" + patrolLine
-        let offlineMsg: String
-        if !health.exceeded.isEmpty {
-            offlineMsg = "⚠️ 国标初筛发现超标：" + health.exceeded.joined(separator: "；")
-        } else if !health.nearLimit.isEmpty {
-            offlineMsg = "⚡ 全部指标暂达标，但以下余量偏紧：" + health.nearLimit.joined(separator: "；")
-        } else {
-            offlineMsg = "✅ 本机国标初筛：全部核心出水指标处于 GB 18918 一级 A 达标区间（\(patrolLine)）。"
-        }
-
-        aiContext = AICopilotContext(
-            unitId: app.unit,
-            plantName: app.unitName,
-            sceneTitle: "AI 随身厂长",
-            structuredData: fullData,
-            offlinePreviewText: offlineMsg,
-            quickActions: [
-                AIQuickAction(title: "全厂运行体检", icon: "stethoscope", prompt: "请对照 GB 18918 一级 A 标准做一次本厂全面运行体检：指出达标余量、潜在超标风险、工艺调整优先级。"),
-                AIQuickAction(title: "微信交接班快报", icon: "paperplane.fill", prompt: "请套用上面本厂真实进出水、水量和今日巡检数据，生成一份格式清爽、可直接复制到微信工作群的《当班交接班快报》。"),
-                AIQuickAction(title: "60秒语音厂情早报", icon: "speaker.wave.2.fill", prompt: "请用自然口语播报风格生成一段约150字的《今日厂情早报》，让一线员工边走边听：报进出水核心指标、巡检进度和今天最需注意的1件事。", autoSpeak: true),
-                AIQuickAction(title: "精准加药参谋", icon: "drop.triangle.fill", prompt: "请结合本厂当前进出水 COD、氨氮、总磷、总氮与水量，测算除磷剂(PAC)、外加碳源与次氯酸钠的投加微调建议与小试复核要点。"),
-                AIQuickAction(title: "鼓风机曝气节能", icon: "wind", prompt: "请结合当前进水负荷、溶解氧与氨氮情况，给出鼓风机频率与曝气节能优化建议。"),
-                AIQuickAction(title: "暴雨/高浓度应急", icon: "cloud.bolt.rain.fill", prompt: "如遇暴雨大水量或高浓度进水冲击，请基于本厂当前实时状态给出一份分步骤（0~30分钟/1~4小时）现场应急处置预案。"),
-                AIQuickAction(title: "显微镜污泥镜检", icon: "viewfinder.circle.fill", prompt: "请分析我拍摄的活性污泥显微镜照片：识别丝状菌膨胀程度、菌胶团紧密程度及钟虫/轮虫/累枝虫等指示性原生动物，给出污泥龄(SRT)与排泥/曝气建议。", prefersCameraPhoto: true),
-                AIQuickAction(title: "有限空间气体核验", icon: "shield.lefthalf.filled", prompt: "请识别这张四合一气体检测仪屏幕上的 O2、H2S、CO、LEL(CH4) 数值，严格对照有限空间下井安全红线判定【允许下井 / 禁止下井】并给出强制通风和监护要求。", prefersCameraPhoto: true)
-            ]
-        )
     }
 
     private var plantHeader: some View {

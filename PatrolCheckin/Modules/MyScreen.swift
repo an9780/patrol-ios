@@ -4,8 +4,6 @@ import SwiftUI
 
 struct MyScreen: View {
     @EnvironmentObject var app: AppState
-    @ObservedObject private var aiConfig = AIConfigStore.shared
-    @ObservedObject private var aiHistory = AIHistoryStore.shared
     @AppStorage("alarmSoundEnabled") private var voiceOn = true
     @AppStorage("appAppearanceMode") private var appearanceModeRaw = 0
     @State private var confirmExit = false
@@ -78,65 +76,6 @@ struct MyScreen: View {
                         menuRow("关于软件", "moudle_about", showArrow: true) { app.pushRoot(.about) }
                         divider
                         menuRow("知识库", "moudle_doc", showArrow: true) { app.pushRoot(.knowledge) }
-                        divider
-                        Button {
-                            Haptics.selection()
-                            app.pushRoot(.aiSettings)
-                        } label: {
-                            HStack(spacing: 0) {
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 22, height: 22)
-                                    .background(
-                                        LinearGradient(colors: [Color(hex: 0x3B82F6), Color(hex: 0x4F46E5)], startPoint: .topLeading, endPoint: .bottomTrailing),
-                                        in: Circle()
-                                    )
-                                    .frame(width: 44, height: 44)
-                                Text("AI 随身厂长设置")
-                                    .font(.system(size: 16.5)).foregroundColor(titleColor)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                Text(aiConfig.statusSummary)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(aiConfig.isConfigured ? C.okGreen : C.warnOrange)
-                                    .padding(.trailing, 6)
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                                    .padding(.trailing, 14)
-                            }
-                            .frame(height: 52)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
-                        divider
-                        Button {
-                            Haptics.selection()
-                            app.pushRoot(.aiHistory)
-                        } label: {
-                            HStack(spacing: 0) {
-                                Image(systemName: "clock.arrow.circlepath")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 22, height: 22)
-                                    .background(C.infoTeal, in: Circle())
-                                    .frame(width: 44, height: 44)
-                                Text("AI 诊断记录")
-                                    .font(.system(size: 16.5)).foregroundColor(titleColor)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                Text("\(aiHistory.entries.count) 条")
-                                    .font(.system(size: 13).monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .padding(.trailing, 6)
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                                    .padding(.trailing, 14)
-                            }
-                            .frame(height: 52)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         divider
                         menuRow("修改密码", "moudle_switch", showArrow: true) { app.pushRoot(.changePwd) }
                         divider

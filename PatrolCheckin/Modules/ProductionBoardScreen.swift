@@ -281,11 +281,16 @@ struct ProductionBoardScreen: View {
                         ForEach(group.rows) { row in
                             if let pointID = row.pointID {
                                 Button {
-                                    selectedHistory = HistoryTarget(
-                                        pointID: pointID,
-                                        label: row.label,
-                                        interval: kind == .flow ? historyInterval : nil
-                                    )
+                                    let iv = kind == .flow ? historyInterval : nil
+                                    if embedded {
+                                        app.pushRoot(.pointHistory(id: pointID, name: row.label, interval: iv))
+                                    } else {
+                                        selectedHistory = HistoryTarget(
+                                            pointID: pointID,
+                                            label: row.label,
+                                            interval: iv
+                                        )
+                                    }
                                 } label: {
                                     HStack(spacing: 8) {
                                         Text(row.label)
@@ -328,8 +333,13 @@ struct ProductionBoardScreen: View {
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
-        .push(item: $selectedHistory) { target in
-            PointHistoryScreen(pointId: target.pointID, pointName: target.label, initialInterval: target.interval)
+        .background {
+            if !embedded {
+                Color.clear
+                    .push(item: $selectedHistory) { target in
+                        PointHistoryScreen(pointId: target.pointID, pointName: target.label, initialInterval: target.interval)
+                    }
+            }
         }
         .task(id: [app.unit, kind.rawValue, fromDay, throughDay, String(app.foregroundRefresh)]) {
             let key = "\(app.unit)|\(kind.rawValue)|\(fromDay)|\(throughDay)|\(app.foregroundRefresh)"

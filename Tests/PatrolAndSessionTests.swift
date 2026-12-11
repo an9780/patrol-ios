@@ -341,91 +341,74 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertFalse(ph[0].isExceeded(by: 7.4))
     }
 
-    func testAIClientParsesOpenAIStreamDeltaAndNonStreamPayload() {
-        let sse = #"{"choices":[{"delta":{"content":"出水COD正常"}}]}"#
-        XCTAssertEqual(AIClient.extractStreamDelta(from: sse), "出水COD正常")
-        let full = Data(#"{"choices":[{"message":{"content":"建议维持当前PAC投加量"}}]}"#.utf8)
-        XCTAssertEqual(AIClient.extractNonStreamText(from: full), "建议维持当前PAC投加量")
-        XCTAssertEqual(AIVoiceEngine.stripMarkdownForSpeech("**【结论】** 正常 `COD`"), "，结论： 正常 COD")
-    }
-
-    func testAIOfflineAnalyzerDetectsDeadSensorFlatlineAndGB18918Exceedance() {
-        let base = Date(timeIntervalSince1970: 1_767_249_000)
-        let flatSamples = (0..<8).map { idx in
-            (time: base.addingTimeInterval(Double(idx) * 1800), value: 55.2)
-        }
-        let codLimit = SCADALimitPresets.presets(for: "出水 COD").first
-        let report = AIOfflineRuleAnalyzer.detectCurveAnomalies(seriesName: "出水 COD", samples: flatSamples, limit: codLimit)
-        XCTAssertTrue(report.hasDeadFlatline)
-        XCTAssertEqual(report.exceedanceCount, 8)
-
-        let health = AIOfflineRuleAnalyzer.analyzePlantReadings(
-            plantName: "示范厂",
-            readings: [
-                .quality: [
-                    .init(pointId: "1", name: "出水 COD", value: "58.4 mg/l", digital: false),
-                    .init(pointId: "2", name: "出水 氨氮", value: "1.2 mg/l", digital: false)
-                ]
-            ]
-        )
-        XCTAssertEqual(health.exceeded.count, 1)
-        XCTAssertEqual(health.normalCount, 1)
-    }
-
-    func testAIFaultMemoryMatchesRelevantPlantCases() {
-        let pool = [
-            AIFaultMemoryRecord(id: "1", unitId: "plant-a", plantName: "A厂", sectionName: "提升泵房",
-                                equipmentName: "2#潜污泵", symptom: "电流突增跳闸伴随异响",
-                                resolution: "清理叶轮缠绕纤维杂物后恢复正常", recordedAt: "2026-10-01"),
-            AIFaultMemoryRecord(id: "2", unitId: "plant-a", plantName: "A厂", sectionName: "二沉池",
-                                equipmentName: "刮泥机", symptom: "行车限位开关松动",
-                                resolution: "紧固限位开关并复位", recordedAt: "2026-10-05"),
-            AIFaultMemoryRecord(id: "3", unitId: "plant-b", plantName: "B厂", sectionName: "提升泵房",
-                                equipmentName: "2#潜污泵", symptom: "电流突增跳闸",
-                                resolution: "更换电容", recordedAt: "2026-10-08")
-        ]
-        let hits = AIFaultMemoryStore.matchCases(in: pool, unitId: "plant-a", query: "2#潜污泵电流偏高异响", limit: 2)
-        XCTAssertEqual(hits.first?.id, "1")
-        XCTAssertFalse(hits.contains { $0.unitId == "plant-b" })
-    }
-
-    func testDigitalPlantClassifiesStagesAndInterpolates24hTimeLapse() {
-        XCTAssertEqual(DigitalPlantStore.classifyStage(for: "出水 COD"), .effluent)
-        XCTAssertEqual(DigitalPlantStore.classifyStage(for: "好氧池溶解氧"), .biochemical)
-        XCTAssertEqual(DigitalPlantStore.classifyStage(for: "液体PAC加药泵"), .advanced)
-        XCTAssertEqual(DigitalPlantStore.classifyStage(for: "二沉池回流泵"), .clarifier)
-
-        let t0 = Date(timeIntervalSince1970: 1_767_200_000)
-        let t1 = t0.addingTimeInterval(3600)
-        let series = [(time: t0, value: 10.0), (time: t1, value: 20.0)]
-        let mid = DigitalPlantStore.interpolateValue(in: series, at: t0.addingTimeInterval(1800))
-        XCTAssertEqual(mid, 15.0, accuracy: 0.001)
-    }
-
-    func testIronManHUDParsesSeverityTagsAccurately() {
-        let sample = """
-        [高危] 池面异常浮渣：生化池东侧堆积大量褐色粘稠泡沫
-        [关注] 液位偏高：集水井接近高液位警戒线
-        [正常] 安全护栏：现场照明与护栏完好
-        """
-        let tags = IronManHUDScanView.parseHUDTags(from: sample)
-        XCTAssertEqual(tags.count, 3)
-        XCTAssertEqual(tags[0].severity.label, "高危")
-        XCTAssertEqual(tags[0].title, "池面异常浮渣")
-        XCTAssertEqual(tags[2].severity.label, "正常")
-        XCTAssertEqual(tags, IronManHUDScanView.parseHUDTags(from: sample))
-    }
-
     func testVideoCatalogResolvesOnlineAndOfflineCameraStates() {
         let onlineCam = GenericRow(id: "c1", title: "二沉池", subtitle: "", status: "", raw: ["online": "1"])
         let offlineZero = GenericRow(id: "c2", title: "泵站1", subtitle: "", status: "", raw: ["online": "0"])
         let offlineText = GenericRow(id: "c3", title: "泵站2", subtitle: "", status: "", raw: ["statusName": "离线"])
+        let activeOnline = GenericRow(id: "c5", title: "周界1", subtitle: "", status: "", raw: ["active": 1])
+        let activeOffline = GenericRow(id: "c6", title: "泵站3", subtitle: "", status: "", raw: ["active": 0])
+        let activeBoolOff = GenericRow(id: "c7", title: "泵站4", subtitle: "", status: "", raw: ["active": false])
         let unknownCam = GenericRow(id: "c4", title: "配电房", subtitle: "", status: "", raw: [:])
 
         XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(onlineCam), true)
         XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(offlineZero), false)
         XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(offlineText), false)
+        XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(activeOnline), true)
+        XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(activeOffline), false)
+        XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(activeBoolOff), false)
         XCTAssertNil(VideoCatalogScreen.resolveOnlineState(unknownCam))
+    }
+
+    func testCameraStreamAddressExtractsNestedDataAndInnerErrors() throws {
+        let nestedJSON = #"{"code":"0","msg":"success","data":{"url":"rtsp://stream.example/nested/1"}}"#
+        let url = try CameraStreamAddress.fromResponse(["code": 1, "result": nestedJSON], liveFallback: nil)
+        XCTAssertEqual(url.absoluteString, "rtsp://stream.example/nested/1")
+
+        let errJSON = #"{"code":"0x01b01301","msg":"设备离线或通道未启用"}"#
+        XCTAssertThrowsError(try CameraStreamAddress.fromResponse(["code": 1, "result": errJSON], liveFallback: nil)) { error in
+            XCTAssertEqual(error.localizedDescription, "设备离线或通道未启用")
+        }
+    }
+
+    func testCameraMotionDetectorIgnoresClockAndExposureAndDetectsIntrusion() {
+        let w = CameraMotionDetector.sampleWidth
+        let h = CameraMotionDetector.sampleHeight
+        let base = [UInt8](repeating: 100, count: w * h)
+
+        // 1. Identical frame -> zero motion
+        let same = CameraMotionDetector.compareLuma(previous: base, current: base, sensitivity: .medium)
+        XCTAssertFalse(same.triggered)
+        XCTAssertEqual(same.activeBlocks, 0)
+
+        // 2. Top 14% ticking Hikvision timestamp clock changed -> ignored (zero false alarm)
+        var clockChanged = base
+        for y in 0..<Int(Double(h) * 0.14) {
+            for x in (w / 2)..<w { clockChanged[y * w + x] = 250 }
+        }
+        let clockRes = CameraMotionDetector.compareLuma(previous: base, current: clockChanged, sensitivity: .high)
+        XCTAssertFalse(clockRes.triggered)
+
+        // 3. Global auto-exposure shift (+25 across entire frame) -> compensated & ignored
+        let exposureShift = base.map { UInt8(min(255, Int($0) + 25)) }
+        let expRes = CameraMotionDetector.compareLuma(previous: base, current: exposureShift, sensitivity: .medium)
+        XCTAssertFalse(expRes.triggered)
+
+        // 4. Localized person walking across mid-frame (~15% area) -> triggers alarm!
+        var intrusion = base
+        for y in 25..<65 {
+            for x in 50..<95 { intrusion[y * w + x] = 210 }
+        }
+        let alarmRes = CameraMotionDetector.compareLuma(previous: base, current: intrusion, sensitivity: .medium)
+        XCTAssertTrue(alarmRes.triggered)
+        XCTAssertGreaterThanOrEqual(alarmRes.activeBlocks, 2)
+        XCTAssertGreaterThan(alarmRes.score, 0.2)
+
+        // 5. PNG IEND verifier & duration formatter
+        let fakePNG = Data([0x89, 0x50, 0x4E, 0x47] + Array(repeating: UInt8(0x01), count: 20)
+            + [0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82])
+        XCTAssertTrue(CameraMP4Recorder.isCompletePNG(fakePNG))
+        XCTAssertFalse(CameraMP4Recorder.isCompletePNG(Data([0x89, 0x50, 0x4E, 0x47, 0x00])))
+        XCTAssertEqual(CameraMP4Recorder.formatDuration(75), "01:15")
     }
 
     @MainActor
