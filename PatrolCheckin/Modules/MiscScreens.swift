@@ -15,40 +15,38 @@ struct ChangePasswordScreen: View {
     @State private var ok = false
 
     var body: some View {
-        StackNavigation {
+        VStack(spacing: 0) {
+            BlueHeader(title: "修改密码", back: { if !busy { dismiss() } })
             Form {
                 Section(header: Text("原密码")) {
-                    SecureField("原密码", text: $oldPwd)
+                    SecureField("请输入原密码", text: $oldPwd)
                 }
                 Section(header: Text("新密码"), footer: Text("8-20 位，须同时包含大写字母、小写字母、数字和特殊符号。")) {
                     SecureField("新密码（8-20位，含大小写/数字/符号）", text: $newPwd)
                     SecureField("确认新密码", text: $confirmPwd)
                 }
-                Section {
-                    Button {
-                        Task { await submit() }
-                    } label: {
-                        HStack {
-                            Text(ok ? "修改成功" : "确认修改")
-                            if busy { Spacer(); ProgressView() }
-                        }
-                    }
-                    .disabled(busy || oldPwd.isEmpty || newPwd.isEmpty || newPwd != confirmPwd)
-                    if let m = message {
-                        Text(m).font(.footnote).foregroundColor(ok ? .green : .red)
+                if let m = message {
+                    Section {
+                        Text(m)
+                            .font(.footnote)
+                            .foregroundColor(ok ? C.okGreen : C.dangerRed)
                     }
                 }
             }
+            .hideScrollBackground()
+            .background(C.bg)
+            .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
-            .navigationTitle("修改密码")
-            .navigationBarTitleDisplayMode(.inline)
-            .keyboardDoneToolbar()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                workOrderSubmit(ok ? "修改成功" : "确认修改", busy: busy) {
+                    Task { await submit() }
                 }
+                .disabled(busy || oldPwd.isEmpty || newPwd.isEmpty || newPwd != confirmPwd)
             }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .navigationBarHidden(true)
+        .keyboardDoneToolbar()
     }
 
     private static func isValidPassword(_ password: String) -> Bool {

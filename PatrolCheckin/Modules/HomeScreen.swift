@@ -383,7 +383,7 @@ struct HomeScreen: View {
                     VStack(alignment: .leading, spacing: 4) {
                         if store.duration.isEmpty && store.currentTask.isEmpty {
                             Text("当前暂无进行中的巡检任务")
-                                .font(.system(size: 15.5, weight: .medium))
+                                .font(.system(size: 15, weight: .medium))
                                 .foregroundColor(C.text)
                             Text("点击进入今日巡检任务列表")
                                 .font(.system(size: 12.5))
@@ -394,12 +394,12 @@ struct HomeScreen: View {
                                     .fill(C.bar)
                                     .frame(width: 7, height: 7)
                                 Text(store.currentTask.isEmpty ? "当前巡检任务" : store.currentTask)
-                                    .font(.system(size: 16, weight: .semibold))
+                                    .font(.system(size: 15.5, weight: .medium))
                                     .foregroundColor(C.text)
                                     .lineLimit(1)
                             }
                             Text("当前时段  " + (store.duration.isEmpty ? "—" : store.duration))
-                                .font(.system(size: 13).monospacedDigit())
+                                .font(.system(size: 12.5).monospacedDigit())
                                 .foregroundColor(C.sub)
                         }
                     }
@@ -460,8 +460,8 @@ struct HomeScreen: View {
                     .frame(width: 34, height: 34)
                     .accessibilityHidden(true)
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(C.text)
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundColor(C.bodyText)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }

@@ -504,7 +504,7 @@ struct PatrolScreen: View {
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         .accessibilityIdentifier("shift-" + shift.id)
-                        .listRowInsets(EdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 12))
+                        .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
                         .listRowSeparator(.hidden)
                         .listRowBackground(shiftListRowBackground)
                     }
@@ -629,41 +629,37 @@ struct PatrolScreen: View {
                     .frame(height: 6)
             }
 
-            HStack(spacing: 0) {
-                Text(s.name)
-                    .font(.system(size: 16.5, weight: .bold))
-                    .foregroundColor(C.text)
-                    .padding(.leading, 12)
-                    .frame(height: 32, alignment: .leading)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 8) {
+                    Text(s.name)
+                        .font(.system(size: 16.5, weight: .semibold))
+                        .foregroundColor(C.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Text(phase.rawValue)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(accent)
+                        .frame(height: 24)
+                        .padding(.horizontal, 11)
+                        .background(accent.opacity(0.13), in: Capsule())
+                }
+
+                Text("任务时限：" + s.rangeText)
+                    .font(.system(size: 13).monospacedDigit())
+                    .foregroundColor(C.sub)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                Text(phase.rawValue)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(accent)
-                    .frame(height: 22)
-                    .padding(.horizontal, 10)
-                    .background(accent.opacity(0.14), in: Capsule())
-                    .padding(.trailing, 10)
+                Text(s.content.isEmpty ? "生产巡检" : s.content)
+                    .font(.system(size: 14.5))
+                    .foregroundColor(C.bodyText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.top, 5)
-
-            Text("任务时限：" + s.rangeText)
-                .font(.system(size: 12.5))
-                .foregroundColor(C.sub)
-                .padding(.leading, 12)
-                .frame(height: 20, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            Text(s.content.isEmpty ? "生产巡检" : s.content)
-                .font(.system(size: 13.5))
-                .foregroundColor(C.text)
-                .padding(.horizontal, 12)
-                .padding(.top, 2)
-                .padding(.bottom, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 15)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .elevatedCard(cornerRadius: 13, borderColor: C.cardHairline, shadowOpacity: 0.04, shadowRadius: 6)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .elevatedCard(cornerRadius: 14, borderColor: C.cardHairline, shadowOpacity: 0.04, shadowRadius: 6)
     }
 
     private func statusBand(_ phase: Shift.Phase, trailing: Bool) -> Color {

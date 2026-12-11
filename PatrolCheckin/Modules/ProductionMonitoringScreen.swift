@@ -311,15 +311,23 @@ struct ProductionMonitoringScreen: View {
         NavigationLink {
             PointHistoryScreen(pointId: point.id, pointName: point.name).hideTabBar()
         } label: {
-            HStack(spacing: 10) {
-                PlantReadingIcon(name: point.name)
+            HStack(spacing: 9) {
+                PlantReadingIcon(name: point.name, size: 28)
                 Text(point.name)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundColor(C.text)
+                    .font(.system(size: 14.5, weight: .regular))
+                    .foregroundColor(C.bodyText)
                 Spacer()
-                PlantReadingValue(name: point.name, value: point.value, digital: point.digital)
+                PlantReadingValue(
+                    name: point.name,
+                    value: point.value,
+                    digital: point.digital,
+                    valueColor: C.bodyText,
+                    numberSize: 14.5,
+                    unitSize: 11.5,
+                    numberWeight: .medium
+                )
             }
-            .frame(minHeight: 46)
+            .frame(minHeight: 42)
         }
         .listRowBackground(C.surface)
     }

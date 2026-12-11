@@ -42,8 +42,9 @@ enum C {
     static let doingBg = adaptive(light: 0xE5F0FF, dark: 0x1D2E4C)
     static let tabTextGray = Color(uiColor: .tertiaryLabel)
     static let line = Color(uiColor: .separator)
-    static let text = adaptive(light: 0x1C1C1E, dark: 0xEAEAEF)
-    static let sub = adaptive(light: 0x6C6C70, dark: 0x8E8E93)
+    static let text = adaptive(light: 0x303133, dark: 0xE5E5EA)
+    static let bodyText = adaptive(light: 0x454A54, dark: 0xD1D1D6)
+    static let sub = adaptive(light: 0x868C96, dark: 0x8E8E93)
     static let bg = Color(uiColor: bgUIColor)
     // 兼容旧代码里的名字
     static let cyan = blue

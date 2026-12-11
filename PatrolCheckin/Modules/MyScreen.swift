@@ -13,7 +13,7 @@ struct MyScreen: View {
     @State private var confirmClearCache = false
     @State private var cacheSizeText = "计算中…"
 
-    private let titleColor = Color(uiColor: .label)
+    private let titleColor = C.text
     private let lineColor = Color(uiColor: .separator)
 
     var body: some View {
@@ -177,8 +177,8 @@ struct MyScreen: View {
         .push(isPresented: $showKnowledge) {
             KnowledgeTreeScreen().environmentObject(app).navigationBarHidden(true)
         }
-        .sheet(isPresented: $showChangePwd) {
-            ChangePasswordScreen().environmentObject(app)
+        .push(isPresented: $showChangePwd) {
+            ChangePasswordScreen().environmentObject(app).navigationBarHidden(true)
         }
     }
 

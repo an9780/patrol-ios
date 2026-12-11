@@ -305,18 +305,18 @@ struct EquipmentCardScreen: View {
     private func readingRow<Reading: View>(_ name: String, showDivider: Bool = true, @ViewBuilder reading: () -> Reading) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                PlantReadingIcon(name: name)
+                PlantReadingIcon(name: name, size: 28)
                 Text(name)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundColor(C.text)
+                    .font(.system(size: 14.5, weight: .regular))
+                    .foregroundColor(C.bodyText)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 reading()
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 11)
-            .frame(minHeight: 48)
+            .padding(.vertical, 10)
+            .frame(minHeight: 44)
             if showDivider {
-                Divider().padding(.leading, 54)
+                Divider().padding(.leading, 50)
             }
         }
         .contentShape(Rectangle())

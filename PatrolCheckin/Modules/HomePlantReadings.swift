@@ -62,25 +62,25 @@ struct HomePlantReadings: View {
                             onSelectReading?(row)
                         } label: {
                             HStack(spacing: 10) {
-                                PlantReadingIcon(name: row.name, isWaterVolume: Category.allCases[selection] == .flow)
+                                PlantReadingIcon(name: row.name, isWaterVolume: Category.allCases[selection] == .flow, size: 30)
                                 Text(row.name)
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundColor(C.text)
+                                    .font(.system(size: 15, weight: .regular))
+                                    .foregroundColor(C.bodyText)
                                     .fixedSize(horizontal: false, vertical: true)
                                 Spacer(minLength: 10)
                                 PlantReadingValue(name: row.name, value: row.value, digital: row.digital,
-                                                  valueColor: C.text)
+                                                  valueColor: C.bodyText, numberSize: 15.5, unitSize: 11.5)
                                     .multilineTextAlignment(.trailing)
-                                    .frame(minWidth: 74, alignment: .trailing)
+                                    .frame(minWidth: 72, alignment: .trailing)
                             }
-                            .frame(minHeight: 48)
-                            .padding(.vertical, 2)
+                            .frame(minHeight: 45)
+                            .padding(.vertical, 1)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         .disabled(row.pointId.isEmpty)
                         if row.id != rows.last?.id {
-                            Divider().padding(.leading, 42)
+                            Divider().padding(.leading, 40)
                         }
                     }
                 }
@@ -238,7 +238,10 @@ struct PlantReadingValue: View {
     let name: String
     let value: String
     let digital: Bool
-    var valueColor: Color = C.text
+    var valueColor: Color = C.bodyText
+    var numberSize: CGFloat = 15.5
+    var unitSize: CGFloat = 11.5
+    var numberWeight: Font.Weight = .medium
 
     nonisolated static func clean(_ value: String) -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -294,28 +297,28 @@ struct PlantReadingValue: View {
 
     var body: some View {
         if digital {
-            Circle().fill(lamp).frame(width: 22, height: 22)
+            Circle().fill(lamp).frame(width: 20, height: 20)
                 .accessibilityLabel(Text(value.isEmpty ? "无状态" : "状态 " + value))
         } else if value.isEmpty {
             Text("—")
-                .font(.system(size: 16, weight: .medium))
+                .font(.system(size: numberSize, weight: .regular))
                 .foregroundColor(C.sub)
         } else {
             let formatted = Self.displayValue(value)
             let parts = Self.splitNumberAndUnit(formatted)
             if parts.unit.isEmpty {
                 Text(parts.number)
-                    .font(.system(size: 17.5, weight: .semibold))
+                    .font(.system(size: numberSize, weight: numberWeight))
                     .monospacedDigit()
                     .foregroundColor(valueColor)
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
                     Text(parts.number)
-                        .font(.system(size: 17.5, weight: .semibold))
+                        .font(.system(size: numberSize, weight: numberWeight))
                         .monospacedDigit()
                         .foregroundColor(valueColor)
                     Text(parts.unit)
-                        .font(.system(size: 12.5, weight: .regular))
+                        .font(.system(size: unitSize, weight: .regular))
                         .foregroundColor(C.sub)
                 }
             }
@@ -326,6 +329,7 @@ struct PlantReadingValue: View {
 struct PlantReadingIcon: View {
     let name: String
     var isWaterVolume = false
+    var size: CGFloat = 30
 
     private var asset: String {
         if isWaterVolume { return "iv_flow" }
@@ -344,7 +348,7 @@ struct PlantReadingIcon: View {
 
     var body: some View {
         Image(asset).resizable().scaledToFit()
-            .frame(width: 32, height: 32)
+            .frame(width: size, height: size)
             .accessibilityHidden(true)
     }
 }
