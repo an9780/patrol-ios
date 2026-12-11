@@ -1,5 +1,7 @@
+import QuartzCore
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 // MARK: - 配色（支持浅色 / 深色模式自动适配）
 
@@ -492,6 +494,147 @@ final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
+// MARK: - 全局 ProMotion 120Hz 高刷引擎（交互/滚动/动画自动锁 120Hz，静止自动降频省电）
+
+private final class ProMotionTouchObserverGesture: UIGestureRecognizer, UIGestureRecognizerDelegate {
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        requiresExclusiveTouchType = false
+        delegate = self
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        ProMotion120Hz.shared.boost(duration: 1.3)
+        state = .failed
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        ProMotion120Hz.shared.boost(duration: 1.3)
+        state = .failed
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        ProMotion120Hz.shared.boost(duration: 1.0)
+        state = .failed
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        false
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        false
+    }
+}
+
+@MainActor
+final class ProMotion120Hz: NSObject {
+    static let shared = ProMotion120Hz()
+
+    private var displayLink: CADisplayLink?
+    private var boostUntil: CFTimeInterval = 0
+    private var installed = false
+    private let observedWindows = NSHashTable<UIWindow>.weakObjects()
+
+    private override init() {
+        super.init()
+    }
+
+    private var hardwareMaxFPS: Int {
+        var best = 60
+        for scene in UIApplication.shared.connectedScenes {
+            if let ws = scene as? UIWindowScene {
+                best = max(best, ws.screen.maximumFramesPerSecond)
+            }
+        }
+        return best
+    }
+
+    func installIfNeeded() {
+        guard !installed else {
+            attachToCurrentWindows()
+            return
+        }
+        installed = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowDidBecomeKey),
+            name: UIWindow.didBecomeKeyNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+        attachToCurrentWindows()
+        boost(duration: 1.2)
+    }
+
+    func boost(duration: TimeInterval = 1.2) {
+        guard hardwareMaxFPS > 60 else { return }
+        ensureDisplayLink()
+        let target = CACurrentMediaTime() + max(0.25, duration)
+        if target > boostUntil { boostUntil = target }
+        displayLink?.isPaused = false
+    }
+
+    func pauseNow() {
+        boostUntil = 0
+        displayLink?.isPaused = true
+    }
+
+    private func ensureDisplayLink() {
+        guard displayLink == nil, hardwareMaxFPS > 60 else { return }
+        let link = CADisplayLink(target: self, selector: #selector(handleTick(_:)))
+        let maxFPS = Float(hardwareMaxFPS)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(80, maxFPS), maximum: maxFPS, preferred: maxFPS)
+        link.isPaused = true
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    private func attachToCurrentWindows() {
+        guard hardwareMaxFPS > 60 else { return }
+        ensureDisplayLink()
+        for scene in UIApplication.shared.connectedScenes {
+            guard let ws = scene as? UIWindowScene else { continue }
+            for window in ws.windows where !observedWindows.contains(window) {
+                window.addGestureRecognizer(ProMotionTouchObserverGesture())
+                observedWindows.add(window)
+            }
+        }
+    }
+
+    @objc private func handleWindowDidBecomeKey() {
+        attachToCurrentWindows()
+    }
+
+    @objc private func handleDidEnterBackground() {
+        pauseNow()
+    }
+
+    @objc private func handleTick(_ link: CADisplayLink) {
+        if CACurrentMediaTime() >= boostUntil {
+            link.isPaused = true
+        }
+    }
+}
+
 // MARK: - 入口
 
 @main
@@ -585,12 +728,19 @@ struct RootView: View {
             ToastOverlay(toastCenter: app.toastCenter, loggedIn: app.loggedIn)
                 .preferredColorScheme(app.loggedIn ? preferredAppearance : .dark)
         }
+        .onAppear {
+            ProMotion120Hz.shared.installIfNeeded()
+        }
         .onChange(of: scenePhase) { phase in
             if phase == .background {
                 wasInBackground = true
-            } else if phase == .active && wasInBackground {
-                wasInBackground = false
-                app.refreshAfterReturningToForeground()
+                ProMotion120Hz.shared.pauseNow()
+            } else if phase == .active {
+                ProMotion120Hz.shared.installIfNeeded()
+                if wasInBackground {
+                    wasInBackground = false
+                    app.refreshAfterReturningToForeground()
+                }
             }
         }
     }

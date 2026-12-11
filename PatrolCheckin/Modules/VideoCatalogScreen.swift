@@ -4258,6 +4258,7 @@ private struct CameraDetail: View {
     }
 
     private func enterFullscreen() {
+        ProMotion120Hz.shared.boost(duration: 0.9)
         Haptics.light()
         hudHideTask?.cancel()
         fullscreenTransitionTask?.cancel()
@@ -4291,6 +4292,7 @@ private struct CameraDetail: View {
     }
 
     private func exitFullscreen() {
+        ProMotion120Hz.shared.boost(duration: 0.9)
         Haptics.light()
         hudHideTask?.cancel()
         lockHintTask?.cancel()
@@ -6908,6 +6910,7 @@ private struct QuadCameraWallScreen: View {
     }
 
     private func toggleOrientation() {
+        ProMotion120Hz.shared.boost(duration: 0.9)
         hudHideTask?.cancel()
         rotateGuardTask?.cancel()
         pickingSlot = nil
