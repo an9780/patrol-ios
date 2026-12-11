@@ -728,7 +728,7 @@ struct PatrolDetailScreen: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showReport = false
     @State private var detailsError: String?
-    @State private var loadingDetails = true
+    @State private var loadingDetails = false
     private enum QuickPhotoSource: String, Identifiable {
         case camera, library
         var id: String { rawValue }
@@ -917,6 +917,8 @@ struct PatrolDetailScreen: View {
             draftRemarksPreview = currentRemarks
             if shift?.points.isEmpty != false {
                 await loadDetails()
+            } else {
+                loadingDetails = false
             }
         }
         .onChange(of: shift?.allPointsDone ?? false) { allDone in
