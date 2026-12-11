@@ -133,7 +133,7 @@ struct BusinessDatePickerSheet: View {
 
     var body: some View {
         if #available(iOS 16.0, *) {
-            controls.presentationDetents([.height(isValid(draft) ? 278 : 306)])
+            controls.presentationDetents([.height(312)])
         } else {
             controls.frame(maxHeight: .infinity, alignment: .top)
         }

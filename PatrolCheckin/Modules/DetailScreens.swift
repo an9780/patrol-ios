@@ -116,7 +116,9 @@ struct HistoryDetailScreen: View {
         let description = first(Net.str(record, "abnormityDescription"), Net.str(record, "problemcontent"),
                                 Net.str(detail, "problemcontent"))
         let result = first(Net.str(detail, "problemresult"), Net.str(record, "problemresult"))
-        let status = Net.str(abnormal ? record : record.merging(detail) { _, new in new }, "status")
+        let detailStatus = Net.str(detail, "status").trimmingCharacters(in: .whitespacesAndNewlines)
+        let recordStatus = Net.str(record, "status").trimmingCharacters(in: .whitespacesAndNewlines)
+        let status = abnormal ? recordStatus : (detailStatus.isEmpty || detailStatus.lowercased() == "null" ? recordStatus : detailStatus)
         let statusName = ["0": "工单处理中", "1": "已完成", "2": "待处理", "3": "已关闭", "4": "已退回"][status]
         VStack(spacing: 0) {
             BlueHeader(title: abnormal ? "异常记录详情" : "缺陷记录详情", back: { dismiss() })
@@ -165,7 +167,7 @@ struct HistoryDetailScreen: View {
             .softScrollEdges(.vertical)
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .task(id: recordID) { await load() }
     }
 
@@ -179,6 +181,11 @@ struct HistoryDetailScreen: View {
             let raw = try await Net.shared.query("SIPAIIS_Equipment/maintenance/\(path).do",
                 [abnormal ? "abnormalId" : "id": recordID])
             try Task.checkCancellation()
+            let root = Net.dict(raw)
+            let code = Net.str(root, "code")
+            if !code.isEmpty && code != "1" && !Net.isOK(raw) {
+                throw APIError.message(Net.message(raw, fallback: "读取处理结果失败"))
+            }
             let resolved = Self.detailResponse(raw)
             let maintenance = Net.dict(resolved["maintenanceDetail"])
             detail = maintenance.isEmpty ? resolved : maintenance

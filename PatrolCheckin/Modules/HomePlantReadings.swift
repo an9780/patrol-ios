@@ -33,7 +33,17 @@ struct HomePlantReadings: View {
     @State private var loading = false
     @State private var error: String?
     @State private var displayedUnit = ""
+    @State private var lastLoadedKey = ""
+    @State private var updatedAt: Date?
     @State private var loadID = UUID()
+
+    private static let updateClock: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "HH:mm"
+        return f
+    }()
 
     private var flowRefreshEnabled: Bool {
         scenePhase == .active && Category.allCases[selection] == .flow && !unit.isEmpty
@@ -86,6 +96,17 @@ struct HomePlantReadings: View {
                 }
                 .padding(.horizontal, 12)
                 .transaction { $0.animation = nil }
+                if let updatedAt {
+                    HStack {
+                        Spacer()
+                        Text("\(Self.updateClock.string(from: updatedAt)) 更新")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 2)
+                    .padding(.bottom, 8)
+                }
             } else {
                 Text("暂无指标").foregroundColor(.secondary).padding(16)
             }
@@ -98,12 +119,17 @@ struct HomePlantReadings: View {
                 enabled: flowRefreshEnabled,
                 key: unit,
                 intervalSeconds: 30,
-                runImmediately: displayedUnit == unit && !loading
+                runImmediately: false
             ) {
                 if !loading { await load(quiet: true) }
             }
         )
-        .task(id: [unit, String(app.foregroundRefresh), String(refreshTrigger)]) { await load(quiet: refreshTrigger > 0 && displayedUnit == unit) }
+        .task(id: [unit, String(app.foregroundRefresh), String(refreshTrigger)]) {
+            let key = "\(unit)|\(app.foregroundRefresh)|\(refreshTrigger)"
+            if displayedUnit == unit && !readings.isEmpty && lastLoadedKey == key { return }
+            lastLoadedKey = key
+            await load(quiet: displayedUnit == unit && !readings.isEmpty)
+        }
     }
 
     private static func readingsCacheKey(unit: String) -> String {
@@ -157,6 +183,7 @@ struct HomePlantReadings: View {
             guard loadID == id else { return }
             readings = next
             displayedUnit = unit
+            updatedAt = Date()
             error = nil
             Self.saveCachedReadings(next, unit: unit)
         } catch {
@@ -256,20 +283,30 @@ struct PlantReadingValue: View {
         return value + " " + unit
     }
 
+    private static let numberRegex = try? NSRegularExpression(
+        pattern: #"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"#
+    )
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
+    nonisolated private static func leadingNumberRange(in text: String) -> Range<String.Index>? {
+        guard let regex = numberRegex else { return nil }
+        let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, range: fullRange) else { return nil }
+        return Range(match.range, in: text)
+    }
+
     nonisolated static func displayValue(_ value: String) -> String {
-        let numberPattern = #"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"#
-        guard let digits = value.range(of: numberPattern, options: .regularExpression) else { return value }
+        guard let digits = leadingNumberRange(in: value) else { return value }
         let number = String(value[digits])
         guard number.contains(".") || number.localizedCaseInsensitiveContains("e") else { return value }
         let suffix = String(value[digits.upperBound...])
         if let first = suffix.trimmingCharacters(in: .whitespaces).first,
            first.isNumber || ["-", "+", ":", "."].contains(first) { return value }
-        let locale = Locale(identifier: "en_US_POSIX")
-        guard var decimal = Decimal(string: number, locale: locale), !decimal.isNaN else { return value }
+        guard var decimal = Decimal(string: number, locale: posixLocale), !decimal.isNaN else { return value }
         var rounded = Decimal()
         NSDecimalRound(&rounded, &decimal, 4, .plain)
         if rounded == 0, decimal != 0, let tiny = Double(number), tiny.isFinite, tiny != 0 {
-            return String(format: "%.4g", locale: locale, tiny) + suffix
+            return String(format: "%.4g", locale: posixLocale, tiny) + suffix
         }
         return NSDecimalNumber(decimal: rounded).stringValue + suffix
     }
@@ -283,8 +320,7 @@ struct PlantReadingValue: View {
     }
 
     private static func splitNumberAndUnit(_ formatted: String) -> (number: String, unit: String) {
-        let numberPattern = #"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"#
-        guard let range = formatted.range(of: numberPattern, options: .regularExpression) else {
+        guard let range = leadingNumberRange(in: formatted) else {
             return (formatted, "")
         }
         let num = String(formatted[range])

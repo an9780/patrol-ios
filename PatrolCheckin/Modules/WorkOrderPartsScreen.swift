@@ -11,6 +11,7 @@ struct WorkOrderPartsScreen: View {
     @State private var specification = ""
     @State private var loading = false
     @State private var saving = false
+    @State private var loadedEquipmentID = ""
     @State private var error: String?
     @State private var confirmSave = false
 
@@ -55,7 +56,7 @@ struct WorkOrderPartsScreen: View {
             .dismissKeyboardOnDrag()
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
         .push(isPresented: $choosingEquipment) {
             EquipmentSearchScreen(onSelect: { row in
@@ -69,7 +70,12 @@ struct WorkOrderPartsScreen: View {
                 specification = ""
             })
         }
-        .task(id: equipment?.id) { if let equipment { await load(equipment.id) } }
+        .task(id: equipment?.id) {
+            if let equipment, loadedEquipmentID != equipment.id {
+                loadedEquipmentID = equipment.id
+                await load(equipment.id)
+            }
+        }
     }
 
     private func load(_ id: String) async {

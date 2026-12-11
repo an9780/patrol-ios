@@ -13,15 +13,49 @@ struct EquipmentCardScreen: View {
     @State private var recordsError: String?
     @State private var loadingRecords = true
     @State private var updatedAt: Date?
+    @State private var lastLoadedKey = ""
+    @State private var showReportFault = false
 
     private let equipmentStatuses = ["0": "停用", "1": "在用", "2": "封存", "3": "报废待处理"]
     private let runningStatuses = ["0": "停止", "1": "运行", "2": "故障", "3": "检修"]
 
     private var equipmentId: String { Net.str(equipment, "id") }
+    private var reportTargetUnitId: String {
+        let eqUnit = field("unit", "id")
+        return eqUnit.isEmpty ? (app.isAggregateUnit ? "" : app.unit) : eqUnit
+    }
+    private var reportTargetUnitName: String {
+        let eqUnitName = field("unit", "name")
+        return eqUnitName.isEmpty ? app.unitName : eqUnitName
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "设备详情", back: { dismiss() })
+            BlueHeader(
+                title: "设备详情",
+                trailing: (!equipmentId.isEmpty && !reportTargetUnitId.isEmpty) ? AnyView(
+                    Button {
+                        Haptics.selection()
+                        showReportFault = true
+                    } label: {
+                        HeaderGlassPill {
+                            HStack(spacing: 4) {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .font(.caption.weight(.semibold))
+                                Text("报障")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                        }
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                    .accessibilityLabel("上报此设备异常")
+                ) : nil,
+                back: { dismiss() }
+            )
             MonitoringTabs(titles: ["设备详情", "维修记录", "测量点"], selection: $tab)
 
             PullRefreshScrollView(updatedAt: updatedAt, refresh: { await reload() }) {
@@ -39,8 +73,25 @@ struct EquipmentCardScreen: View {
             .background(C.bg)
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
-        .task(id: [equipmentId, String(app.foregroundRefresh)]) { await reload() }
+        .hideSystemNavBar()
+        .push(isPresented: $showReportFault) {
+            FaultReportScreen(
+                unitOverride: reportTargetUnitId,
+                unitNameOverride: reportTargetUnitName,
+                initialSectionId: field("processSection", "id"),
+                initialSectionName: field("processSection", "name"),
+                initialEquipmentId: equipmentId,
+                initialEquipmentName: field("equipmentname"),
+                initialEquipmentCode: field("equipmentcardid")
+            )
+            .environmentObject(app)
+        }
+        .task(id: [equipmentId, String(app.foregroundRefresh)]) {
+            let key = "\(equipmentId)|\(app.foregroundRefresh)"
+            if (!detail.isEmpty || !records.isEmpty) && lastLoadedKey == key { return }
+            lastLoadedKey = key
+            await reload()
+        }
     }
 
     private var detailTab: some View {
@@ -52,6 +103,23 @@ struct EquipmentCardScreen: View {
         let statusLabel = equipmentStatuses[status] ?? status
         let runningLabel = runningStatuses[running] ?? running
         return VStack(spacing: 10) {
+            if let detailError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundColor(C.warnOrange)
+                    Text(detailError)
+                        .font(.footnote)
+                        .foregroundColor(C.sub)
+                    Spacer()
+                    Button("重试") { Task { await loadDetail() } }
+                        .font(.footnote.weight(.medium))
+                        .foregroundColor(C.bar)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .elevatedCard(cornerRadius: 11, shadowRadius: 3)
+            }
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Text(field("equipmentname").isEmpty ? "设备档案" : field("equipmentname"))
@@ -242,9 +310,13 @@ struct EquipmentCardScreen: View {
                                 .font(.system(size: 13.5))
                                 .foregroundColor(C.sub)
                         }
-                        Text(value(record, "insdt"))
-                            .font(.caption)
-                            .foregroundColor(C.sub)
+                        let timeText = String(value(record, "insdt").replacingOccurrences(of: "T", with: " ").prefix(16))
+                        if !timeText.isEmpty {
+                            Text(timeText)
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundColor(C.sub)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
@@ -273,7 +345,7 @@ struct EquipmentCardScreen: View {
                         let signal = (configuredSignal.isEmpty ? value(point, "signaltype") : configuredSignal).uppercased()
                         let digital = signal == "DI" || signal == "DO"
                         let reading = value(point, "parmvalue")
-                        let display = digital || reading.isEmpty ? reading : reading + value(point, "unit")
+                        let display = digital || reading.isEmpty ? reading : PlantReadingValue.withUnit(reading, unit: value(point, "unit"))
                         let row = readingRow(name, showDivider: idx < points.count - 1) {
                             HStack(spacing: 6) {
                                 PlantReadingValue(name: name, value: display, digital: digital)
@@ -288,7 +360,7 @@ struct EquipmentCardScreen: View {
                             row
                         } else {
                             NavigationLink {
-                                PointHistoryScreen(pointId: id, pointName: name)
+                                PointHistoryScreen(pointId: id, pointName: name).hideTabBar()
                             } label: {
                                 row
                             }
@@ -378,7 +450,7 @@ struct EquipmentCardScreen: View {
             }
             throw APIError.message(Net.message(raw))
         } catch {
-            if !Task.isCancelled { detailError = "测量点加载失败，可下拉重试" }
+            if !Task.isCancelled { detailError = "设备档案与测量点加载失败，可下拉重试" }
         }
     }
 

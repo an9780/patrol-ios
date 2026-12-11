@@ -378,7 +378,8 @@ final class AppState: ObservableObject {
             Self.saveCachedOrgUnits(parsedTree, userid: Net.shared.userid)
             let leafPlants = FormOption.treeOptions(from: data, users: false)
             plants = leafPlants.isEmpty ? parsedTree.map { FormOption(id: $0.id, name: $0.name) } : leafPlants
-            if unit.isEmpty, let fallback = OrgUnit.defaultUnit(in: parsedTree, bizid: Net.shared.bizid) {
+            let unitStillValid = !unit.isEmpty && (parsedTree.contains { $0.id == unit } || plants.contains { $0.id == unit })
+            if !unitStillValid, let fallback = OrgUnit.defaultUnit(in: parsedTree, bizid: Net.shared.bizid) {
                 unit = fallback.id
             }
             if orgUnits.isEmpty && plants.isEmpty { plantError = "暂无可选厂区" }
@@ -602,6 +603,8 @@ struct LoginView: View {
     @State private var showPassword = false
     @State private var showSettings = false
     @State private var showAbout = false
+    private enum LoginField: Hashable { case account, password }
+    @FocusState private var focusedField: LoginField?
     private enum LoginPreview: String, Identifiable {
         case patrol, schedule
         var id: Self { self }
@@ -643,6 +646,13 @@ struct LoginView: View {
             .dismissKeyboardOnDrag()
         }
         .keyboardDoneToolbar()
+        .overlay(alignment: .topTrailing) {
+            HeaderGlassCircleButton(systemName: "gearshape", accessibilityLabel: "设置", fontSize: 16) {
+                showSettings = true
+            }
+            .padding(.top, 8)
+            .padding(.trailing, 12)
+        }
         .background {
             ZStack {
                 LinearGradient(colors: [Color(hex: 0x114EA8), Color(hex: 0x1F6FD3), Color(hex: 0x2748F1)],
@@ -682,6 +692,8 @@ struct LoginView: View {
                     }
                     #endif
                 }
+                .hideScrollBackground()
+                .background(C.bg)
                 .navigationTitle("设置")
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
@@ -717,16 +729,14 @@ struct LoginView: View {
     private var loginForm: some View {
         let canLogin = !app.busy && !app.user.isEmpty && !password.isEmpty
         return VStack(spacing: 12) {
-            Label("外网", systemImage: "globe")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.white.opacity(0.85))
-                .frame(maxWidth: .infinity, alignment: .leading)
-
             loginField(icon: "person") {
                 TextField("账号", text: $app.user)
                     .textContentType(.username)
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
+                    .submitLabel(.next)
+                    .focused($focusedField, equals: .account)
+                    .onSubmit { focusedField = .password }
                 Menu {
                     if app.recentAccounts.isEmpty { Text("暂无登录过的账号") }
                     ForEach(app.recentAccounts, id: \.self) { account in
@@ -756,6 +766,13 @@ struct LoginView: View {
                     }
                 }
                 .textContentType(.password)
+                .submitLabel(.go)
+                .focused($focusedField, equals: .password)
+                .onSubmit {
+                    guard canLogin else { return }
+                    focusedField = nil
+                    Task { await app.login(password: password) }
+                }
 
                 Button {
                     showPassword.toggle()
@@ -800,19 +817,6 @@ struct LoginView: View {
             }
             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
             .disabled(!canLogin)
-
-            Button { showSettings = true } label: {
-                Text("设置")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity, minHeight: 46)
-                    .liquidGlassVividHeader(
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous),
-                        interactive: true,
-                        fillOpacity: 0.14
-                    )
-            }
-            .buttonStyle(AdaptivePressButtonStyle())
         }
         .foregroundColor(.white)
         .disabled(app.busy)
@@ -878,7 +882,9 @@ struct MainTabView: View {
                                                  to: nil, from: nil, for: nil)
             }
             .task {
-                await app.loadPlants()
+                if app.orgUnits.isEmpty || app.plants.isEmpty {
+                    await app.loadPlants()
+                }
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 guard !Task.isCancelled else { return }
                 VideoCatalogScreen.prewarmPlayer()
@@ -896,12 +902,23 @@ struct MainTabView: View {
         return map
     }()
 
-    private func tabLabel(_ title: String, systemName: String) -> Label<Text, Image> {
-        Label {
-            Text(title)
-        } icon: {
-            Image(uiImage: Self.compactTabIcons[systemName] ?? UIImage())
-                .renderingMode(.template)
+    @ViewBuilder
+    private func tabLabel(_ title: String, systemName: String) -> some View {
+        if #available(iOS 26.0, *) {
+            // Vector SF Symbols scale crisply under iOS 26/27 Liquid Glass lens & auto-switch to active `.fill` variants.
+            Label {
+                Text(title)
+            } icon: {
+                Image(systemName: systemName)
+                    .font(.system(size: 16, weight: .regular))
+            }
+        } else {
+            Label {
+                Text(title)
+            } icon: {
+                Image(uiImage: Self.compactTabIcons[systemName] ?? UIImage())
+                    .renderingMode(.template)
+            }
         }
     }
 
@@ -970,6 +987,9 @@ struct MainTabView: View {
                         .tag(3)
                 }
                 .navigationBarHidden(true)
+                .background(alignment: .top) {
+                    Color.clear.frame(height: 1).background(C.headerTop, ignoresSafeAreaEdges: .top)
+                }
                 .background(NavigationTransitionBackground())
             }
         }
@@ -979,7 +999,8 @@ struct MainTabView: View {
     private func tabNav<Content: View>(@ViewBuilder _ content: @escaping () -> Content) -> some View {
         StackNavigation {
             content()
-                .navigationBarHidden(true)
+                .hideSystemNavBar()
+                .showTabBar()
                 .background(alignment: .top) {
                     Color.clear.frame(height: 1).background(C.headerTop, ignoresSafeAreaEdges: .top)
                 }
@@ -1018,7 +1039,15 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
             }
             return nav.viewControllers.count > 1
                 && nav.transitionCoordinator == nil
+                && nav.presentedViewController == nil
                 && AppOrientationDelegate.orientationMask == .portrait
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let nav = attachedNavigation,
+                  gestureRecognizer === nav.interactivePopGestureRecognizer else { return false }
+            return otherGestureRecognizer is UIPanGestureRecognizer
         }
     }
 }
@@ -1061,7 +1090,9 @@ extension View {
                                  @ViewBuilder destination: @escaping () -> Destination) -> some View {
         if #available(iOS 16.0, *) {
             navigationDestination(isPresented: isPresented) {
-                destination().hideTabBar()
+                destination()
+                    .hideTabBar()
+                    .hideSystemNavBar()
             }
         } else {
             background {
@@ -1128,15 +1159,22 @@ private struct NavigationDestinationItemModifier<Item, Destination: View>: ViewM
     func body(content: Content) -> some View {
         content
             .navigationDestination(isPresented: isPresented) {
-                Group {
+                ZStack {
                     if let selected = item ?? lastItem {
                         destination(selected)
                     }
                 }
                 .hideTabBar()
+                .hideSystemNavBar()
             }
             .onChange(of: item != nil) { active in
-                if active { lastItem = item }
+                if active {
+                    lastItem = item
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        if item == nil { lastItem = nil }
+                    }
+                }
             }
     }
 }
@@ -1217,7 +1255,7 @@ struct BlueHeader: View {
     var trailing: AnyView? = nil
     var back: (() -> Void)? = nil
 
-    private var barHeight: CGFloat {
+    static var standardHeight: CGFloat {
         if #available(iOS 26.0, *) { return 46 }
         return 44
     }
@@ -1227,8 +1265,8 @@ struct BlueHeader: View {
             Text(title)
                 .font(.system(size: 17.5, weight: .semibold)).foregroundColor(.white)
                 .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .padding(.horizontal, 56)
+                .minimumScaleFactor(0.78)
+                .padding(.horizontal, trailing == nil ? 56 : 96)
             HStack {
                 if let back = back {
                     HeaderGlassCircleButton(systemName: "chevron.left", accessibilityLabel: "返回", fontSize: 16, action: back)
@@ -1243,7 +1281,7 @@ struct BlueHeader: View {
             }
             .padding(.trailing, 10)
         }
-        .frame(height: barHeight)
+        .frame(height: Self.standardHeight)
         .background(
             C.headerGradient,
             ignoresSafeAreaEdges: .top
@@ -1273,13 +1311,14 @@ struct StatusPill: View {
 }
 
 struct EmptyHint: View {
+    @Environment(\.colorScheme) private var colorScheme
     let text: String
     var body: some View {
         VStack(spacing: 8) {
             Image("blankpage_ico_default")
                 .resizable().scaledToFit()
                 .frame(width: 64, height: 64)
-                .opacity(0.86)
+                .opacity(colorScheme == .dark ? 0.68 : 0.86)
             Text(text)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)

@@ -24,6 +24,11 @@ struct ChangePasswordScreen: View {
                 Section(header: Text("新密码"), footer: Text("8-20 位，须同时包含大写字母、小写字母、数字和特殊符号。")) {
                     SecureField("新密码（8-20位，含大小写/数字/符号）", text: $newPwd)
                     SecureField("确认新密码", text: $confirmPwd)
+                    if !confirmPwd.isEmpty && newPwd != confirmPwd {
+                        Text("两次输入的新密码不一致")
+                            .font(.caption)
+                            .foregroundColor(C.dangerRed)
+                    }
                 }
                 if let m = message {
                     Section {
@@ -41,11 +46,11 @@ struct ChangePasswordScreen: View {
                 workOrderSubmit(ok ? "修改成功" : "确认修改", busy: busy) {
                     Task { await submit() }
                 }
-                .disabled(busy || oldPwd.isEmpty || newPwd.isEmpty || newPwd != confirmPwd)
+                .disabled(busy || ok || oldPwd.isEmpty || newPwd.isEmpty || confirmPwd.isEmpty || newPwd != confirmPwd)
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
     }
 
@@ -105,6 +110,9 @@ struct ChangePasswordScreen: View {
             if success {
                 Haptics.success()
                 app.passwordDidChange(replacement)
+                oldPwd = ""
+                newPwd = ""
+                confirmPwd = ""
             }
             message = success ? "密码已修改" : Net.message(raw, fallback: "密码修改失败")
         } catch {
@@ -277,6 +285,7 @@ struct AboutScreen: View {
             .softScrollEdges(.top)
         }
         .background(C.bg.ignoresSafeArea())
+        .hideSystemNavBar()
     }
 
     @ViewBuilder private var closeButton: some View {
@@ -367,17 +376,21 @@ struct KnowledgeTreeScreen: View {
                         }
                     }
                     .listStyle(.insetGrouped)
+                    .hideScrollBackground()
+                    .background(C.bg)
                     .softScrollEdges(.vertical)
                     .refreshable { await load() }
                 }
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .push(item: $selectedType) { t in
             KnowledgeDocScreen(typeId: t.id, typeName: t.name)
         }
-        .task { await load() }
+        .task {
+            if types.isEmpty { await load() }
+        }
     }
 
     private func load() async {
@@ -488,28 +501,35 @@ struct KnowledgeDocScreen: View {
                             selectedDoc = r
                         } label: {
                             VStack(alignment: .leading, spacing: 0) {
-                                HStack(spacing: 0) {
+                                HStack(spacing: 5) {
                                     Image("icon_statement")
                                         .resizable().scaledToFit()
                                         .padding(2).frame(width: 20, height: 20)
-                                    Text(r.status)
-                                        .font(.system(size: 12))
-                                        .foregroundColor(Color(hex: 0x9A9B9C))
-                                        .frame(height: 20, alignment: .center)
+                                    let statusLabel = r.status == "1" ? "已发布" : (r.status == "0" ? "草稿" : r.status)
+                                    if !statusLabel.isEmpty {
+                                        Text(statusLabel)
+                                            .font(.system(size: 12))
+                                            .foregroundColor(C.sub)
+                                            .frame(height: 20, alignment: .center)
+                                    }
                                     Spacer()
                                 }
                                 .frame(height: 20)
                                 Text(r.title)
                                     .font(.system(size: 15.5, weight: .medium)).foregroundColor(C.text)
                                     .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                Text(r.subtitle)
-                                    .font(.system(size: 13)).foregroundColor(C.grayText)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                if !r.subtitle.isEmpty {
+                                    Text(r.subtitle)
+                                        .font(.system(size: 13)).foregroundColor(C.grayText)
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                             .padding(12)
                             .elevatedCard(cornerRadius: 14, shadowRadius: 5)
-                            .padding(.horizontal, 12).padding(.vertical, 4)
+                            .padding(.vertical, 4)
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         .disabled(Net.str(r.raw, "id").isEmpty)
@@ -520,12 +540,14 @@ struct KnowledgeDocScreen: View {
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
         .push(item: $selectedDoc) { doc in
             KnowledgeAttachmentScreen(documentID: Net.str(doc.raw, "id"), title: doc.title)
         }
-        .task { await load() }
+        .task {
+            if rows.isEmpty { await load() }
+        }
     }
 
     private func load() async {
@@ -586,6 +608,8 @@ struct EquipmentSearchScreen: View {
     @State private var loading = false
     @State private var error: String?
     @State private var updatedAt: Date?
+    @State private var lastLoadedKey = ""
+    @State private var searchRequestID = UUID()
 
     private let pageSize = 20
 
@@ -733,7 +757,7 @@ struct EquipmentSearchScreen: View {
                             }
                         } else {
                             NavigationLink {
-                                EquipmentCardScreen(equipment: row)
+                                EquipmentCardScreen(equipment: row).hideTabBar()
                             } label: {
                                 equipmentRow(row, name: name)
                             }
@@ -764,10 +788,13 @@ struct EquipmentSearchScreen: View {
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
         .task(id: [app.unit, String(app.foregroundRefresh)]) {
+            let key = "\(app.unit)|\(app.foregroundRefresh)"
+            if !rows.isEmpty && lastLoadedKey == key { return }
+            lastLoadedKey = key
             async let list: Void = search()
             async let filters: Void = loadClasses()
             _ = await (list, filters)
@@ -841,19 +868,28 @@ struct EquipmentSearchScreen: View {
     }
 
     private func search(nextPage: Bool = false) async {
-        guard !loading else { return }
+        if nextPage && loading { return }
+        let reqID = UUID()
+        searchRequestID = reqID
         let requestedPage = nextPage ? page + 1 : 1
         let query = nextPage ? activeKeyword : keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetClass = equipmentClass
+        if !nextPage {
+            rows = []
+            page = 0
+            hasMore = false
+        }
         loading = true
         error = nil
-        defer { loading = false }
+        defer { if searchRequestID == reqID { loading = false } }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Equipment/equipment/getList.do",
                 ["unitId": app.unit, "search_name": query, "page": String(requestedPage),
-                 "rows": String(pageSize), "pSectionId": sectionId, "equipmentCardClass": equipmentClass,
+                 "rows": String(pageSize), "pSectionId": sectionId, "equipmentCardClass": targetClass,
                  "sort": "insdt", "order": "desc"])
             try Task.checkCancellation()
+            guard searchRequestID == reqID else { return }
             let root = Net.dict(raw)
             let result = Net.dict(root["result"])
             let records: Any = result["rows"] ?? root["rows"] ?? result["list"] ?? raw
@@ -876,7 +912,7 @@ struct EquipmentSearchScreen: View {
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
             hasMore = !received.isEmpty && (total > 0 ? page * pageSize < total : received.count == pageSize)
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            if !Task.isCancelled && searchRequestID == reqID { self.error = error.localizedDescription }
         }
     }
 }

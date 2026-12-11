@@ -43,6 +43,11 @@ struct TaskRemarksDialog: View {
                         Spacer(minLength: 16)
                     }
                     .frame(maxWidth: .infinity, minHeight: geo.size.height)
+                    .background(
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { dismissDialog() }
+                    )
                 }
             }
         }

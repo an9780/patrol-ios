@@ -209,6 +209,7 @@ struct ProductionBoardScreen: View {
     @State private var snapshot = false
     @State private var loadID = UUID()
     @State private var selectedHistory: HistoryTarget?
+    @State private var lastLoadedKey = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -326,11 +327,16 @@ struct ProductionBoardScreen: View {
             .refreshable { await load() }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .push(item: $selectedHistory) { target in
             PointHistoryScreen(pointId: target.pointID, pointName: target.label, initialInterval: target.interval)
         }
-        .task(id: [app.unit, kind.rawValue, fromDay, throughDay, String(app.foregroundRefresh)]) { await load() }
+        .task(id: [app.unit, kind.rawValue, fromDay, throughDay, String(app.foregroundRefresh)]) {
+            let key = "\(app.unit)|\(kind.rawValue)|\(fromDay)|\(throughDay)|\(app.foregroundRefresh)"
+            if !groups.isEmpty && lastLoadedKey == key { return }
+            lastLoadedKey = key
+            await load()
+        }
     }
 
     private var unitSwitchMenu: some View {
@@ -391,7 +397,8 @@ struct ProductionBoardScreen: View {
         }
         do {
             var qualityReadError: String?
-            if selectedKind == .quality {
+            let aggregate = app.isAggregateUnit
+            if selectedKind == .quality && !aggregate {
                 // 单厂出水水质与首页使用同一组厂区实时指标。
                 do {
                     try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
@@ -403,7 +410,8 @@ struct ProductionBoardScreen: View {
             }
             if selectedKind == .flow {
                 async let plantReadingsTask: [HomePlantReadings.Category: [HomePlantReadings.Reading]]? = {
-                    try? await HomePlantReadings.fetch(unit: unit)
+                    guard !aggregate else { return nil }
+                    return try? await HomePlantReadings.fetch(unit: unit)
                 }()
                 var visualGroups: [ProductionBoardGroup] = []
                 var visualError: Error?
@@ -437,7 +445,7 @@ struct ProductionBoardScreen: View {
             do {
                 result = try await selectedKind.fetch(unit: unit, from: from, through: through)
             } catch let error as ProductionBoardPayloadError {
-                if selectedKind != .quality {
+                if selectedKind != .quality && !aggregate {
                     try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
                 }
                 if loadID == id && groups.isEmpty { message = error.localizedDescription }
@@ -445,7 +453,7 @@ struct ProductionBoardScreen: View {
             }
             try Task.checkCancellation()
             guard loadID == id else { return }
-            if result.isEmpty, selectedKind != .quality {
+            if result.isEmpty, selectedKind != .quality, !aggregate {
                 try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
             } else {
                 groups = result

@@ -10,6 +10,8 @@ final class HomeStore: ObservableObject {
     @Published var submitted = 0
     @Published var currentTask = ""
     @Published var duration = ""
+    private var loadedUnit = ""
+    private var loadedDate = ""
 
     private static let clockFormatter: DateFormatter = {
         let clock = DateFormatter()
@@ -31,19 +33,33 @@ final class HomeStore: ObservableObject {
         "com.patrol.checkin.homeSummary.\(Net.server).\(Net.shared.userid).\(unit).\(date)"
     }
 
-    func restoreCached(unit: String, date: String) {
+    @discardableResult
+    func restoreCached(unit: String, date: String) -> Bool {
         guard !unit.isEmpty, !date.isEmpty,
               let data = UserDefaults.standard.data(forKey: Self.cacheKey(unit: unit, date: date)),
-              let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
+              let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return false }
         total = snap.total
         unsubmitted = snap.unsubmitted
         submitted = snap.submitted
         currentTask = snap.currentTask
         duration = snap.duration
+        return true
     }
 
     func load(unit: String, date: String, isAggregate: Bool = false) async {
-        restoreCached(unit: unit, date: date)
+        guard !unit.isEmpty else { return }
+        if loadedUnit != unit || loadedDate != date {
+            if !restoreCached(unit: unit, date: date) {
+                total = 0
+                unsubmitted = 0
+                submitted = 0
+                currentTask = ""
+                duration = ""
+            }
+            loadError = nil
+            loadedUnit = unit
+            loadedDate = date
+        }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Patrol/timeEfficiency/patrolRecord/getPatrolRecord4APP.do",
@@ -121,6 +137,7 @@ struct HomeScreen: View {
     @StateObject private var store = HomeStore()
     @State private var destination: ModuleDestination?
     @State private var pullRefreshTick = 0
+    @State private var lastLoadedHomeKey = ""
 
     var body: some View {
         ScrollView {
@@ -189,15 +206,20 @@ struct HomeScreen: View {
             pullRefreshTick += 1
             if !app.isAggregateUnit {
                 await store.load(unit: app.unit, date: app.date, isAggregate: false)
+            } else {
+                try? await Task.sleep(nanoseconds: 450_000_000)
             }
         }
         .background(C.bg, ignoresSafeAreaEdges: .bottom)
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .push(item: $destination) { target in
             moduleView(for: target)
         }
         .task(id: [app.unit, String(app.foregroundRefresh), String(app.isAggregateUnit)]) {
             guard !app.isAggregateUnit else { return }
+            let key = "\(app.unit)|\(app.foregroundRefresh)|\(app.date)"
+            if lastLoadedHomeKey == key && store.loadError == nil { return }
+            lastLoadedHomeKey = key
             await store.load(unit: app.unit, date: app.date, isAggregate: false)
         }
     }
@@ -317,8 +339,10 @@ struct HomeScreen: View {
                                     .padding(.vertical, 2)
                                     .background(Color.white.opacity(0.22), in: Capsule())
                             }
-                            Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.90))
+                            if app.orgUnits.count > 1 || app.plants.count > 1 {
+                                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white.opacity(0.90))
+                            }
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
@@ -351,24 +375,14 @@ struct HomeScreen: View {
                     .accessibilityLabel("返回\(topAggregate.name)多厂区总览")
                 }
                 Spacer(minLength: 0)
-                Button {
+                HeaderGlassCircleButton(
+                    systemName: "mappin.and.ellipse",
+                    accessibilityLabel: "查看厂区位置",
+                    fontSize: 16
+                ) {
                     destination = .pipelineLocation
-                } label: {
-                    if #available(iOS 26.0, *) {
-                        Image("moudle_location").resizable().scaledToFit().frame(width: 20, height: 20)
-                            .frame(width: 36, height: 36)
-                            .liquidGlassVividHeader(in: Circle(), interactive: true, fillOpacity: 0.16)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    } else {
-                        Image("moudle_location").resizable().scaledToFit().frame(width: 22, height: 22)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
                 }
-                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
                 .disabled(app.unit.isEmpty)
-                .accessibilityLabel("查看厂区位置")
             }
         }
         .padding(.horizontal, 10)
@@ -516,6 +530,8 @@ private struct HomeAggregateOverview: View {
     @State private var plantQuery = ""
     @State private var loading = false
     @State private var error: String?
+    @State private var displayedUnit = ""
+    @State private var lastLoadedKey = ""
 
     private var sortedPlants: [PlantSummary] {
         let q = plantQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -634,6 +650,9 @@ private struct HomeAggregateOverview: View {
         .padding(.top, 6)
         .background(C.bg)
         .task(id: [unit, String(showsRunOverview), String(app.foregroundRefresh), String(refreshTrigger)]) {
+            let key = "\(unit)|\(showsRunOverview)|\(app.foregroundRefresh)|\(refreshTrigger)"
+            if displayedUnit == unit && !plants.isEmpty && lastLoadedKey == key { return }
+            lastLoadedKey = key
             await load()
         }
     }
@@ -741,7 +760,7 @@ private struct HomeAggregateOverview: View {
                     HStack(spacing: 3) {
                         Image(systemName: "drop.fill")
                             .font(.system(size: 10))
-                        Text("\(item.flow) m³/h")
+                        Text(item.flow == "—" ? "—" : "\(item.flow) m³/h")
                             .font(.system(size: 13, weight: .semibold))
                             .monospacedDigit()
                     }
@@ -762,28 +781,30 @@ private struct HomeAggregateOverview: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text("\(item.loadRateText)% · \(statusLabel)")
+                        Text(item.loadRateText == "—" ? "—" : "\(item.loadRateText)% · \(statusLabel)")
                             .font(.caption2.weight(.semibold))
                             .monospacedDigit()
-                            .foregroundStyle(rateColor)
+                            .foregroundStyle(item.loadRateText == "—" ? .secondary : rateColor)
                     }
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Color(uiColor: .systemGray5))
-                            Capsule()
-                                .fill(rateGradient)
-                                .frame(width: max(6, geo.size.width * CGFloat(min(max(item.loadRate, 0), 100) / 100.0)))
-                        }
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color(uiColor: .systemGray5))
+                            .frame(height: 6)
+                        Capsule()
+                            .fill(rateGradient)
+                            .frame(height: 6)
+                            .scaleEffect(x: CGFloat(min(max(item.loadRate, 0), 100) / 100.0), y: 1, anchor: .leading)
                     }
                     .frame(height: 6)
                 }
 
                 HStack(spacing: 0) {
-                    metricCell("昨日水量", value: "\(item.yesterdayFlow) m³")
+                    metricCell("昨日水量", value: item.yesterdayFlow == "—" ? "—" : "\(item.yesterdayFlow) m³")
                     Divider().frame(height: 22).padding(.horizontal, 8)
-                    metricCell("设计规模", value: "\(item.designScale) m³/h")
+                    metricCell("设计规模", value: item.designScale == "—" ? "—" : "\(item.designScale) m³/h")
                     Divider().frame(height: 22).padding(.horizontal, 8)
-                    metricCell("当前负荷", value: "\(item.loadRateText)%", valueColor: rateColor)
+                    metricCell("当前负荷", value: item.loadRateText == "—" ? "—" : "\(item.loadRateText)%",
+                               valueColor: item.loadRateText == "—" ? .secondary : rateColor)
                 }
                 .padding(.vertical, 7)
                 .padding(.horizontal, 10)
@@ -825,17 +846,25 @@ private struct HomeAggregateOverview: View {
         "com.patrol.checkin.aggregateOverview.\(Net.server).\(Net.shared.userid).\(unit)"
     }
 
-    private func restoreCached() {
+    @discardableResult
+    private func restoreCached() -> Bool {
         guard !unit.isEmpty,
               let data = UserDefaults.standard.data(forKey: Self.cacheKey(unit: unit)),
-              let payload = try? JSONDecoder().decode(CachePayload.self, from: data) else { return }
-        if !payload.plants.isEmpty { plants = payload.plants }
-        if let overview = payload.runOverview { runOverview = overview }
+              let payload = try? JSONDecoder().decode(CachePayload.self, from: data) else { return false }
+        plants = payload.plants
+        runOverview = payload.runOverview
+        return !payload.plants.isEmpty
     }
 
     private func load() async {
         guard !unit.isEmpty else { return }
-        restoreCached()
+        if displayedUnit != unit {
+            if !restoreCached() {
+                plants = []
+                runOverview = nil
+            }
+            displayedUnit = unit
+        }
         loading = plants.isEmpty
         error = nil
         defer { loading = false }
@@ -875,7 +904,8 @@ private struct HomeAggregateOverview: View {
             let id = Net.str(row, "id")
             let flowNum = Double(Net.str(row, "flow"))
             let yestNum = Double(Net.str(row, "yesterdayFlow"))
-            let rateNum = Double(Net.str(row, "rate")) ?? 0
+            let parsedRate = Double(Net.str(row, "rate"))
+            let rateNum = parsedRate ?? 0
             let dsnum = PlantReadingValue.clean(Net.str(row, "dsnum"))
             return PlantSummary(
                 id: id.isEmpty ? "\(index)-\(name)" : id,
@@ -885,7 +915,7 @@ private struct HomeAggregateOverview: View {
                 yesterdayFlow: yestNum.map { String(Int($0.rounded())) } ?? "—",
                 designScale: dsnum.isEmpty ? "—" : PlantReadingValue.displayValue(dsnum),
                 loadRate: rateNum,
-                loadRateText: String(Int(rateNum.rounded()))
+                loadRateText: parsedRate.map { String(Int($0.rounded())) } ?? "—"
             )
         }
     }

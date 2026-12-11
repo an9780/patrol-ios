@@ -10,6 +10,8 @@ struct KnowledgeAttachmentScreen: View {
     @State private var downloadingPath: String?
     @State private var downloadedCache: [String: URL] = [:]
     @State private var error: String?
+    @State private var downloadError: String?
+    @State private var loadedDocID = ""
     @State private var preview: URL?
 
     private struct Attachment: Identifiable {
@@ -29,6 +31,15 @@ struct KnowledgeAttachmentScreen: View {
                         Button("重试") { Task { await load() } }
                     }
                 }
+                if let downloadError = downloadError {
+                    HStack(spacing: 8) {
+                        Text(downloadError).font(.footnote).foregroundColor(.red)
+                        Spacer()
+                        Button("关闭") { self.downloadError = nil }
+                            .font(.footnote)
+                            .foregroundColor(C.sub)
+                    }
+                }
                 if !loading && error == nil && attachments.isEmpty {
                     Text("暂无附件").foregroundColor(.secondary)
                 }
@@ -37,7 +48,7 @@ struct KnowledgeAttachmentScreen: View {
                         Task { await open(file) }
                     } label: {
                         HStack(spacing: 10) {
-                            Image(systemName: iconName(for: file.name))
+                            Image(systemName: iconName(for: file.name, fallbackPath: file.path))
                                 .foregroundStyle(C.bar)
                                 .frame(width: 24)
                             Text(file.name)
@@ -66,13 +77,18 @@ struct KnowledgeAttachmentScreen: View {
             .refreshable { await load() }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
-        .task { await load() }
+        .hideSystemNavBar()
+        .task(id: documentID) {
+            if !attachments.isEmpty && loadedDocID == documentID { return }
+            loadedDocID = documentID
+            await load()
+        }
         .quickLookPreview($preview)
     }
 
-    private func iconName(for filename: String) -> String {
-        let ext = (filename as NSString).pathExtension.lowercased()
+    private func iconName(for filename: String, fallbackPath: String = "") -> String {
+        let primaryExt = (filename as NSString).pathExtension.lowercased()
+        let ext = primaryExt.isEmpty ? (fallbackPath as NSString).pathExtension.lowercased() : primaryExt
         switch ext {
         case "pdf": return "doc.richtext.fill"
         case "xls", "xlsx", "csv": return "tablecells.fill"
@@ -101,8 +117,22 @@ struct KnowledgeAttachmentScreen: View {
             attachments = Net.array(document, key: "_files").enumerated().compactMap { index, row in
                 let path = Net.str(row, "filepath")
                 guard !path.isEmpty else { return nil }
-                let name = Net.str(row, "filename")
-                return Attachment(id: index, name: name.isEmpty ? "附件 \(index + 1)" : name, path: path)
+                let rawName = Net.str(row, "filename").trimmingCharacters(in: .whitespacesAndNewlines)
+                let pathExt = (path as NSString).pathExtension
+                let displayName: String
+                if rawName.isEmpty {
+                    let basename = (path as NSString).lastPathComponent
+                    if !basename.isEmpty && basename != "/" {
+                        displayName = basename
+                    } else {
+                        displayName = pathExt.isEmpty ? "附件 \(index + 1)" : "附件 \(index + 1).\(pathExt)"
+                    }
+                } else if (rawName as NSString).pathExtension.isEmpty && !pathExt.isEmpty {
+                    displayName = "\(rawName).\(pathExt)"
+                } else {
+                    displayName = rawName
+                }
+                return Attachment(id: index, name: displayName, path: path)
             }
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
@@ -116,7 +146,7 @@ struct KnowledgeAttachmentScreen: View {
         }
         guard downloadingPath == nil else { return }
         downloadingPath = file.path
-        error = nil
+        downloadError = nil
         defer { if downloadingPath == file.path { downloadingPath = nil } }
         do {
             let url = try await Net.shared.downloadKnowledgeFile(path: file.path, displayName: file.name)
@@ -127,7 +157,7 @@ struct KnowledgeAttachmentScreen: View {
             downloadedCache[file.path] = url
             preview = url
         } catch {
-            self.error = error.localizedDescription
+            self.downloadError = error.localizedDescription
         }
     }
 }

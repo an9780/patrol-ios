@@ -130,15 +130,20 @@ struct ScheduleAuditScreen: View {
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
         .interactiveDismissDisabled(busy)
         .task {
-            if previewOnly { loading = false }
-            else { await load() }
+            if previewOnly {
+                loading = false
+            } else if task.isEmpty {
+                await load()
+            }
         }
-        .task(id: app.unit) { if !previewOnly { await loadTypeNames() } }
+        .task(id: app.unit) {
+            if !previewOnly && typeNames.isEmpty { await loadTypeNames() }
+        }
         .sheet(item: $photoSource) { source in
             if source == .library { DispatchPhotoLibrary(images: $photos) }
             else { CameraPicker(images: $photos, useCamera: true) }
@@ -172,7 +177,9 @@ struct ScheduleAuditScreen: View {
             detailRow("调度厂区", companyName.isEmpty ? Net.str(company, "sname") : companyName)
             let typeName = Net.str(data, "typeName")
             detailRow("调度类型", typeName.isEmpty ? typeNames[Net.str(data, "type")] ?? "" : typeName)
-            detailRow("调度等级", Net.str(data, "adjustmentLevel"))
+            let rawLevel = Net.str(data, "adjustmentLevel")
+            let levelLabel = ["1": "一级", "2": "二级", "3": "三级"][rawLevel] ?? (rawLevel.isEmpty ? "" : "\(rawLevel)级")
+            detailRow("调度等级", levelLabel)
             detailRow("调度日期", start == end ? start : [start, end].filter { !$0.isEmpty }.joined(separator: " 至 "))
             VStack(alignment: .leading, spacing: 5) {
                 Text("调度内容").font(.footnote).foregroundStyle(.secondary)
@@ -348,7 +355,10 @@ struct ScheduleAuditScreen: View {
                 }
             }
             .listStyle(.plain)
+            .hideScrollBackground()
+            .background(C.bg)
             .softScrollEdges(.vertical)
+            .dismissKeyboardOnDrag()
             Button { selecting = nil } label: {
                 Text("完成（\(selected.wrappedValue.count)）")
                     .font(.body.weight(.semibold))
@@ -360,6 +370,9 @@ struct ScheduleAuditScreen: View {
             .padding(.vertical, 10)
             .background(C.bg, ignoresSafeAreaEdges: .bottom)
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .hideSystemNavBar()
+        .keyboardDoneToolbar()
         .task { if users.isEmpty { await loadUsers() } }
     }
 

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct WorkOrderRepairItemsScreen: View {
     let recordID: String
+    @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var devices: [Device] = []
     @State private var selectedID = ""
@@ -68,8 +69,15 @@ struct WorkOrderRepairItemsScreen: View {
                     }
                     Section("更换备件") {
                         ForEach($parts) { $part in
-                            TextField(part.name, text: $part.quantity)
-                                .keyboardType(.numberPad)
+                            HStack(spacing: 10) {
+                                Text(part.name)
+                                    .foregroundStyle(.primary)
+                                Spacer(minLength: 8)
+                                TextField("数量", text: $part.quantity)
+                                    .keyboardType(.numberPad)
+                                    .multilineTextAlignment(.trailing)
+                                    .frame(width: 72)
+                            }
                         }
                         if parts.isEmpty { Text("暂无可选备件").foregroundStyle(.secondary) }
                     }
@@ -80,11 +88,13 @@ struct WorkOrderRepairItemsScreen: View {
             .softScrollEdges(.bottom)
             .disabled(saving)
             .dismissKeyboardOnDrag()
-            workOrderSubmit("保存登记", busy: saving) { Task { await save() } }
-                .disabled(saving || loading || loadedDeviceID.isEmpty || loadedDeviceID != selectedID)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                workOrderSubmit("保存登记", busy: saving) { Task { await save() } }
+                    .disabled(saving || loading || loadedDeviceID.isEmpty || loadedDeviceID != selectedID)
+            }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
         .task { await loadDevices() }
         .task(id: selectedID) {
@@ -175,7 +185,9 @@ struct WorkOrderRepairItemsScreen: View {
               let device = devices.first(where: { $0.id == selectedID }) else { return }
         let usedParts = parts.filter { !$0.quantity.trimmingCharacters(in: .whitespaces).isEmpty }
         guard usedParts.allSatisfy({ Int($0.quantity.trimmingCharacters(in: .whitespaces)).map { $0 > 0 } == true }) else {
-            message = "备件数量必须为正整数。留空表示未更换。"
+            let err = "备件数量必须为正整数。留空表示未更换。"
+            message = err
+            app.show(err)
             return
         }
         let payload: [String: Any] = [
@@ -197,7 +209,11 @@ struct WorkOrderRepairItemsScreen: View {
             if message == nil {
                 Haptics.success()
                 message = "登记已保存"
+                app.show("故障部件登记已保存")
             }
-        } catch { message = error.localizedDescription }
+        } catch {
+            message = error.localizedDescription
+            app.show(error.localizedDescription)
+        }
     }
 }

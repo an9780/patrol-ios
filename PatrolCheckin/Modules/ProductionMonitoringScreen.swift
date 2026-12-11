@@ -24,6 +24,9 @@ struct ProductionMonitoringScreen: View {
     @State private var searchText = ""
     @State private var centralCache: [String: [Reading]] = [:]
     @State private var groupCache: [String: [FormOption]] = [:]
+    @State private var lastLoadedAllFilter: PointFilter?
+    @State private var lastLoadedCentralKey = ""
+    @State private var lastLoadedUnit = ""
 
     private var filteredCentralPoints: [Reading] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -170,6 +173,10 @@ struct ProductionMonitoringScreen: View {
         }
         .task(id: app.unit) {
             let unitKey = app.unit
+            if lastLoadedUnit == unitKey && (!groups.isEmpty || !sections.isEmpty) { return }
+            lastLoadedUnit = unitKey
+            lastLoadedAllFilter = nil
+            lastLoadedCentralKey = ""
             if let cachedGroups = groupCache[unitKey], !cachedGroups.isEmpty {
                 groups = cachedGroups
                 let nextGroup = cachedGroups.contains { $0.id == group } ? group : cachedGroups.first?.id ?? ""
@@ -210,7 +217,7 @@ struct ProductionMonitoringScreen: View {
             }
         )
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
     }
@@ -247,13 +254,18 @@ struct ProductionMonitoringScreen: View {
             List {
                 if let sectionError = sectionError {
                     Text(sectionError).foregroundColor(.red)
+                        .listRowBackground(C.bg)
                     Button("重试读取工艺段") { Task { await loadSections() } }
+                        .listRowBackground(C.bg)
                 }
                 if let error = error {
                     Text(error).foregroundColor(.red)
+                        .listRowBackground(C.bg)
                     Button("重试") { Task { await load(page: 1) } }
+                        .listRowBackground(C.bg)
                 } else if sectionsLoaded && filteredAllPoints.isEmpty && !loading {
                     Text(searchText.isEmpty ? "暂无测点" : "未找到匹配「\(searchText)」的测点").foregroundColor(.secondary)
+                        .listRowBackground(C.bg)
                 }
                 ForEach(filteredAllPoints) { point in
                     readingLink(point)
@@ -263,9 +275,13 @@ struct ProductionMonitoringScreen: View {
                             }
                         }
                 }
-                if loading { ProgressView() }
+                if loading {
+                    ProgressView()
+                        .listRowBackground(C.bg)
+                }
                 if more && !loading {
                     Button("加载更多") { Task { await load(page: page + 1) } }
+                        .listRowBackground(C.bg)
                 }
             }
             .listStyle(.plain)
@@ -274,7 +290,11 @@ struct ProductionMonitoringScreen: View {
             .softScrollEdges(.vertical)
             .refreshable { await load(page: 1) }
         }
-        .task(id: filter) { await load(page: 1) }
+        .task(id: filter) {
+            if !points.isEmpty && lastLoadedAllFilter == filter { return }
+            lastLoadedAllFilter = filter
+            await load(page: 1)
+        }
     }
 
     private var centralMonitoring: some View {
@@ -289,12 +309,18 @@ struct ProductionMonitoringScreen: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
             List {
-                if centralLoading { ProgressView() }
+                if centralLoading {
+                    ProgressView()
+                        .listRowBackground(C.bg)
+                }
                 if let error = centralError {
                     Text(error).foregroundColor(.secondary)
+                        .listRowBackground(C.bg)
                     Button("重试") { Task { await loadGroups() } }
+                        .listRowBackground(C.bg)
                 } else if !centralLoading && filteredCentralPoints.isEmpty {
                     Text(searchText.isEmpty ? "暂无测点" : "未找到匹配「\(searchText)」的测点").foregroundColor(.secondary)
+                        .listRowBackground(C.bg)
                 }
                 ForEach(filteredCentralPoints) { readingLink($0) }
             }
@@ -304,7 +330,12 @@ struct ProductionMonitoringScreen: View {
             .softScrollEdges(.vertical)
             .refreshable { await loadGroupPoints() }
         }
-        .task(id: [group, String(app.foregroundRefresh)]) { await loadGroupPoints() }
+        .task(id: [group, String(app.foregroundRefresh)]) {
+            let key = "\(app.unit)|\(group)|\(app.foregroundRefresh)"
+            if !centralPoints.isEmpty && lastLoadedCentralKey == key { return }
+            lastLoadedCentralKey = key
+            await loadGroupPoints()
+        }
     }
 
     private func readingLink(_ point: Reading) -> some View {
@@ -405,7 +436,7 @@ struct ProductionMonitoringScreen: View {
         let signalType = (kind.isEmpty ? Net.str(row, "signalType") : kind).uppercased()
         let digital = signalType == "DI" || signalType == "DO"
         return Reading(id: id, name: label.isEmpty ? id : label,
-                       value: digital || value.isEmpty ? value : value + PlantReadingValue.clean(Net.str(row, "unit")),
+                       value: digital || value.isEmpty ? value : PlantReadingValue.withUnit(value, unit: PlantReadingValue.clean(Net.str(row, "unit"))),
                        digital: digital)
     }
 
@@ -449,7 +480,7 @@ struct ProductionMonitoringScreen: View {
                 points.append(point)
             }
             page = requestedPage
-            let total = Net.int(result, "total")
+            let total = max(Net.int(root, "total"), Net.int(result, "total"))
             more = !rows.isEmpty && (total > 0 ? requestedPage * 20 < total : rows.count == 20)
             error = nil
         } catch {

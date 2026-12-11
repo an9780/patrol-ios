@@ -55,6 +55,7 @@ struct HistoryTaskRow: View {
                     Text(f.1)
                         .font(.subheadline)
                         .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }

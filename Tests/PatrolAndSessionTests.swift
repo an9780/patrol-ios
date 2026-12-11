@@ -1,3 +1,4 @@
+import CoreLocation
 import Foundation
 import XCTest
 @testable import PatrolCheckin
@@ -291,6 +292,53 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertEqual(OrgUnit.defaultUnit(in: units, bizid: "corp-1")?.id, "corp-1")
         XCTAssertEqual(OrgUnit.defaultUnit(in: units, bizid: "unknown")?.id, "corp-1")
         XCTAssertEqual(OrgUnit.defaultUnit(in: units, bizid: "plant-2")?.id, "plant-2")
+    }
+
+    func testChinaCoordinateTransformsRoundTripAccurately() {
+        let wgs = CLLocationCoordinate2D(latitude: 21.6523, longitude: 111.1538)
+        let gcj = PatrolLocationFix.wgs84ToGcj02(wgs)
+        let shiftMeters = CLLocation(latitude: wgs.latitude, longitude: wgs.longitude)
+            .distance(from: CLLocation(latitude: gcj.latitude, longitude: gcj.longitude))
+        XCTAssertGreaterThan(shiftMeters, 200)
+        XCTAssertLessThan(shiftMeters, 900)
+
+        let recoveredWgs = PatrolLocationFix.gcj02ToWgs84(gcj)
+        let wgsError = CLLocation(latitude: wgs.latitude, longitude: wgs.longitude)
+            .distance(from: CLLocation(latitude: recoveredWgs.latitude, longitude: recoveredWgs.longitude))
+        XCTAssertLessThan(wgsError, 0.5)
+
+        let bd = PatrolLocationFix.gcj02ToBd09(gcj)
+        let recoveredGcj = PatrolLocationFix.bd09ToGcj02(bd)
+        let gcjError = CLLocation(latitude: gcj.latitude, longitude: gcj.longitude)
+            .distance(from: CLLocation(latitude: recoveredGcj.latitude, longitude: recoveredGcj.longitude))
+        XCTAssertLessThan(gcjError, 2.0)
+
+        let directBd = PatrolLocationFix.baiduCoordinate(from: wgs)
+        XCTAssertEqual(directBd.latitude, bd.latitude, accuracy: 1e-9)
+        XCTAssertEqual(directBd.longitude, bd.longitude, accuracy: 1e-9)
+    }
+
+    func testSCADALimitPresetsRecognizeGB18918Pollutants() {
+        let cod = SCADALimitPresets.presets(for: "出水 COD")
+        XCTAssertEqual(cod.map(\.upper), [50, 60])
+        XCTAssertTrue(cod[0].isExceeded(by: 52.1))
+        XCTAssertFalse(cod[0].isExceeded(by: 49.9))
+
+        let nh3 = SCADALimitPresets.presets(for: "出水氨氮")
+        XCTAssertEqual(nh3.map(\.upper), [5, 8])
+
+        let tp = SCADALimitPresets.presets(for: "出水总磷")
+        XCTAssertEqual(tp.map(\.upper), [0.5, 1.0])
+
+        let tn = SCADALimitPresets.presets(for: "出水 TN")
+        XCTAssertEqual(tn.map(\.upper), [15, 20])
+
+        let ph = SCADALimitPresets.presets(for: "出水 PH")
+        XCTAssertEqual(ph.first?.lower, 6.0)
+        XCTAssertEqual(ph.first?.upper, 9.0)
+        XCTAssertTrue(ph[0].isExceeded(by: 5.8))
+        XCTAssertTrue(ph[0].isExceeded(by: 9.2))
+        XCTAssertFalse(ph[0].isExceeded(by: 7.4))
     }
 
     @MainActor

@@ -50,9 +50,24 @@ struct UserPickerScreen: View {
                 if loading {
                     ProgressView().padding(.top, 50); Spacer()
                 } else if filtered.isEmpty {
-                    EmptyHint(text: error ?? "没有人员")
+                    VStack(spacing: 10) {
+                        EmptyHint(text: error ?? "没有人员")
+                        if error != nil {
+                            Button("重试") { Task { await load() } }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                    Spacer()
                 } else {
                     List {
+                        if let error {
+                            HStack {
+                                Text(error).font(.footnote).foregroundColor(.red)
+                                Spacer()
+                                Button("重试") { Task { await load() } }.font(.footnote)
+                            }
+                            .listRowBackground(Color.clear)
+                        }
                         ForEach(filtered) { u in
                             Button {
                                 if multiple {
@@ -69,6 +84,7 @@ struct UserPickerScreen: View {
                             .buttonStyle(.plain)
                             .listRowInsets(EdgeInsets())
                             .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
                         }
                     }
                     .listStyle(.plain)
@@ -108,23 +124,27 @@ struct UserPickerScreen: View {
     }
 
     private var filtered: [FormOption] {
-        keyword.isEmpty ? users : users.filter { $0.name.contains(keyword) }
+        let q = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        return q.isEmpty ? users : users.filter { $0.name.localizedCaseInsensitiveContains(q) }
     }
 
     private func load() async {
         loading = true
+        error = nil
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Base/user/getUsers.do", ["unitId": app.unit])
-            var arr: [[String: Any]] = []
-            if let a = raw as? [[String: Any]] {
-                arr = a
-            } else if let d = raw as? [String: Any] {
+            let root = Net.dict(raw)
+            let resolved: [[String: Any]]? = {
+                if let a = Net.objectRows(raw) { return a }
                 for k in ["rows", "result", "data", "list"] {
-                    if let a = d[k] as? [[String: Any]] { arr = a; break }
-                    if let sub = d[k] as? [String: Any],
-                       let a = sub["rows"] as? [[String: Any]] { arr = a; break }
+                    if let a = Net.objectRows(root[k]) { return a }
+                    if let sub = root[k] as? [String: Any], let a = Net.objectRows(sub["rows"]) { return a }
                 }
+                return nil
+            }()
+            guard let arr = resolved else {
+                throw APIError.message(Net.message(raw, fallback: "后台未返回人员列表"))
             }
             let directory: [FormOption] = arr.compactMap {
                 let id = Net.str($0, "id")
@@ -160,9 +180,12 @@ enum PatrolPhotoUploader {
             "SIPAIIS_Base/base/updateFile.do",
             fields: ["masterId": recordId, "tbName": "TB_TimeEfficiency_PatrolRecord_file",
                      "nameSpace": "patrolrecordfile"],
-            files: files)
-        guard Net.isOK(raw) else {
-            throw APIError.message("上传未获确认：" + Net.message(raw))
+            files: files,
+            acceptsPlainSuccess: true)
+        let dict = Net.dict(raw)
+        let ok = Net.isOK(raw) || (raw as? String) == "suc" || Net.str(dict, "suc") == "1"
+        guard ok else {
+            throw APIError.message("上传未获确认：" + Net.message(raw, fallback: "请稍后重试"))
         }
     }
 }
@@ -190,10 +213,9 @@ struct MultiPhotoLibraryPicker: UIViewControllerRepresentable {
 
         func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
             let providers = results.map(\.itemProvider).filter { $0.canLoadObject(ofClass: UIImage.self) }
-            guard !providers.isEmpty else {
-                parent.dismiss()
-                return
-            }
+            let onPick = parent.onPick
+            parent.dismiss()
+            guard !providers.isEmpty else { return }
             Task { @MainActor in
                 var loaded: [UIImage] = []
                 for provider in providers {
@@ -209,9 +231,8 @@ struct MultiPhotoLibraryPicker: UIViewControllerRepresentable {
                         loaded.append(resized)
                     }
                 }
-                parent.dismiss()
                 if !loaded.isEmpty {
-                    parent.onPick(loaded)
+                    onPick(loaded)
                 }
             }
         }

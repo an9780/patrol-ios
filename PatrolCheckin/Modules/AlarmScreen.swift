@@ -11,10 +11,26 @@ final class AlarmStore: ObservableObject {
     @Published private(set) var hasMore = false
     @Published private(set) var updatedAt: Date?
     private var page = 0
+    private var requestNumber = 0
     private var filters: [String: String] = [:]
     private var knownAlarmKeys: Set<String> = []
     private var seeded = false
     private let pageSize = 50
+
+    nonisolated static func displayTime(_ row: [String: Any]) -> String {
+        let primary = Net.str(row, "alarmTime")
+        let raw = primary.isEmpty ? Net.str(row, "insdt") : primary
+        return raw.replacingOccurrences(of: "T", with: " ")
+    }
+
+    private static func alarmKey(_ row: [String: Any]) -> String? {
+        let id = Net.str(row, "id")
+        if !id.isEmpty { return id }
+        let time = displayTime(row)
+        let desc = Net.str(row, "describe").isEmpty ? Net.str(row, "content") : Net.str(row, "describe")
+        guard !time.isEmpty || !desc.isEmpty else { return nil }
+        return "\(time)|\(desc)"
+    }
 
     private static let dateTimeFormatter: DateFormatter = {
         let format = DateFormatter()
@@ -25,7 +41,6 @@ final class AlarmStore: ObservableObject {
     }()
 
     func load(unit: String, start: Date, end: Date, query: String, level: String, category: String) async {
-        guard !loading else { return }
         guard DateRangeBar.calendar.compare(start, to: end, toGranularity: .minute) != .orderedDescending else {
             error = "开始时间应早于结束时间"
             return
@@ -43,25 +58,27 @@ final class AlarmStore: ObservableObject {
             knownAlarmKeys = []
             seeded = false
         }
-        await loadPage(1)
+        requestNumber += 1
+        await loadPage(1, request: requestNumber)
     }
 
     func loadMore() async {
-        guard hasMore else { return }
-        await loadPage(page + 1)
+        guard hasMore, !loading else { return }
+        requestNumber += 1
+        await loadPage(page + 1, request: requestNumber)
     }
 
-    private func loadPage(_ nextPage: Int) async {
-        guard !loading else { return }
+    private func loadPage(_ nextPage: Int, request: Int) async {
         var parameters = filters
         parameters["page"] = String(nextPage)
         loading = true
         error = nil
-        defer { loading = false }
+        defer { if requestNumber == request { loading = false } }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/scadaAlarm/getAlarmListByCache.do", parameters)
             try Task.checkCancellation()
+            guard requestNumber == request else { return }
             let root = Net.dict(raw)
             let result = Net.dict(root["result"])
             let payload: Any = result["list"] ?? result["rows"] ?? root["rows"] ?? root["list"] ?? raw
@@ -72,7 +89,7 @@ final class AlarmStore: ObservableObject {
                 var seen = Set<String>()
                 rows = received.enumerated().compactMap { idx, item in
                     let k = Net.str(item, "id")
-                    let key = k.isEmpty ? "row-\(idx)-\(Net.str(item, "alarmTime"))" : k
+                    let key = k.isEmpty ? "row-\(idx)-\(Self.displayTime(item))" : k
                     return seen.insert(key).inserted ? item : nil
                 }
                 updatedAt = Date()
@@ -89,27 +106,20 @@ final class AlarmStore: ObservableObject {
             let count = total.flatMap { Int(String(describing: $0)) }
             hasMore = !received.isEmpty && (count.map { nextPage * pageSize < $0 } ?? (received.count == pageSize))
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            if !Task.isCancelled && requestNumber == request { self.error = error.localizedDescription }
         }
     }
 
     private func notifyIfNewAlarms(_ received: [[String: Any]]) {
-        let keys = Set(received.compactMap { row -> String? in
-            let id = Net.str(row, "id")
-            if !id.isEmpty { return id }
-            let fallback = Net.str(row, "alarmTime") + "|" + Net.str(row, "describe")
-            return fallback == "|" ? nil : fallback
-        })
+        let keys = Set(received.compactMap(Self.alarmKey))
         defer {
             knownAlarmKeys.formUnion(keys)
             seeded = true
         }
         guard seeded else { return }
         let hasNewUnconfirmed = received.contains { row in
-            guard Net.str(row, "status") == "0" else { return false }
-            let id = Net.str(row, "id")
-            let key = id.isEmpty ? (Net.str(row, "alarmTime") + "|" + Net.str(row, "describe")) : id
-            return !key.isEmpty && !knownAlarmKeys.contains(key)
+            guard Net.str(row, "status") == "0", let key = Self.alarmKey(row) else { return false }
+            return !knownAlarmKeys.contains(key)
         }
         let soundEnabled = UserDefaults.standard.object(forKey: "alarmSoundEnabled") as? Bool ?? true
         if hasNewUnconfirmed && soundEnabled {
@@ -140,7 +150,7 @@ struct AlarmScreen: View {
     @State private var level = ""
     @State private var category = Category.all
     @State private var statusFilter = ""
-    @State private var start = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
+    @State private var start = DateRangeBar.calendar.date(byAdding: .day, value: -7, to: Date()) ?? Date()
     @State private var end = Date()
     @State private var alarmToConfirm: String?
     @State private var showConfirmation = false
@@ -212,12 +222,11 @@ struct AlarmScreen: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(store.loading)
                 }
             }
             .padding(.leading, 6)
             .padding(.trailing, 12)
-            .frame(height: 46)
+            .frame(height: BlueHeader.standardHeight)
             .background(
                 C.headerGradient,
                 ignoresSafeAreaEdges: .top
@@ -281,9 +290,6 @@ struct AlarmScreen: View {
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 6)
-            .onChange(of: level) { _ in Task { await reload() } }
-            .onChange(of: category) { _ in Task { await reload() } }
-            .disabled(store.loading)
             Picker("报警状态", selection: $statusFilter) {
                 Text("全部").tag("")
                 Text(unconfirmedCount > 0 ? "报警中 \(unconfirmedCount)" : "报警中").tag("0")
@@ -310,10 +316,20 @@ struct AlarmScreen: View {
                     VStack(spacing: 8) {
                         Image(systemName: "bell.slash").font(.largeTitle)
                             .foregroundColor(C.grayText.opacity(0.6))
-                        Text(store.error ?? (statusFilter.isEmpty ? "暂无报警记录" : "当前状态下暂无报警记录")).font(.system(size: 14))
+                        Text(store.error ?? (statusFilter.isEmpty
+                             ? "暂无报警记录"
+                             : (store.hasMore ? "当前已加载记录中暂无该状态报警" : "当前状态下暂无报警记录")))
+                            .font(.system(size: 14))
                             .foregroundColor(C.grayText)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
                         if store.error != nil {
                             Button("重试") { Task { await reload() } }
+                        } else if store.hasMore && !statusFilter.isEmpty {
+                            Button(store.loading ? "加载中…" : "继续加载更多") {
+                                Task { await store.loadMore() }
+                            }
+                            .disabled(store.loading)
                         }
                     }
                 } else {
@@ -338,12 +354,17 @@ struct AlarmScreen: View {
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
-        .task(id: [app.unit, String(app.foregroundRefresh)]) { await reload() }
-        .onChange(of: start) { _ in Task { await reload() } }
-        .onChange(of: end) { _ in Task { await reload() } }
+        .onChange(of: app.foregroundRefresh) { _ in
+            if DateRangeBar.calendar.isDateInToday(end) {
+                end = Date()
+            }
+        }
+        .task(id: "\(app.unit)|\(Int(start.timeIntervalSince1970))|\(Int(end.timeIntervalSince1970))|\(level)|\(category.rawValue)|\(app.foregroundRefresh)") {
+            await reload()
+        }
         .alert("确认报警", isPresented: $showConfirmation) {
             Button("取消", role: .cancel) {}
             Button("确认报警") {
@@ -412,7 +433,7 @@ struct AlarmScreen: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 HStack {
-                    Text(String(Net.str(d, "insdt").replacingOccurrences(of: "T", with: " ").prefix(16)))
+                    Text(String(AlarmStore.displayTime(d).prefix(16)))
                         .font(.caption)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)

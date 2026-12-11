@@ -25,26 +25,63 @@ struct FaultDetailScreen: View {
 
     private let methods = ["内部处理", "外包处理", "联合处理"]
     private var solver: FormOption? { chosenSolver ?? app.currentUserOption }
+    private func firstValue(_ values: String...) -> String {
+        for v in values {
+            let cleaned = PlantReadingValue.clean(v)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        return ""
+    }
+
     private var mayDeleteAttachments: Bool {
         let userID = Net.shared.userid
-        let authorID = Net.str(report.raw, "insuser")
-        let owner = authorID.isEmpty ? Net.str(report.raw, "submitUser") : authorID
+        let owner = firstValue(
+            Net.str(report.raw, "insuser"),
+            Net.str(Net.dict(report.raw["insertUser"]), "id"),
+            Net.str(Net.dict(report.raw["submitUser"]), "id"),
+            Net.str(report.raw, "submitUser")
+        )
         let status = Net.str(report.raw, "status")
         return !busy && !userID.isEmpty && owner == userID && (status.isEmpty || status == "2")
     }
 
     var body: some View {
+        let unitText = firstValue(
+            Net.str(Net.dict(report.raw["unit"]), "name"),
+            Net.str(Net.dict(report.raw["company"]), "name"),
+            Net.str(report.raw, "companyName"),
+            Net.str(report.raw, "unitName"),
+            app.unitName
+        )
+        let sectionDict = Net.dict(report.raw["processSection"])
+        let sectionText = firstValue(
+            Net.str(sectionDict, "sname"),
+            Net.str(sectionDict, "name"),
+            Net.str(report.raw, "processSectionName")
+        )
+        let reporterText = firstValue(
+            Net.str(Net.dict(report.raw["insertUser"]), "caption"),
+            Net.str(Net.dict(report.raw["submitUser"]), "caption"),
+            Net.str(report.raw, "insuserName"),
+            Net.str(report.raw, "submitUserName")
+        )
+        let deviceText = firstValue(
+            Net.str(report.raw, "equipmentNames"),
+            Net.str(report.raw, "equipmentName")
+        )
+        let timeRaw = Net.str(report.raw, "insdt").replacingOccurrences(of: "T", with: " ")
+        let timeText = timeRaw.count >= 16 ? String(timeRaw.prefix(16)) : timeRaw
         VStack(spacing: 0) {
             BlueHeader(title: "异常详情", back: { if !busy { dismiss() } })
             Form {
                 Section("上报信息") {
-                    workOrderValue("所属厂区", Net.str(report.raw, "companyName"))
-                    workOrderValue("工艺段", Net.str(report.raw, "processSectionName"))
-                    workOrderValue("上报人", Net.str(report.raw, "insuserName"))
-                    workOrderValue("上报时间", Net.str(report.raw, "insdt"))
-                    workOrderValue("故障设备", Net.str(report.raw, "equipmentName"))
+                    workOrderValue("所属厂区", unitText)
+                    workOrderValue("工艺段", sectionText)
+                    workOrderValue("上报人", reporterText)
+                    workOrderValue("上报时间", timeText)
+                    workOrderValue("故障设备", deviceText)
                     Text(report.title).textSelection(.enabled)
-                    let remark = Net.str(report.raw, "remark")
+                    let remark = PlantReadingValue.clean(Net.str(report.raw, "remark"))
                     if !remark.isEmpty { workOrderValue("备注", remark) }
                 }
                 WorkOrderAttachments(masterID: report.id, abnormal: true, mayDelete: mayDeleteAttachments)
@@ -79,7 +116,7 @@ struct FaultDetailScreen: View {
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -101,7 +138,14 @@ struct FaultDetailScreen: View {
         busy = true
         message = nil
         defer { busy = false }
-        let company = Net.shared.bizid.isEmpty ? app.unit : Net.shared.bizid
+        let company = firstValue(
+            Net.str(Net.dict(report.raw["unit"]), "id"),
+            Net.str(Net.dict(report.raw["company"]), "id"),
+            Net.str(report.raw, "unitId"),
+            Net.str(report.raw, "companyid"),
+            app.unit,
+            Net.shared.bizid
+        )
         do {
             let raw = try await Net.shared.post(
                 "SIPAIIS_DataCenter/maintenance/abnormity/doCreateDefectByAbnormal.do",
@@ -214,6 +258,7 @@ struct FaultAuditScreen: View {
     @State private var choosingParts = false
     @State private var flow: [WorkOrderFlowEntry] = []
     @State private var flowError: String?
+    @State private var loadedOrderID = ""
 
     private struct PendingAttachment: Identifiable {
         let id = UUID()
@@ -291,6 +336,8 @@ struct FaultAuditScreen: View {
                     if isMine && node == .commonHandle && !recordID.isEmpty {
                         NavigationLink {
                             WorkOrderRepairItemsScreen(recordID: recordID)
+                                .environmentObject(app)
+                                .hideTabBar()
                         } label: {
                             Label("故障部件登记", systemImage: "checklist")
                         }
@@ -315,10 +362,14 @@ struct FaultAuditScreen: View {
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
-        .task(id: order.id) { await load() }
+        .task(id: order.id) {
+            if loadedOrderID == order.id && !detail.isEmpty { return }
+            loadedOrderID = order.id
+            await load()
+        }
         .task(id: routeRequest) { if routeRequest != nil { await readRoutes() } }
         .task(id: recordID) {
             if node == .audit, flow.isEmpty { await loadFlow() }
@@ -818,7 +869,9 @@ struct WorkOrderAttachments: View {
             }
             if let downloadError { Text(downloadError).font(.footnote).foregroundStyle(.red) }
         }
-        .task(id: masterID) { await load() }
+        .task(id: masterID) {
+            if files.isEmpty && loadError == nil { await load() }
+        }
         .quickLookPreview($preview)
         .alert(item: $pendingDeletion) { attachment in
             Alert(title: Text("删除已上传附件？"), message: Text(attachment.file.filename),
@@ -845,7 +898,8 @@ struct WorkOrderAttachments: View {
             files = rows.compactMap { row in
                 let path = Net.str(row, "filepath")
                 guard !path.isEmpty, seen.insert(path).inserted else { return nil }
-                let name = Net.str(row, "fileName")
+                let camel = Net.str(row, "fileName")
+                let name = camel.isEmpty ? Net.str(row, "filename") : camel
                 let file = FlowFileItem(id: path,
                     filename: name.isEmpty ? String(path.split(separator: "/").last ?? "附件") : name, filepath: path)
                 let key = Net.str(row, "id").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -895,7 +949,226 @@ struct WorkOrderAttachments: View {
     }
 }
 
+struct MaintainOrderMeta {
+    let orderNo: String
+    let plantName: String
+    let orderTitle: String
+    let statusCode: String
+    let statusText: String
+    let issuedAt: String
+    let monthText: String
+    let issuer: String
+    let assignee: String
+    let planWindow: String
+    let finishedAt: String
+    let remark: String
+
+    init(order: GenericRow, fallbackPlant: String = "", entries: [GenericRow] = []) {
+        let raw = order.raw
+        let company = Net.dict(raw["company"])
+        self.orderNo = order.id
+
+        let resolvedPlant = Self.firstClean([
+            Net.str(company, "name"),
+            Net.str(raw, "companyName"),
+            Net.str(raw, "unitName"),
+            Net.str(raw, "bizName"),
+            fallbackPlant,
+            order.title.hasPrefix("记录 ") ? "" : order.title
+        ])
+        self.plantName = resolvedPlant.isEmpty ? "当前厂区" : resolvedPlant
+
+        let rawTitle = Self.firstClean([
+            Net.str(raw, "name"),
+            Net.str(raw, "planName"),
+            Net.str(raw, "maintenanceName"),
+            Net.str(raw, "title"),
+            Net.str(raw, "typeName"),
+            Net.str(raw, "maintenanceTypeName")
+        ])
+        self.orderTitle = rawTitle
+
+        let st = Self.firstClean([Net.str(raw, "status"), order.status])
+        self.statusCode = st
+        switch st {
+        case "0": self.statusText = "待开始"
+        case "1": self.statusText = "已开始"
+        case "2": self.statusText = "处理中"
+        case "3": self.statusText = "已完成"
+        default:  self.statusText = (st.isEmpty || st.allSatisfy(\.isNumber)) ? "待确认" : st
+        }
+
+        let entryEarliest = entries
+            .compactMap { Self.cleanStamp(Self.firstClean([Net.str($0.raw, "insdt"), Net.str($0.raw, "createTime"), Net.str($0.raw, "startDate")])) }
+            .min() ?? ""
+        let rawIssued = Self.cleanStamp(Self.firstClean([
+            Net.str(raw, "insdt"),
+            Net.str(raw, "createTime"),
+            Net.str(raw, "createDt"),
+            Net.str(raw, "createdDate"),
+            Net.str(raw, "sendTime"),
+            Net.str(raw, "issueTime"),
+            Net.str(raw, "startDate"),
+            Net.str(raw, "beginTime"),
+            Net.str(raw, "begin_time")
+        ])) ?? ""
+        self.issuedAt = !rawIssued.isEmpty ? rawIssued : (!entryEarliest.isEmpty ? entryEarliest : (Self.dateFromOrderID(order.id) ?? ""))
+
+        let rawMonth = Self.firstClean([
+            Net.str(raw, "month"),
+            Net.str(raw, "planMonth"),
+            Net.str(raw, "yearMonth"),
+            Net.str(raw, "maintenanceMonth")
+        ])
+        if !rawMonth.isEmpty {
+            self.monthText = Self.formatMonth(rawMonth)
+        } else if let derived = Self.deriveMonth(from: self.issuedAt) {
+            self.monthText = derived
+        } else {
+            self.monthText = ""
+        }
+
+        let rawIssuer = Self.firstClean([
+            Net.str(Net.dict(raw["user"]), "caption"),
+            Net.str(Net.dict(raw["user"]), "name"),
+            Net.str(Net.dict(raw["insuser"]), "caption"),
+            Net.str(Net.dict(raw["insuser"]), "name"),
+            Net.str(Net.dict(raw["createUser"]), "caption"),
+            Net.str(raw, "insuserName"),
+            Net.str(raw, "createUserName"),
+            Net.str(raw, "createByName"),
+            Net.str(raw, "sendUserName"),
+            Net.str(raw, "issuerName"),
+            Net.str(raw, "creator"),
+            Net.str(raw, "createBy"),
+            Self.readablePerson(Net.str(raw, "insuser"))
+        ])
+        if !rawIssuer.isEmpty {
+            self.issuer = rawIssuer
+        } else if order.id.uppercased().hasPrefix("MM_") {
+            self.issuer = "系统维保计划下发"
+        } else {
+            self.issuer = ""
+        }
+
+        self.assignee = Self.firstClean([
+            Net.str(raw, "maintenanceManName"),
+            Net.str(raw, "solverName"),
+            Net.str(raw, "handlerName"),
+            Net.str(raw, "workerName"),
+            Net.str(raw, "dutyUserName")
+        ])
+
+        let start = Self.cleanStamp(Self.firstClean([Net.str(raw, "startDate"), Net.str(raw, "beginTime")])) ?? ""
+        let end = Self.cleanStamp(Self.firstClean([Net.str(raw, "plannedenddt"), Net.str(raw, "endDate"), Net.str(raw, "endTime")])) ?? ""
+        if !start.isEmpty && !end.isEmpty {
+            self.planWindow = "\(String(start.prefix(10))) 至 \(String(end.prefix(10)))"
+        } else if !end.isEmpty {
+            self.planWindow = "截止 " + end
+        } else {
+            self.planWindow = ""
+        }
+
+        self.finishedAt = Self.cleanStamp(Self.firstClean([
+            Net.str(raw, "solvetime"),
+            Net.str(raw, "actualFinishDate"),
+            Net.str(raw, "finishTime")
+        ])) ?? ""
+
+        self.remark = Self.parseChecklist(Self.firstClean([
+            Net.str(raw, "remark"),
+            Net.str(raw, "remarks"),
+            Net.str(raw, "describe"),
+            Net.str(raw, "description"),
+            Net.str(raw, "memo")
+        ])).joined(separator: "；")
+    }
+
+    static func firstClean(_ values: [String]) -> String {
+        for v in values {
+            let cleaned = PlantReadingValue.clean(v)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        return ""
+    }
+
+    static func cleanStamp(_ raw: String) -> String? {
+        let t = PlantReadingValue.clean(raw).replacingOccurrences(of: "T", with: " ")
+        guard !t.isEmpty else { return nil }
+        return t.count >= 16 ? String(t.prefix(16)) : t
+    }
+
+    private static func readablePerson(_ raw: String) -> String {
+        let t = PlantReadingValue.clean(raw)
+        guard !t.isEmpty else { return "" }
+        // Ignore opaque hex/UUID/numeric database IDs when no human name was returned.
+        let isOpaqueID = t.count >= 16 && t.allSatisfy { $0.isHexDigit || $0 == "-" || $0 == "_" }
+        let isPureDigits = t.allSatisfy(\.isNumber)
+        return (isOpaqueID || isPureDigits) ? "" : t
+    }
+
+    private static let orderDateRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[-_])(20[2-9][0-9])(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])(?:$|[-_])"#
+    )
+
+    private static func dateFromOrderID(_ id: String) -> String? {
+        guard let regex = orderDateRegex,
+              let match = regex.firstMatch(in: id, range: NSRange(id.startIndex..., in: id)),
+              let yRange = Range(match.range(at: 1), in: id),
+              let mRange = Range(match.range(at: 2), in: id),
+              let dRange = Range(match.range(at: 3), in: id) else {
+            return nil
+        }
+        return "\(id[yRange])-\(id[mRange])-\(id[dRange])"
+    }
+
+    private static func formatMonth(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.contains("月") { return t }
+        if let m = Int(t), (1...12).contains(m) { return "\(m)月" }
+        let parts = t.split(separator: "-")
+        if parts.count >= 2, let y = Int(parts[0]), let m = Int(parts[1]), (1...12).contains(m) {
+            return "\(y)年\(m)月"
+        }
+        return t
+    }
+
+    private static func deriveMonth(from stamp: String) -> String? {
+        let parts = stamp.prefix(10).split(separator: "-")
+        guard parts.count >= 2, let y = Int(parts[0]), let m = Int(parts[1]), (1...12).contains(m) else {
+            return nil
+        }
+        return "\(y)年\(m)月"
+    }
+
+    /// Splits backend comma/newline-concatenated maintenance standards cleanly and strips empty `,,,` artifacts.
+    static func parseChecklist(_ raw: String) -> [String] {
+        let trimmed = PlantReadingValue.clean(raw)
+        guard !trimmed.isEmpty else { return [] }
+        let junkChars = CharacterSet(charactersIn: ",，;；。、 \t\r\n")
+        guard !trimmed.trimmingCharacters(in: junkChars).isEmpty else { return [] }
+
+        var items: [String] = []
+        var seen = Set<String>()
+        for line in trimmed.components(separatedBy: .newlines) {
+            for piece in line.components(separatedBy: ",") {
+                let cleaned = piece.trimmingCharacters(in: CharacterSet(charactersIn: ", \t\r\n"))
+                guard !cleaned.isEmpty,
+                      !cleaned.trimmingCharacters(in: junkChars).isEmpty,
+                      !["null", "<null>", "-", "--"].contains(cleaned.lowercased()) else {
+                    continue
+                }
+                if seen.insert(cleaned).inserted {
+                    items.append(cleaned)
+                }
+            }
+        }
+        return items
+    }
+}
+
 struct MaintainDetailScreen: View {
+    @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     let order: GenericRow
     @State private var entries: [GenericRow] = []
@@ -903,59 +1176,414 @@ struct MaintainDetailScreen: View {
     @State private var error: String?
     @State private var showEntryForm = false
     @State private var editingEntry: GenericRow?
+    @State private var statusFilter = 0 // 0 全部, 1 待保养, 2 已完成
+    @State private var searchText = ""
+    @State private var loadedOrderID = ""
+
+    private var meta: MaintainOrderMeta {
+        MaintainOrderMeta(order: order, fallbackPlant: app.unitName, entries: entries)
+    }
+
+    private var doneCount: Int {
+        entries.filter { Net.str($0.raw, "status") != "0" }.count
+    }
+
+    private var pendingCount: Int {
+        entries.filter { Net.str($0.raw, "status") == "0" }.count
+    }
+
+    private var filteredEntries: [GenericRow] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return entries.filter { entry in
+            let isPending = Net.str(entry.raw, "status") == "0"
+            if statusFilter == 1 && !isPending { return false }
+            if statusFilter == 2 && isPending { return false }
+            guard !q.isEmpty else { return true }
+            let device = entryDeviceName(entry)
+            let content = Net.str(entry.raw, "problemcontent") + " " + Net.str(entry.raw, "problemresult")
+            return device.localizedCaseInsensitiveContains(q) || content.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    private func entryDeviceName(_ entry: GenericRow) -> String {
+        MaintainOrderMeta.firstClean([
+            Net.str(entry.raw, "equipmentNames"),
+            Net.str(entry.raw, "equipmentName"),
+            Net.str(Net.dict(entry.raw["equipment"]), "equipmentname"),
+            entry.title.hasPrefix("记录 ") ? "" : entry.title
+        ])
+    }
+
+    private func entryChecklist(_ entry: GenericRow) -> (requirements: [String], result: [String]) {
+        let isPending = Net.str(entry.raw, "status") == "0"
+        let contentItems = MaintainOrderMeta.parseChecklist(
+            MaintainOrderMeta.firstClean([
+                Net.str(entry.raw, "problemcontent"),
+                Net.str(entry.raw, "maintenanceContent"),
+                Net.str(entry.raw, "taskContent"),
+                Net.str(entry.raw, "content")
+            ])
+        )
+        let resultItems = MaintainOrderMeta.parseChecklist(Net.str(entry.raw, "problemresult"))
+        if isPending {
+            if !contentItems.isEmpty {
+                return (contentItems, resultItems)
+            }
+            // Monthly schedule templates store maintenance checklist items inside `problemresult` while `problemcontent` is `,,,`.
+            return (resultItems, [])
+        }
+        return (contentItems, resultItems)
+    }
+
+    private func statusColor(_ code: String) -> Color {
+        switch code {
+        case "1": return C.bar
+        case "2": return C.warnOrange
+        case "3": return C.okGreen
+        default:  return C.sub
+        }
+    }
 
     var body: some View {
+        let m = meta
         VStack(spacing: 0) {
             BlueHeader(title: "保养工单详情", back: { dismiss() })
-            Form {
-                Section("工单信息") {
-                    workOrderValue("工单编号", order.id)
-                    workOrderValue("厂区", order.title)
-                    workOrderValue("月份", Net.str(order.raw, "month"))
-                }
-                Section("保养明细") {
-                    if loading { ProgressView("正在读取…") }
-                    if let error {
-                        Text(error).foregroundStyle(.secondary)
-                        Button("重试") { Task { await load() } }
-                    } else if !loading && entries.isEmpty {
-                        Text("暂无保养明细").foregroundStyle(.secondary)
-                    }
-                    ForEach(entries) { entry in
-                        VStack(alignment: .leading, spacing: 6) {
-                            let device = Net.str(entry.raw, "equipmentNames")
-                            let content = Net.str(entry.raw, "problemcontent")
-                            let resolution = Net.str(entry.raw, "problemresult")
-                            let finished = Net.str(entry.raw, "solvetime")
-                            Text(device.isEmpty ? entry.title : device).font(.headline)
-                            if !content.isEmpty { Text(content) }
-                            if !resolution.isEmpty { Text(resolution).foregroundStyle(.secondary) }
-                            if !finished.isEmpty { Text(finished).font(.footnote).foregroundStyle(.secondary) }
-                            if Net.str(entry.raw, "status") == "0", !Net.str(entry.raw, "id").isEmpty {
-                                Button("填写保养结果") { editingEntry = entry }.buttonStyle(.borderless)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    // ── 工单总览卡片 ──
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            Text(m.plantName)
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(C.text)
+                            Spacer(minLength: 6)
+                            StatusPill(text: m.statusText, color: statusColor(m.statusCode))
+                        }
+
+                        if !entries.isEmpty {
+                            let ratio = Double(doneCount) / Double(max(1, entries.count))
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text("保养进度")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundColor(C.sub)
+                                    Spacer()
+                                    Text(pendingCount == 0 ? "全部 \(entries.count) 项已完成" : "已完成 \(doneCount) / \(entries.count) 项 · 待保养 \(pendingCount) 项")
+                                        .font(.caption.weight(.semibold))
+                                        .monospacedDigit()
+                                        .foregroundColor(pendingCount == 0 ? C.okGreen : C.bar)
+                                }
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(Color(uiColor: .systemGray5))
+                                        Capsule()
+                                            .fill(pendingCount == 0 ? C.okGreen : C.bar)
+                                            .frame(width: max(ratio > 0 ? 6 : 0, geo.size.width * CGFloat(ratio)))
+                                    }
+                                }
+                                .frame(height: 5)
+                            }
+                            .padding(.vertical, 2)
+                        }
+
+                        Divider()
+
+                        VStack(spacing: 8) {
+                            infoRow("工单编号", m.orderNo, copyable: true)
+                            if !m.orderTitle.isEmpty && m.orderTitle != m.plantName {
+                                infoRow("工单名称", m.orderTitle)
+                            }
+                            infoRow("下发来源", m.issuer.isEmpty ? "系统下发" : m.issuer)
+                            infoRow("下发时间", m.issuedAt.isEmpty ? "—" : m.issuedAt)
+                            if !m.monthText.isEmpty {
+                                infoRow("保养月份", m.monthText)
+                            }
+                            if !m.planWindow.isEmpty {
+                                infoRow("计划周期", m.planWindow)
+                            }
+                            if !m.assignee.isEmpty {
+                                infoRow("责任人员", m.assignee)
+                            }
+                            if !m.finishedAt.isEmpty {
+                                infoRow("完成时间", m.finishedAt)
+                            }
+                            if !m.remark.isEmpty {
+                                infoRow("工单备注", m.remark)
                             }
                         }
-                        .padding(.vertical, 5)
                     }
-                    Button { showEntryForm = true } label: {
-                        Label("新增保养明细", systemImage: "plus.circle")
+                    .padding(14)
+                    .elevatedCard(cornerRadius: 14, shadowRadius: 5)
+
+                    // ── 明细筛选与搜索 ──
+                    if !entries.isEmpty {
+                        VStack(spacing: 8) {
+                            HStack {
+                                Text("保养明细（\(entries.count) 项）")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(C.text)
+                                Spacer()
+                            }
+                            if entries.count > 1 {
+                                Picker("明细状态", selection: $statusFilter) {
+                                    Text("全部(\(entries.count))").tag(0)
+                                    Text("待保养(\(pendingCount))").tag(1)
+                                    Text("已完成(\(doneCount))").tag(2)
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .onChange(of: statusFilter) { _ in Haptics.selection() }
+                            }
+                            if entries.count >= 4 {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "magnifyingglass")
+                                        .font(.footnote)
+                                        .foregroundColor(C.sub)
+                                    TextField("搜索保养设备或内容", text: $searchText)
+                                        .font(.system(size: 14.5))
+                                    if !searchText.isEmpty {
+                                        Button { searchText = "" } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .foregroundColor(C.sub)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(height: 36)
+                                .adaptiveSearchField()
+                            }
+                        }
+                    }
+
+                    // ── 保养设备明细卡片 ──
+                    if loading && entries.isEmpty {
+                        ProgressView("正在读取保养明细…")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 32)
+                    } else if let error {
+                        VStack(spacing: 8) {
+                            Text(error).font(.footnote).foregroundColor(C.sub)
+                            Button("重试") { Task { await load() } }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                    } else if filteredEntries.isEmpty {
+                        EmptyHint(text: entries.isEmpty ? "暂无保养明细" : "当前筛选条件下暂无保养项")
+                    } else {
+                        LazyVStack(spacing: 10) {
+                            ForEach(filteredEntries) { entry in
+                                maintainEntryCard(entry)
+                            }
+                        }
                     }
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
             }
-            .hideScrollBackground()
-        .background(C.bg)
-        .softScrollEdges(.vertical)
+            .softScrollEdges(.vertical)
+            .dismissKeyboardOnDrag()
             .refreshable { await load() }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                workOrderSubmit("新增保养明细", busy: false) {
+                    showEntryForm = true
+                }
+            }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
-        .task(id: order.id) { await load() }
+        .hideSystemNavBar()
+        .keyboardDoneToolbar()
+        .task(id: order.id) {
+            if loadedOrderID == order.id && !entries.isEmpty { return }
+            loadedOrderID = order.id
+            await load()
+        }
         .push(isPresented: $showEntryForm) {
             MaintainFillScreen(maintenanceId: order.id) { Task { await load() } }
         }
         .push(item: $editingEntry) { entry in
-            MaintainResultScreen(maintenanceID: order.id, entryID: entry.id) { Task { await load() } }
+            let parsed = entryChecklist(entry)
+            MaintainResultScreen(
+                maintenanceID: order.id,
+                entryID: entry.id,
+                equipmentName: entryDeviceName(entry),
+                checklist: parsed.requirements
+            ) { Task { await load() } }
         }
+    }
+
+    private func infoRow(_ label: String, _ value: String, copyable: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(label)
+                .font(.system(size: 13.5))
+                .foregroundColor(C.sub)
+                .frame(width: 68, alignment: .leading)
+            Text(value.isEmpty ? "—" : value)
+                .font(.system(size: 14).monospacedDigit())
+                .foregroundColor(C.bodyText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+            if copyable && !value.isEmpty {
+                Button {
+                    UIPasteboard.general.string = value
+                    Haptics.light()
+                    app.show("工单编号已复制")
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption)
+                        .foregroundColor(C.sub)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("复制工单编号")
+            }
+        }
+    }
+
+    private func maintainEntryCard(_ entry: GenericRow) -> some View {
+        let device = entryDeviceName(entry)
+        let isPending = Net.str(entry.raw, "status") == "0"
+        let parsed = entryChecklist(entry)
+        let sectionName = MaintainOrderMeta.firstClean([
+            Net.str(entry.raw, "processSectionName"),
+            Net.str(entry.raw, "pSectionName"),
+            Net.str(entry.raw, "equipmentCode")
+        ])
+        let worker = MaintainOrderMeta.firstClean([
+            Net.str(entry.raw, "maintenanceManName"),
+            Net.str(entry.raw, "solverName"),
+            Net.str(Net.dict(entry.raw["user"]), "caption")
+        ])
+        let issued = MaintainOrderMeta.cleanStamp(MaintainOrderMeta.firstClean([
+            Net.str(entry.raw, "insdt"),
+            Net.str(entry.raw, "startDate")
+        ])) ?? ""
+        let due = MaintainOrderMeta.cleanStamp(Net.str(entry.raw, "plannedenddt")) ?? ""
+        let finished = MaintainOrderMeta.cleanStamp(MaintainOrderMeta.firstClean([
+            Net.str(entry.raw, "solvetime"),
+            Net.str(entry.raw, "actualFinishDate")
+        ])) ?? ""
+        let planMoney = PlantReadingValue.clean(Net.str(entry.raw, "planMoney"))
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(device.isEmpty ? "设备保养项" : device)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(C.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                StatusPill(
+                    text: isPending ? "待保养" : "已完成",
+                    color: isPending ? C.warnOrange : C.okGreen
+                )
+            }
+
+            if !sectionName.isEmpty || !worker.isEmpty || !issued.isEmpty || !due.isEmpty || (!planMoney.isEmpty && planMoney != "0") {
+                VStack(alignment: .leading, spacing: 4) {
+                    if !sectionName.isEmpty || !worker.isEmpty {
+                        HStack(spacing: 12) {
+                            if !sectionName.isEmpty {
+                                Label(sectionName, systemImage: "mappin.and.ellipse")
+                            }
+                            if !worker.isEmpty {
+                                Label("保养人 " + worker, systemImage: "person")
+                            }
+                        }
+                    }
+                    if !issued.isEmpty || !due.isEmpty {
+                        HStack(spacing: 12) {
+                            if !issued.isEmpty {
+                                Label("下发 " + issued, systemImage: "clock")
+                                    .monospacedDigit()
+                            }
+                            if !due.isEmpty {
+                                Label("截止 " + String(due.prefix(10)), systemImage: "calendar")
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                    if !planMoney.isEmpty && planMoney != "0" {
+                        Label("计划费用 ¥" + planMoney, systemImage: "yensign.circle")
+                            .monospacedDigit()
+                    }
+                }
+                .font(.caption)
+                .foregroundColor(C.sub)
+            }
+
+            if !parsed.requirements.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("保养内容")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(C.sub)
+                    ForEach(Array(parsed.requirements.enumerated()), id: \.offset) { idx, item in
+                        HStack(alignment: .top, spacing: 7) {
+                            Text("\(idx + 1)")
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                .foregroundColor(C.bar)
+                                .frame(width: 18, height: 18)
+                                .background(C.bar.opacity(0.12), in: Circle())
+                                .padding(.top, 1)
+                            Text(item)
+                                .font(.system(size: 14))
+                                .foregroundColor(C.bodyText)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(10)
+                .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            if !parsed.result.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: isPending ? "info.circle" : "checkmark.seal.fill")
+                            .font(.caption)
+                            .foregroundColor(isPending ? C.sub : C.okGreen)
+                        Text(isPending ? "参考说明" : "保养结果")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(isPending ? C.sub : C.okGreen)
+                        Spacer()
+                        if !finished.isEmpty {
+                            Text(finished)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(C.sub)
+                        }
+                    }
+                    Text(parsed.result.joined(separator: "\n"))
+                        .font(.system(size: 14))
+                        .foregroundColor(C.bodyText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .background((isPending ? C.cardBg : C.okGreen.opacity(0.10)),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else if !finished.isEmpty {
+                Label("完成时间：" + finished, systemImage: "checkmark.circle")
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(C.okGreen)
+            }
+
+            if isPending, !Net.str(entry.raw, "id").isEmpty {
+                HStack {
+                    Spacer()
+                    Button {
+                        editingEntry = entry
+                    } label: {
+                        Label("填写保养结果", systemImage: "square.and.pencil")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(C.bar, in: Capsule())
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(13)
+        .elevatedCard(cornerRadius: 14, shadowRadius: 5)
     }
 
     private func load() async {
@@ -965,7 +1593,7 @@ struct MaintainDetailScreen: View {
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Equipment/maintenance/getListMaintenanceDetail.do",
-                ["maintenanceId": order.id, "page": "1", "rows": "50", "sort": "insdt", "order": "desc"])
+                ["maintenanceId": order.id, "page": "1", "rows": "100", "sort": "insdt", "order": "desc"])
             let payload = Net.dict(raw)
             guard let rows = Net.objectRows(payload["rows"] ?? Net.dict(payload["result"])["rows"]) else {
                 throw APIError.message(Net.message(raw, fallback: "后台未返回保养明细"))
@@ -983,28 +1611,85 @@ private struct MaintainResultScreen: View {
     @Environment(\.dismiss) private var dismiss
     let maintenanceID: String
     let entryID: String
+    var equipmentName: String = ""
+    var checklist: [String] = []
     let onSaved: () -> Void
     @State private var result = ""
     @State private var completed = Date()
     @State private var busy = false
     @State private var error: String?
 
+    private let quickTemplates = [
+        "已按保养标准完成全部检查与维护，设备运行正常。",
+        "已完成清洁除尘、接线紧固及绝缘检测，无异常。",
+        "已完成润滑与机封检查，设备运行平稳无渗漏。"
+    ]
+
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "保养结果", back: { if !busy { dismiss() } })
+            BlueHeader(title: "填写保养结果", back: { if !busy { dismiss() } })
             Form {
+                if !equipmentName.isEmpty || !checklist.isEmpty {
+                    Section("保养设备与标准") {
+                        if !equipmentName.isEmpty {
+                            workOrderValue("设备名称", equipmentName)
+                        }
+                        ForEach(Array(checklist.enumerated()), id: \.offset) { idx, item in
+                            HStack(alignment: .top, spacing: 6) {
+                                Text("\(idx + 1).")
+                                    .font(.footnote.weight(.semibold).monospacedDigit())
+                                    .foregroundColor(C.bar)
+                                Text(item)
+                                    .font(.footnote)
+                                    .foregroundColor(C.bodyText)
+                            }
+                        }
+                    }
+                }
                 Section("完成情况") {
                     LabeledContentRow("完成时间") {
                         BusinessDateButton(title: "完成时间", date: completed, includesTime: true,
                                            invalidMessage: "完成时间不能晚于现在", isValid: { $0 <= Date() }) { completed = $0 }
                     }
-                    TextEditor(text: $result).frame(minHeight: 94).accessibilityLabel("保养结果")
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(quickTemplates, id: \.self) { tpl in
+                                Button {
+                                    Haptics.selection()
+                                    result = tpl
+                                } label: {
+                                    Text("\(tpl.prefix(12))…")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundColor(C.bar)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(C.bar.opacity(0.10), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $result)
+                            .frame(minHeight: 100)
+                            .hideScrollBackground()
+                            .accessibilityLabel("保养结果")
+                        if result.isEmpty {
+                            Text("请填写本次保养实施情况、检测数据或更换耗材说明…")
+                                .font(.subheadline)
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 8)
+                                .padding(.leading, 5)
+                                .allowsHitTesting(false)
+                        }
+                    }
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
             .hideScrollBackground()
-        .background(C.bg)
-        .softScrollEdges(.bottom)
+            .background(C.bg)
+            .softScrollEdges(.bottom)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -1013,7 +1698,7 @@ private struct MaintainResultScreen: View {
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
     }
@@ -1078,21 +1763,52 @@ struct MaintainFillScreen: View {
             Form {
                 Section("保养安排") {
                     LabeledContentRow("开始时间") {
-                        BusinessDateButton(title: "开始时间", date: start, includesTime: true,
-                                           invalidMessage: "开始时间不能晚于预计完成时间", isValid: { $0 <= end }) { start = $0 }
+                        BusinessDateButton(title: "开始时间", date: start, includesTime: true) { start = $0 }
                     }
                     LabeledContentRow("预计完成") {
                         BusinessDateButton(title: "预计完成时间", date: end, includesTime: true,
                                            invalidMessage: "预计完成时间不能早于开始时间", isValid: { $0 >= start }) { end = $0 }
                     }
-                    Button(equipment?.name ?? "选择设备") { chooseEquipment = true }
-                    Button(staff.isEmpty ? "选择保养人员" : staff.map(\.name).joined(separator: "、")) {
-                        chooseStaff = true
+                    Button { chooseEquipment = true } label: {
+                        HStack(spacing: 6) {
+                            Text("保养设备").foregroundStyle(.primary)
+                            Spacer()
+                            Text(equipment?.name ?? "请选择")
+                                .foregroundColor(equipment != nil ? C.text : C.sub)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    Button { chooseStaff = true } label: {
+                        HStack(spacing: 6) {
+                            Text("保养人员").foregroundStyle(.primary)
+                            Spacer()
+                            Text(staff.isEmpty ? "请选择" : staff.map(\.name).joined(separator: "、"))
+                                .foregroundColor(staff.isEmpty ? C.sub : C.text)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
                     }
                     TextField("计划费用（元）", text: $cost).keyboardType(.decimalPad)
                 }
                 Section("工作要求") {
-                    TextEditor(text: $instructions).frame(minHeight: 96).accessibilityLabel("工作要求")
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $instructions)
+                            .frame(minHeight: 96)
+                            .hideScrollBackground()
+                            .accessibilityLabel("工作要求")
+                        if instructions.isEmpty {
+                            Text("请填写具体保养工作要求")
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 8)
+                                .padding(.leading, 5)
+                                .allowsHitTesting(false)
+                        }
+                    }
                 }
                 if let error { Text(error).font(.footnote).foregroundStyle(.red) }
             }
@@ -1107,7 +1823,7 @@ struct MaintainFillScreen: View {
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
         .onChange(of: start) { value in if end < value { end = value } }

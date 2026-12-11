@@ -3,12 +3,15 @@ import SwiftUI
 // MARK: - 我的（照 res/layout/fragment_fifth.xml 还原）
 
 struct MyScreen: View {
+    private enum MyDestination: Identifiable {
+        case about, knowledge, changePwd
+        var id: Self { self }
+    }
+
     @EnvironmentObject var app: AppState
     @AppStorage("alarmSoundEnabled") private var voiceOn = true
     @AppStorage("appAppearanceMode") private var appearanceModeRaw = 0
-    @State private var showAbout = false
-    @State private var showKnowledge = false
-    @State private var showChangePwd = false
+    @State private var destination: MyDestination?
     @State private var confirmExit = false
     @State private var confirmClearCache = false
     @State private var cacheSizeText = "计算中…"
@@ -76,17 +79,19 @@ struct MyScreen: View {
                     .padding(.top, -12)
 
                     VStack(spacing: 0) {
-                        menuRow("关于软件", "moudle_about", showArrow: true) { showAbout = true }
+                        menuRow("关于软件", "moudle_about", showArrow: true) { destination = .about }
                         divider
-                        menuRow("知识库", "moudle_doc", showArrow: true) { showKnowledge = true }
+                        menuRow("知识库", "moudle_doc", showArrow: true) { destination = .knowledge }
                         divider
-                        menuRow("修改密码", "moudle_switch", showArrow: true) { showChangePwd = true }
+                        menuRow("修改密码", "moudle_switch", showArrow: true) { destination = .changePwd }
                         divider
 
                         HStack(spacing: 0) {
                             Image(systemName: "circle.lefthalf.filled")
-                                .font(.system(size: 18, weight: .medium))
-                                .foregroundStyle(C.bar)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 22, height: 22)
+                                .background(C.bar, in: Circle())
                                 .frame(width: 44, height: 44)
                             Text("外观模式")
                                 .font(.system(size: 16.5)).foregroundColor(titleColor)
@@ -124,9 +129,11 @@ struct MyScreen: View {
                             confirmClearCache = true
                         } label: {
                             HStack(spacing: 0) {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 17, weight: .medium))
-                                    .foregroundStyle(.secondary)
+                                Image(systemName: "trash.fill")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 22, height: 22)
+                                    .background(Color(uiColor: .systemGray), in: Circle())
                                     .frame(width: 44, height: 44)
                                 Text("清理缓存")
                                     .font(.system(size: 16.5)).foregroundColor(titleColor)
@@ -157,7 +164,7 @@ struct MyScreen: View {
             }
             .softScrollEdges(.bottom)
         }
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .onAppear { refreshCacheSize() }
         .alert("清理缓存", isPresented: $confirmClearCache) {
             Button("取消", role: .cancel) {}
@@ -171,14 +178,15 @@ struct MyScreen: View {
         } message: {
             Text("是否确认退出当前账号？")
         }
-        .push(isPresented: $showAbout) {
-            AboutScreen().navigationBarHidden(true)
-        }
-        .push(isPresented: $showKnowledge) {
-            KnowledgeTreeScreen().environmentObject(app).navigationBarHidden(true)
-        }
-        .push(isPresented: $showChangePwd) {
-            ChangePasswordScreen().environmentObject(app).navigationBarHidden(true)
+        .push(item: $destination) { target in
+            switch target {
+            case .about:
+                AboutScreen()
+            case .knowledge:
+                KnowledgeTreeScreen().environmentObject(app)
+            case .changePwd:
+                ChangePasswordScreen().environmentObject(app)
+            }
         }
     }
 
@@ -212,8 +220,13 @@ struct MyScreen: View {
     private func refreshCacheSize() {
         Task {
             let text = await Task.detached(priority: .utility) {
-                let bytes = Self.directoryByteSize(FileManager.default.temporaryDirectory)
+                let fm = FileManager.default
+                var bytes = Self.directoryByteSize(fm.temporaryDirectory)
                     + Int64(URLCache.shared.currentDiskUsage)
+                if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+                    let thumbs = caches.appendingPathComponent("PatrolCameraThumbs", isDirectory: true)
+                    bytes += Self.directoryByteSize(thumbs)
+                }
                 return Self.formatByteSize(bytes)
             }.value
             cacheSizeText = text
@@ -222,12 +235,19 @@ struct MyScreen: View {
 
     private func clearLocalCache() {
         Task {
+            VideoCatalogScreen.clearThumbnailCache()
             await Task.detached(priority: .utility) {
                 let fm = FileManager.default
                 let tmp = fm.temporaryDirectory
                 if let entries = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) {
                     for url in entries {
                         try? fm.removeItem(at: url)
+                    }
+                }
+                if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+                    let thumbs = caches.appendingPathComponent("PatrolCameraThumbs", isDirectory: true)
+                    if let entries = try? fm.contentsOfDirectory(at: thumbs, includingPropertiesForKeys: nil) {
+                        for url in entries { try? fm.removeItem(at: url) }
                     }
                 }
                 URLCache.shared.removeAllCachedResponses()

@@ -25,8 +25,16 @@ struct PatrolLocationFix {
         ]
     }
 
-    // WGS-84 to GCJ-02 to BD-09. Formula reference: wandergis/coordtransform (MIT).
-    static func baiduCoordinate(from coordinate: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
+    // WGS-84 <-> GCJ-02 <-> BD-09 coordinate transforms. Formula reference: wandergis/coordtransform (MIT).
+    nonisolated static func isInMainlandChina(_ coordinate: CLLocationCoordinate2D) -> Bool {
+        coordinate.longitude >= 72.004 && coordinate.longitude <= 137.8347
+            && coordinate.latitude >= 0.8293 && coordinate.latitude <= 55.8271
+    }
+
+    nonisolated static func wgs84ToGcj02(_ coordinate: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
+        guard CLLocationCoordinate2DIsValid(coordinate), isInMainlandChina(coordinate) else {
+            return coordinate
+        }
         let latitude = coordinate.latitude
         let longitude = coordinate.longitude
         let x = longitude - 105
@@ -49,11 +57,48 @@ struct PatrolLocationFix {
         let root = sqrt(latitudeFactor)
         let gcjLat = latitude + latOffset * (180 / pi) * latitudeFactor * root / (radius * (1 - eccentricity))
         let gcjLon = longitude + lonOffset * (180 / pi) * root / (radius * cos(radLat))
-        let bdFactor = pi * 3000 / 180
-        let distance = hypot(gcjLon, gcjLat) + 0.00002 * sin(gcjLat * bdFactor)
-        let angle = atan2(gcjLat, gcjLon) + 0.000003 * cos(gcjLon * bdFactor)
-        return CLLocationCoordinate2D(latitude: distance * sin(angle) + 0.006,
-                                      longitude: distance * cos(angle) + 0.0065)
+        return CLLocationCoordinate2D(latitude: gcjLat, longitude: gcjLon)
+    }
+
+    nonisolated static func gcj02ToWgs84(_ coordinate: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
+        guard CLLocationCoordinate2DIsValid(coordinate), isInMainlandChina(coordinate) else {
+            return coordinate
+        }
+        var estimate = coordinate
+        for _ in 0..<2 {
+            let shifted = wgs84ToGcj02(estimate)
+            estimate = CLLocationCoordinate2D(
+                latitude: estimate.latitude - (shifted.latitude - coordinate.latitude),
+                longitude: estimate.longitude - (shifted.longitude - coordinate.longitude)
+            )
+        }
+        return estimate
+    }
+
+    nonisolated static func gcj02ToBd09(_ coordinate: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
+        guard CLLocationCoordinate2DIsValid(coordinate) else { return coordinate }
+        let bdFactor = Double.pi * 3000.0 / 180.0
+        let x = coordinate.longitude
+        let y = coordinate.latitude
+        let z = hypot(x, y) + 0.00002 * sin(y * bdFactor)
+        let theta = atan2(y, x) + 0.000003 * cos(x * bdFactor)
+        return CLLocationCoordinate2D(latitude: z * sin(theta) + 0.006,
+                                      longitude: z * cos(theta) + 0.0065)
+    }
+
+    nonisolated static func bd09ToGcj02(_ coordinate: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
+        guard CLLocationCoordinate2DIsValid(coordinate) else { return coordinate }
+        let bdFactor = Double.pi * 3000.0 / 180.0
+        let x = coordinate.longitude - 0.0065
+        let y = coordinate.latitude - 0.006
+        let z = hypot(x, y) - 0.00002 * sin(y * bdFactor)
+        let theta = atan2(y, x) - 0.000003 * cos(x * bdFactor)
+        return CLLocationCoordinate2D(latitude: z * sin(theta),
+                                      longitude: z * cos(theta))
+    }
+
+    nonisolated static func baiduCoordinate(from coordinate: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
+        gcj02ToBd09(wgs84ToGcj02(coordinate))
     }
 }
 

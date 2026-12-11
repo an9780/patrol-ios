@@ -124,28 +124,48 @@ final class PatrolStore: ObservableObject {
     private var pointRefreshes: [String: Task<Void, Never>] = [:]
 
     let demonstration: Bool
+    private var loadedUnit = ""
+    private var loadedDate = ""
+    private var loadRequestID = UUID()
     init(demonstration: Bool) {
         self.demonstration = demonstration
     }
 
-    func load(unit: String, date: String) async {
+    func load(unit: String, date: String, isAggregate: Bool = false) async {
         if demonstration {
             if shifts.isEmpty { shifts = Self.sampleShifts(date: date) }
             updatedAt = Date()
             return
         }
-        guard !loading else { return }
+        guard !unit.isEmpty else { return }
+        let reqID = UUID()
+        loadRequestID = reqID
+        if loadedUnit != unit || loadedDate != date {
+            shifts = []
+            loadedUnit = unit
+            loadedDate = date
+        }
         loading = true
         error = nil
+        defer { if loadRequestID == reqID { loading = false } }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Patrol/timeEfficiency/patrolRecord/getPatrolRecord4APP.do",
                 ["unitId": unit, "userid": Net.shared.userid, "type": "P",
                  "patrolDate": date, "page": "1", "rows": "100"])
             try Task.checkCancellation()
-            guard Net.dict(raw)["content1"] != nil else { throw APIError.message("服务未返回任务列表") }
+            guard loadRequestID == reqID else { return }
+            let rawTasks = Net.dict(raw)["content1"]
+            let taskRows: [[String: Any]]
+            if let rawTasks, !(rawTasks is NSNull) {
+                taskRows = Net.array(rawTasks)
+            } else if isAggregate {
+                taskRows = []
+            } else {
+                throw APIError.message("服务未返回任务列表")
+            }
             var out: [Shift] = []
-            for t in Net.array(raw, key: "content1") {
+            for t in taskRows {
                 let rid = Net.str(t, "id")
                 guard !rid.isEmpty else { continue }
                 var s = Shift(id: rid,
@@ -166,9 +186,8 @@ final class PatrolStore: ObservableObject {
             shifts = out
             updatedAt = Date()
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            if !Task.isCancelled && loadRequestID == reqID { self.error = error.localizedDescription }
         }
-        loading = false
     }
 
     func loadPoints(recordId: String) async throws -> [Point] {
@@ -223,8 +242,8 @@ final class PatrolStore: ObservableObject {
                 throw APIError.message(Net.message(raw, fallback: "后台未确认打卡"))
             }
             current.status = "3"
-        } catch is URLError {
-            // 连接中断时只查询服务端记录，避免自动重复提交。
+        } catch where Net.isUnconfirmedNetworkError(error) {
+            // 连接中断或超时时只查询服务端记录，避免自动重复提交。
             guard let points = try? await loadPoints(recordId: shiftID),
                   let confirmed = points.first(where: { $0.id == point.id && $0.recordId == point.recordId && $0.isDone })
             else { throw APIError.message("打卡结果未确认，请刷新点位后再试") }
@@ -324,7 +343,7 @@ final class PatrolStore: ObservableObject {
             response = try await Net.shared.post(
                 "SIPAIIS_Patrol/timeEfficiency/patrolRecord/updatePatrolRecordByAPP.do",
                 ["id": shiftID, "workResult": remarks, "workerId": workerID])
-        } catch is URLError {
+        } catch where Net.isUnconfirmedNetworkError(error) {
             throw APIError.message("提交结果未确认，请返回任务列表刷新查看")
         }
         guard Net.str(Net.dict(response), "code") == "1" else {
@@ -406,16 +425,23 @@ struct PatrolScreen: View {
                 taskList
             }
         }
-        .task(id: app.unit) { await store.load(unit: app.unit, date: app.date) }
+        .task(id: app.unit) {
+            if store.shifts.isEmpty || store.error != nil {
+                await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit)
+            }
+        }
+        .onChange(of: app.unit) { newUnit in
+            Task { await store.load(unit: newUnit, date: app.date, isAggregate: app.isAggregateUnit) }
+        }
         .onChange(of: app.foregroundRefresh) { _ in
             guard listVisible else { return }
-            Task { await store.load(unit: app.unit, date: app.date) }
+            Task { await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit) }
         }
     }
 
     private var taskList: some View {
         content
-            .navigationBarHidden(true)
+            .hideSystemNavBar()
             .push(item: $selectedShiftID) { id in
                 PatrolDetailScreen(store: store, shiftId: id)
                     .id(id)
@@ -459,11 +485,11 @@ struct PatrolScreen: View {
                                            .padding(.horizontal, 9)
                                            .padding(.vertical, 6)
                                        }
-                                       .frame(maxWidth: 86, minHeight: 44)
+                                       .frame(maxWidth: 70, minHeight: 44)
                                    }
                                }
-                               HeaderGlassCircleButton(systemName: "arrow.clockwise", accessibilityLabel: "刷新任务", fontSize: 14, hitWidth: 38) {
-                                   Task { await store.load(unit: app.unit, date: app.date) }
+                               HeaderGlassCircleButton(systemName: "arrow.clockwise", accessibilityLabel: "刷新任务", fontSize: 14, hitWidth: 36) {
+                                   Task { await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit) }
                                }
                            }
                        ))
@@ -486,16 +512,23 @@ struct PatrolScreen: View {
             TimelineView(.everyMinute) { clock in
                 List {
                     if store.loading && store.shifts.isEmpty {
-                        ProgressView().frame(maxWidth: .infinity).listRowSeparator(.hidden)
+                        ProgressView().frame(maxWidth: .infinity)
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(shiftListRowBackground)
                     } else if visibleShifts.isEmpty {
-                        EmptyHint(text: store.error ?? "暂无任务").listRowSeparator(.hidden)
+                        EmptyHint(text: store.error ?? "暂无任务")
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(shiftListRowBackground)
                     } else if let error = store.error {
-                        Text(error).font(.footnote).foregroundColor(C.sub).listRowSeparator(.hidden)
+                        Text(error).font(.footnote).foregroundColor(C.sub)
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(shiftListRowBackground)
                     } else if didPullToRefresh, let updatedAt = store.updatedAt {
                         Text("上次更新 " + updatedAt.formatted(.dateTime.hour().minute()))
                             .font(.footnote).foregroundColor(C.sub)
                             .accessibilityIdentifier("patrol-last-refresh")
                             .listRowSeparator(.hidden)
+                            .listRowBackground(shiftListRowBackground)
                     }
                     ForEach(visibleShifts) { shift in
                         Button { selectedShiftID = shift.id } label: {
@@ -613,7 +646,7 @@ struct PatrolScreen: View {
 
     private func refreshTasks() async {
         let previous = store.updatedAt
-        await store.load(unit: app.unit, date: app.date)
+        await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit)
         if store.updatedAt != previous { didPullToRefresh = true }
     }
 
@@ -634,6 +667,7 @@ struct PatrolScreen: View {
                     Text(s.name)
                         .font(.system(size: 16.5, weight: .semibold))
                         .foregroundColor(C.text)
+                        .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     Text(phase.rawValue)
@@ -652,6 +686,7 @@ struct PatrolScreen: View {
                 Text(s.content.isEmpty ? "生产巡检" : s.content)
                     .font(.system(size: 14.5))
                     .foregroundColor(C.bodyText)
+                    .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, 14)
@@ -811,7 +846,7 @@ struct PatrolDetailScreen: View {
                                 .monospacedDigit()
                                 .foregroundStyle(remaining == 0 ? C.okGreen : C.sub)
                             Spacer()
-                            if remaining > 0 && s.doneCount > 0 {
+                            if (remaining > 0 && s.doneCount > 0) || showUncheckedOnly {
                                 Button {
                                     Haptics.selection()
                                     showUncheckedOnly.toggle()
@@ -847,7 +882,9 @@ struct PatrolDetailScreen: View {
                 } else if s?.points.isEmpty != false {
                     EmptyHint(text: "暂无巡检点")
                 }
-                let displayedPoints = (s?.points ?? []).filter { !showUncheckedOnly || !$0.isDone }
+                let allPoints = s?.points ?? []
+                let filteredPoints = showUncheckedOnly ? allPoints.filter { !$0.isDone } : allPoints
+                let displayedPoints = filteredPoints.isEmpty ? allPoints : filteredPoints
                 LazyVGrid(columns: cols, spacing: 0) {
                     ForEach(displayedPoints) { p in
                         pointCard(p)
@@ -870,7 +907,7 @@ struct PatrolDetailScreen: View {
             }
         }
         .background(C.bg, ignoresSafeAreaEdges: .bottom)
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .onAppear {
             isVisible = true
             draftRemarksPreview = currentRemarks
@@ -878,7 +915,12 @@ struct PatrolDetailScreen: View {
         .onDisappear { isVisible = false }
         .task(id: shiftId) {
             draftRemarksPreview = currentRemarks
-            await loadDetails()
+            if shift?.points.isEmpty != false {
+                await loadDetails()
+            }
+        }
+        .onChange(of: shift?.allPointsDone ?? false) { allDone in
+            if allDone && showUncheckedOnly { showUncheckedOnly = false }
         }
         .alert("确认提交巡检任务", isPresented: $confirmSubmission) {
             Button("取消", role: .cancel) { }
@@ -1190,14 +1232,17 @@ struct PatrolDetailScreen: View {
                         .liquidGlassChrome(in: Capsule(), shadowOpacity: 0.12)
 
                         Button { prepareSubmission() } label: {
-                            HStack(spacing: 6) {
-                                if submittingShift { ProgressView().tint(.white) }
+                            HStack(spacing: 5) {
+                                if submittingShift { ProgressView().tint(.white).scaleEffect(0.85) }
                                 Text(submittingShift ? (store.locatingForSubmission ? "定位中…" : "提交中…")
                                      : s?.isSubmitted == true ? "已提交" : "完成")
                                     .font(.system(size: 14.5, weight: .semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
                             }
                             .foregroundColor(.white)
-                            .frame(width: 84, height: 46)
+                            .padding(.horizontal, 14)
+                            .frame(minWidth: 88, height: 46)
                             .liquidGlassChrome(
                                 in: Capsule(),
                                 tint: (s?.isSubmitted == true ? C.sub : C.bar).opacity(0.72),

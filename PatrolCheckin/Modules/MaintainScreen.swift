@@ -58,7 +58,11 @@ final class MaintainStore: ObservableObject {
             let root = Net.dict(raw)
             let result = Net.dict(root["result"])
             let records = root["rows"] ?? result["rows"] ?? raw
-            let incoming = Net.array(records).enumerated().map { GenericRow.from($0.element, index: $0.offset) }
+            guard let rawRows = Net.objectRows(records) else {
+                throw APIError.message(Net.message(raw, fallback: "后台未返回维保工单"))
+            }
+            let baseOffset = (requestedPage - 1) * pageSize
+            let incoming = rawRows.enumerated().map { GenericRow.from($0.element, index: baseOffset + $0.offset) }
             if nextPage {
                 var seen = Set(rows.map(\.id))
                 rows.append(contentsOf: incoming.filter { seen.insert($0.id).inserted })
@@ -82,6 +86,7 @@ struct MaintainScreen: View {
     @State private var status = ""
     @State private var start = DateRangeBar.calendar.dateInterval(of: .month, for: Date())?.start ?? Date()
     @State private var end = Date()
+    @State private var lastLoadedTaskKey = ""
 
     private func reload(nextPage: Bool = false) async {
         await store.load(unit: app.unit, start: start, end: end, status: status, nextPage: nextPage)
@@ -159,6 +164,8 @@ struct MaintainScreen: View {
                         ForEach(store.rows) { r in
                             NavigationLink {
                                 MaintainDetailScreen(order: r)
+                                    .environmentObject(app)
+                                    .hideTabBar()
                             } label: {
                                 maintainCard(r)
                             }
@@ -182,53 +189,79 @@ struct MaintainScreen: View {
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .task(id: "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)") {
+            let key = "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)"
+            if !store.rows.isEmpty && lastLoadedTaskKey == key { return }
+            lastLoadedTaskKey = key
             await reload()
         }
     }
 
     private func maintainCard(_ row: GenericRow) -> some View {
-        let company = Net.dict(row.raw["company"])
-        let name = Net.str(company, "name")
-        let date = Net.str(row.raw, "insdt")
-        let badgeColor = statusColor(row.status)
+        let meta = MaintainOrderMeta(order: row, fallbackPlant: app.unitName)
+        let badgeColor = statusColor(meta.statusCode)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text(name.isEmpty ? (row.subtitle.isEmpty ? row.title : row.subtitle) : name)
+                Text(meta.plantName)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(C.text)
                     .lineLimit(1)
+                if !meta.monthText.isEmpty {
+                    Text(meta.monthText)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(C.bar)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(C.bar.opacity(0.11), in: Capsule())
+                }
                 Spacer(minLength: 6)
-                Text(statusText(row.status))
+                Text(meta.statusText)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(badgeColor)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 3)
                     .background(badgeColor.opacity(0.12), in: Capsule())
             }
+            if !meta.orderTitle.isEmpty && meta.orderTitle != meta.plantName {
+                Text(meta.orderTitle)
+                    .font(.system(size: 14))
+                    .foregroundStyle(C.bodyText)
+                    .lineLimit(1)
+            }
             HStack(spacing: 12) {
-                if !date.isEmpty {
-                    Label(String(date.prefix(10)), systemImage: "calendar")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if !row.id.isEmpty {
-                    Text("单号 \(row.id.prefix(12))")
+                if !meta.issuedAt.isEmpty {
+                    Label(meta.issuedAt, systemImage: "clock")
                         .font(.caption)
                         .monospacedDigit()
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(C.sub)
+                }
+                if !meta.issuer.isEmpty {
+                    Label(meta.issuer, systemImage: "person")
+                        .font(.caption)
+                        .foregroundStyle(C.sub)
                         .lineLimit(1)
                 }
-                Spacer()
+                Spacer(minLength: 4)
+            }
+            HStack(spacing: 6) {
+                if !row.id.isEmpty {
+                    Text("单号 " + row.id)
+                        .font(.caption2)
+                        .monospacedDigit()
+                        .foregroundStyle(C.grayText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 4)
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
         }
-        .padding(12)
+        .padding(13)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .elevatedCard(cornerRadius: 12, shadowRadius: 5)
+        .elevatedCard(cornerRadius: 13, shadowRadius: 5)
     }
 
     private func statusColor(_ s: String) -> Color {
@@ -237,15 +270,6 @@ struct MaintainScreen: View {
         case "2": return C.warnOrange
         case "3": return C.infoTeal
         default:  return .secondary
-        }
-    }
-
-    private func statusText(_ s: String) -> String {
-        switch s {
-        case "1": return "已开始"
-        case "2": return "处理中"
-        case "3": return "已完成"
-        default:  return s
         }
     }
 }

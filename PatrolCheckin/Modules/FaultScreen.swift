@@ -155,6 +155,7 @@ struct FaultScreen: View {
     @State private var search = ""
     @State private var showHistory = false
     @State private var showReport = false
+    @State private var lastLoadedKey = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -217,7 +218,7 @@ struct FaultScreen: View {
                     .buttonStyle(.plain)
                 }
             }
-            .frame(height: 46)
+            .frame(height: BlueHeader.standardHeight)
             .background(
                 C.headerGradient,
                 ignoresSafeAreaEdges: .top
@@ -309,7 +310,7 @@ struct FaultScreen: View {
             .transaction { $0.animation = nil }
         }
         .background(C.bg, ignoresSafeAreaEdges: .bottom)
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
         .push(isPresented: $showReport) {
@@ -318,7 +319,12 @@ struct FaultScreen: View {
         .push(isPresented: $showHistory) {
             HistoryListScreen(abnormal: tab == .abnormity).environmentObject(app)
         }
-        .task(id: [app.unit, String(app.foregroundRefresh)]) { await reload() }
+        .task(id: [app.unit, String(app.foregroundRefresh)]) {
+            let key = "\(app.unit)|\(app.foregroundRefresh)"
+            if !store.rows.isEmpty && lastLoadedKey == key { return }
+            lastLoadedKey = key
+            await reload()
+        }
     }
 
     private var faultList: some View {
@@ -368,9 +374,14 @@ struct FaultScreen: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(r.title)
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(C.text).lineLimit(2)
+                    .foregroundColor(C.text)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
                 if !r.subtitle.isEmpty {
-                    Text(r.subtitle).font(.system(size: 12.5)).foregroundColor(C.sub)
+                    Text(r.subtitle)
+                        .font(.system(size: 12.5))
+                        .foregroundColor(C.sub)
+                        .multilineTextAlignment(.leading)
                 }
             }
             Spacer()

@@ -185,6 +185,7 @@ final class DispatchStore: ObservableObject {
 struct DispatchScreen: View {
     @EnvironmentObject var app: AppState
     @StateObject private var store = DispatchStore()
+    @State private var lastLoadedUnit = ""
     let keyword: String
 
     private var visibleOrders: [DispatchOrder] {
@@ -252,7 +253,11 @@ struct DispatchScreen: View {
             }
         }
         .background(C.bg)
-        .task(id: app.unit) { await store.loadList() }
+        .task(id: app.unit) {
+            if !store.orders.isEmpty && lastLoadedUnit == app.unit { return }
+            lastLoadedUnit = app.unit
+            await store.loadList()
+        }
         .onChange(of: app.foregroundRefresh) { _ in
             Task { await store.loadList() }
         }
@@ -282,6 +287,7 @@ struct DispatchScreen: View {
                 .font(.subheadline)
                 .foregroundStyle(.primary)
                 .lineLimit(3)
+                .multilineTextAlignment(.leading)
             Divider()
             HStack {
                 Text(order.insdt)
@@ -345,8 +351,12 @@ struct DispatchDetailScreen: View {
             .refreshable { await store.loadDetail(orderId) }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
-        .task(id: orderId) { await store.loadDetail(orderId) }
+        .hideSystemNavBar()
+        .task(id: orderId) {
+            if store.steps.isEmpty && store.detailRows.isEmpty {
+                await store.loadDetail(orderId)
+            }
+        }
         .quickLookPreview($attachmentPreview)
         .alert(item: $attachmentFailure) { failure in
             if failure.canRetry {

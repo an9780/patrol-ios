@@ -15,8 +15,13 @@ final class ScheduleListStore: ObservableObject {
     private let pageSize = 50
 
     func load(unit: String, keyword: String) async {
-        filters = ["targetCompanyId": unit, "rows": String(pageSize), "sort": "insdt", "order": "desc",
-                   "searchName": keyword.trimmingCharacters(in: .whitespacesAndNewlines)]
+        let nextFilters = ["targetCompanyId": unit, "rows": String(pageSize), "sort": "insdt", "order": "desc",
+                           "searchName": keyword.trimmingCharacters(in: .whitespacesAndNewlines)]
+        if filters != nextFilters {
+            rows = []
+            hasMore = false
+        }
+        filters = nextFilters
         page = 0
         await loadPage(requestedPage: 1)
     }
@@ -68,6 +73,7 @@ struct ScheduleListScreen: View {
     @State private var keyword = ""
     @Environment(\.dismiss) private var dismiss
     @State private var creating = false
+    @State private var lastLoadedKey = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -176,6 +182,7 @@ struct ScheduleListScreen: View {
                                     previewStatus: status(for: d)
                                 )
                                     .environmentObject(app)
+                                    .hideTabBar()
                             } label: {
                                 card(d)
                             }
@@ -201,7 +208,7 @@ struct ScheduleListScreen: View {
             .background(C.bg)
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
         .push(isPresented: $creating) {
@@ -211,6 +218,9 @@ struct ScheduleListScreen: View {
             if !showing { Task { await store.load(unit: app.unit, keyword: keyword) } }
         }
         .task(id: [app.unit, String(app.foregroundRefresh)]) {
+            let key = "\(app.unit)|\(app.foregroundRefresh)"
+            if !store.rows.isEmpty && lastLoadedKey == key { return }
+            lastLoadedKey = key
             await store.load(unit: app.unit, keyword: keyword)
         }
     }
@@ -240,6 +250,7 @@ struct ScheduleListScreen: View {
             Text(Net.str(d, "contents"))
                 .font(.subheadline)
                 .foregroundStyle(.primary)
+                .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
             Divider()

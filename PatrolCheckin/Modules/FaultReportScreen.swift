@@ -5,14 +5,17 @@ import UIKit
 
 struct FaultReportScreen: View {
     let patrolRecordID: String
+    let unitOverride: String
+    let unitNameOverride: String
+    let initialSectionName: String
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
 
     @State private var sections: [FormOption] = []
-    @State private var sectionId = ""
-    @State private var equipmentId = ""
-    @State private var equipmentName = ""
-    @State private var equipmentCode = ""
+    @State private var sectionId: String
+    @State private var equipmentId: String
+    @State private var equipmentName: String
+    @State private var equipmentCode: String
     @State private var reportId = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(16))
     @State private var saved = false
     private enum PhotoSource: Identifiable {
@@ -20,11 +23,16 @@ struct FaultReportScreen: View {
         var id: Self { self }
     }
 
-    @State private var preview: UIImage?
-    @State private var showPreview = false
+    private struct PreviewItem: Identifiable {
+        let id = UUID()
+        let image: UIImage
+    }
+
+    @State private var previewItem: PreviewItem?
     @State private var photoSource: PhotoSource?
     @State private var sectionsError: String?
     @State private var loadingSections = true
+    @State private var loadedSectionsUnit = ""
     @State private var description: String
     @State private var photos: [UIImage]
     @State private var busy = false
@@ -32,10 +40,36 @@ struct FaultReportScreen: View {
     @State private var showSectionPicker = false
     @State private var showEquPicker = false
 
-    init(patrolRecordID: String = "", initialDescription: String = "", initialPhotos: [UIImage] = []) {
+    init(
+        patrolRecordID: String = "",
+        initialDescription: String = "",
+        initialPhotos: [UIImage] = [],
+        unitOverride: String = "",
+        unitNameOverride: String = "",
+        initialSectionId: String = "",
+        initialSectionName: String = "",
+        initialEquipmentId: String = "",
+        initialEquipmentName: String = "",
+        initialEquipmentCode: String = ""
+    ) {
         self.patrolRecordID = patrolRecordID
+        self.unitOverride = unitOverride
+        self.unitNameOverride = unitNameOverride
+        self.initialSectionName = initialSectionName
+        _sectionId = State(initialValue: initialSectionId)
+        _equipmentId = State(initialValue: initialEquipmentId)
+        _equipmentName = State(initialValue: initialEquipmentName)
+        _equipmentCode = State(initialValue: initialEquipmentCode)
         _description = State(initialValue: initialDescription)
         _photos = State(initialValue: initialPhotos)
+    }
+
+    private var targetUnit: String {
+        unitOverride.isEmpty ? app.unit : unitOverride
+    }
+
+    private var targetUnitName: String {
+        unitNameOverride.isEmpty ? app.unitName : unitNameOverride
     }
 
     var body: some View {
@@ -47,7 +81,7 @@ struct FaultReportScreen: View {
             reportForm
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
         .interactiveDismissDisabled(busy)
@@ -73,25 +107,31 @@ struct FaultReportScreen: View {
         .sheet(item: $photoSource) { source in
             CameraPicker(images: $photos, useCamera: source == .camera)
         }
-        .fullScreenCover(isPresented: $showPreview) {
-            if let image = preview {
-                ZoomableImageViewer(image: image) { showPreview = false }
-            }
+        .fullScreenCover(item: $previewItem) { item in
+            ZoomableImageViewer(image: item.image) { previewItem = nil }
         }
-        .task { await loadSections() }
+        .task(id: targetUnit) {
+            if loadedSectionsUnit == targetUnit && !sections.isEmpty { return }
+            loadedSectionsUnit = targetUnit
+            await loadSections()
+        }
     }
 
     private var reportForm: some View {
         Form {
             Section("上报信息") {
-                workOrderValue("所属厂区", app.unitName)
+                workOrderValue("所属厂区", targetUnitName)
                 workOrderValue("上报人", app.caption)
                 Button { showSectionPicker = true } label: {
-                    HStack {
+                    let chosenName = sections.first { $0.id == sectionId }?.name
+                    HStack(spacing: 6) {
                         Text("工艺段").foregroundStyle(.primary)
                         Spacer()
-                        Text(sections.first { $0.id == sectionId }?.name ?? "请选择")
-                        Image(systemName: "chevron.right").font(.footnote)
+                        Text(chosenName ?? (initialSectionName.isEmpty ? "请选择" : initialSectionName))
+                            .foregroundColor(chosenName != nil || !initialSectionName.isEmpty ? C.text : C.sub)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
                     }
                 }
                 .disabled(loadingSections || sections.isEmpty)
@@ -127,25 +167,43 @@ struct FaultReportScreen: View {
             Section("附件") {
                 if !photos.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 10) {
                             ForEach(photos.indices, id: \.self) { index in
-                                Button {
-                                    preview = photos[index]
-                                    showPreview = true
-                                } label: {
-                                    Image(uiImage: photos[index]).resizable().scaledToFill()
-                                        .frame(width: 64, height: 64)
-                                        .clipShape(RoundedRectangle(cornerRadius: 9))
-                                }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel("查看附件 \(index + 1)")
-                                .contextMenu {
-                                    if !saved {
-                                        Button("删除附件", role: .destructive) {
-                                            if photos.indices.contains(index) { photos.remove(at: index) }
+                                ZStack(alignment: .topTrailing) {
+                                    Button {
+                                        previewItem = PreviewItem(image: photos[index])
+                                    } label: {
+                                        Image(uiImage: photos[index]).resizable().scaledToFill()
+                                            .frame(width: 68, height: 68)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("查看附件 \(index + 1)")
+                                    .contextMenu {
+                                        if !saved {
+                                            Button("删除附件", role: .destructive) {
+                                                if photos.indices.contains(index) { photos.remove(at: index) }
+                                            }
                                         }
                                     }
+                                    if !saved {
+                                        Button {
+                                            Haptics.selection()
+                                            if photos.indices.contains(index) { photos.remove(at: index) }
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.system(size: 18))
+                                                .symbolRenderingMode(.palette)
+                                                .foregroundStyle(.white, Color.black.opacity(0.68))
+                                                .background(Circle().fill(Color.black.opacity(0.25)).padding(2))
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .offset(x: 5, y: -5)
+                                        .accessibilityLabel("删除附件 \(index + 1)")
+                                    }
                                 }
+                                .padding(.top, 5)
+                                .padding(.trailing, 5)
                             }
                         }
                     }
@@ -182,7 +240,7 @@ struct FaultReportScreen: View {
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/processSection/getlist.do",
-                ["unitId": app.unit, "page": "1", "rows": "1000"])
+                ["unitId": targetUnit, "page": "1", "rows": "1000"])
             try Task.checkCancellation()
             let root = Net.dict(raw)
             let result = Net.dict(root["result"])
@@ -196,8 +254,13 @@ struct FaultReportScreen: View {
                 return FormOption(id: id, name: name)
             }
             if !sections.contains(where: { $0.id == sectionId }) {
-                sectionId = sections.first?.id ?? ""
-                clearEquipment()
+                if !initialSectionName.isEmpty,
+                   let byName = sections.first(where: { $0.name == initialSectionName }) {
+                    sectionId = byName.id
+                } else {
+                    sectionId = sections.first?.id ?? ""
+                    if equipmentId.isEmpty { clearEquipment() }
+                }
             }
             if sections.isEmpty { sectionsError = "当前厂区暂无可选工艺段" }
         } catch {
@@ -220,7 +283,7 @@ struct FaultReportScreen: View {
             if !saved {
                 let raw = try await Net.shared.post(
                     "SIPAIIS_DataCenter/maintenance/abnormity/dosave.do",
-                    ["id": reportId, "status": "2", "unitId": app.unit, "bizId": app.unit,
+                    ["id": reportId, "status": "2", "unitId": targetUnit, "bizId": targetUnit,
                      "sumitMan": Net.shared.userid,
                      "abnormityDescription": description.trimmingCharacters(in: .whitespacesAndNewlines),
                      "equipmentIds": equipmentId, "patrolRecordId": patrolRecordID,
@@ -288,6 +351,11 @@ private struct OptionPicker: View {
                 }
             }
             .listStyle(.plain)
+            .hideScrollBackground()
+            .background(C.bg)
+            .softScrollEdges(.vertical)
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .hideSystemNavBar()
     }
 }

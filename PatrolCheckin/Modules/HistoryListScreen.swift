@@ -102,6 +102,7 @@ struct HistoryListScreen: View {
     @Environment(\.dismiss) private var dismiss
     let abnormal: Bool
     @State private var status: AbnormalHistoryStatus = .all
+    @State private var lastLoadedKey = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -136,8 +137,13 @@ struct HistoryListScreen: View {
             records
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
-        .task(id: "\(app.unit)|\(status.rawValue)|\(app.foregroundRefresh)") { await reload() }
+        .hideSystemNavBar()
+        .task(id: "\(app.unit)|\(status.rawValue)|\(app.foregroundRefresh)") {
+            let key = "\(app.unit)|\(status.rawValue)|\(app.foregroundRefresh)"
+            if !store.rows.isEmpty && lastLoadedKey == key { return }
+            lastLoadedKey = key
+            await reload()
+        }
     }
 
     private var records: some View {
@@ -160,6 +166,7 @@ struct HistoryListScreen: View {
                         NavigationLink {
                             HistoryDetailScreen(record: d, abnormal: abnormal)
                                 .environmentObject(app)
+                                .hideTabBar()
                         } label: {
                             if abnormal {
                                 abnormalCard(d)
@@ -209,7 +216,7 @@ struct HistoryListScreen: View {
             ("所属单位", company.isEmpty ? app.unitName : company),
             ("发起时间", String(time.prefix(16))),
             ("问题描述", content),
-            ("处理内容", result.isEmpty && !abnormal ? content : result)
+            ("处理内容", result)
         ].filter { !$0.1.isEmpty }
     }
 
@@ -224,14 +231,31 @@ struct HistoryListScreen: View {
         let displayTime = time.count >= 16 ? String(time.dropFirst(5).prefix(11)) : time
         let description = Net.str(row, "abnormityDescription")
         let remark = Net.str(row, "remark")
+        let rawStatus = Net.str(row, "status")
+        let statusMap = ["0": "工单处理中", "1": "已完成", "2": "待处理", "3": "已关闭", "4": "已退回"]
+        let statusLabel = statusMap[rawStatus] ?? ""
+        let statusColor: Color = (rawStatus == "1" || rawStatus == "3") ? C.okGreen
+            : (rawStatus == "4" ? C.dangerRed : (rawStatus == "2" ? C.warnOrange : C.bar))
         let content = [unit.isEmpty ? app.unitName : unit, location, Net.str(row, "equipmentNames"),
                        description, remark].filter { !$0.isEmpty && $0 != "null" }
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 7) {
                 ForEach(Array(content.enumerated()), id: \.offset) { idx, value in
-                    Text(value)
-                        .font(idx == 0 ? .subheadline.weight(.semibold) : .subheadline)
-                        .foregroundStyle(idx == 0 ? .primary : .secondary)
+                    if idx == 0 && !statusLabel.isEmpty {
+                        HStack(alignment: .center, spacing: 8) {
+                            Text(value)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 6)
+                            StatusPill(text: statusLabel, color: statusColor)
+                        }
+                    } else {
+                        Text(value)
+                            .font(idx == 0 ? .subheadline.weight(.semibold) : .subheadline)
+                            .foregroundStyle(idx == 0 ? .primary : .secondary)
+                            .multilineTextAlignment(.leading)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

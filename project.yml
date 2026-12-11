@@ -46,6 +46,9 @@ targets:
         NSPhotoLibraryAddUsageDescription: 用于保存拍摄的巡检照片
         NSLocationWhenInUseUsageDescription: 提交巡检任务时获取并上传现场位置
         NSLocalNetworkUsageDescription: 外网查看厂区监控请直接点「不允许」即可正常播放；仅在厂区局域网内直连摄像头时才需要允许。
+        LSApplicationQueriesSchemes:
+          - iosamap
+          - baidumap
   PatrolCheckinTests:
     type: bundle.unit-test
     platform: iOS

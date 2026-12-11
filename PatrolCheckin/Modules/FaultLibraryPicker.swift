@@ -65,13 +65,22 @@ struct FaultLibraryPicker: View {
                         }
                     }
                 }
-                if hasMore && error == nil {
-                    Button("加载更多") {
-                        Task { await readEntries(category: categoryID, search: searchedKeyword, page: page + 1) }
+                if hasMore {
+                    if let error, !entries.isEmpty {
+                        Text(error).font(.footnote).foregroundStyle(.secondary)
+                        Button("重试加载") {
+                            Task { await readEntries(category: categoryID, search: searchedKeyword, page: retryPage) }
+                        }
+                    } else {
+                        Button("加载更多") {
+                            Task { await readEntries(category: categoryID, search: searchedKeyword, page: page + 1) }
+                        }
+                        .disabled(loading)
                     }
-                    .disabled(loading)
                 }
             }
+            .hideScrollBackground()
+            .background(C.bg)
             .softScrollEdges(.vertical)
             .dismissKeyboardOnDrag()
             .navigationTitle("故障库")

@@ -108,7 +108,14 @@ struct ScheduleCreateScreen: View {
                     .padding(.top, 4)
                     if loadingOptions { ProgressView() }
                     if let message = message {
-                        Text(message).font(.footnote).foregroundColor(.red)
+                        VStack(spacing: 8) {
+                            Text(message).font(.footnote).foregroundColor(.red)
+                            if plants.isEmpty || types.isEmpty {
+                                Button("重新加载选项") { Task { await loadOptions() } }
+                                    .font(.footnote.weight(.medium))
+                                    .buttonStyle(.bordered)
+                            }
+                        }
                     }
                 }
                 .font(.system(size: 15))
@@ -118,7 +125,7 @@ struct ScheduleCreateScreen: View {
             .dismissKeyboardOnDrag()
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationBarHidden(true)
+        .hideSystemNavBar()
         .keyboardDoneToolbar()
         .interactiveDismissDisabled(busy)
         .task { await loadOptions() }
@@ -132,12 +139,13 @@ struct ScheduleCreateScreen: View {
                     Button(option.name) { selection.wrappedValue = option.id }
                 }
             } label: {
+                let selectedName = options.first { $0.id == selection.wrappedValue }?.name
                 HStack {
-                    Text(options.first { $0.id == selection.wrappedValue }?.name ?? "点击选择")
+                    Text(selectedName ?? "点击选择")
+                        .foregroundColor(selectedName == nil ? C.sub : C.text)
                     Spacer()
-                    Image(systemName: "chevron.down").font(.system(size: 12))
+                    Image(systemName: "chevron.down").font(.system(size: 12)).foregroundColor(C.sub)
                 }
-                .foregroundColor(C.sub)
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
@@ -193,7 +201,7 @@ struct ScheduleCreateScreen: View {
             message = "请填写调度厂区、类型、日期、内容和审核人。"
             return
         }
-        guard Calendar.current.startOfDay(for: end) >= Calendar.current.startOfDay(for: start) else {
+        guard DateRangeBar.calendar.startOfDay(for: end) >= DateRangeBar.calendar.startOfDay(for: start) else {
             message = "结束日期不能早于开始日期。"
             return
         }

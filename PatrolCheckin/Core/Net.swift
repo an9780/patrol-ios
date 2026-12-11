@@ -153,7 +153,12 @@ final class Net {
             request.httpMethod = "PUT"
             request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             request.setValue(token, forHTTPHeaderField: "token")
-            let (_, response) = try await session.upload(for: request, from: bytes, delegate: NoUploadRedirect())
+            let response: URLResponse
+            do {
+                (_, response) = try await session.upload(for: request, from: bytes, delegate: NoUploadRedirect())
+            } catch {
+                throw Self.friendlyNetworkError(error)
+            }
             guard let code = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(code) else {
                 throw APIError.message("附件第 \(part) 片上传失败")
             }
@@ -332,7 +337,13 @@ final class Net {
     private func downloadAttachment(_ request: URLRequest, displayName: String) async throws -> URL {
         let identity = sessionID
         let revision = tokenRevision
-        let (temporary, response) = try await session.download(for: request, delegate: AttachmentDownloadDelegate())
+        let temporary: URL
+        let response: URLResponse
+        do {
+            (temporary, response) = try await session.download(for: request, delegate: AttachmentDownloadDelegate())
+        } catch {
+            throw Self.friendlyNetworkError(error)
+        }
         if let http = response as? HTTPURLResponse, http.statusCode == 200,
            http.mimeType != "application/json", http.mimeType != "text/html" {
             return try Self.moveDownloadedAttachment(temporary, displayName: displayName)
@@ -350,16 +361,24 @@ final class Net {
             if recovered {
                 var retry = request
                 retry.setValue(token, forHTTPHeaderField: "token")
-                let (retryTemp, retryResp) = try await session.download(for: retry, delegate: AttachmentDownloadDelegate())
+                let retryTemp: URL
+                let retryResp: URLResponse
+                do {
+                    (retryTemp, retryResp) = try await session.download(for: retry, delegate: AttachmentDownloadDelegate())
+                } catch {
+                    throw Self.friendlyNetworkError(error)
+                }
                 if let retryHTTP = retryResp as? HTTPURLResponse, retryHTTP.statusCode == 200,
                    retryHTTP.mimeType != "application/json", retryHTTP.mimeType != "text/html" {
                     return try Self.moveDownloadedAttachment(retryTemp, displayName: displayName)
                 }
                 try? FileManager.default.removeItem(at: retryTemp)
                 if (retryResp as? HTTPURLResponse)?.statusCode == 401 {
+                    notifySessionExpiredIfNeeded(identity: identity)
                     throw APIError.authenticationRequired
                 }
             } else if statusCode == 401 {
+                notifySessionExpiredIfNeeded(identity: identity)
                 throw APIError.authenticationRequired
             }
         }
@@ -381,6 +400,15 @@ final class Net {
         onSessionExpired?()
     }
 
+    nonisolated static func isUnconfirmedNetworkError(_ error: Error) -> Bool {
+        if error is URLError { return true }
+        if case let APIError.message(msg) = error {
+            return msg.contains("超时") || msg.contains("网络连接中断") || msg.contains("无法连接服务器")
+                || msg.contains("无网络连接") || msg.contains("网络请求失败")
+        }
+        return false
+    }
+
     private static func friendlyNetworkError(_ error: Error) -> Error {
         if error is CancellationError { return error }
         guard let urlError = error as? URLError else { return error }
@@ -398,7 +426,18 @@ final class Net {
         case .secureConnectionFailed, .serverCertificateUntrusted:
             return APIError.message("安全连接失败，请检查手机系统时间或网络环境")
         default:
-            return error
+            return APIError.message("网络请求失败，请检查网络后重试")
+        }
+    }
+
+    private static func friendlyHTTPStatus(_ statusCode: Int) -> String {
+        switch statusCode {
+        case 403: return "当前账号无访问权限（403）"
+        case 404: return "服务接口不存在（404）"
+        case 408: return "服务器响应超时，请稍后重试"
+        case 500: return "服务器内部异常，请稍后重试"
+        case 502, 503, 504: return "服务器暂时繁忙，请稍后重试"
+        default: return "服务请求失败（HTTP \(statusCode)）"
         }
     }
 
@@ -413,7 +452,7 @@ final class Net {
             throw Self.friendlyNetworkError(error)
         }
         guard let http = resp as? HTTPURLResponse else {
-            throw APIError.message("无响应")
+            throw APIError.message("服务器无响应，请稍后重试")
         }
         if http.statusCode == 401 {
             if notifyOnAuthFailure { notifySessionExpiredIfNeeded(identity: identity) }
@@ -423,10 +462,10 @@ final class Net {
             if let decoded = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
                 let serverMsg = Self.message(decoded, fallback: "")
                 if !serverMsg.isEmpty {
-                    throw APIError.message("HTTP \(http.statusCode)：\(serverMsg)")
+                    throw APIError.message(serverMsg)
                 }
             }
-            throw APIError.message("HTTP \(http.statusCode)")
+            throw APIError.message(Self.friendlyHTTPStatus(http.statusCode))
         }
         return try await Task.detached(priority: .userInitiated) {
             try Self.decodeResponse(data, acceptsPlainSuccess: acceptsPlainSuccess)
@@ -441,12 +480,17 @@ final class Net {
                 CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
             text = String(data: data, encoding: String.Encoding(rawValue: gbk))
         }
-        guard let s = text else { throw APIError.message("编码无法识别") }
+        guard let s = text else { throw APIError.message("服务器返回数据无法识别") }
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
         if let obj = try? JSONSerialization.jsonObject(with: Data(s.utf8), options: [.fragmentsAllowed]) {
             return obj
         }
-        if acceptsPlainSuccess && s.trimmingCharacters(in: .whitespacesAndNewlines) == "suc" { return "suc" }
-        throw APIError.message(String(s.prefix(120)))
+        if acceptsPlainSuccess && trimmed == "suc" { return "suc" }
+        let low = trimmed.lowercased()
+        if trimmed.isEmpty || low.hasPrefix("<") || low.contains("<html") || low.contains("<!doctype") || low.contains("<body") {
+            throw APIError.message("服务器响应异常，请稍后重试")
+        }
+        throw APIError.message(String(trimmed.prefix(100)))
     }
 
     private func sendQueryWithTransientRetry(_ request: URLRequest) async throws -> Any {
@@ -596,11 +640,9 @@ final class Net {
             let s = fallback == nil ? str(d, k) : (d[k] as? String ?? "")
             if !s.isEmpty && s != "null" { return s }
         }
-        if let fallback {
-            let code = str(d, "code")
-            return Int(code) == nil || isOK(any) ? fallback : "\(fallback)（错误码 \(code)）"
-        }
-        return String(describing: any).prefix(200).description
+        let defaultText = fallback ?? "操作失败，请稍后重试"
+        let code = str(d, "code")
+        return Int(code) == nil || isOK(any) || defaultText.isEmpty ? defaultText : "\(defaultText)（错误码 \(code)）"
     }
 }
 
@@ -641,7 +683,8 @@ extension Net {
         }
         let d = Net.dict(any)
         guard let t = d["Access_Token"] as? String, !t.isEmpty else {
-            throw APIError.message("账号或密码不对")
+            let reason = Net.message(d, fallback: "")
+            throw APIError.message(reason.isEmpty ? "账号或密码不对" : reason)
         }
         let res = Net.dict(d["res"])
         let rolesArr = Net.array(res["roles"])
