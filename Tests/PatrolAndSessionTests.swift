@@ -462,6 +462,16 @@ final class PatrolAndSessionTests: XCTestCase {
         let cropped = redImage.cropped(normalizedRect: CGRect(x: 0.25, y: 0.0, width: 0.5, height: 0.5))
         XCTAssertEqual(Int(cropped.size.width), 200)
         XCTAssertEqual(Int(cropped.size.height), 100)
+
+        let origDraft = await d1.withQualityMode(original: true)
+        XCTAssertTrue(origDraft.useOriginalQuality)
+        XCTAssertNotNil(origDraft.jpegData)
+        XCTAssertEqual(origDraft.fingerprint, d1.fingerprint)
+
+        let pixelated = redImage.pixelatedForMosaic()
+        XCTAssertEqual(Int(pixelated.size.width), 400)
+        let blurred = redImage.blurredForMosaic()
+        XCTAssertEqual(Int(blurred.size.height), 200)
     }
 }
 

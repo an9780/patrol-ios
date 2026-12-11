@@ -168,26 +168,75 @@ struct UserPickerScreen: View {
 // MARK: - 巡检照片直传 & 多选相册选择器
 
 enum PatrolPhotoUploader {
+    struct BatchResult {
+        let uploadedDrafts: [UploadPhotoDraft]
+        let remaining: [UploadPhotoDraft]
+        let error: Error?
+    }
+
     @MainActor
     static func upload(_ photos: [UIImage], recordId: String) async throws {
         guard !recordId.isEmpty, !photos.isEmpty else { return }
-        let images = try await UIImage.uploadJPEGs(photos, quality: 0.72)
-        let timestamp = Int(Date().timeIntervalSince1970)
-        let files = images.enumerated().map { index, data in
-            Net.UploadFile(field: "filelist", filename: "IMG_\(timestamp)_\(index).jpg",
-                           mime: "image/jpeg", data: data)
+        var drafts: [UploadPhotoDraft] = []
+        for img in photos {
+            drafts.append(await UploadPhotoDraft.make(from: img, quality: 0.72))
         }
-        let raw = try await Net.shared.upload(
-            "SIPAIIS_Base/base/updateFile.do",
-            fields: ["masterId": recordId, "tbName": "TB_TimeEfficiency_PatrolRecord_file",
-                     "nameSpace": "patrolrecordfile"],
-            files: files,
-            acceptsPlainSuccess: true)
-        let dict = Net.dict(raw)
-        let ok = Net.isOK(raw) || (raw as? String) == "suc" || Net.str(dict, "suc") == "1"
-        guard ok else {
-            throw APIError.message("上传未获确认：" + Net.message(raw, fallback: "请稍后重试"))
+        let result = await uploadDrafts(drafts, recordId: recordId)
+        if let error = result.error { throw error }
+    }
+
+    /// 逐张断点续传巡检照片：每确认一张即推进，弱网/超时仅保留未上传的剩余照片，绝不重复上传
+    @MainActor
+    static func uploadDrafts(
+        _ drafts: [UploadPhotoDraft],
+        recordId: String,
+        onProgress: ((Int, Int) -> Void)? = nil
+    ) async -> BatchResult {
+        guard !recordId.isEmpty, !drafts.isEmpty else {
+            return BatchResult(uploadedDrafts: [], remaining: [], error: nil)
         }
+        var succeeded: [UploadPhotoDraft] = []
+        let total = drafts.count
+        for (index, draft) in drafts.enumerated() {
+            onProgress?(index + 1, total)
+            do {
+                let jpeg: Data
+                if let cached = draft.jpegData {
+                    jpeg = cached
+                } else {
+                    let encoded = try await UIImage.uploadJPEGs([draft.image], quality: 0.72)
+                    guard let first = encoded.first else {
+                        throw APIError.message("第 \(index + 1) 张照片无法读取")
+                    }
+                    jpeg = first
+                }
+                let file = Net.UploadFile(
+                    field: "filelist",
+                    filename: "IMG_\(draft.id.uuidString.prefix(12)).jpg",
+                    mime: "image/jpeg",
+                    data: jpeg
+                )
+                let raw = try await Net.shared.upload(
+                    "SIPAIIS_Base/base/updateFile.do",
+                    fields: ["masterId": recordId, "tbName": "TB_TimeEfficiency_PatrolRecord_file",
+                             "nameSpace": "patrolrecordfile"],
+                    files: [file],
+                    acceptsPlainSuccess: true)
+                let dict = Net.dict(raw)
+                let ok = Net.isOK(raw) || (raw as? String) == "suc" || Net.str(dict, "suc") == "1"
+                guard ok else {
+                    throw APIError.message("上传未获确认：" + Net.message(raw, fallback: "请稍后重试"))
+                }
+                succeeded.append(draft)
+            } catch {
+                return BatchResult(
+                    uploadedDrafts: succeeded,
+                    remaining: Array(drafts[index...]),
+                    error: error
+                )
+            }
+        }
+        return BatchResult(uploadedDrafts: succeeded, remaining: [], error: nil)
     }
 }
 

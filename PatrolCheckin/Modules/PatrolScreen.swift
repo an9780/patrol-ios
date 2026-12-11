@@ -734,13 +734,21 @@ struct PatrolDetailScreen: View {
         var id: String { rawValue }
     }
 
+    private struct PhotoReviewBatch: Identifiable {
+        let id = UUID()
+        let drafts: [UploadPhotoDraft]
+    }
+
     @State private var showRemarks = false
     @State private var quickPhotoSource: QuickPhotoSource?
-    @State private var cameraCapturedPhotos: [UIImage] = []
+    @State private var pendingPhotoReview: [UploadPhotoDraft]?
+    @State private var activePhotoReview: PhotoReviewBatch?
+    @State private var uploadedPhotoHistory: [UploadPhotoDraft] = []
     @State private var uploadingPhotos = false
+    @State private var uploadingPhotoStep = 0
     @State private var uploadingPhotoCount = 0
     @State private var uploadedPhotoCount = 0
-    @State private var failedUploadPhotos: [UIImage] = []
+    @State private var failedUploadPhotos: [UploadPhotoDraft] = []
     @State private var photoUploadError: String?
     @State private var confirmSubmission = false
     @State private var pendingRemarks = ""
@@ -936,20 +944,33 @@ struct PatrolDetailScreen: View {
             FaultReportScreen(patrolRecordID: shiftId).environmentObject(app)
         }
         .sheet(item: $quickPhotoSource, onDismiss: {
-            if !cameraCapturedPhotos.isEmpty {
-                let batch = cameraCapturedPhotos
-                cameraCapturedPhotos = []
-                Task { await uploadSupplementPhotos(batch) }
-            }
+            presentPendingPhotoReviewIfReady()
         }) { source in
             if source == .camera {
-                CameraPicker(images: $cameraCapturedPhotos, useCamera: true)
+                SingleCameraDraftPicker(quality: 0.72) { draft in
+                    if let draft { handlePickedSupplementPhotos([draft]) }
+                }
             } else {
-                MultiPhotoLibraryPicker { picked in
-                    guard !picked.isEmpty else { return }
-                    Task { await uploadSupplementPhotos(picked) }
+                OrderedPhotoLibraryPicker(selectionLimit: 0, quality: 0.72) { picked in
+                    handlePickedSupplementPhotos(picked)
                 }
             }
+        }
+        .fullScreenCover(item: $activePhotoReview) { batch in
+            WeChatPhotoReviewSheet(
+                mode: .confirmBatch,
+                drafts: batch.drafts,
+                initialIndex: 0,
+                confirmTitle: "上传",
+                onConfirm: { confirmed in
+                    activePhotoReview = nil
+                    guard !confirmed.isEmpty else { return }
+                    Task { await uploadSupplementPhotos(confirmed) }
+                },
+                onCancel: {
+                    activePhotoReview = nil
+                }
+            )
         }
         .push(item: $equipmentPoint) { point in
             if let shift {
@@ -1130,7 +1151,7 @@ struct PatrolDetailScreen: View {
         if uploadingPhotos {
             HStack(spacing: 8) {
                 ProgressView().scaleEffect(0.8)
-                Text("正在上传 \(max(1, uploadingPhotoCount)) 张现场照片…")
+                Text("正在上传第 \(max(1, uploadingPhotoStep))/\(max(1, uploadingPhotoCount)) 张现场照片…")
                     .font(.footnote.weight(.medium))
                     .foregroundColor(C.text)
                 Spacer()
@@ -1143,7 +1164,7 @@ struct PatrolDetailScreen: View {
         } else if !failedUploadPhotos.isEmpty {
             HStack(spacing: 10) {
                 if let thumb = failedUploadPhotos.first {
-                    Image(uiImage: thumb)
+                    Image(uiImage: thumb.image)
                         .resizable().scaledToFill()
                         .frame(width: 34, height: 34)
                         .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -1187,23 +1208,56 @@ struct PatrolDetailScreen: View {
         }
     }
 
-    private func uploadSupplementPhotos(_ batch: [UIImage]) async {
+    private func handlePickedSupplementPhotos(_ incoming: [UploadPhotoDraft]) {
+        guard !incoming.isEmpty else { return }
+        let deduped = UploadPhotoDraft.deduplicate(incoming: incoming, existing: uploadedPhotoHistory + failedUploadPhotos)
+        if deduped.skipped > 0 {
+            app.show("已自动跳过 \(deduped.skipped) 张重复照片")
+        }
+        guard !deduped.accepted.isEmpty else { return }
+        pendingPhotoReview = deduped.accepted
+        if quickPhotoSource == nil {
+            presentPendingPhotoReviewIfReady()
+        }
+    }
+
+    private func presentPendingPhotoReviewIfReady() {
+        guard quickPhotoSource == nil, activePhotoReview == nil,
+              let batch = pendingPhotoReview, !batch.isEmpty else { return }
+        pendingPhotoReview = nil
+        activePhotoReview = PhotoReviewBatch(drafts: batch)
+    }
+
+    private func uploadSupplementPhotos(_ batch: [UploadPhotoDraft]) async {
         guard !uploadingPhotos, !batch.isEmpty, !shiftId.isEmpty else { return }
         uploadingPhotos = true
+        uploadingPhotoStep = 1
         uploadingPhotoCount = batch.count
         photoUploadError = nil
         defer { uploadingPhotos = false }
-        do {
-            try await PatrolPhotoUploader.upload(batch, recordId: shiftId)
-            uploadedPhotoCount += batch.count
+
+        let result = await PatrolPhotoUploader.uploadDrafts(batch, recordId: shiftId) { step, total in
+            uploadingPhotoStep = step
+            uploadingPhotoCount = total
+        }
+        if !result.uploadedDrafts.isEmpty {
+            uploadedPhotoHistory.append(contentsOf: result.uploadedDrafts)
+            uploadedPhotoCount += result.uploadedDrafts.count
+        }
+        if let error = result.error {
+            failedUploadPhotos = result.remaining
+            photoUploadError = error.localizedDescription
+            let doneCount = result.uploadedDrafts.count
+            if doneCount > 0 {
+                app.show("已上传 \(doneCount) 张，剩余 \(result.remaining.count) 张可一键续传")
+            } else {
+                app.show("照片上传失败，可一键重试")
+            }
+        } else {
             failedUploadPhotos = []
             photoUploadError = nil
             Haptics.success()
-            app.show("已补充 \(batch.count) 张现场照片 ✓")
-        } catch {
-            failedUploadPhotos = batch
-            photoUploadError = error.localizedDescription
-            app.show("照片上传失败，可一键重试")
+            app.show("已补充 \(result.uploadedDrafts.count) 张现场照片 ✓")
         }
     }
 
@@ -1326,16 +1380,15 @@ struct PatrolDetailScreen: View {
         Menu {
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
                 Button {
-                    cameraCapturedPhotos = []
                     quickPhotoSource = .camera
                 } label: {
-                    Label("拍照直接上传", systemImage: "camera")
+                    Label("拍照并预览编辑", systemImage: "camera")
                 }
             }
             Button {
                 quickPhotoSource = .library
             } label: {
-                Label("从相册选择上传", systemImage: "photo.on.rectangle.angled")
+                Label("从相册选择并编辑", systemImage: "photo.on.rectangle.angled")
             }
             if !failedUploadPhotos.isEmpty {
                 Divider()

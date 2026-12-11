@@ -189,9 +189,18 @@ struct PipelineMapScreen: View {
         case camera, library
         var id: String { rawValue }
     }
+    private struct PhotoReviewBatch: Identifiable {
+        let id = UUID()
+        let drafts: [UploadPhotoDraft]
+    }
     @State private var quickPhotoSource: QuickPhotoSource?
-    @State private var cameraCapturedPhotos: [UIImage] = []
+    @State private var pendingPhotoReview: [UploadPhotoDraft]?
+    @State private var activePhotoReview: PhotoReviewBatch?
+    @State private var uploadedPhotoHistory: [UploadPhotoDraft] = []
+    @State private var failedUploadPhotos: [UploadPhotoDraft] = []
     @State private var uploadingPhotos = false
+    @State private var uploadingPhotoStep = 0
+    @State private var uploadingPhotoCount = 0
     @State private var uploadedPhotoCount = 0
     @State private var didInitDate = false
     @State private var lastLoadedMapUnit = ""
@@ -376,20 +385,33 @@ struct PipelineMapScreen: View {
             FaultReportScreen(patrolRecordID: planID).environmentObject(app)
         }
         .sheet(item: $quickPhotoSource, onDismiss: {
-            if !cameraCapturedPhotos.isEmpty {
-                let batch = cameraCapturedPhotos
-                cameraCapturedPhotos = []
-                Task { await uploadSupplementPhotos(batch) }
-            }
+            presentPendingPhotoReviewIfReady()
         }) { source in
             if source == .camera {
-                CameraPicker(images: $cameraCapturedPhotos, useCamera: true)
+                SingleCameraDraftPicker(quality: 0.72) { draft in
+                    if let draft { handlePickedSupplementPhotos([draft]) }
+                }
             } else {
-                MultiPhotoLibraryPicker { picked in
-                    guard !picked.isEmpty else { return }
-                    Task { await uploadSupplementPhotos(picked) }
+                OrderedPhotoLibraryPicker(selectionLimit: 0, quality: 0.72) { picked in
+                    handlePickedSupplementPhotos(picked)
                 }
             }
+        }
+        .fullScreenCover(item: $activePhotoReview) { batch in
+            WeChatPhotoReviewSheet(
+                mode: .confirmBatch,
+                drafts: batch.drafts,
+                initialIndex: 0,
+                confirmTitle: "上传",
+                onConfirm: { confirmed in
+                    activePhotoReview = nil
+                    guard !confirmed.isEmpty else { return }
+                    Task { await uploadSupplementPhotos(confirmed) }
+                },
+                onCancel: {
+                    activePhotoReview = nil
+                }
+            )
         }
         .overlay {
             if showRemarks && !planID.isEmpty {
@@ -418,6 +440,8 @@ struct PipelineMapScreen: View {
             planID = ""
             records = []
             uploadedPhotoCount = 0
+            uploadedPhotoHistory = []
+            failedUploadPhotos = []
             lastLoadedPlanKey = ""
             lastLoadedRecordPlanID = ""
             await loadMap()
@@ -451,6 +475,8 @@ struct PipelineMapScreen: View {
             planID = ""
             records = []
             uploadedPhotoCount = 0
+            uploadedPhotoHistory = []
+            failedUploadPhotos = []
             taskError = nil
             pointError = nil
             lastLoadedRecordPlanID = ""
@@ -461,6 +487,8 @@ struct PipelineMapScreen: View {
             if lastLoadedRecordPlanID == planID && !records.isEmpty { return }
             lastLoadedRecordPlanID = planID
             uploadedPhotoCount = 0
+            uploadedPhotoHistory = []
+            failedUploadPhotos = []
             await loadRecords(for: planID)
         }
     }
@@ -1010,22 +1038,32 @@ struct PipelineMapScreen: View {
                             Menu {
                                 if UIImagePickerController.isSourceTypeAvailable(.camera) {
                                     Button {
-                                        cameraCapturedPhotos = []
                                         quickPhotoSource = .camera
                                     } label: {
-                                        Label("拍照直接上传", systemImage: "camera")
+                                        Label("拍照并预览编辑", systemImage: "camera")
                                     }
                                 }
                                 Button {
                                     quickPhotoSource = .library
                                 } label: {
-                                    Label("从相册选择上传", systemImage: "photo.on.rectangle.angled")
+                                    Label("从相册选择并编辑", systemImage: "photo.on.rectangle.angled")
+                                }
+                                if !failedUploadPhotos.isEmpty {
+                                    Divider()
+                                    Button {
+                                        let retryBatch = failedUploadPhotos
+                                        Task { await uploadSupplementPhotos(retryBatch) }
+                                    } label: {
+                                        Label("续传剩余 \(failedUploadPhotos.count) 张照片", systemImage: "arrow.clockwise")
+                                    }
                                 }
                             } label: {
                                 if uploadingPhotos {
                                     HStack(spacing: 4) {
                                         ProgressView().scaleEffect(0.7)
-                                        Text("上传中").font(.caption.weight(.medium))
+                                        Text("\(max(1, uploadingPhotoStep))/\(max(1, uploadingPhotoCount))")
+                                            .font(.caption.weight(.medium))
+                                            .monospacedDigit()
                                     }
                                     .foregroundColor(C.bar)
                                     .padding(.horizontal, 10)
@@ -1033,9 +1071,11 @@ struct PipelineMapScreen: View {
                                     .background(C.cardBg, in: Capsule())
                                 } else {
                                     compactToolButton(
-                                        uploadedPhotoCount > 0 ? "已传\(uploadedPhotoCount)" : "拍照",
+                                        failedUploadPhotos.isEmpty
+                                            ? (uploadedPhotoCount > 0 ? "已传\(uploadedPhotoCount)" : "拍照")
+                                            : "待续传\(failedUploadPhotos.count)",
                                         systemImage: "camera",
-                                        tint: uploadedPhotoCount > 0 ? C.bar : C.bodyText
+                                        tint: !failedUploadPhotos.isEmpty ? C.warnOrange : (uploadedPhotoCount > 0 ? C.bar : C.bodyText)
                                     )
                                 }
                             }
@@ -1441,19 +1481,51 @@ struct PipelineMapScreen: View {
         }
     }
 
-    private func uploadSupplementPhotos(_ batch: [UIImage]) async {
+    private func handlePickedSupplementPhotos(_ incoming: [UploadPhotoDraft]) {
+        guard !incoming.isEmpty else { return }
+        let deduped = UploadPhotoDraft.deduplicate(incoming: incoming, existing: uploadedPhotoHistory + failedUploadPhotos)
+        if deduped.skipped > 0 {
+            app.show("已自动跳过 \(deduped.skipped) 张重复照片")
+        }
+        guard !deduped.accepted.isEmpty else { return }
+        pendingPhotoReview = deduped.accepted
+        if quickPhotoSource == nil {
+            presentPendingPhotoReviewIfReady()
+        }
+    }
+
+    private func presentPendingPhotoReviewIfReady() {
+        guard quickPhotoSource == nil, activePhotoReview == nil,
+              let batch = pendingPhotoReview, !batch.isEmpty else { return }
+        pendingPhotoReview = nil
+        activePhotoReview = PhotoReviewBatch(drafts: batch)
+    }
+
+    private func uploadSupplementPhotos(_ batch: [UploadPhotoDraft]) async {
         guard !uploadingPhotos, !batch.isEmpty, !planID.isEmpty else { return }
         uploadingPhotos = true
+        uploadingPhotoStep = 1
+        uploadingPhotoCount = batch.count
         defer { uploadingPhotos = false }
-        do {
-            try await PatrolPhotoUploader.upload(batch, recordId: planID)
-            uploadedPhotoCount += batch.count
-            Haptics.success()
-            app.show("已补充 \(batch.count) 张现场照片 ✓")
-        } catch {
-            let msg = "照片上传失败：" + error.localizedDescription
+        let result = await PatrolPhotoUploader.uploadDrafts(batch, recordId: planID) { step, total in
+            uploadingPhotoStep = step
+            uploadingPhotoCount = total
+        }
+        if !result.uploadedDrafts.isEmpty {
+            uploadedPhotoHistory.append(contentsOf: result.uploadedDrafts)
+            uploadedPhotoCount += result.uploadedDrafts.count
+        }
+        if let error = result.error {
+            failedUploadPhotos = result.remaining
+            let msg = result.uploadedDrafts.isEmpty
+                ? "照片上传失败：\(error.localizedDescription)"
+                : "已上传 \(result.uploadedDrafts.count) 张，剩余 \(result.remaining.count) 张可点击拍照菜单续传"
             pointError = msg
             app.show(msg)
+        } else {
+            failedUploadPhotos = []
+            Haptics.success()
+            app.show("已补充 \(result.uploadedDrafts.count) 张现场照片 ✓")
         }
     }
 

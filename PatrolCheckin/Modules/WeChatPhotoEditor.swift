@@ -6,46 +6,84 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
-// MARK: - 上传照片草稿模型（带精确指纹防重 & 缓存 JPEG）
+// MARK: - 上传照片草稿模型（带精确指纹防重 + 原图/标清双档 + 缓存 JPEG）
 
 struct UploadPhotoDraft: Identifiable {
     let id: UUID
     let assetID: String?
     var image: UIImage
+    var originalImage: UIImage?
     var jpegData: Data?
     var fingerprint: String?
     var isEdited: Bool
+    var useOriginalQuality: Bool
 
     init(id: UUID = UUID(),
          assetID: String? = nil,
          image: UIImage,
+         originalImage: UIImage? = nil,
          jpegData: Data? = nil,
          fingerprint: String? = nil,
-         isEdited: Bool = false) {
+         isEdited: Bool = false,
+         useOriginalQuality: Bool = false) {
         self.id = id
         self.assetID = assetID
         self.image = image
+        self.originalImage = originalImage
         self.jpegData = jpegData
         self.fingerprint = fingerprint
         self.isEdited = isEdited
+        self.useOriginalQuality = useOriginalQuality
     }
 
     static func make(from rawImage: UIImage,
                      id: UUID = UUID(),
                      assetID: String? = nil,
                      quality: CGFloat = 0.75,
-                     isEdited: Bool = false) async -> UploadPhotoDraft {
+                     isEdited: Bool = false,
+                     useOriginalQuality: Bool = false) async -> UploadPhotoDraft {
         await Task.detached(priority: .userInitiated) {
-            let normalized = rawImage.normalizedUpForEditing(maxSide: 1600)
-            let data = normalized.jpegData(compressionQuality: quality)
-            let hash = data.map(Self.sha256Hex)
+            let hiRes = rawImage.normalizedUpForEditing(maxSide: 2800)
+            let standard = hiRes.normalizedUpForEditing(maxSide: 1600)
+            let activeImg = useOriginalQuality ? hiRes : standard
+            let encQuality: CGFloat = useOriginalQuality ? 0.92 : quality
+            let data = activeImg.jpegData(compressionQuality: encQuality)
+            let hashData = standard.jpegData(compressionQuality: 0.75) ?? data
+            let hash = hashData.map(Self.sha256Hex)
             return UploadPhotoDraft(
                 id: id,
                 assetID: assetID,
-                image: normalized,
+                image: activeImg,
+                originalImage: hiRes,
                 jpegData: data,
                 fingerprint: hash,
-                isEdited: isEdited
+                isEdited: isEdited,
+                useOriginalQuality: useOriginalQuality
+            )
+        }.value
+    }
+
+    /// 切换「原图 / 标清」时按当前清晰度重新编码 JPEG（保持原有指纹和编辑状态）
+    func withQualityMode(original: Bool, standardQuality: CGFloat = 0.75) async -> UploadPhotoDraft {
+        if useOriginalQuality == original && jpegData != nil { return self }
+        let base = originalImage ?? image
+        let currentID = id
+        let currentAssetID = assetID
+        let currentFingerprint = fingerprint
+        let edited = isEdited
+        return await Task.detached(priority: .userInitiated) {
+            let target = original ? base.normalizedUpForEditing(maxSide: 2800)
+                                  : base.normalizedUpForEditing(maxSide: 1600)
+            let data = target.jpegData(compressionQuality: original ? 0.92 : standardQuality)
+            return UploadPhotoDraft(
+                id: currentID,
+                assetID: currentAssetID,
+                image: target,
+                originalImage: base,
+                jpegData: data,
+                fingerprint: currentFingerprint ?? data.map(Self.sha256Hex),
+                isEdited: edited,
+                useOriginalQuality: original
             )
         }.value
     }
@@ -83,6 +121,8 @@ struct UploadPhotoDraft: Identifiable {
 }
 
 extension UIImage {
+    private static let sharedFilterCIContext = CIContext(options: [.useSoftwareRenderer: false])
+
     /// 统一修正 iPhone 相机 EXIF 方向与 @2x/@3x scale，并按真实像素长边限制到 maxSide
     nonisolated func normalizedUpForEditing(maxSide: CGFloat) -> UIImage {
         let pixelW = size.width * scale
@@ -105,7 +145,7 @@ extension UIImage {
 
     /// 顺时针旋转 90°（始终保持 orientation == .up, scale == 1）
     nonisolated func rotated90Clockwise() -> UIImage {
-        let base = normalizedUpForEditing(maxSide: 2048)
+        let base = normalizedUpForEditing(maxSide: 2800)
         let newSize = CGSize(width: base.size.height, height: base.size.width)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -120,7 +160,7 @@ extension UIImage {
 
     /// 按归一化矩形 (0...1) 裁剪（保持 orientation == .up, scale == 1）
     nonisolated func cropped(normalizedRect: CGRect) -> UIImage {
-        let base = normalizedUpForEditing(maxSide: 2048)
+        let base = normalizedUpForEditing(maxSide: 2800)
         guard let cg = base.cgImage else { return base }
         let w = CGFloat(cg.width)
         let h = CGFloat(cg.height)
@@ -138,25 +178,40 @@ extension UIImage {
         return UIImage(cgImage: croppedCG, scale: 1, orientation: .up)
     }
 
-    private static let sharedMosaicCIContext = CIContext(options: [.useSoftwareRenderer: false])
-
-    /// 生成马赛克像素化整图（供画笔遮罩复用）
+    /// 经典方块像素化马赛克整图（供画笔遮罩复用）
     nonisolated func pixelatedForMosaic() -> UIImage {
         let base = normalizedUpForEditing(maxSide: 1600)
         guard let cg = base.cgImage else { return base }
         let ciInput = CIImage(cgImage: cg)
         let filter = CIFilter.pixellate()
         filter.inputImage = ciInput
-        let blockSize = max(14, Float(min(cg.width, cg.height)) / 32.0)
-        filter.scale = blockSize
+        filter.scale = max(14, Float(min(cg.width, cg.height)) / 30.0)
         filter.center = CGPoint(x: CGFloat(cg.width) / 2, y: CGFloat(cg.height) / 2)
-        guard let output = filter.outputImage?.cropped(to: ciInput.extent) else { return base }
-        guard let outCG = Self.sharedMosaicCIContext.createCGImage(output, from: ciInput.extent) else { return base }
+        guard let output = filter.outputImage?.cropped(to: ciInput.extent),
+              let outCG = Self.sharedFilterCIContext.createCGImage(output, from: ciInput.extent) else {
+            return base
+        }
+        return UIImage(cgImage: outCG, scale: 1, orientation: .up)
+    }
+
+    /// 高斯模糊马赛克整图（微信第二款模糊马赛克笔刷）
+    nonisolated func blurredForMosaic() -> UIImage {
+        let base = normalizedUpForEditing(maxSide: 1600)
+        guard let cg = base.cgImage else { return base }
+        let ciInput = CIImage(cgImage: cg)
+        let clamped = ciInput.clampedToExtent()
+        let filter = CIFilter.gaussianBlur()
+        filter.inputImage = clamped
+        filter.radius = max(12, Float(min(cg.width, cg.height)) / 42.0)
+        guard let output = filter.outputImage?.cropped(to: ciInput.extent),
+              let outCG = Self.sharedFilterCIContext.createCGImage(output, from: ciInput.extent) else {
+            return base
+        }
         return UIImage(cgImage: outCG, scale: 1, orientation: .up)
     }
 }
 
-// MARK: - 微信风格相册多选器（秒关防连点 + 按点选顺序编号 1,2,3… + 防重指纹）
+// MARK: - 微信风格相册多选器（0ms 秒关防连点 + 序号 1,2,3… + 双重防重指纹）
 
 struct OrderedPhotoLibraryPicker: UIViewControllerRepresentable {
     var selectionLimit: Int = 0
@@ -185,7 +240,6 @@ struct OrderedPhotoLibraryPicker: UIViewControllerRepresentable {
         init(parent: OrderedPhotoLibraryPicker) { self.parent = parent }
 
         func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-            // 一次性防重锁：绝对杜绝连点「添加」导致同一批照片被回调多次并重复追加
             guard !didFinish else { return }
             didFinish = true
 
@@ -197,7 +251,7 @@ struct OrderedPhotoLibraryPicker: UIViewControllerRepresentable {
             let onStart = parent.onStartImport
             let onComplete = parent.onComplete
 
-            // 第一时间关闭相册面板，手感与微信一致，零卡顿、无法连点
+            // 0ms 秒关相册，杜绝卡顿和连点「添加」引发重复追加
             parent.dismiss()
 
             guard !items.isEmpty else {
@@ -224,7 +278,6 @@ struct OrderedPhotoLibraryPicker: UIViewControllerRepresentable {
                         drafts.append(draft)
                     }
                 }
-                // 批次内再次兜底去重
                 let deduped = UploadPhotoDraft.deduplicate(incoming: drafts, existing: [])
                 onComplete(deduped.accepted)
             }
@@ -232,7 +285,7 @@ struct OrderedPhotoLibraryPicker: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - 微信风格单张相机拍摄器（秒关防连点 + 规范方向 + 指纹）
+// MARK: - 微信风格单张相机拍摄器（0ms 秒关防连点 + 规范方向 + 指纹）
 
 struct SingleCameraDraftPicker: UIViewControllerRepresentable {
     var quality: CGFloat = 0.75
@@ -286,11 +339,81 @@ struct SingleCameraDraftPicker: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - 微信风格选图预览页（全屏左右滑 + 左下角「编辑」 + 右下角绿色「使用/完成」）
+// MARK: - 双代原生玻璃按钮组件（iOS 26/27 液态玻璃 + iOS 15–25 经典深色磨砂）
+
+private struct EditorConfirmGreenCapsule: View {
+    let title: String
+    let enabled: Bool
+    let action: () -> Void
+
+    private let wechatGreen = Color(red: 7 / 255, green: 193 / 255, blue: 96 / 255)
+
+    var body: some View {
+        Button(action: action) {
+            if #available(iOS 26.0, *) {
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 9)
+                    .liquidGlassMedia(
+                        in: Capsule(),
+                        tint: enabled ? wechatGreen.opacity(0.84) : Color.gray.opacity(0.45),
+                        interactive: enabled,
+                        fallbackFill: enabled ? wechatGreen : Color.gray
+                    )
+            } else {
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 9)
+                    .background(enabled ? wechatGreen : Color.gray.opacity(0.65), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(enabled ? 0.22 : 0.1), lineWidth: 0.6))
+            }
+        }
+        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+        .disabled(!enabled)
+    }
+}
+
+private struct OriginalQualityTogglePill: View {
+    @Binding var isOriginal: Bool
+
+    private let wechatGreen = Color(red: 7 / 255, green: 193 / 255, blue: 96 / 255)
+
+    var body: some View {
+        Button {
+            Haptics.selection()
+            isOriginal.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: isOriginal ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(isOriginal ? wechatGreen : .white.opacity(0.85))
+                Text("原图")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.white)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .liquidGlassMedia(
+                in: Capsule(),
+                tint: isOriginal ? wechatGreen.opacity(0.22) : Color.black.opacity(0.26),
+                interactive: true,
+                fallbackFill: Color.black.opacity(0.48)
+            )
+        }
+        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+        .accessibilityLabel(isOriginal ? "已开启原图上传" : "开启原图上传")
+    }
+}
+
+// MARK: - 微信风格选图预览页（全屏左右滑 + 左下「编辑」 + 中间「原图」 + 右下绿「使用/上传/完成」）
 
 struct WeChatPhotoReviewSheet: View {
     enum Mode {
-        /// 刚选完照片：点右下角「确定」后才加入表单，点左上角取消丢弃
+        /// 刚选完照片：点右下角「使用/上传」后加入/提交，点左上角取消丢弃
         case confirmBatch
         /// 已加入表单的照片预览：实时编辑写回，点右下角「完成」关闭
         case browseExisting
@@ -299,6 +422,7 @@ struct WeChatPhotoReviewSheet: View {
     let mode: Mode
     @State private var drafts: [UploadPhotoDraft]
     @State private var currentIndex: Int
+    @State private var useOriginalQuality: Bool
     let lockedIDs: Set<UUID>
     let confirmTitle: String
     let onUpdate: (([UploadPhotoDraft]) -> Void)?
@@ -306,7 +430,7 @@ struct WeChatPhotoReviewSheet: View {
     let onCancel: () -> Void
 
     @State private var editingIndex: Int?
-    @State private var savingEdit = false
+    @State private var processingOverlayText: String?
 
     private let wechatGreen = Color(red: 7 / 255, green: 193 / 255, blue: 96 / 255)
 
@@ -322,6 +446,7 @@ struct WeChatPhotoReviewSheet: View {
         _drafts = State(initialValue: drafts)
         let clamped = drafts.isEmpty ? 0 : max(0, min(initialIndex, drafts.count - 1))
         _currentIndex = State(initialValue: clamped)
+        _useOriginalQuality = State(initialValue: drafts.contains(where: \.useOriginalQuality))
         self.lockedIDs = lockedIDs
         self.confirmTitle = confirmTitle ?? (mode == .confirmBatch ? "使用" : "完成")
         self.onUpdate = onUpdate
@@ -351,7 +476,8 @@ struct WeChatPhotoReviewSheet: View {
                         .foregroundColor(.white)
                         .padding(.horizontal, 20)
                         .padding(.vertical, 10)
-                        .background(Color.white.opacity(0.16), in: Capsule())
+                        .liquidGlassMedia(in: Capsule(), interactive: true)
+                        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
                 }
             } else {
                 TabView(selection: $currentIndex) {
@@ -370,13 +496,22 @@ struct WeChatPhotoReviewSheet: View {
                 bottomBar
             }
 
-            if savingEdit {
-                Color.black.opacity(0.35).ignoresSafeArea()
-                ProgressView("正在保存编辑…")
-                    .tint(.white)
-                    .foregroundColor(.white)
-                    .padding(18)
-                    .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            if let text = processingOverlayText {
+                Color.black.opacity(0.32).ignoresSafeArea()
+                HStack(spacing: 10) {
+                    ProgressView().tint(.white)
+                    Text(text)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(.white)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+                .liquidGlassMedia(
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous),
+                    tint: Color.black.opacity(0.42),
+                    interactive: false,
+                    fallbackFill: Color.black.opacity(0.75)
+                )
             }
         }
         .statusBarHidden(false)
@@ -385,24 +520,26 @@ struct WeChatPhotoReviewSheet: View {
             set: { if !$0 { editingIndex = nil } }
         )) {
             if let idx = editingIndex, drafts.indices.contains(idx) {
+                let target = drafts[idx]
                 WeChatPhotoEditorView(
-                    sourceImage: drafts[idx].image,
+                    sourceImage: useOriginalQuality ? (target.originalImage ?? target.image) : target.image,
+                    useOriginalQuality: $useOriginalQuality,
                     onCancel: { editingIndex = nil },
                     onFinish: { editedImage in
                         editingIndex = nil
                         Task {
-                            savingEdit = true
-                            let original = drafts[idx]
+                            processingOverlayText = "正在保存编辑…"
                             let updated = await UploadPhotoDraft.make(
                                 from: editedImage,
-                                id: original.id,
-                                assetID: original.assetID,
-                                isEdited: true
+                                id: target.id,
+                                assetID: target.assetID,
+                                isEdited: true,
+                                useOriginalQuality: useOriginalQuality
                             )
                             if drafts.indices.contains(idx) {
                                 drafts[idx] = updated
                             }
-                            savingEdit = false
+                            processingOverlayText = nil
                             if mode == .browseExisting {
                                 onUpdate?(drafts)
                             }
@@ -414,59 +551,84 @@ struct WeChatPhotoReviewSheet: View {
     }
 
     private var topBar: some View {
-        HStack {
-            Button {
-                Haptics.selection()
-                if mode == .browseExisting {
-                    onConfirm(drafts)
-                } else {
-                    onCancel()
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 17, weight: .semibold))
-                    if mode == .confirmBatch {
-                        Text("取消").font(.system(size: 16))
-                    }
-                }
-                .foregroundColor(.white)
-                .frame(minWidth: 44, minHeight: 44, alignment: .leading)
-            }
-            .buttonStyle(.plain)
-
-            Spacer()
-
-            if !drafts.isEmpty {
-                Text("\(currentIndex + 1) / \(drafts.count)")
-                    .font(.system(size: 16, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundColor(.white)
-            }
-
-            Spacer()
-
-            if let current = currentDraft, !lockedIDs.contains(current.id) {
+        AdaptiveGlassContainer(spacing: 10) {
+            HStack {
                 Button {
                     Haptics.selection()
-                    removeCurrentPhoto()
+                    if mode == .browseExisting {
+                        confirmAndClose()
+                    } else {
+                        onCancel()
+                    }
                 } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundColor(.white.opacity(0.92))
-                        .frame(width: 44, height: 44, alignment: .trailing)
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 16, weight: .semibold))
+                        if mode == .confirmBatch {
+                            Text("取消")
+                                .font(.system(size: 15, weight: .medium))
+                        }
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, mode == .confirmBatch ? 13 : 0)
+                    .frame(minWidth: 38, minHeight: 38)
+                    .liquidGlassMedia(
+                        in: Capsule(),
+                        tint: Color.black.opacity(0.28),
+                        interactive: true,
+                        fallbackFill: Color.black.opacity(0.46)
+                    )
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("移除这张照片")
-            } else {
-                Color.clear.frame(width: 44, height: 44)
+                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
+                .accessibilityLabel(mode == .confirmBatch ? "取消选图" : "返回")
+
+                Spacer()
+
+                if !drafts.isEmpty {
+                    Text("\(currentIndex + 1) / \(drafts.count)")
+                        .font(.system(size: 14, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .liquidGlassMedia(
+                            in: Capsule(),
+                            tint: Color.black.opacity(0.26),
+                            interactive: false,
+                            fallbackFill: Color.black.opacity(0.46)
+                        )
+                }
+
+                Spacer()
+
+                if let current = currentDraft, !lockedIDs.contains(current.id) {
+                    Button {
+                        Haptics.selection()
+                        removeCurrentPhoto()
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(.white.opacity(0.95))
+                            .frame(width: 38, height: 38)
+                            .liquidGlassMedia(
+                                in: Circle(),
+                                tint: Color.black.opacity(0.28),
+                                interactive: true,
+                                fallbackFill: Color.black.opacity(0.46)
+                            )
+                    }
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
+                    .accessibilityLabel("移除这张照片")
+                } else {
+                    Color.clear.frame(width: 38, height: 38)
+                }
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 6)
+        .padding(.vertical, 8)
         .background(
             LinearGradient(
-                colors: [Color.black.opacity(0.72), Color.black.opacity(0.0)],
+                colors: [Color.black.opacity(0.62), Color.black.opacity(0.0)],
                 startPoint: .top,
                 endPoint: .bottom
             )
@@ -475,13 +637,14 @@ struct WeChatPhotoReviewSheet: View {
     }
 
     private var bottomBar: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 12) {
             if drafts.count > 1 {
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(Array(drafts.enumerated()), id: \.element.id) { idx, item in
                                 Button {
+                                    Haptics.selection()
                                     withAnimation(.easeInOut(duration: 0.18)) {
                                         currentIndex = idx
                                     }
@@ -491,9 +654,9 @@ struct WeChatPhotoReviewSheet: View {
                                             .resizable()
                                             .scaledToFill()
                                             .frame(width: 48, height: 48)
-                                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                             .overlay(
-                                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
                                                     .stroke(idx == currentIndex ? wechatGreen : Color.white.opacity(0.22),
                                                             lineWidth: idx == currentIndex ? 2.2 : 0.8)
                                             )
@@ -510,8 +673,16 @@ struct WeChatPhotoReviewSheet: View {
                                 .id(item.id)
                             }
                         }
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
                     }
+                    .liquidGlassMedia(
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous),
+                        tint: Color.black.opacity(0.32),
+                        interactive: false,
+                        fallbackFill: Color.black.opacity(0.54)
+                    )
+                    .padding(.horizontal, 14)
                     .onChange(of: currentIndex) { newIdx in
                         if drafts.indices.contains(newIdx) {
                             withAnimation(.easeOut(duration: 0.2)) {
@@ -522,79 +693,101 @@ struct WeChatPhotoReviewSheet: View {
                 }
             }
 
-            HStack(spacing: 12) {
-                // 左下角：微信风格「编辑」胶囊按钮
-                if !drafts.isEmpty && !isCurrentLocked {
-                    Button {
-                        Haptics.selection()
-                        editingIndex = currentIndex
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: 13, weight: .semibold))
-                            Text("编辑")
-                                .font(.system(size: 15, weight: .medium))
+            AdaptiveGlassContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    // 左下角：微信同款「编辑」液态玻璃胶囊
+                    if !drafts.isEmpty && !isCurrentLocked {
+                        Button {
+                            Haptics.selection()
+                            editingIndex = currentIndex
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text("编辑")
+                                    .font(.system(size: 15, weight: .medium))
+                                if currentDraft?.isEdited == true {
+                                    Circle()
+                                        .fill(wechatGreen)
+                                        .frame(width: 6, height: 6)
+                                }
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 17)
+                            .padding(.vertical, 9)
+                            .liquidGlassMedia(
+                                in: Capsule(),
+                                tint: Color.black.opacity(0.28),
+                                interactive: true,
+                                fallbackFill: Color.black.opacity(0.48)
+                            )
                         }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .background(Color.white.opacity(0.18), in: Capsule())
-                        .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 0.7))
+                        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                        .accessibilityLabel("编辑照片")
+                    } else if isCurrentLocked {
+                        Label("已上传", systemImage: "checkmark.seal.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.white.opacity(0.85))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .liquidGlassMedia(in: Capsule(), interactive: false)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("编辑照片")
-                } else if isCurrentLocked {
-                    Label("已上传不可编辑", systemImage: "checkmark.seal.fill")
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(.white.opacity(0.75))
-                }
 
-                Spacer()
+                    Spacer(minLength: 4)
 
-                if let current = currentDraft, current.isEdited {
-                    Text("已编辑")
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(wechatGreen)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(wechatGreen.opacity(0.16), in: Capsule())
-                }
+                    // 中间：微信同款「原图」开关胶囊（真实控制标清 1600px / 原图 2800px 上传清晰度）
+                    if !drafts.isEmpty && !isCurrentLocked {
+                        OriginalQualityTogglePill(isOriginal: $useOriginalQuality)
+                    }
 
-                Spacer()
+                    Spacer(minLength: 4)
 
-                // 右下角：微信绿确认按钮
-                Button {
-                    Haptics.success()
-                    onConfirm(drafts)
-                } label: {
+                    // 右下角：微信绿液态玻璃确认胶囊
                     let countLabel = mode == .confirmBatch && !drafts.isEmpty
                         ? "\(confirmTitle)(\(drafts.count))"
                         : confirmTitle
-                    Text(countLabel)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 9)
-                        .background(
-                            (drafts.isEmpty && mode == .confirmBatch ? Color.gray : wechatGreen),
-                            in: Capsule()
-                        )
+                    EditorConfirmGreenCapsule(
+                        title: countLabel,
+                        enabled: !(drafts.isEmpty && mode == .confirmBatch) && processingOverlayText == nil
+                    ) {
+                        Haptics.success()
+                        confirmAndClose()
+                    }
                 }
-                .buttonStyle(.plain)
-                .disabled(drafts.isEmpty && mode == .confirmBatch)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .padding(.bottom, 10)
         }
         .padding(.top, 12)
         .background(
             LinearGradient(
-                colors: [Color.black.opacity(0.0), Color.black.opacity(0.84)],
+                colors: [Color.black.opacity(0.0), Color.black.opacity(0.78)],
                 startPoint: .top,
                 endPoint: .bottom
             )
             .ignoresSafeArea(edges: .bottom)
         )
+    }
+
+    private func confirmAndClose() {
+        let needsReencode = drafts.contains { !lockedIDs.contains($0.id) && $0.useOriginalQuality != useOriginalQuality }
+        if !needsReencode {
+            onConfirm(drafts)
+            return
+        }
+        Task {
+            processingOverlayText = useOriginalQuality ? "正在准备原图…" : "正在优化画质…"
+            var updated: [UploadPhotoDraft] = []
+            updated.reserveCapacity(drafts.count)
+            for item in drafts {
+                if lockedIDs.contains(item.id) {
+                    updated.append(item)
+                } else {
+                    updated.append(await item.withQualityMode(original: useOriginalQuality))
+                }
+            }
+            drafts = updated
+            processingOverlayText = nil
+            onConfirm(updated)
+        }
     }
 
     private func removeCurrentPhoto() {
@@ -651,16 +844,17 @@ private struct ReviewZoomablePhoto: View {
     }
 }
 
-// MARK: - 微信风格全功能图片编辑器（画笔 / 箭头标框 / 文字标签 / 裁剪旋转 / 马赛克 / 撤销重做）
+// MARK: - 微信全套图片编辑器（双代液态玻璃 + 橡皮擦 + 10色画笔 + 贴纸表情 + 箭头标框 + 三风格旋转文字 + 裁剪比例旋转 + 双模式马赛克 + 原图）
 
 struct WeChatPhotoEditorView: View {
     enum Tool: Equatable {
         case none
         case brush
-        case shape
+        case sticker
         case text
         case crop
         case mosaic
+        case shape
     }
 
     enum ShapeKind: String, CaseIterable {
@@ -668,18 +862,65 @@ struct WeChatPhotoEditorView: View {
         case rect = "方框"
     }
 
+    enum MosaicStyle: String, CaseIterable {
+        case pixel = "方块"
+        case blur = "模糊"
+    }
+
+    enum TextStyle: Int, CaseIterable {
+        case plain = 0       // 无底色纯色粗字（微信默认效果，带清晰暗影）
+        case solidPill = 1   // 实心色块胶囊底色
+        case softPill = 2    // 半透明色块胶囊底色
+
+        var next: TextStyle {
+            TextStyle(rawValue: (rawValue + 1) % Self.allCases.count) ?? .plain
+        }
+
+        var iconName: String {
+            switch self {
+            case .plain: return "a.square"
+            case .solidPill: return "a.square.fill"
+            case .softPill: return "textformat.alt"
+            }
+        }
+
+        var label: String {
+            switch self {
+            case .plain: return "纯字"
+            case .solidPill: return "实底"
+            case .softPill: return "柔底"
+            }
+        }
+    }
+
+    enum CropAspect: String, CaseIterable {
+        case free = "自由"
+        case square = "1:1"
+        case fourThree = "4:3"
+        case sixteenNine = "16:9"
+
+        var ratio: CGFloat? {
+            switch self {
+            case .free: return nil
+            case .square: return 1.0
+            case .fourThree: return 4.0 / 3.0
+            case .sixteenNine: return 16.0 / 9.0
+            }
+        }
+    }
+
     private struct BrushStroke: Identifiable {
         let id = UUID()
         var points: [CGPoint] // 归一化 0...1
         var color: UIColor
         var widthRatio: CGFloat
-        var isMosaic: Bool
+        var mosaicStyle: MosaicStyle?
     }
 
     private struct ShapeItem: Identifiable {
         let id = UUID()
         var kind: ShapeKind
-        var start: CGPoint // 归一化 0...1
+        var start: CGPoint
         var end: CGPoint
         var color: UIColor
         var widthRatio: CGFloat
@@ -690,8 +931,18 @@ struct WeChatPhotoEditorView: View {
         var text: String
         var position: CGPoint // 归一化 0...1
         var scale: CGFloat = 1.0
+        var rotationDegrees: Double = 0
         var color: UIColor
-        var hasBackground: Bool
+        var style: TextStyle
+    }
+
+    private struct StickerItem: Identifiable {
+        let id = UUID()
+        var content: String
+        var isBadgeStamp: Bool
+        var position: CGPoint
+        var scale: CGFloat = 1.0
+        var rotationDegrees: Double = 0
     }
 
     private struct EditorSnapshot {
@@ -699,59 +950,90 @@ struct WeChatPhotoEditorView: View {
         var strokes: [BrushStroke]
         var shapes: [ShapeItem]
         var texts: [TextItem]
+        var stickers: [StickerItem]
     }
 
     let sourceImage: UIImage
+    @Binding var useOriginalQuality: Bool
     let onCancel: () -> Void
     let onFinish: (UIImage) -> Void
 
     private let wechatGreen = Color(red: 7 / 255, green: 193 / 255, blue: 96 / 255)
+    /// 严格对齐微信 10 色色板：白/黑/红/橙/黄/浅绿/微信绿/天蓝/深蓝/紫
     private let palette: [UIColor] = [
         .white,
-        UIColor(red: 0.12, green: 0.12, blue: 0.13, alpha: 1),
-        UIColor(red: 1.0, green: 0.23, blue: 0.19, alpha: 1),    // 红
-        UIColor(red: 1.0, green: 0.80, blue: 0.0, alpha: 1),     // 黄
+        UIColor(red: 0.11, green: 0.11, blue: 0.12, alpha: 1),
+        UIColor(red: 0.98, green: 0.32, blue: 0.32, alpha: 1),   // 微信红
+        UIColor(red: 0.99, green: 0.62, blue: 0.18, alpha: 1),   // 橙
+        UIColor(red: 1.00, green: 0.80, blue: 0.02, alpha: 1),   // 黄
+        UIColor(red: 0.56, green: 0.85, blue: 0.16, alpha: 1),   // 浅绿
         UIColor(red: 0.03, green: 0.76, blue: 0.38, alpha: 1),   // 微信绿
-        UIColor(red: 0.04, green: 0.52, blue: 1.0, alpha: 1),    // 蓝
-        UIColor(red: 0.69, green: 0.32, blue: 0.87, alpha: 1)    // 紫
+        UIColor(red: 0.11, green: 0.67, blue: 0.98, alpha: 1),   // 天蓝
+        UIColor(red: 0.16, green: 0.44, blue: 0.95, alpha: 1),   // 深蓝
+        UIColor(red: 0.65, green: 0.34, blue: 0.92, alpha: 1)    // 紫
     ]
     private let quickWaterChips = [
         "1分钟", "2分钟", "3分钟", "4分钟", "5分钟",
         "10分钟", "15分钟", "30分钟", "SV120", "药剂投加", "正常", "异常"
     ]
+    private let waterStamps = [
+        "✅ 达标", "⚠️ 异常", "🔧 故障", "📍 点位",
+        "💧 水质", "🧪 SV30", "📏 刻度", "🔥 紧急",
+        "👍 正常", "⭕ 重点", "➡️ 指向", "⬇️ 这里"
+    ]
+    private let emojiStickers = [
+        "😀", "😂", "🤣", "😍", "😎", "🤔",
+        "😱", "😭", "👍", "👎", "👌", "🙏",
+        "💪", "🎉", "❤️", "🔥", "⭐", "⚡",
+        "💯", "✔️", "❌", "⚠️", "📌", "🔍"
+    ]
 
     @State private var baseImage: UIImage
-    @State private var mosaicBaseImage: UIImage?
+    @State private var pixelMosaicImage: UIImage?
+    @State private var blurMosaicImage: UIImage?
     @State private var strokes: [BrushStroke] = []
     @State private var shapes: [ShapeItem] = []
     @State private var texts: [TextItem] = []
+    @State private var stickers: [StickerItem] = []
 
     @State private var undoStack: [EditorSnapshot] = []
     @State private var redoStack: [EditorSnapshot] = []
 
     @State private var activeTool: Tool = .brush
-    @State private var selectedColorIndex: Int = 2 // 默认红色，标注最醒目
+    @State private var selectedColorIndex: Int = 2 // 默认微信红
     @State private var brushSizeLevel: Int = 1     // 0 细, 1 中, 2 粗
+    @State private var brushEraserActive = false
+    @State private var mosaicEraserActive = false
+    @State private var mosaicStyle: MosaicStyle = .pixel
     @State private var shapeKind: ShapeKind = .arrow
+    @State private var stickerTab = 0              // 0 水务印章, 1 常用表情
 
     // 绘制中临时态
     @State private var activeStroke: BrushStroke?
     @State private var activeShape: ShapeItem?
+    @State private var eraserPushedUndoInCurrentDrag = false
 
-    // 文字标注态
+    // 文字 / 贴纸交互态（含拖拽至底部红色垃圾桶删除）
     @State private var selectedTextID: UUID?
-    @State private var textDragOrigin: CGPoint?
-    @State private var textPinchBaseScale: CGFloat?
+    @State private var selectedStickerID: UUID?
+    @State private var dragStartPos: CGPoint?
+    @State private var pinchStartScale: CGFloat?
+    @State private var rotateStartDeg: Double?
+    @State private var draggingOverlayToTrash = false
+    @State private var hoveringTrashZone = false
+
+    // 文字输入浮层态
     @State private var showTextInput = false
     @State private var editingTextID: UUID?
     @State private var draftText = ""
     @State private var draftTextColorIndex = 2
-    @State private var draftTextHasBg = true
+    @State private var draftTextStyle: TextStyle = .plain
     @FocusState private var textFieldFocused: Bool
 
     // 裁剪旋转态
     @State private var cropWorkingImage: UIImage?
     @State private var cropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    @State private var cropAspect: CropAspect = .free
     @State private var cropDragStartRect: CGRect?
     @State private var activeCropHandle: CropHandle?
 
@@ -764,12 +1046,15 @@ struct WeChatPhotoEditorView: View {
     }
 
     init(sourceImage: UIImage,
+         useOriginalQuality: Binding<Bool> = .constant(false),
          onCancel: @escaping () -> Void,
          onFinish: @escaping (UIImage) -> Void) {
         self.sourceImage = sourceImage
+        _useOriginalQuality = useOriginalQuality
         self.onCancel = onCancel
         self.onFinish = onFinish
-        _baseImage = State(initialValue: sourceImage.normalizedUpForEditing(maxSide: 1600))
+        let maxSide: CGFloat = useOriginalQuality.wrappedValue ? 2400 : 1600
+        _baseImage = State(initialValue: sourceImage.normalizedUpForEditing(maxSide: maxSide))
     }
 
     private var selectedColor: UIColor {
@@ -785,7 +1070,7 @@ struct WeChatPhotoEditorView: View {
     }
 
     private var hasAnyEdits: Bool {
-        !undoStack.isEmpty || !strokes.isEmpty || !shapes.isEmpty || !texts.isEmpty
+        !undoStack.isEmpty || !strokes.isEmpty || !shapes.isEmpty || !texts.isEmpty || !stickers.isEmpty
     }
 
     var body: some View {
@@ -803,120 +1088,163 @@ struct WeChatPhotoEditorView: View {
                 }
             }
 
+            // 拖拽文字/贴纸时的微信同款底部红色删除区
+            if draggingOverlayToTrash {
+                VStack {
+                    Spacer()
+                    VStack(spacing: 5) {
+                        Image(systemName: hoveringTrashZone ? "trash.fill" : "trash")
+                            .font(.system(size: 20, weight: .semibold))
+                        Text(hoveringTrashZone ? "松手即可删除" : "拖到此处删除")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 12)
+                    .liquidGlassMedia(
+                        in: Capsule(),
+                        tint: hoveringTrashZone ? Color.red.opacity(0.82) : Color.red.opacity(0.45),
+                        interactive: false,
+                        fallbackFill: hoveringTrashZone ? Color.red.opacity(0.92) : Color.red.opacity(0.68)
+                    )
+                    .scaleEffect(hoveringTrashZone ? 1.08 : 1.0)
+                    .animation(.spring(response: 0.22, dampingFraction: 0.78), value: hoveringTrashZone)
+                    .padding(.bottom, 18)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
             if showTextInput {
                 textInputOverlay
                     .transition(.opacity)
             }
 
             if exporting {
-                Color.black.opacity(0.4).ignoresSafeArea()
-                ProgressView("正在生成图片…")
-                    .tint(.white)
-                    .foregroundColor(.white)
-                    .padding(18)
-                    .background(Color.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                Color.black.opacity(0.38).ignoresSafeArea()
+                HStack(spacing: 10) {
+                    ProgressView().tint(.white)
+                    Text("正在生成图片…")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(.white)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+                .liquidGlassMedia(
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous),
+                    tint: Color.black.opacity(0.42),
+                    interactive: false,
+                    fallbackFill: Color.black.opacity(0.8)
+                )
             }
         }
         .task(id: ObjectIdentifier(baseImage)) {
             let current = baseImage
-            let pix = await Task.detached(priority: .userInitiated) {
-                current.pixelatedForMosaic()
+            let pair = await Task.detached(priority: .userInitiated) {
+                (current.pixelatedForMosaic(), current.blurredForMosaic())
             }.value
-            mosaicBaseImage = pix
+            pixelMosaicImage = pair.0
+            blurMosaicImage = pair.1
         }
     }
 
-    // MARK: - 顶部栏（取消 / 撤销 / 重做）
+    // MARK: - 顶部栏（液态玻璃 取消 + 共享胶囊 撤销/重做）
 
     private var editorTopBar: some View {
-        HStack {
-            Button {
-                Haptics.selection()
-                onCancel()
-            } label: {
-                Text("取消")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundColor(.white)
-                    .frame(minWidth: 48, minHeight: 44, alignment: .leading)
-            }
-            .buttonStyle(.plain)
-
-            Spacer()
-
-            HStack(spacing: 18) {
+        AdaptiveGlassContainer(spacing: 10) {
+            HStack {
                 Button {
                     Haptics.selection()
-                    undo()
+                    onCancel()
                 } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundColor(undoStack.isEmpty ? .white.opacity(0.28) : .white)
-                        .frame(width: 36, height: 44)
+                    Text("取消")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 15)
+                        .padding(.vertical, 8)
+                        .liquidGlassMedia(
+                            in: Capsule(),
+                            tint: Color.black.opacity(0.28),
+                            interactive: true,
+                            fallbackFill: Color.black.opacity(0.48)
+                        )
                 }
-                .buttonStyle(.plain)
-                .disabled(undoStack.isEmpty)
-                .accessibilityLabel("撤销")
+                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
 
-                Button {
-                    Haptics.selection()
-                    redo()
-                } label: {
-                    Image(systemName: "arrow.uturn.forward")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundColor(redoStack.isEmpty ? .white.opacity(0.28) : .white)
-                        .frame(width: 36, height: 44)
+                Spacer()
+
+                HStack(spacing: 2) {
+                    Button {
+                        Haptics.selection()
+                        undo()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundColor(undoStack.isEmpty ? .white.opacity(0.30) : .white)
+                            .frame(width: 40, height: 36)
+                    }
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
+                    .disabled(undoStack.isEmpty)
+                    .accessibilityLabel("撤销")
+
+                    Rectangle()
+                        .fill(Color.white.opacity(0.18))
+                        .frame(width: 0.7, height: 16)
+
+                    Button {
+                        Haptics.selection()
+                        redo()
+                    } label: {
+                        Image(systemName: "arrow.uturn.forward")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundColor(redoStack.isEmpty ? .white.opacity(0.30) : .white)
+                            .frame(width: 40, height: 36)
+                    }
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
+                    .disabled(redoStack.isEmpty)
+                    .accessibilityLabel("重做")
                 }
-                .buttonStyle(.plain)
-                .disabled(redoStack.isEmpty)
-                .accessibilityLabel("重做")
+                .padding(.horizontal, 4)
+                .liquidGlassMedia(
+                    in: Capsule(),
+                    tint: Color.black.opacity(0.28),
+                    interactive: true,
+                    fallbackFill: Color.black.opacity(0.48)
+                )
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 4)
+        .padding(.horizontal, 14)
+        .padding(.top, 6)
+        .padding(.bottom, 4)
     }
 
-    // MARK: - 中央主画布（涂鸦 + 马赛克 + 箭头/方框 + 文字标注）
+    // MARK: - 中央主画布（双模式马赛克 + 画笔 + 箭头标框 + 贴纸表情 + 旋转缩放文字）
 
     private var editorCanvas: some View {
         GeometryReader { geo in
             let frame = aspectFitRect(imageSize: baseImage.size, in: geo.size, inset: 8)
             ZStack(alignment: .topLeading) {
-                // 1) 原图
                 Image(uiImage: baseImage)
                     .resizable()
                     .frame(width: frame.width, height: frame.height)
                     .position(x: frame.midX, y: frame.midY)
 
-                // 2) 实时马赛克 + 画笔 + 箭头/方框矢量层
                 Canvas { context, _ in
                     let minSide = min(frame.width, frame.height)
                     let allStrokes = strokes + (activeStroke.map { [$0] } ?? [])
-                    let mosaicStrokes = allStrokes.filter(\.isMosaic)
-                    let paintStrokes = allStrokes.filter { !$0.isMosaic }
+                    let pixelStrokes = allStrokes.filter { $0.mosaicStyle == .pixel }
+                    let blurStrokes = allStrokes.filter { $0.mosaicStyle == .blur }
+                    let paintStrokes = allStrokes.filter { $0.mosaicStyle == nil }
 
-                    // 2a) 马赛克层（Metal 120fps sourceAtop 遮罩）
-                    if !mosaicStrokes.isEmpty, let mosaicImg = mosaicBaseImage {
-                        let resolved = context.resolve(Image(uiImage: mosaicImg))
-                        context.drawLayer { layer in
-                            for stroke in mosaicStrokes {
-                                let path = smoothedPath(points: stroke.points, in: frame)
-                                let width = max(10, stroke.widthRatio * minSide * 2.2)
-                                if stroke.points.count <= 1, let first = stroke.points.first {
-                                    let p = denormalize(first, in: frame)
-                                    let dot = Path(ellipseIn: CGRect(x: p.x - width / 2, y: p.y - width / 2,
-                                                                     width: width, height: width))
-                                    layer.fill(dot, with: .color(.white))
-                                } else {
-                                    layer.stroke(path, with: .color(.white),
-                                                 style: StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round))
-                                }
-                            }
-                            layer.blendMode = .sourceAtop
-                            layer.draw(resolved, in: frame)
-                        }
+                    // 1) 方块马赛克层
+                    if !pixelStrokes.isEmpty, let mosaicImg = pixelMosaicImage {
+                        drawMosaicLayer(strokes: pixelStrokes, source: mosaicImg, in: frame, minSide: minSide, context: &context)
                     }
-
-                    // 2b) 画笔涂鸦层
+                    // 2) 高斯模糊马赛克层
+                    if !blurStrokes.isEmpty, let blurImg = blurMosaicImage {
+                        drawMosaicLayer(strokes: blurStrokes, source: blurImg, in: frame, minSide: minSide, context: &context)
+                    }
+                    // 3) 画笔涂鸦层
                     for stroke in paintStrokes {
                         let path = smoothedPath(points: stroke.points, in: frame)
                         let width = max(2, stroke.widthRatio * minSide)
@@ -931,8 +1259,7 @@ struct WeChatPhotoEditorView: View {
                                            style: StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round))
                         }
                     }
-
-                    // 2c) 箭头 / 标框层
+                    // 4) 箭头 / 方框标注层
                     let allShapes = shapes + (activeShape.map { [$0] } ?? [])
                     for shape in allShapes {
                         drawShape(shape, in: frame, minSide: minSide, context: &context)
@@ -940,21 +1267,50 @@ struct WeChatPhotoEditorView: View {
                 }
                 .allowsHitTesting(false)
 
-                // 3) 可拖拽 / 缩放 / 再次编辑的文字标注层
+                // 5) 贴纸 / 印章层（可拖拽 / 缩放 / 旋转 / 拖到底部删除）
+                ForEach(stickers) { item in
+                    stickerOverlayView(item, in: frame, canvasSize: geo.size)
+                }
+
+                // 6) 文字标注层（可拖拽 / 缩放 / 旋转 / 点按重编 / 拖到底部删除）
                 ForEach(texts) { item in
-                    textAnnotationView(item, in: frame)
+                    textAnnotationView(item, in: frame, canvasSize: geo.size)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .contentShape(Rectangle())
             .gesture(canvasGesture(in: frame))
             .onTapGesture {
-                if selectedTextID != nil {
-                    selectedTextID = nil
-                }
+                selectedTextID = nil
+                selectedStickerID = nil
             }
         }
         .clipped()
+    }
+
+    private func drawMosaicLayer(strokes: [BrushStroke],
+                                 source: UIImage,
+                                 in frame: CGRect,
+                                 minSide: CGFloat,
+                                 context: inout GraphicsContext) {
+        let resolved = context.resolve(Image(uiImage: source))
+        context.drawLayer { layer in
+            for stroke in strokes {
+                let path = smoothedPath(points: stroke.points, in: frame)
+                let width = max(12, stroke.widthRatio * minSide * 2.3)
+                if stroke.points.count <= 1, let first = stroke.points.first {
+                    let p = denormalize(first, in: frame)
+                    let dot = Path(ellipseIn: CGRect(x: p.x - width / 2, y: p.y - width / 2,
+                                                     width: width, height: width))
+                    layer.fill(dot, with: .color(.white))
+                } else {
+                    layer.stroke(path, with: .color(.white),
+                                 style: StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round))
+                }
+            }
+            layer.blendMode = .sourceAtop
+            layer.draw(resolved, in: frame)
+        }
     }
 
     private func canvasGesture(in frame: CGRect) -> some Gesture {
@@ -963,25 +1319,22 @@ struct WeChatPhotoEditorView: View {
                 guard activeTool == .brush || activeTool == .mosaic || activeTool == .shape else { return }
                 let norm = normalize(value.location, in: frame)
                 switch activeTool {
-                case .brush, .mosaic:
-                    if activeStroke == nil {
-                        selectedTextID = nil
-                        activeStroke = BrushStroke(
-                            points: [norm],
-                            color: selectedColor,
-                            widthRatio: currentBrushWidthRatio,
-                            isMosaic: activeTool == .mosaic
-                        )
-                    } else if let last = activeStroke?.points.last {
-                        let dx = norm.x - last.x
-                        let dy = norm.y - last.y
-                        if dx * dx + dy * dy >= 0.000004 {
-                            activeStroke?.points.append(norm)
-                        }
+                case .brush:
+                    if brushEraserActive {
+                        eraseHitStrokesAndShapes(at: norm, mosaicOnly: false)
+                    } else {
+                        appendFreehandPoint(norm, mosaicStyle: nil)
+                    }
+                case .mosaic:
+                    if mosaicEraserActive {
+                        eraseHitStrokesAndShapes(at: norm, mosaicOnly: true)
+                    } else {
+                        appendFreehandPoint(norm, mosaicStyle: mosaicStyle)
                     }
                 case .shape:
                     if activeShape == nil {
                         selectedTextID = nil
+                        selectedStickerID = nil
                         activeShape = ShapeItem(
                             kind: shapeKind,
                             start: norm,
@@ -997,6 +1350,7 @@ struct WeChatPhotoEditorView: View {
                 }
             }
             .onEnded { _ in
+                eraserPushedUndoInCurrentDrag = false
                 if let finished = activeStroke {
                     pushUndoSnapshot()
                     strokes.append(finished)
@@ -1014,28 +1368,199 @@ struct WeChatPhotoEditorView: View {
             }
     }
 
+    private func appendFreehandPoint(_ norm: CGPoint, mosaicStyle: MosaicStyle?) {
+        if activeStroke == nil {
+            selectedTextID = nil
+            selectedStickerID = nil
+            activeStroke = BrushStroke(
+                points: [norm],
+                color: selectedColor,
+                widthRatio: currentBrushWidthRatio,
+                mosaicStyle: mosaicStyle
+            )
+        } else if let last = activeStroke?.points.last {
+            let dx = norm.x - last.x
+            let dy = norm.y - last.y
+            if dx * dx + dy * dy >= 0.000004 {
+                activeStroke?.points.append(norm)
+            }
+        }
+    }
+
+    /// 橡皮擦命中检测：擦除手指划过的涂鸦笔画 / 标注（或马赛克笔画），单次滑动合并为 1 步撤销
+    private func eraseHitStrokesAndShapes(at norm: CGPoint, mosaicOnly: Bool) {
+        let hitRadius: CGFloat = 0.042
+        let hitStrokeIDs = Set(strokes.compactMap { stroke -> UUID? in
+            let isMosaic = stroke.mosaicStyle != nil
+            guard isMosaic == mosaicOnly else { return nil }
+            let hit = stroke.points.contains { hypot($0.x - norm.x, $0.y - norm.y) <= hitRadius }
+            return hit ? stroke.id : nil
+        })
+        let hitShapeIDs: Set<UUID> = mosaicOnly ? [] : Set(shapes.compactMap { shape -> UUID? in
+            let dist = pointToSegmentDistance(p: norm, a: shape.start, b: shape.end)
+            let boxHit: Bool
+            if shape.kind == .rect {
+                let r = CGRect(x: min(shape.start.x, shape.end.x), y: min(shape.start.y, shape.end.y),
+                               width: abs(shape.end.x - shape.start.x), height: abs(shape.end.y - shape.start.y))
+                let nearH = (abs(norm.y - r.minY) <= hitRadius || abs(norm.y - r.maxY) <= hitRadius)
+                    && norm.x >= r.minX - hitRadius && norm.x <= r.maxX + hitRadius
+                let nearV = (abs(norm.x - r.minX) <= hitRadius || abs(norm.x - r.maxX) <= hitRadius)
+                    && norm.y >= r.minY - hitRadius && norm.y <= r.maxY + hitRadius
+                boxHit = nearH || nearV
+            } else {
+                boxHit = false
+            }
+            return (dist <= hitRadius || boxHit) ? shape.id : nil
+        })
+        guard !hitStrokeIDs.isEmpty || !hitShapeIDs.isEmpty else { return }
+        if !eraserPushedUndoInCurrentDrag {
+            pushUndoSnapshot()
+            eraserPushedUndoInCurrentDrag = true
+        }
+        strokes.removeAll { hitStrokeIDs.contains($0.id) }
+        shapes.removeAll { hitShapeIDs.contains($0.id) }
+        Haptics.selection()
+    }
+
     @ViewBuilder
-    private func textAnnotationView(_ item: TextItem, in frame: CGRect) -> some View {
+    private func stickerOverlayView(_ item: StickerItem, in frame: CGRect, canvasSize: CGSize) -> some View {
         let minSide = min(frame.width, frame.height)
-        let fontSize = max(14, minSide * 0.052 * item.scale)
+        let pos = denormalize(item.position, in: frame)
+        let isSelected = selectedStickerID == item.id
+
+        ZStack(alignment: .topTrailing) {
+            Group {
+                if item.isBadgeStamp {
+                    Text(item.content)
+                        .font(.system(size: max(14, minSide * 0.044 * item.scale), weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, max(10, minSide * 0.028 * item.scale))
+                        .padding(.vertical, max(5, minSide * 0.015 * item.scale))
+                        .background(Color.black.opacity(0.68), in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.85), lineWidth: 1.3))
+                } else {
+                    Text(item.content)
+                        .font(.system(size: max(30, minSide * 0.13 * item.scale)))
+                        .shadow(color: Color.black.opacity(0.35), radius: 3, x: 0, y: 1)
+                }
+            }
+            .padding(6)
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.white.opacity(isSelected ? 0.92 : 0),
+                            style: StrokeStyle(lineWidth: 1.3, dash: [5, 3]))
+            )
+
+            if isSelected {
+                Button {
+                    Haptics.selection()
+                    pushUndoSnapshot()
+                    stickers.removeAll { $0.id == item.id }
+                    selectedStickerID = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 20))
+                        .foregroundColor(.white)
+                        .background(Circle().fill(Color.red))
+                }
+                .buttonStyle(.plain)
+                .offset(x: 8, y: -8)
+            }
+        }
+        .rotationEffect(.degrees(item.rotationDegrees))
+        .position(pos)
+        .onTapGesture {
+            selectedTextID = nil
+            selectedStickerID = item.id
+        }
+        .gesture(
+            DragGesture()
+                .onChanged { value in
+                    selectedTextID = nil
+                    selectedStickerID = item.id
+                    if dragStartPos == nil {
+                        pushUndoSnapshot()
+                        dragStartPos = item.position
+                    }
+                    draggingOverlayToTrash = true
+                    hoveringTrashZone = value.location.y > canvasSize.height - 62
+                    guard let origin = dragStartPos,
+                          let idx = stickers.firstIndex(where: { $0.id == item.id }) else { return }
+                    let nx = origin.x + value.translation.width / max(1, frame.width)
+                    let ny = origin.y + value.translation.height / max(1, frame.height)
+                    stickers[idx].position = CGPoint(x: max(0.04, min(0.96, nx)),
+                                                     y: max(0.04, min(0.96, ny)))
+                }
+                .onEnded { _ in
+                    if hoveringTrashZone {
+                        Haptics.selection()
+                        stickers.removeAll { $0.id == item.id }
+                        selectedStickerID = nil
+                    }
+                    dragStartPos = nil
+                    draggingOverlayToTrash = false
+                    hoveringTrashZone = false
+                }
+        )
+        .simultaneousGesture(
+            MagnificationGesture()
+                .onChanged { value in
+                    selectedStickerID = item.id
+                    if pinchStartScale == nil {
+                        pushUndoSnapshot()
+                        pinchStartScale = item.scale
+                    }
+                    guard let base = pinchStartScale,
+                          let idx = stickers.firstIndex(where: { $0.id == item.id }) else { return }
+                    stickers[idx].scale = max(0.5, min(2.8, base * value))
+                }
+                .onEnded { _ in pinchStartScale = nil }
+        )
+        .simultaneousGesture(
+            RotationGesture()
+                .onChanged { angle in
+                    selectedStickerID = item.id
+                    if rotateStartDeg == nil {
+                        pushUndoSnapshot()
+                        rotateStartDeg = item.rotationDegrees
+                    }
+                    guard let base = rotateStartDeg,
+                          let idx = stickers.firstIndex(where: { $0.id == item.id }) else { return }
+                    stickers[idx].rotationDegrees = base + angle.degrees
+                }
+                .onEnded { _ in rotateStartDeg = nil }
+        )
+    }
+
+    @ViewBuilder
+    private func textAnnotationView(_ item: TextItem, in frame: CGRect, canvasSize: CGSize) -> some View {
+        let minSide = min(frame.width, frame.height)
+        let fontSize = max(16, minSide * 0.056 * item.scale)
         let pos = denormalize(item.position, in: frame)
         let isSelected = selectedTextID == item.id
-        let isDarkText = isLightColor(item.color) && item.hasBackground
+        let isDarkText = isLightColor(item.color) && item.style == .solidPill
 
         ZStack(alignment: .topTrailing) {
             Text(item.text)
                 .font(.system(size: fontSize, weight: .bold))
-                .foregroundColor(item.hasBackground ? (isDarkText ? .black : .white) : Color(uiColor: item.color))
+                .foregroundColor(
+                    item.style == .plain
+                        ? Color(uiColor: item.color)
+                        : (isDarkText ? .black : .white)
+                )
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, item.hasBackground ? max(10, fontSize * 0.45) : 6)
-                .padding(.vertical, item.hasBackground ? max(5, fontSize * 0.24) : 4)
+                .padding(.horizontal, item.style == .plain ? 6 : max(10, fontSize * 0.45))
+                .padding(.vertical, item.style == .plain ? 4 : max(5, fontSize * 0.24))
                 .background {
-                    if item.hasBackground {
+                    if item.style == .solidPill {
                         RoundedRectangle(cornerRadius: max(6, fontSize * 0.28), style: .continuous)
                             .fill(Color(uiColor: item.color))
+                    } else if item.style == .softPill {
+                        RoundedRectangle(cornerRadius: max(6, fontSize * 0.28), style: .continuous)
+                            .fill(Color(uiColor: item.color).opacity(0.62))
                     }
                 }
-                .shadow(color: item.hasBackground ? .clear : Color.black.opacity(0.75), radius: 2.5, x: 0, y: 1)
+                .shadow(color: item.style == .plain ? Color.black.opacity(0.82) : .clear, radius: 2.8, x: 0, y: 1.2)
                 .overlay(
                     RoundedRectangle(cornerRadius: max(7, fontSize * 0.3), style: .continuous)
                         .stroke(Color.white.opacity(isSelected ? 0.95 : 0),
@@ -1058,8 +1583,10 @@ struct WeChatPhotoEditorView: View {
                 .offset(x: 10, y: -10)
             }
         }
+        .rotationEffect(.degrees(item.rotationDegrees))
         .position(pos)
         .onTapGesture {
+            selectedStickerID = nil
             if selectedTextID == item.id {
                 openTextEditor(for: item)
             } else {
@@ -1069,122 +1596,82 @@ struct WeChatPhotoEditorView: View {
         .gesture(
             DragGesture()
                 .onChanged { value in
+                    selectedStickerID = nil
                     selectedTextID = item.id
-                    if textDragOrigin == nil {
+                    if dragStartPos == nil {
                         pushUndoSnapshot()
-                        textDragOrigin = item.position
+                        dragStartPos = item.position
                     }
-                    guard let origin = textDragOrigin,
+                    draggingOverlayToTrash = true
+                    hoveringTrashZone = value.location.y > canvasSize.height - 62
+                    guard let origin = dragStartPos,
                           let idx = texts.firstIndex(where: { $0.id == item.id }) else { return }
                     let nx = origin.x + value.translation.width / max(1, frame.width)
                     let ny = origin.y + value.translation.height / max(1, frame.height)
-                    texts[idx].position = CGPoint(x: max(0.05, min(0.95, nx)),
-                                                  y: max(0.05, min(0.95, ny)))
+                    texts[idx].position = CGPoint(x: max(0.04, min(0.96, nx)),
+                                                  y: max(0.04, min(0.96, ny)))
                 }
                 .onEnded { _ in
-                    textDragOrigin = nil
+                    if hoveringTrashZone {
+                        Haptics.selection()
+                        texts.removeAll { $0.id == item.id }
+                        selectedTextID = nil
+                    }
+                    dragStartPos = nil
+                    draggingOverlayToTrash = false
+                    hoveringTrashZone = false
                 }
         )
         .simultaneousGesture(
             MagnificationGesture()
                 .onChanged { value in
                     selectedTextID = item.id
-                    if textPinchBaseScale == nil {
+                    if pinchStartScale == nil {
                         pushUndoSnapshot()
-                        textPinchBaseScale = item.scale
+                        pinchStartScale = item.scale
                     }
-                    guard let base = textPinchBaseScale,
+                    guard let base = pinchStartScale,
                           let idx = texts.firstIndex(where: { $0.id == item.id }) else { return }
-                    texts[idx].scale = max(0.55, min(2.6, base * value))
+                    texts[idx].scale = max(0.55, min(2.8, base * value))
                 }
-                .onEnded { _ in
-                    textPinchBaseScale = nil
+                .onEnded { _ in pinchStartScale = nil }
+        )
+        .simultaneousGesture(
+            RotationGesture()
+                .onChanged { angle in
+                    selectedTextID = item.id
+                    if rotateStartDeg == nil {
+                        pushUndoSnapshot()
+                        rotateStartDeg = item.rotationDegrees
+                    }
+                    guard let base = rotateStartDeg,
+                          let idx = texts.firstIndex(where: { $0.id == item.id }) else { return }
+                    texts[idx].rotationDegrees = base + angle.degrees
                 }
+                .onEnded { _ in rotateStartDeg = nil }
         )
     }
 
-    // MARK: - 底部工具栏（与微信图2一致：色板/粗细 + 5大工具图标 + 还原/完成）
+    // MARK: - 底部自适应双代工具栏（iOS 26/27 液态玻璃浮动岛 / iOS 15–25 经典暗色磨砂栏）
 
     private var editorBottomPanel: some View {
-        VStack(spacing: 12) {
-            // 二级参数行（画笔/箭头方框：色板 + 粗细；马赛克：粗细）
+        VStack(spacing: 10) {
+            // 1) 二级参数浮层（画笔橡皮擦+10色板 / 贴纸面板 / 马赛克橡皮擦+双模式 / 箭头方框）
             if activeTool == .brush || activeTool == .shape {
-                HStack(spacing: 10) {
-                    if activeTool == .shape {
-                        HStack(spacing: 4) {
-                            ForEach(ShapeKind.allCases, id: \.self) { kind in
-                                Button {
-                                    Haptics.selection()
-                                    shapeKind = kind
-                                } label: {
-                                    Text(kind.rawValue)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundColor(shapeKind == kind ? .black : .white)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 5)
-                                        .background(shapeKind == kind ? Color.white : Color.white.opacity(0.16), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 11) {
-                            ForEach(Array(palette.enumerated()), id: \.offset) { idx, col in
-                                Button {
-                                    Haptics.selection()
-                                    selectedColorIndex = idx
-                                } label: {
-                                    Circle()
-                                        .fill(Color(uiColor: col))
-                                        .frame(width: idx == selectedColorIndex ? 24 : 20,
-                                               height: idx == selectedColorIndex ? 24 : 20)
-                                        .overlay(
-                                            Circle()
-                                                .stroke(Color.white, lineWidth: idx == selectedColorIndex ? 2.5 : 1.0)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-
-                    thicknessToggleButton
-                }
-                .padding(.horizontal, 16)
+                brushAndShapeParameterBar
             } else if activeTool == .mosaic {
-                HStack(spacing: 14) {
-                    Text("马赛克笔刷大小")
-                        .font(.caption)
-                        .foregroundColor(.white.opacity(0.75))
-                    Spacer()
-                    ForEach([(0, "小"), (1, "中"), (2, "大")], id: \.0) { level, title in
-                        Button {
-                            Haptics.selection()
-                            brushSizeLevel = level
-                        } label: {
-                            Text(title)
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(brushSizeLevel == level ? .black : .white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 5)
-                                .background(brushSizeLevel == level ? Color.white : Color.white.opacity(0.16), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 16)
+                mosaicParameterBar
+            } else if activeTool == .sticker {
+                stickerTrayPanel
             }
 
-            // 5 个主工具图标（严格呼应微信编辑器底栏：画笔 / 箭头标框 / 文字T / 裁剪旋转 / 马赛克）
+            // 2) 主工具栏（完整保留微信 5 图标 + 水务箭头标框）
             HStack(spacing: 0) {
                 toolIconButton(tool: .brush, icon: "pencil.tip", label: "画笔") {
                     activeTool = activeTool == .brush ? .none : .brush
                 }
-                toolIconButton(tool: .shape, icon: "arrow.up.right.square", label: "标注") {
-                    activeTool = activeTool == .shape ? .none : .shape
+                toolIconButton(tool: .sticker, icon: "face.smiling", label: "贴纸") {
+                    activeTool = activeTool == .sticker ? .none : .sticker
                 }
                 toolIconButton(tool: .text, icon: "t.square", label: "文字") {
                     openNewTextEditor()
@@ -1195,46 +1682,312 @@ struct WeChatPhotoEditorView: View {
                 toolIconButton(tool: .mosaic, icon: "checkerboard.rectangle", label: "马赛克") {
                     activeTool = activeTool == .mosaic ? .none : .mosaic
                 }
+                toolIconButton(tool: .shape, icon: "arrow.up.right.square", label: "标注") {
+                    activeTool = activeTool == .shape ? .none : .shape
+                }
             }
             .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .liquidGlassMedia(
+                in: Capsule(),
+                tint: Color.black.opacity(0.32),
+                interactive: true,
+                fallbackFill: Color.black.opacity(0.56)
+            )
+            .padding(.horizontal, 12)
 
-            // 底行：左侧「还原原图」，右侧微信绿「完成」
-            HStack {
-                Button {
-                    Haptics.selection()
-                    resetAllEdits()
-                } label: {
-                    Text("还原原图")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(hasAnyEdits ? .white : .white.opacity(0.32))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.white.opacity(0.14), in: Capsule())
+            // 3) 底部确认行：还原原图 | 原图开关 | 微信绿「完成」
+            AdaptiveGlassContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    Button {
+                        Haptics.selection()
+                        resetAllEdits()
+                    } label: {
+                        Text("还原")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(hasAnyEdits ? .white : .white.opacity(0.35))
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 8)
+                            .liquidGlassMedia(
+                                in: Capsule(),
+                                tint: Color.black.opacity(0.28),
+                                interactive: hasAnyEdits,
+                                fallbackFill: Color.black.opacity(0.48)
+                            )
+                    }
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                    .disabled(!hasAnyEdits)
+
+                    Spacer(minLength: 4)
+
+                    OriginalQualityTogglePill(isOriginal: $useOriginalQuality)
+
+                    Spacer(minLength: 4)
+
+                    EditorConfirmGreenCapsule(title: "完成", enabled: !exporting) {
+                        Haptics.success()
+                        exportAndFinish()
+                    }
                 }
-                .buttonStyle(.plain)
-                .disabled(!hasAnyEdits)
-
-                Spacer()
-
-                Button {
-                    Haptics.success()
-                    exportAndFinish()
-                } label: {
-                    Text("完成")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 22)
-                        .padding(.vertical, 9)
-                        .background(wechatGreen, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .disabled(exporting)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .padding(.bottom, 8)
         }
-        .padding(.top, 10)
-        .background(Color.black.opacity(0.92).ignoresSafeArea(edges: .bottom))
+        .padding(.top, 8)
+        .background(
+            editorBottomBackdrop
+                .ignoresSafeArea(edges: .bottom)
+        )
+    }
+
+    @ViewBuilder
+    private var editorBottomBackdrop: some View {
+        if #available(iOS 26.0, *) {
+            LinearGradient(
+                colors: [Color.black.opacity(0.0), Color.black.opacity(0.76)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        } else {
+            ZStack(alignment: .top) {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .environment(\.colorScheme, .dark)
+                Color.black.opacity(0.45)
+                Rectangle()
+                    .fill(Color.white.opacity(0.14))
+                    .frame(height: 0.55)
+            }
+        }
+    }
+
+    private var eraserSymbolName: String {
+        if #available(iOS 16.0, *) { return "eraser.line.dashed" }
+        return "delete.left"
+    }
+
+    private var brushAndShapeParameterBar: some View {
+        HStack(spacing: 8) {
+            if activeTool == .brush {
+                // 微信同款左侧橡皮擦 + 竖分隔线
+                Button {
+                    Haptics.selection()
+                    brushEraserActive.toggle()
+                } label: {
+                    Image(systemName: eraserSymbolName)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(brushEraserActive ? .black : .white)
+                        .frame(width: 30, height: 30)
+                        .background(brushEraserActive ? Color.white : Color.white.opacity(0.14), in: Circle())
+                }
+                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
+                .accessibilityLabel(brushEraserActive ? "关闭橡皮擦" : "橡皮擦")
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.24))
+                    .frame(width: 1, height: 18)
+            } else if activeTool == .shape {
+                HStack(spacing: 4) {
+                    ForEach(ShapeKind.allCases, id: \.self) { kind in
+                        Button {
+                            Haptics.selection()
+                            shapeKind = kind
+                        } label: {
+                            Text(kind.rawValue)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(shapeKind == kind ? .black : .white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(shapeKind == kind ? Color.white : Color.white.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(Array(palette.enumerated()), id: \.offset) { idx, col in
+                        let isActive = idx == selectedColorIndex && !(activeTool == .brush && brushEraserActive)
+                        Button {
+                            Haptics.selection()
+                            brushEraserActive = false
+                            selectedColorIndex = idx
+                        } label: {
+                            Circle()
+                                .fill(Color(uiColor: col))
+                                .frame(width: isActive ? 24 : 19, height: isActive ? 24 : 19)
+                                .overlay(
+                                    Circle().stroke(Color.white, lineWidth: isActive ? 2.6 : 1.1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
+                .padding(.horizontal, 2)
+            }
+
+            thicknessToggleButton
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .liquidGlassMedia(
+            in: Capsule(),
+            tint: Color.black.opacity(0.30),
+            interactive: false,
+            fallbackFill: Color.black.opacity(0.54)
+        )
+        .padding(.horizontal, 12)
+    }
+
+    private var mosaicParameterBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                Haptics.selection()
+                mosaicEraserActive.toggle()
+            } label: {
+                Image(systemName: eraserSymbolName)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(mosaicEraserActive ? .black : .white)
+                    .frame(width: 30, height: 30)
+                    .background(mosaicEraserActive ? Color.white : Color.white.opacity(0.14), in: Circle())
+            }
+            .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
+            .accessibilityLabel("马赛克橡皮擦")
+
+            Rectangle()
+                .fill(Color.white.opacity(0.24))
+                .frame(width: 1, height: 18)
+
+            ForEach(MosaicStyle.allCases, id: \.self) { style in
+                let active = mosaicStyle == style && !mosaicEraserActive
+                Button {
+                    Haptics.selection()
+                    mosaicEraserActive = false
+                    mosaicStyle = style
+                } label: {
+                    Text(style.rawValue)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(active ? .black : .white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(active ? Color.white : Color.white.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer(minLength: 4)
+
+            ForEach([(0, "小"), (1, "中"), (2, "大")], id: \.0) { level, title in
+                Button {
+                    Haptics.selection()
+                    brushSizeLevel = level
+                } label: {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(brushSizeLevel == level ? .black : .white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(brushSizeLevel == level ? Color.white : Color.white.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .liquidGlassMedia(
+            in: Capsule(),
+            tint: Color.black.opacity(0.30),
+            interactive: false,
+            fallbackFill: Color.black.opacity(0.54)
+        )
+        .padding(.horizontal, 12)
+    }
+
+    private var stickerTrayPanel: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                ForEach([(0, "水务印章"), (1, "常用表情")], id: \.0) { idx, title in
+                    Button {
+                        Haptics.selection()
+                        stickerTab = idx
+                    } label: {
+                        Text(title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(stickerTab == idx ? .black : .white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(stickerTab == idx ? Color.white : Color.white.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer()
+                Text("点选添加，双指缩放旋转")
+                    .font(.caption2)
+                    .foregroundColor(.white.opacity(0.62))
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if stickerTab == 0 {
+                        ForEach(waterStamps, id: \.self) { stamp in
+                            Button {
+                                Haptics.selection()
+                                addSticker(content: stamp, isBadgeStamp: true)
+                            } label: {
+                                Text(stamp)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .background(Color.white.opacity(0.16), in: Capsule())
+                                    .overlay(Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.6))
+                            }
+                            .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
+                        }
+                    } else {
+                        ForEach(emojiStickers, id: \.self) { emoji in
+                            Button {
+                                Haptics.selection()
+                                addSticker(content: emoji, isBadgeStamp: false)
+                            } label: {
+                                Text(emoji)
+                                    .font(.system(size: 27))
+                                    .frame(width: 40, height: 40)
+                                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .liquidGlassMedia(
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+            tint: Color.black.opacity(0.36),
+            interactive: false,
+            fallbackFill: Color.black.opacity(0.62)
+        )
+        .padding(.horizontal, 12)
+    }
+
+    private func addSticker(content: String, isBadgeStamp: Bool) {
+        pushUndoSnapshot()
+        let jitterX = CGFloat.random(in: -0.04...0.04)
+        let jitterY = CGFloat.random(in: -0.04...0.04)
+        let item = StickerItem(
+            content: content,
+            isBadgeStamp: isBadgeStamp,
+            position: CGPoint(x: 0.5 + jitterX, y: 0.46 + jitterY)
+        )
+        stickers.append(item)
+        selectedTextID = nil
+        selectedStickerID = item.id
+        activeTool = .none
     }
 
     private var thicknessToggleButton: some View {
@@ -1263,20 +2016,23 @@ struct WeChatPhotoEditorView: View {
             Haptics.selection()
             action()
         } label: {
-            VStack(spacing: 4) {
+            VStack(spacing: 3) {
                 Image(systemName: icon)
-                    .font(.system(size: 21, weight: .medium))
+                    .font(.system(size: 19, weight: .medium))
                 Text(label)
                     .font(.system(size: 10, weight: .medium))
             }
             .foregroundColor(isActive ? wechatGreen : .white)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
+            .padding(.vertical, 5)
+            .background(
+                Capsule().fill(isActive ? wechatGreen.opacity(0.18) : Color.clear)
+            )
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - 裁剪 & 90° 旋转模式
+    // MARK: - 裁剪 & 90° 旋转模式（含自由 / 1:1 / 4:3 / 16:9 比例预设 + 液态玻璃底栏）
 
     private var cropModeCanvas: some View {
         GeometryReader { geo in
@@ -1295,7 +2051,6 @@ struct WeChatPhotoEditorView: View {
                     .frame(width: frame.width, height: frame.height)
                     .position(x: frame.midX, y: frame.midY)
 
-                // 裁剪框外暗色遮罩
                 Path { path in
                     path.addRect(frame)
                     path.addRect(box)
@@ -1303,7 +2058,6 @@ struct WeChatPhotoEditorView: View {
                 .fill(Color.black.opacity(0.58), style: FillStyle(eoFill: true))
                 .allowsHitTesting(false)
 
-                // 九宫格参考线 + 白框 + 四角加粗 L 型手柄
                 Path { path in
                     path.addRect(box)
                     for i in 1...2 {
@@ -1334,6 +2088,7 @@ struct WeChatPhotoEditorView: View {
                         let dx = value.translation.width / max(1, frame.width)
                         let dy = value.translation.height / max(1, frame.height)
                         cropRect = updatedCropRect(from: startRect, handle: handle, dx: dx, dy: dy)
+                        if handle != .move { cropAspect = .free }
                     }
                     .onEnded { _ in
                         cropDragStartRect = nil
@@ -1346,19 +2101,15 @@ struct WeChatPhotoEditorView: View {
     private func cropCornerBrackets(box: CGRect) -> Path {
         let len: CGFloat = min(22, min(box.width, box.height) * 0.35)
         var p = Path()
-        // 左上
         p.move(to: CGPoint(x: box.minX, y: box.minY + len))
         p.addLine(to: CGPoint(x: box.minX, y: box.minY))
         p.addLine(to: CGPoint(x: box.minX + len, y: box.minY))
-        // 右上
         p.move(to: CGPoint(x: box.maxX - len, y: box.minY))
         p.addLine(to: CGPoint(x: box.maxX, y: box.minY))
         p.addLine(to: CGPoint(x: box.maxX, y: box.minY + len))
-        // 左下
         p.move(to: CGPoint(x: box.minX, y: box.maxY - len))
         p.addLine(to: CGPoint(x: box.minX, y: box.maxY))
         p.addLine(to: CGPoint(x: box.minX + len, y: box.maxY))
-        // 右下
         p.move(to: CGPoint(x: box.maxX - len, y: box.maxY))
         p.addLine(to: CGPoint(x: box.maxX, y: box.maxY))
         p.addLine(to: CGPoint(x: box.maxX, y: box.maxY - len))
@@ -1412,83 +2163,121 @@ struct WeChatPhotoEditorView: View {
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
+    private func applyCropAspect(_ aspect: CropAspect) {
+        cropAspect = aspect
+        guard let targetRatio = aspect.ratio, let working = cropWorkingImage else {
+            cropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+            return
+        }
+        let imgRatio = working.size.width / max(1, working.size.height)
+        if imgRatio > targetRatio {
+            let normW = targetRatio / imgRatio
+            cropRect = CGRect(x: (1 - normW) / 2, y: 0, width: normW, height: 1)
+        } else {
+            let normH = imgRatio / targetRatio
+            cropRect = CGRect(x: 0, y: (1 - normH) / 2, width: 1, height: normH)
+        }
+    }
+
     private var cropBottomBar: some View {
-        VStack(spacing: 14) {
-            HStack(spacing: 28) {
+        VStack(spacing: 12) {
+            // 比例预设 + 旋转90° + 重置
+            HStack(spacing: 8) {
+                ForEach(CropAspect.allCases, id: \.self) { aspect in
+                    Button {
+                        Haptics.selection()
+                        applyCropAspect(aspect)
+                    } label: {
+                        Text(aspect.rawValue)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(cropAspect == aspect ? .black : .white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(cropAspect == aspect ? Color.white : Color.white.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 4)
                 Button {
                     Haptics.selection()
                     if let working = cropWorkingImage {
                         cropWorkingImage = working.rotated90Clockwise()
                         cropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+                        cropAspect = .free
                     }
                 } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: "rotate.right")
-                            .font(.system(size: 20, weight: .medium))
-                        Text("旋转90°")
-                            .font(.caption2)
-                    }
-                    .foregroundColor(.white)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    Haptics.selection()
-                    cropWorkingImage = renderCompositeImage()
-                    cropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-                } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 20, weight: .medium))
-                        Text("重置框")
-                            .font(.caption2)
-                    }
-                    .foregroundColor(.white.opacity(0.85))
-                }
-                .buttonStyle(.plain)
-            }
-
-            HStack {
-                Button {
-                    Haptics.selection()
-                    cropWorkingImage = nil
-                    activeTool = .brush
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 19, weight: .semibold))
+                    Image(systemName: "rotate.right")
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(.white)
-                        .frame(width: 48, height: 44)
+                        .frame(width: 34, height: 30)
+                        .background(Color.white.opacity(0.14), in: Capsule())
                 }
-                .buttonStyle(.plain)
-
-                Spacer()
-                Text("拖动边角裁剪")
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.65))
-                Spacer()
-
-                Button {
-                    Haptics.success()
-                    commitCrop()
-                } label: {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 19, weight: .bold))
-                        .foregroundColor(wechatGreen)
-                        .frame(width: 48, height: 44)
-                }
-                .buttonStyle(.plain)
+                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
+                .accessibilityLabel("顺时针旋转90度")
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .liquidGlassMedia(
+                in: Capsule(),
+                tint: Color.black.opacity(0.32),
+                interactive: false,
+                fallbackFill: Color.black.opacity(0.56)
+            )
+            .padding(.horizontal, 12)
+
+            AdaptiveGlassContainer(spacing: 12) {
+                HStack {
+                    Button {
+                        Haptics.selection()
+                        cropWorkingImage = nil
+                        activeTool = .brush
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 44, height: 38)
+                            .liquidGlassMedia(in: Capsule(), interactive: true)
+                    }
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
+
+                    Spacer()
+
+                    Button {
+                        Haptics.selection()
+                        cropWorkingImage = renderCompositeImage()
+                        cropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+                        cropAspect = .free
+                    } label: {
+                        Text("还原裁剪")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.white.opacity(0.88))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .liquidGlassMedia(in: Capsule(), interactive: true)
+                    }
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+
+                    Spacer()
+
+                    EditorConfirmGreenCapsule(title: "确认裁剪", enabled: true) {
+                        Haptics.success()
+                        commitCrop()
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
             .padding(.bottom, 8)
         }
-        .padding(.top, 12)
-        .background(Color.black.opacity(0.95).ignoresSafeArea(edges: .bottom))
+        .padding(.top, 10)
+        .background(editorBottomBackdrop.ignoresSafeArea(edges: .bottom))
     }
 
     private func enterCropMode() {
         selectedTextID = nil
+        selectedStickerID = nil
         cropWorkingImage = renderCompositeImage()
         cropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        cropAspect = .free
         activeTool = .crop
     }
 
@@ -1503,58 +2292,73 @@ struct WeChatPhotoEditorView: View {
         strokes = []
         shapes = []
         texts = []
+        stickers = []
         selectedTextID = nil
+        selectedStickerID = nil
         cropWorkingImage = nil
         activeTool = .brush
     }
 
-    // MARK: - 微信风格文字输入浮层（含水务快捷标签一键填入）
+    // MARK: - 微信同款文字输入浮层（默认纯色无底字 + 实底/柔底三切换 + 10色 + 水务快捷标签）
 
     private var textInputOverlay: some View {
         let chosenColor = palette.indices.contains(draftTextColorIndex) ? palette[draftTextColorIndex] : .systemRed
-        let darkFg = isLightColor(chosenColor) && draftTextHasBg
+        let darkFg = isLightColor(chosenColor) && draftTextStyle == .solidPill
         return ZStack {
-            Color.black.opacity(0.86).ignoresSafeArea()
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .environment(\.colorScheme, .dark)
+                .ignoresSafeArea()
+            Color.black.opacity(0.56).ignoresSafeArea()
+
             VStack(spacing: 0) {
-                HStack {
-                    Button("取消") {
-                        textFieldFocused = false
-                        showTextInput = false
-                    }
-                    .font(.system(size: 16))
-                    .foregroundColor(.white)
+                AdaptiveGlassContainer(spacing: 10) {
+                    HStack {
+                        Button {
+                            textFieldFocused = false
+                            showTextInput = false
+                        } label: {
+                            Text("取消")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 15)
+                                .padding(.vertical, 8)
+                                .liquidGlassMedia(in: Capsule(), interactive: true)
+                        }
+                        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
 
-                    Spacer()
+                        Spacer()
 
-                    Button {
-                        commitTextInput()
-                    } label: {
-                        Text("完成")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 7)
-                            .background(wechatGreen, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        EditorConfirmGreenCapsule(title: "完成", enabled: true) {
+                            commitTextInput()
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .padding(.vertical, 10)
 
                 Spacer()
 
-                TextField("输入标注文字（可点下方快捷标签）", text: $draftText)
-                    .font(.system(size: 24, weight: .bold))
+                TextField("输入文字（或点下方快捷标签）", text: $draftText)
+                    .font(.system(size: 26, weight: .bold))
                     .multilineTextAlignment(.center)
-                    .foregroundColor(draftTextHasBg ? (darkFg ? .black : .white) : Color(uiColor: chosenColor))
+                    .foregroundColor(
+                        draftTextStyle == .plain
+                            ? Color(uiColor: chosenColor)
+                            : (darkFg ? .black : .white)
+                    )
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
                     .background {
-                        if draftTextHasBg {
+                        if draftTextStyle == .solidPill {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(Color(uiColor: chosenColor))
+                        } else if draftTextStyle == .softPill {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color(uiColor: chosenColor).opacity(0.62))
                         }
                     }
+                    .shadow(color: draftTextStyle == .plain ? Color.black.opacity(0.75) : .clear, radius: 3, x: 0, y: 1)
                     .padding(.horizontal, 24)
                     .focused($textFieldFocused)
                     .submitLabel(.done)
@@ -1584,30 +2388,37 @@ struct WeChatPhotoEditorView: View {
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 6)
-                                    .background(Color.white.opacity(0.16), in: Capsule())
+                                    .liquidGlassMedia(in: Capsule(), interactive: true)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
                         }
                     }
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 14)
                 }
-                .padding(.bottom, 12)
+                .padding(.bottom, 10)
 
-                // 背景开关 + 颜色行
-                HStack(spacing: 14) {
+                // 文字风格切换（纯字 / 实底 / 柔底）+ 10 色色板
+                HStack(spacing: 10) {
                     Button {
                         Haptics.selection()
-                        draftTextHasBg.toggle()
+                        draftTextStyle = draftTextStyle.next
                     } label: {
-                        Image(systemName: draftTextHasBg ? "a.square.fill" : "a.square")
-                            .font(.system(size: 24))
-                            .foregroundColor(.white)
+                        HStack(spacing: 4) {
+                            Image(systemName: draftTextStyle.iconName)
+                                .font(.system(size: 16, weight: .semibold))
+                            Text(draftTextStyle.label)
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.16), in: Capsule())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("切换文字底色")
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
+                    .accessibilityLabel("切换文字样式")
 
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 12) {
+                        HStack(spacing: 11) {
                             ForEach(Array(palette.enumerated()), id: \.offset) { idx, col in
                                 Button {
                                     Haptics.selection()
@@ -1615,8 +2426,8 @@ struct WeChatPhotoEditorView: View {
                                 } label: {
                                     Circle()
                                         .fill(Color(uiColor: col))
-                                        .frame(width: idx == draftTextColorIndex ? 26 : 21,
-                                               height: idx == draftTextColorIndex ? 26 : 21)
+                                        .frame(width: idx == draftTextColorIndex ? 25 : 20,
+                                               height: idx == draftTextColorIndex ? 25 : 20)
                                         .overlay(
                                             Circle().stroke(Color.white, lineWidth: idx == draftTextColorIndex ? 2.5 : 1)
                                         )
@@ -1624,10 +2435,19 @@ struct WeChatPhotoEditorView: View {
                                 .buttonStyle(.plain)
                             }
                         }
+                        .padding(.vertical, 2)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 18)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .liquidGlassMedia(
+                    in: Capsule(),
+                    tint: Color.black.opacity(0.32),
+                    interactive: false,
+                    fallbackFill: Color.black.opacity(0.56)
+                )
+                .padding(.horizontal, 14)
+                .padding(.bottom, 14)
             }
         }
     }
@@ -1636,14 +2456,14 @@ struct WeChatPhotoEditorView: View {
         editingTextID = nil
         draftText = ""
         draftTextColorIndex = selectedColorIndex
-        draftTextHasBg = true
+        draftTextStyle = .plain
         withAnimation(.easeInOut(duration: 0.16)) { showTextInput = true }
     }
 
     private func openTextEditor(for item: TextItem) {
         editingTextID = item.id
         draftText = item.text
-        draftTextHasBg = item.hasBackground
+        draftTextStyle = item.style
         if let idx = palette.firstIndex(where: { $0 == item.color }) {
             draftTextColorIndex = idx
         }
@@ -1660,26 +2480,34 @@ struct WeChatPhotoEditorView: View {
         if let id = editingTextID, let idx = texts.firstIndex(where: { $0.id == id }) {
             texts[idx].text = clean
             texts[idx].color = color
-            texts[idx].hasBackground = draftTextHasBg
+            texts[idx].style = draftTextStyle
             selectedTextID = id
         } else {
             let newItem = TextItem(
                 text: clean,
                 position: CGPoint(x: 0.5, y: 0.48),
                 scale: 1.0,
+                rotationDegrees: 0,
                 color: color,
-                hasBackground: draftTextHasBg
+                style: draftTextStyle
             )
             texts.append(newItem)
             selectedTextID = newItem.id
         }
+        selectedStickerID = nil
         activeTool = .none
     }
 
     // MARK: - 撤销 / 重做 / 还原
 
     private func pushUndoSnapshot() {
-        let snap = EditorSnapshot(baseImage: baseImage, strokes: strokes, shapes: shapes, texts: texts)
+        let snap = EditorSnapshot(
+            baseImage: baseImage,
+            strokes: strokes,
+            shapes: shapes,
+            texts: texts,
+            stickers: stickers
+        )
         undoStack.append(snap)
         if undoStack.count > 30 { undoStack.removeFirst() }
         redoStack.removeAll()
@@ -1687,38 +2515,50 @@ struct WeChatPhotoEditorView: View {
 
     private func undo() {
         guard let prev = undoStack.popLast() else { return }
-        redoStack.append(EditorSnapshot(baseImage: baseImage, strokes: strokes, shapes: shapes, texts: texts))
+        redoStack.append(EditorSnapshot(
+            baseImage: baseImage, strokes: strokes, shapes: shapes, texts: texts, stickers: stickers
+        ))
         baseImage = prev.baseImage
         strokes = prev.strokes
         shapes = prev.shapes
         texts = prev.texts
+        stickers = prev.stickers
         selectedTextID = nil
+        selectedStickerID = nil
     }
 
     private func redo() {
         guard let next = redoStack.popLast() else { return }
-        undoStack.append(EditorSnapshot(baseImage: baseImage, strokes: strokes, shapes: shapes, texts: texts))
+        undoStack.append(EditorSnapshot(
+            baseImage: baseImage, strokes: strokes, shapes: shapes, texts: texts, stickers: stickers
+        ))
         baseImage = next.baseImage
         strokes = next.strokes
         shapes = next.shapes
         texts = next.texts
+        stickers = next.stickers
         selectedTextID = nil
+        selectedStickerID = nil
     }
 
     private func resetAllEdits() {
         pushUndoSnapshot()
-        baseImage = sourceImage.normalizedUpForEditing(maxSide: 1600)
+        let maxSide: CGFloat = useOriginalQuality ? 2400 : 1600
+        baseImage = sourceImage.normalizedUpForEditing(maxSide: maxSide)
         strokes = []
         shapes = []
         texts = []
+        stickers = []
         selectedTextID = nil
+        selectedStickerID = nil
     }
 
-    // MARK: - 高清合成导出（与实时预览像素级一致）
+    // MARK: - 高清合成导出（与实时预览像素级一致，含双模式马赛克 / 贴纸 / 旋转文字）
 
     private func exportAndFinish() {
         guard !exporting else { return }
         selectedTextID = nil
+        selectedStickerID = nil
         exporting = true
         let composite = renderCompositeImage()
         exporting = false
@@ -1735,17 +2575,20 @@ struct WeChatPhotoEditorView: View {
         format.scale = 1
         format.opaque = false
 
-        let mosaicStrokes = strokes.filter(\.isMosaic)
-        let mosaicImg = mosaicStrokes.isEmpty ? nil : (mosaicBaseImage ?? img.pixelatedForMosaic())
+        let pixelStrokes = strokes.filter { $0.mosaicStyle == .pixel }
+        let blurStrokes = strokes.filter { $0.mosaicStyle == .blur }
+        let pixelImg = pixelStrokes.isEmpty ? nil : (pixelMosaicImage ?? img.pixelatedForMosaic())
+        let blurImg = blurStrokes.isEmpty ? nil : (blurMosaicImage ?? img.blurredForMosaic())
 
         return UIGraphicsImageRenderer(size: size, format: format).image { rendererCtx in
             let cg = rendererCtx.cgContext
             img.draw(in: fullRect)
 
-            // 1) 马赛克笔刷
-            if let mosaicImg {
-                for stroke in mosaicStrokes {
-                    let width = max(12, stroke.widthRatio * minSide * 2.2)
+            // 1) 方块 & 模糊马赛克
+            for (group, sourceImg) in [(pixelStrokes, pixelImg), (blurStrokes, blurImg)] {
+                guard let sourceImg else { continue }
+                for stroke in group {
+                    let width = max(12, stroke.widthRatio * minSide * 2.3)
                     cg.saveGState()
                     if stroke.points.count <= 1, let first = stroke.points.first {
                         let p = CGPoint(x: first.x * size.width, y: first.y * size.height)
@@ -1760,13 +2603,13 @@ struct WeChatPhotoEditorView: View {
                         cg.replacePathWithStrokedPath()
                         cg.clip()
                     }
-                    mosaicImg.draw(in: fullRect)
+                    sourceImg.draw(in: fullRect)
                     cg.restoreGState()
                 }
             }
 
             // 2) 画笔涂鸦
-            for stroke in strokes where !stroke.isMosaic {
+            for stroke in strokes where stroke.mosaicStyle == nil {
                 let width = max(3, stroke.widthRatio * minSide)
                 cg.saveGState()
                 cg.setStrokeColor(stroke.color.cgColor)
@@ -1811,12 +2654,54 @@ struct WeChatPhotoEditorView: View {
                 cg.restoreGState()
             }
 
-            // 4) 文字标注
+            // 4) 贴纸 / 印章（支持缩放与旋转）
+            for item in stickers {
+                let center = CGPoint(x: item.position.x * size.width, y: item.position.y * size.height)
+                cg.saveGState()
+                cg.translateBy(x: center.x, y: center.y)
+                cg.rotate(by: CGFloat(item.rotationDegrees) * .pi / 180.0)
+                if item.isBadgeStamp {
+                    let fontSize = max(18, minSide * 0.044 * item.scale)
+                    let font = UIFont.systemFont(ofSize: fontSize, weight: .bold)
+                    let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.white]
+                    let ns = NSString(string: item.content)
+                    let measured = ns.size(withAttributes: attrs)
+                    let padH = max(14, minSide * 0.028 * item.scale)
+                    let padV = max(7, minSide * 0.015 * item.scale)
+                    let pillRect = CGRect(
+                        x: -measured.width / 2 - padH,
+                        y: -measured.height / 2 - padV,
+                        width: measured.width + padH * 2,
+                        height: measured.height + padV * 2
+                    )
+                    let pill = UIBezierPath(roundedRect: pillRect, cornerRadius: pillRect.height / 2)
+                    cg.setFillColor(UIColor.black.withAlphaComponent(0.68).cgColor)
+                    cg.addPath(pill.cgPath)
+                    cg.fillPath()
+                    cg.setStrokeColor(UIColor.white.withAlphaComponent(0.85).cgColor)
+                    cg.setLineWidth(max(2, fontSize * 0.06))
+                    cg.addPath(pill.cgPath)
+                    cg.strokePath()
+                    ns.draw(in: CGRect(x: -measured.width / 2, y: -measured.height / 2,
+                                       width: measured.width, height: measured.height), withAttributes: attrs)
+                } else {
+                    let fontSize = max(40, minSide * 0.13 * item.scale)
+                    let font = UIFont.systemFont(ofSize: fontSize)
+                    let attrs: [NSAttributedString.Key: Any] = [.font: font]
+                    let ns = NSString(string: item.content)
+                    let measured = ns.size(withAttributes: attrs)
+                    ns.draw(in: CGRect(x: -measured.width / 2, y: -measured.height / 2,
+                                       width: measured.width, height: measured.height), withAttributes: attrs)
+                }
+                cg.restoreGState()
+            }
+
+            // 5) 文字标注（支持纯字 / 实底 / 柔底 + 缩放 + 旋转）
             for item in texts {
-                let fontSize = max(18, minSide * 0.052 * item.scale)
+                let fontSize = max(20, minSide * 0.056 * item.scale)
                 let font = UIFont.systemFont(ofSize: fontSize, weight: .bold)
-                let darkFg = isLightColor(item.color) && item.hasBackground
-                let textColor: UIColor = item.hasBackground ? (darkFg ? .black : .white) : item.color
+                let darkFg = isLightColor(item.color) && item.style == .solidPill
+                let textColor: UIColor = item.style == .plain ? item.color : (darkFg ? .black : .white)
                 let para = NSMutableParagraphStyle()
                 para.alignment = .center
                 var attrs: [NSAttributedString.Key: Any] = [
@@ -1824,11 +2709,11 @@ struct WeChatPhotoEditorView: View {
                     .foregroundColor: textColor,
                     .paragraphStyle: para
                 ]
-                if !item.hasBackground {
+                if item.style == .plain {
                     let shadow = NSShadow()
-                    shadow.shadowColor = UIColor.black.withAlphaComponent(0.75)
+                    shadow.shadowColor = UIColor.black.withAlphaComponent(0.82)
                     shadow.shadowBlurRadius = max(3, fontSize * 0.14)
-                    shadow.shadowOffset = CGSize(width: 0, height: max(1, fontSize * 0.05))
+                    shadow.shadowOffset = CGSize(width: 0, height: max(1.5, fontSize * 0.05))
                     attrs[.shadow] = shadow
                 }
                 let ns = NSString(string: item.text)
@@ -1840,29 +2725,32 @@ struct WeChatPhotoEditorView: View {
                     context: nil
                 ).integral
                 let center = CGPoint(x: item.position.x * size.width, y: item.position.y * size.height)
-                let padH: CGFloat = item.hasBackground ? max(12, fontSize * 0.45) : 6
-                let padV: CGFloat = item.hasBackground ? max(6, fontSize * 0.24) : 4
-                let bgRect = CGRect(
-                    x: center.x - measured.width / 2 - padH,
-                    y: center.y - measured.height / 2 - padV,
-                    width: measured.width + padH * 2,
-                    height: measured.height + padV * 2
-                )
-                if item.hasBackground {
-                    cg.saveGState()
-                    cg.setFillColor(item.color.cgColor)
+                cg.saveGState()
+                cg.translateBy(x: center.x, y: center.y)
+                cg.rotate(by: CGFloat(item.rotationDegrees) * .pi / 180.0)
+                if item.style != .plain {
+                    let padH: CGFloat = max(12, fontSize * 0.45)
+                    let padV: CGFloat = max(6, fontSize * 0.24)
+                    let bgRect = CGRect(
+                        x: -measured.width / 2 - padH,
+                        y: -measured.height / 2 - padV,
+                        width: measured.width + padH * 2,
+                        height: measured.height + padV * 2
+                    )
+                    let fillColor = item.style == .solidPill ? item.color : item.color.withAlphaComponent(0.62)
+                    cg.setFillColor(fillColor.cgColor)
                     let pill = UIBezierPath(roundedRect: bgRect, cornerRadius: max(8, fontSize * 0.28))
                     cg.addPath(pill.cgPath)
                     cg.fillPath()
-                    cg.restoreGState()
                 }
                 let textRect = CGRect(
-                    x: center.x - measured.width / 2,
-                    y: center.y - measured.height / 2,
+                    x: -measured.width / 2,
+                    y: -measured.height / 2,
                     width: measured.width,
                     height: measured.height
                 )
                 ns.draw(in: textRect, withAttributes: attrs)
+                cg.restoreGState()
             }
         }
     }
@@ -1889,6 +2777,14 @@ struct WeChatPhotoEditorView: View {
 
     private func denormalize(_ norm: CGPoint, in frame: CGRect) -> CGPoint {
         CGPoint(x: frame.minX + norm.x * frame.width, y: frame.minY + norm.y * frame.height)
+    }
+
+    private func pointToSegmentDistance(p: CGPoint, a: CGPoint, b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x, dy = b.y - a.y
+        let lenSq = dx * dx + dy * dy
+        guard lenSq > 1e-8 else { return hypot(p.x - a.x, p.y - a.y) }
+        let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq))
+        return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
     }
 
     private func smoothedPath(points: [CGPoint], in frame: CGRect) -> Path {
