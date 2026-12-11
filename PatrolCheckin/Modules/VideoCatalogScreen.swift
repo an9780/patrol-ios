@@ -529,12 +529,7 @@ struct VideoCatalogScreen: View {
                 trailing: displayedRows.count >= 2 ? AnyView(
                     Button {
                         Haptics.selection()
-                        AppOrientationDelegate.setOrientation(.landscape, rotateTo: .landscapeRight)
-                        var t = Transaction()
-                        t.disablesAnimations = true
-                        withTransaction(t) {
-                            showQuadWall = true
-                        }
+                        showQuadWall = true
                     } label: {
                         HeaderGlassPill {
                             HStack(spacing: 4) {
@@ -767,21 +762,13 @@ struct VideoCatalogScreen: View {
                 unitID: activeUnitID,
                 cameras: displayedRows,
                 onOpenDetail: { camera in
-                    var t = Transaction()
-                    t.disablesAnimations = true
-                    withTransaction(t) {
-                        showQuadWall = false
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    showQuadWall = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                         openCamera(camera)
                     }
                 },
                 onClose: {
-                    var t = Transaction()
-                    t.disablesAnimations = true
-                    withTransaction(t) {
-                        showQuadWall = false
-                    }
+                    showQuadWall = false
                 }
             )
         }
@@ -1514,8 +1501,10 @@ private struct CameraDetail: View {
     @State private var copiedLogs = false
 
     @State private var isFullscreen = false
-    @State private var isRotatingOrientation = false
-    @State private var rotateGuardTask: Task<Void, Never>?
+    @State private var fullscreenMounted = false
+    @State private var fullscreenAnimProgress: CGFloat = 0
+    @State private var fullscreenTransitionTask: Task<Void, Never>?
+    @State private var portraitSlotRect: CGRect = .zero
     @State private var isFullscreenLocked = false
     @State private var showLockHint = false
     @State private var fillFullscreen = true
@@ -1655,24 +1644,57 @@ private struct CameraDetail: View {
         return 393
     }
 
+    private var portraitVideoWidth: CGFloat {
+        min(max(1, portraitWidth), 640)
+    }
+
     private var portraitVideoHeight: CGFloat {
-        let stageWidth = min(max(1, portraitWidth - 32), 640)
-        return stageWidth * 9 / 16
+        portraitVideoWidth * 9 / 16
     }
 
     private func updatePortraitWidth(_ size: CGSize) {
-        guard !isFullscreen, size.width > 100, size.height >= size.width,
+        guard !fullscreenMounted, size.width > 100, size.height >= size.width,
               abs(portraitWidth - size.width) > 0.5 else { return }
         portraitWidth = size.width
     }
 
     var body: some View {
-        ZStack {
-            (isFullscreen ? Color.black : C.bg)
-                .ignoresSafeArea()
+        GeometryReader { screenGeo in
+            let insets = screenGeo.safeAreaInsets
+            let fullW = max(1, screenGeo.size.width + insets.leading + insets.trailing)
+            let fullH = max(1, screenGeo.size.height + insets.top + insets.bottom)
+            let fullCenterX = (screenGeo.size.width + insets.trailing - insets.leading) * 0.5
+            let fullCenterY = (screenGeo.size.height + insets.bottom - insets.top) * 0.5
+            // When rotated +90° clockwise, physical top (Dynamic Island) becomes landscape leading edge,
+            // and physical bottom (Home Indicator) becomes landscape trailing edge.
+            let landLeading = max(14, insets.top - 4)
+            let landTrailing = max(14, insets.bottom - 4)
 
-            VStack(spacing: 0) {
-                if !isFullscreen {
+            let fallbackW = min(max(1, screenGeo.size.width), 640)
+            let fallbackH = fallbackW * 9 / 16
+            let slotRect = (portraitSlotRect.width > 1 && portraitSlotRect.height > 1)
+                ? portraitSlotRect
+                : CGRect(x: (screenGeo.size.width - fallbackW) * 0.5, y: 102, width: fallbackW, height: fallbackH)
+
+            let p = fullscreenAnimProgress
+            let stageW = fullscreenMounted ? fullH : slotRect.width
+            let stageH = fullscreenMounted ? fullW : slotRect.height
+            let fittedW = min(fullH, fullW * (16.0 / 9.0))
+            let startSX: CGFloat = fillFullscreen
+                ? (slotRect.width / max(1, fullH))
+                : (slotRect.width / max(1, fittedW))
+            let startSY: CGFloat = slotRect.height / max(1, fullW)
+            let curScaleX: CGFloat = fullscreenMounted ? (startSX + (1.0 - startSX) * p) : 1.0
+            let curScaleY: CGFloat = fullscreenMounted ? (startSY + (1.0 - startSY) * p) : 1.0
+            let curAngle: Double = fullscreenMounted ? Double(90.0 * p) : 0.0
+            let curPosX: CGFloat = fullscreenMounted ? (slotRect.midX + (fullCenterX - slotRect.midX) * p) : slotRect.midX
+            let curPosY: CGFloat = fullscreenMounted ? (slotRect.midY + (fullCenterY - slotRect.midY) * p) : slotRect.midY
+
+            ZStack(alignment: .topLeading) {
+                C.bg.ignoresSafeArea()
+
+                // Layer 1: Portrait page stays stably mounted underneath -> ZERO pop-in or black void on exit!
+                VStack(spacing: 0) {
                     BlueHeader(
                         title: activeRow.title,
                         trailing: Self.isCameraUITest ? nil : AnyView(
@@ -1697,18 +1719,22 @@ private struct CameraDetail: View {
                     }
                     .pickerStyle(.segmented)
                     .padding(.horizontal, 16)
-                    .padding(.top, 12)
+                    .padding(.top, 10)
                     .padding(.bottom, 10)
                     .frame(maxWidth: 640)
-                }
 
-                // Single stably-mounted player view across portrait & fullscreen (zero structural branch = zero reconnect / zero teardown).
-                videoStage
-                    .frame(height: isFullscreen ? nil : portraitVideoHeight)
-                    .frame(maxWidth: isFullscreen ? .infinity : 640, maxHeight: isFullscreen ? .infinity : nil)
-                    .padding(.horizontal, isFullscreen ? 0 : 16)
+                    // Exact placeholder measuring the portrait video slot in `"cameraDetailRoot"` coordinates.
+                    Color.clear
+                        .frame(width: min(max(1, screenGeo.size.width), 640), height: portraitVideoHeight)
+                        .background(
+                            GeometryReader { slotGeo in
+                                Color.clear.preference(
+                                    key: CameraSlotFrameKey.self,
+                                    value: slotGeo.frame(in: .named("cameraDetailRoot"))
+                                )
+                            }
+                        )
 
-                if !isFullscreen {
                     ScrollView {
                         portraitControls
                             .padding(.horizontal, 16)
@@ -1719,137 +1745,138 @@ private struct CameraDetail: View {
                     }
                     .softScrollEdges(.bottom)
                 }
-            }
-            .ignoresSafeArea(isFullscreen ? .all : [])
+                .frame(width: screenGeo.size.width, height: screenGeo.size.height)
+                .allowsHitTesting(!fullscreenMounted)
+                .accessibilityHidden(isFullscreen)
 
-            if isFullscreen && !isRotatingOrientation {
-                // Safe-area-respecting overlay so exit/controls are never under Dynamic Island or hidden forever.
-                Group {
-                    if isFullscreenLocked {
-                        fullscreenLockedOverlay
-                    } else if (playing || isSeekingReplay) && showHUD {
-                        fullscreenHUD
-                    } else {
-                        fullscreenMinimalOverlay
-                    }
-                }
-                .environment(\.colorScheme, .dark)
-                .transition(.opacity)
+                // Layer 2: Smooth GPU-faded black cinema backdrop behind the rotating fullscreen player.
+                Color.black
+                    .frame(width: fullW, height: fullH)
+                    .position(x: fullCenterX, y: fullCenterY)
+                    .opacity(fullscreenMounted ? Double(p) : 0)
+                    .allowsHitTesting(fullscreenMounted)
 
-                if showCameraDrawer {
-                    FullscreenCameraDrawer(
-                        cameras: cameras,
-                        activeCameraID: activeRow.id,
-                        onSelect: { cam in
-                            withAnimation(.easeOut(duration: 0.18)) {
-                                showCameraDrawer = false
+                // Layer 3: Single stably-mounted player & fullscreen HUD rotating 0° <-> 90° on pure 120Hz GPU!
+                // ZERO structural branch = ZERO stream reconnect, ZERO black-border ghost, ZERO window spin!
+                ZStack {
+                    videoStage
+                        .frame(width: stageW, height: stageH)
+
+                    if isFullscreen && fullscreenMounted {
+                        Group {
+                            if isFullscreenLocked {
+                                fullscreenLockedOverlay
+                                    .padding(.leading, landLeading)
+                                    .padding(.trailing, landTrailing)
+                            } else if (playing || isSeekingReplay) && showHUD {
+                                fullscreenHUD(leadingInset: landLeading, trailingInset: landTrailing)
+                            } else {
+                                fullscreenMinimalOverlay
+                                    .padding(.leading, landLeading)
+                                    .padding(.trailing, landTrailing)
                             }
-                            switchCamera(to: cam)
-                        },
-                        onClose: {
-                            withAnimation(.easeOut(duration: 0.18)) {
-                                showCameraDrawer = false
-                            }
-                            scheduleHUDHide()
                         }
-                    )
-                    .transition(.opacity)
-                    .zIndex(20)
-                }
-            }
+                        .opacity(p > 0.72 ? 1 : 0)
+                        .animation(p > 0.72 ? .easeOut(duration: 0.18).delay(0.14) : .easeOut(duration: 0.10), value: p > 0.72)
+                        .environment(\.colorScheme, .dark)
 
-            if let snapshot = recentSnapshot, !isFullscreenLocked {
-                snapshotPreviewCard(snapshot)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
-            } else if let clip = recentClip, !isFullscreenLocked {
-                recordedClipPreviewCard(clip)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
-            }
-
-            if isLongPressBoosting || brightnessHUDValue != nil {
-                VStack {
-                    if let brightness = brightnessHUDValue {
-                        HStack(spacing: 8) {
-                            Image(systemName: brightness < 0.35 ? "sun.min.fill" : "sun.max.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                            GeometryReader { g in
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(Color.white.opacity(0.28))
-                                    Capsule().fill(Color.white)
-                                        .frame(width: max(4, g.size.width * min(1, max(0, brightness))))
+                        if showCameraDrawer {
+                            FullscreenCameraDrawer(
+                                cameras: cameras,
+                                activeCameraID: activeRow.id,
+                                onSelect: { cam in
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        showCameraDrawer = false
+                                    }
+                                    switchCamera(to: cam)
+                                },
+                                onClose: {
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        showCameraDrawer = false
+                                    }
+                                    scheduleHUDHide()
                                 }
-                            }
-                            .frame(width: 96, height: 4)
-                            Text("\(Int(round(brightness * 100)))%")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(.white.opacity(0.92))
-                                .frame(width: 32, alignment: .trailing)
+                            )
+                            .padding(.leading, landLeading)
+                            .padding(.trailing, landTrailing)
+                            .transition(.opacity)
+                            .zIndex(20)
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .liquidGlassMedia(
-                            in: Capsule(),
-                            tint: Color.black.opacity(0.32),
-                            interactive: false,
-                            fallbackFill: Color.black.opacity(0.72)
-                        )
-                        .transition(.opacity)
-                    } else if isLongPressBoosting {
-                        HStack(spacing: 6) {
-                            Image(systemName: "forward.fill")
-                                .font(.caption2.weight(.bold))
-                            Text("\(Self.speedLabel(controller.rate)) 快进中")
-                                .font(.caption.weight(.semibold).monospacedDigit())
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .liquidGlassMedia(
-                            in: Capsule(),
-                            tint: Color.black.opacity(0.32),
-                            interactive: false,
-                            fallbackFill: Color.black.opacity(0.72)
-                        )
-                        .transition(.opacity)
-                    }
-                    Spacer()
-                }
-                .padding(.top, isFullscreen ? 58 : 74)
-                .allowsHitTesting(false)
-                .environment(\.colorScheme, .dark)
-            }
 
-            if let statusBanner {
-                VStack {
-                    Spacer()
-                    Text(statusBanner)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .liquidGlassMedia(
-                            in: Capsule(),
-                            tint: Color.black.opacity(0.32),
-                            interactive: false,
-                            fallbackFill: Color.black.opacity(0.72)
-                        )
-                        .padding(.bottom, isFullscreen ? 82 : 28)
+                        if let snapshot = recentSnapshot, !isFullscreenLocked {
+                            snapshotPreviewCard(snapshot)
+                                .padding(.leading, landLeading)
+                                .padding(.trailing, landTrailing)
+                                .transition(.move(edge: .trailing).combined(with: .opacity))
+                                .zIndex(25)
+                        } else if let clip = recentClip, !isFullscreenLocked {
+                            recordedClipPreviewCard(clip)
+                                .padding(.leading, landLeading)
+                                .padding(.trailing, landTrailing)
+                                .transition(.move(edge: .trailing).combined(with: .opacity))
+                                .zIndex(25)
+                        }
+
+                        if isLongPressBoosting || brightnessHUDValue != nil {
+                            feedbackHUDView
+                                .padding(.leading, landLeading)
+                                .padding(.trailing, landTrailing)
+                                .zIndex(30)
+                        }
+
+                        if let statusBanner {
+                            statusBannerView(statusBanner)
+                                .padding(.leading, landLeading)
+                                .padding(.trailing, landTrailing)
+                                .zIndex(35)
+                        }
+                    }
                 }
-                .allowsHitTesting(false)
-                .transition(.opacity)
+                .frame(width: stageW, height: stageH)
+                .scaleEffect(x: curScaleX, y: curScaleY)
+                .rotationEffect(.degrees(curAngle))
+                .position(x: curPosX, y: curPosY)
+
+                // Portrait-mode floating overlays (cards / brightness / banner)
+                if !fullscreenMounted {
+                    if let snapshot = recentSnapshot {
+                        snapshotPreviewCard(snapshot)
+                            .frame(width: screenGeo.size.width, height: screenGeo.size.height)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    } else if let clip = recentClip {
+                        recordedClipPreviewCard(clip)
+                            .frame(width: screenGeo.size.width, height: screenGeo.size.height)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
+
+                    if isLongPressBoosting || brightnessHUDValue != nil {
+                        feedbackHUDView
+                            .frame(width: screenGeo.size.width, height: screenGeo.size.height)
+                    }
+
+                    if let statusBanner {
+                        statusBannerView(statusBanner)
+                            .frame(width: screenGeo.size.width, height: screenGeo.size.height)
+                    }
+                }
             }
+            .coordinateSpace(name: "cameraDetailRoot")
+            .onPreferenceChange(CameraSlotFrameKey.self) { rect in
+                guard rect.width > 1, rect.height > 1 else { return }
+                if abs(portraitSlotRect.minY - rect.minY) > 0.5
+                    || abs(portraitSlotRect.width - rect.width) > 0.5
+                    || abs(portraitSlotRect.height - rect.height) > 0.5 {
+                    portraitSlotRect = rect
+                }
+            }
+            .onAppear { updatePortraitWidth(screenGeo.size) }
+            .onChange(of: screenGeo.size) { updatePortraitWidth($0) }
         }
-        .background(
-            GeometryReader { geo in
-                Color.clear
-                    .onAppear { updatePortraitWidth(geo.size) }
-                    .onChange(of: geo.size) { updatePortraitWidth($0) }
-            }
-        )
+        .background(FullscreenPopGestureGuard(disabled: fullscreenMounted))
         .hideTabBar()
         .hideSystemNavBar()
         .statusBar(hidden: isFullscreen)
+        .hideSystemIndicatorsIfNeeded(isFullscreen)
         .onChange(of: playing) { isPlaying in
             UIApplication.shared.isIdleTimerDisabled = isPlaying
         }
@@ -1987,7 +2014,7 @@ private struct CameraDetail: View {
             pendingJumpTask?.cancel()
             thumbnailCaptureTask?.cancel()
             brightnessHideTask?.cancel()
-            rotateGuardTask?.cancel()
+            fullscreenTransitionTask?.cancel()
             stopAutoTour(silent: true)
             resumeLiveOnForeground = false
             resumeReplayAnchor = nil
@@ -2040,6 +2067,80 @@ private struct CameraDetail: View {
         dismiss()
     }
 
+    private var feedbackHUDView: some View {
+        VStack {
+            if let brightness = brightnessHUDValue {
+                HStack(spacing: 8) {
+                    Image(systemName: brightness < 0.35 ? "sun.min.fill" : "sun.max.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.28))
+                            Capsule().fill(Color.white)
+                                .frame(width: max(4, g.size.width * min(1, max(0, brightness))))
+                        }
+                    }
+                    .frame(width: 96, height: 4)
+                    Text("\(Int(round(brightness * 100)))%")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.92))
+                        .frame(width: 32, alignment: .trailing)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .liquidGlassMedia(
+                    in: Capsule(),
+                    tint: Color.black.opacity(0.32),
+                    interactive: false,
+                    fallbackFill: Color.black.opacity(0.72)
+                )
+                .transition(.opacity)
+            } else if isLongPressBoosting {
+                HStack(spacing: 6) {
+                    Image(systemName: "forward.fill")
+                        .font(.caption2.weight(.bold))
+                    Text("\(Self.speedLabel(controller.rate)) 快进中")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .liquidGlassMedia(
+                    in: Capsule(),
+                    tint: Color.black.opacity(0.32),
+                    interactive: false,
+                    fallbackFill: Color.black.opacity(0.72)
+                )
+                .transition(.opacity)
+            }
+            Spacer()
+        }
+        .padding(.top, isFullscreen ? 54 : 74)
+        .allowsHitTesting(false)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func statusBannerView(_ text: String) -> some View {
+        VStack {
+            Spacer()
+            Text(text)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .liquidGlassMedia(
+                    in: Capsule(),
+                    tint: Color.black.opacity(0.32),
+                    interactive: false,
+                    fallbackFill: Color.black.opacity(0.72)
+                )
+                .padding(.bottom, isFullscreen ? 72 : 28)
+        }
+        .allowsHitTesting(false)
+        .transition(.opacity)
+    }
+
     private var videoStage: some View {
         ZStack {
             Color.black
@@ -2048,7 +2149,7 @@ private struct CameraDetail: View {
             CameraStreamPlayer(
                 session: session,
                 controller: controller,
-                fillScreen: isFullscreen && fillFullscreen,
+                fillScreen: fullscreenMounted && fillFullscreen,
                 isFullscreen: isFullscreen,
                 isLocked: isFullscreen && isFullscreenLocked,
                 canSwipeCamera: canSwitchCameras && !Self.isCameraUITest,
@@ -2245,7 +2346,7 @@ private struct CameraDetail: View {
                 .environment(\.colorScheme, .dark)
             }
 
-            if !isFullscreen && playing {
+            if !fullscreenMounted && playing {
                 if showHUD {
                     portraitHUD
                 } else if controller.zoomScale > 1.05 {
@@ -2276,7 +2377,7 @@ private struct CameraDetail: View {
             }
         }
         .clipped()
-        .clipShape(RoundedRectangle(cornerRadius: isFullscreen ? 0 : 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: (!fullscreenMounted && portraitWidth > 640) ? 16 : 0, style: .continuous))
     }
 
     private func snapshotPreviewCard(_ snapshot: CapturedSnapshot) -> some View {
@@ -2652,7 +2753,7 @@ private struct CameraDetail: View {
         }
     }
 
-    private var fullscreenHUD: some View {
+    private func fullscreenHUD(leadingInset: CGFloat, trailingInset: CGFloat) -> some View {
         VStack(spacing: 0) {
             AdaptiveGlassContainer(spacing: 10) {
                 HStack(spacing: 10) {
@@ -2746,12 +2847,12 @@ private struct CameraDetail: View {
                     Spacer()
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 10)
+            .padding(.leading, max(14, leadingInset))
+            .padding(.trailing, max(14, trailingInset))
+            .padding(.top, 12)
+            .padding(.bottom, 12)
             .background(
-                LinearGradient(colors: [.black.opacity(0.38), .clear], startPoint: .top, endPoint: .bottom)
-                    .ignoresSafeArea(edges: [.top, .horizontal])
+                LinearGradient(colors: [.black.opacity(0.42), .clear], startPoint: .top, endPoint: .bottom)
             )
 
             Spacer()
@@ -2776,7 +2877,8 @@ private struct CameraDetail: View {
                 .buttonStyle(AdaptivePressButtonStyle())
                 .accessibilityLabel("锁定全屏防误触")
             }
-            .padding(.horizontal, 14)
+            .padding(.leading, max(14, leadingInset))
+            .padding(.trailing, max(14, trailingInset))
 
             Spacer()
 
@@ -2925,15 +3027,15 @@ private struct CameraDetail: View {
                     }
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.leading, max(14, leadingInset))
+            .padding(.trailing, max(14, trailingInset))
             .padding(.top, 18)
-            .padding(.bottom, 10)
+            .padding(.bottom, 14)
             .background(
                 LinearGradient(
                     colors: [.clear, .black.opacity(0.24), .black.opacity(0.56)],
                     startPoint: .top, endPoint: .bottom
                 )
-                .ignoresSafeArea(edges: [.bottom, .horizontal])
             )
         }
     }
@@ -4151,31 +4253,38 @@ private struct CameraDetail: View {
         if !Self.isCameraUITest {
             CameraUserPreferences.fillFullscreen = fillFullscreen
         }
-        showBanner(fillFullscreen ? "已切换为拉伸全屏" : "已切换为原始比例")
+        showBanner(fillFullscreen ? "已切换为铺满全屏" : "已切换为原始比例")
         scheduleHUDHide()
     }
 
     private func enterFullscreen() {
         Haptics.light()
         hudHideTask?.cancel()
-        rotateGuardTask?.cancel()
+        fullscreenTransitionTask?.cancel()
         isFullscreenLocked = false
         showLockHint = false
-        showHUD = false
-        isRotatingOrientation = true
+        showHUD = true
         onCameraContextChanged?(activeRow.id, true)
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
+        if !fullscreenMounted {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                isFullscreen = true
+                fullscreenMounted = true
+                fullscreenAnimProgress = 0
+            }
+            fullscreenTransitionTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 16_000_000)
+                guard !Task.isCancelled, isFullscreen else { return }
+                withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.34)) {
+                    fullscreenAnimProgress = 1
+                }
+                scheduleHUDHide()
+            }
+        } else {
             isFullscreen = true
-        }
-        AppOrientationDelegate.setOrientation(.landscape, rotateTo: .landscapeRight)
-        rotateGuardTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.18)) {
-                isRotatingOrientation = false
-                showHUD = true
+            withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.30)) {
+                fullscreenAnimProgress = 1
             }
             scheduleHUDHide()
         }
@@ -4185,26 +4294,24 @@ private struct CameraDetail: View {
         Haptics.light()
         hudHideTask?.cancel()
         lockHintTask?.cancel()
-        rotateGuardTask?.cancel()
+        fullscreenTransitionTask?.cancel()
         isFullscreenLocked = false
         showLockHint = false
         showCameraDrawer = false
         showHUD = false
-        isRotatingOrientation = false
         controller.setZoomScale(1.0, animated: false)
         onCameraContextChanged?(activeRow.id, false)
-        // Flip isFullscreen synchronously BEFORE requesting portrait rotation so UIKit animates
-        // the real portrait page back cleanly in 1 unified rotation (ZERO 260ms black void or tilted ghost!).
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            isFullscreen = false
+        isFullscreen = false
+        withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.28)) {
+            fullscreenAnimProgress = 0
         }
-        AppOrientationDelegate.setOrientation(.portrait, rotateTo: .portrait)
-        rotateGuardTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 240_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.14)) {
+        fullscreenTransitionTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled, !isFullscreen else { return }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                fullscreenMounted = false
                 showHUD = true
             }
             scheduleHUDHide()
@@ -4214,15 +4321,19 @@ private struct CameraDetail: View {
     private func exitFullscreenIfNeeded() {
         hudHideTask?.cancel()
         lockHintTask?.cancel()
-        rotateGuardTask?.cancel()
+        fullscreenTransitionTask?.cancel()
         isFullscreenLocked = false
         showLockHint = false
         showCameraDrawer = false
-        isRotatingOrientation = false
-        guard isFullscreen else { return }
+        guard isFullscreen || fullscreenMounted else { return }
         controller.setZoomScale(1.0, animated: false)
-        AppOrientationDelegate.setOrientation(.portrait, rotateTo: .portrait)
-        isFullscreen = false
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            isFullscreen = false
+            fullscreenMounted = false
+            fullscreenAnimProgress = 0
+        }
     }
 
     private func exitAndDismiss() {
@@ -4802,11 +4913,11 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         let scrollView = UIScrollView()
         let zoomContainer = UIView()
         private var lastBoundsSize: CGSize = .zero
+        private enum FullscreenPanAxis { case none, brightness, swipeCamera }
         private var singleTapRecognizer: UITapGestureRecognizer?
         private var doubleTapRecognizer: UITapGestureRecognizer?
-        private var brightnessPanRecognizer: UIPanGestureRecognizer?
-        private var swipeLeftRecognizer: UISwipeGestureRecognizer?
-        private var swipeRightRecognizer: UISwipeGestureRecognizer?
+        private var fullscreenPanRecognizer: UIPanGestureRecognizer?
+        private var activePanAxis: FullscreenPanAxis = .none
         private var replayLongPressRecognizer: UILongPressGestureRecognizer?
         private var fillScreenEnabled = false
         private var isFullscreenMode = false
@@ -4867,28 +4978,12 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             scrollView.addGestureRecognizer(singleTap)
             singleTapRecognizer = singleTap
 
-            let brightnessPan = UIPanGestureRecognizer(target: self, action: #selector(handleBrightnessPan(_:)))
-            brightnessPan.maximumNumberOfTouches = 1
-            brightnessPan.cancelsTouchesInView = false
-            brightnessPan.delegate = self
-            scrollView.addGestureRecognizer(brightnessPan)
-            brightnessPanRecognizer = brightnessPan
-
-            let swipeLeft = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeLeft))
-            swipeLeft.direction = .left
-            swipeLeft.numberOfTouchesRequired = 1
-            swipeLeft.cancelsTouchesInView = false
-            swipeLeft.delegate = self
-            scrollView.addGestureRecognizer(swipeLeft)
-            swipeLeftRecognizer = swipeLeft
-
-            let swipeRight = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeRight))
-            swipeRight.direction = .right
-            swipeRight.numberOfTouchesRequired = 1
-            swipeRight.cancelsTouchesInView = false
-            swipeRight.delegate = self
-            scrollView.addGestureRecognizer(swipeRight)
-            swipeRightRecognizer = swipeRight
+            let fullscreenPan = UIPanGestureRecognizer(target: self, action: #selector(handleFullscreenPan(_:)))
+            fullscreenPan.maximumNumberOfTouches = 1
+            fullscreenPan.cancelsTouchesInView = false
+            fullscreenPan.delegate = self
+            scrollView.addGestureRecognizer(fullscreenPan)
+            fullscreenPanRecognizer = fullscreenPan
 
             let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleReplayLongPress(_:)))
             longPress.minimumPressDuration = 0.40
@@ -4907,9 +5002,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             self.isLocked = isLocked
 
             doubleTapRecognizer?.isEnabled = !isLocked
-            brightnessPanRecognizer?.isEnabled = isFullscreen && !isLocked
-            swipeLeftRecognizer?.isEnabled = isFullscreen && !isLocked && canSwipeCamera
-            swipeRightRecognizer?.isEnabled = isFullscreen && !isLocked && canSwipeCamera
+            fullscreenPanRecognizer?.isEnabled = isFullscreen && !isLocked
             replayLongPressRecognizer?.isEnabled = canBoostReplay && !isLocked
             scrollView.pinchGestureRecognizer?.isEnabled = !isLocked
             scrollView.isScrollEnabled = !isLocked && scrollView.zoomScale > 1.01
@@ -4923,20 +5016,23 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         }
 
         override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            if gestureRecognizer === brightnessPanRecognizer {
+            if gestureRecognizer === fullscreenPanRecognizer {
                 guard isFullscreenMode && !isLocked && scrollView.zoomScale <= 1.02,
-                      bounds.width > 120, bounds.height > 120 else { return false }
-                let loc = gestureRecognizer.location(in: self)
-                guard loc.x < bounds.width * 0.42,
-                      loc.y > 48, loc.y < bounds.height - 96 else { return false }
-                let vel = brightnessPanRecognizer?.velocity(in: self) ?? .zero
-                return abs(vel.y) > abs(vel.x) * 1.35
-            }
-            if gestureRecognizer === swipeLeftRecognizer || gestureRecognizer === swipeRightRecognizer {
-                guard isFullscreenMode && !isLocked && canSwipeCamera && scrollView.zoomScale <= 1.02,
                       bounds.width > 120, bounds.height > 100 else { return false }
                 let loc = gestureRecognizer.location(in: self)
-                return loc.x > 36 && loc.x < bounds.width - 36 && loc.y > 48 && loc.y < bounds.height - 96
+                let vel = fullscreenPanRecognizer?.velocity(in: self) ?? .zero
+                // Local-coordinate vertical pan on left half -> screen brightness
+                if loc.x < bounds.width * 0.42 && loc.y > 48 && loc.y < bounds.height - 92 && abs(vel.y) > abs(vel.x) * 1.35 {
+                    activePanAxis = .brightness
+                    return true
+                }
+                // Local-coordinate horizontal swipe -> next/previous camera (100% accurate under 90° GPU rotation!)
+                if canSwipeCamera && loc.x > 36 && loc.x < bounds.width - 36 && loc.y > 48 && loc.y < bounds.height - 92 && abs(vel.x) > abs(vel.y) * 1.4 {
+                    activePanAxis = .swipeCamera
+                    return true
+                }
+                activePanAxis = .none
+                return false
             }
             if gestureRecognizer === replayLongPressRecognizer {
                 guard canBoostReplay && !isLocked && scrollView.zoomScale <= 1.02,
@@ -4952,31 +5048,43 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             false
         }
 
-        @objc private func handleBrightnessPan(_ recognizer: UIPanGestureRecognizer) {
-            guard let screen = activeScreen else { return }
-            switch recognizer.state {
-            case .began:
-                panStartBrightness = screen.brightness
-                onBrightnessChange?(panStartBrightness, true)
-            case .changed:
-                let dy = recognizer.translation(in: self).y
-                let travel = max(160, bounds.height * 0.62)
-                let next = min(1.0, max(0.05, panStartBrightness - dy / travel))
-                screen.brightness = next
-                onBrightnessChange?(next, true)
-            case .ended, .cancelled, .failed:
-                onBrightnessChange?(screen.brightness, false)
-            default:
+        @objc private func handleFullscreenPan(_ recognizer: UIPanGestureRecognizer) {
+            switch activePanAxis {
+            case .brightness:
+                guard let screen = activeScreen else { return }
+                switch recognizer.state {
+                case .began:
+                    panStartBrightness = screen.brightness
+                    onBrightnessChange?(panStartBrightness, true)
+                case .changed:
+                    let dy = recognizer.translation(in: self).y
+                    let travel = max(160, bounds.height * 0.62)
+                    let next = min(1.0, max(0.05, panStartBrightness - dy / travel))
+                    screen.brightness = next
+                    onBrightnessChange?(next, true)
+                case .ended, .cancelled, .failed:
+                    onBrightnessChange?(screen.brightness, false)
+                    activePanAxis = .none
+                default:
+                    break
+                }
+            case .swipeCamera:
+                switch recognizer.state {
+                case .ended:
+                    let tx = recognizer.translation(in: self).x
+                    let vx = recognizer.velocity(in: self).x
+                    if abs(tx) >= 52 || abs(vx) >= 420 {
+                        onSwipeCamera?(tx < 0 ? 1 : -1)
+                    }
+                    activePanAxis = .none
+                case .cancelled, .failed:
+                    activePanAxis = .none
+                default:
+                    break
+                }
+            case .none:
                 break
             }
-        }
-
-        @objc private func handleSwipeLeft() {
-            onSwipeCamera?(1)
-        }
-
-        @objc private func handleSwipeRight() {
-            onSwipeCamera?(-1)
         }
 
         @objc private func handleReplayLongPress(_ recognizer: UILongPressGestureRecognizer) {
@@ -5767,6 +5875,69 @@ private struct CameraShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
+private struct CameraSlotFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next.width > 1 && next.height > 1 { value = next }
+    }
+}
+
+/// Disables UINavigationController's interactive back-swipe while rotated GPU fullscreen is active
+/// so dragging near the rotated bottom toolbar never accidentally pops CameraDetail.
+private struct FullscreenPopGestureGuard: UIViewRepresentable {
+    let disabled: Bool
+
+    final class GuardView: UIView {
+        var shouldDisable = false {
+            didSet { apply() }
+        }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            apply()
+        }
+        func apply() {
+            var responder: UIResponder? = self
+            while let r = responder {
+                if let vc = r as? UIViewController, let nav = vc.navigationController {
+                    nav.interactivePopGestureRecognizer?.isEnabled = !shouldDisable
+                    return
+                }
+                responder = r.next
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> GuardView {
+        let v = GuardView()
+        v.isHidden = true
+        v.isUserInteractionEnabled = false
+        v.shouldDisable = disabled
+        return v
+    }
+
+    func updateUIView(_ uiView: GuardView, context: Context) {
+        uiView.shouldDisable = disabled
+        uiView.apply()
+    }
+
+    static func dismantleUIView(_ uiView: GuardView, coordinator: ()) {
+        uiView.shouldDisable = false
+        uiView.apply()
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func hideSystemIndicatorsIfNeeded(_ hidden: Bool) -> some View {
+        if #available(iOS 16.0, *) {
+            self.persistentSystemOverlays(hidden ? .hidden : .automatic)
+        } else {
+            self
+        }
+    }
+}
+
 // MARK: - 掌上中控室：2×2 四路监控同屏墙（海康互联 / 萤石云级旗舰体验）
 
 private enum QuadSlotStatus: Equatable {
@@ -5866,30 +6037,27 @@ private struct QuadCameraWallScreen: View {
                 let insets = safeGeo.safeAreaInsets
                 let fullW = max(1, safeGeo.size.width + insets.leading + insets.trailing)
                 let fullH = max(1, safeGeo.size.height + insets.top + insets.bottom)
-                let wideLayout = fullW > fullH
+                let fullCenterX = (safeGeo.size.width + insets.trailing - insets.leading) * 0.5
+                let fullCenterY = (safeGeo.size.height + insets.bottom - insets.top) * 0.5
+                // Under +90° GPU rotation, physical top (Dynamic Island) becomes leading safe inset,
+                // and physical bottom (Home Indicator) becomes trailing safe inset.
+                let landSafeInsets = EdgeInsets(
+                    top: 0,
+                    leading: max(12, insets.top - 4),
+                    bottom: 0,
+                    trailing: max(12, insets.bottom - 4)
+                )
                 let portraitHeaderH: CGFloat = 46
                 let portraitGridW = max(1, safeGeo.size.width)
                 let portraitGridH = max(180, min(floor(safeGeo.size.height * 0.44), floor(portraitGridW * 0.66)))
-                let gridW = wideLayout ? fullW : portraitGridW
-                let gridH = wideLayout ? fullH : portraitGridH
-                let gridOffsetX = wideLayout ? -insets.leading : 0
-                let gridOffsetY = wideLayout ? -insets.top : portraitHeaderH
+                let wideLayout = isLandscape
+                let stageW = wideLayout ? fullH : portraitGridW
+                let stageH = wideLayout ? fullW : portraitGridH
+                let stageCenterX = wideLayout ? fullCenterX : (portraitGridW * 0.5)
+                let stageCenterY = wideLayout ? fullCenterY : (portraitHeaderH + portraitGridH * 0.5)
 
                 ZStack(alignment: .topLeading) {
-                    // Single stably-mounted 4-tile canvas across landscape <-> portrait and 2x2 <-> expanded single view.
-                    // ZERO structural branch = ZERO stream teardown or reconnect when rotating or double-tapping!
-                    quadGridCanvas(width: gridW, height: gridH, wideLayout: wideLayout, safeInsets: insets)
-                        .frame(width: gridW, height: gridH)
-                        .offset(x: gridOffsetX, y: gridOffsetY)
-                        .opacity((isLandscape && !wideLayout) || wallDismissing ? 0 : 1)
-
-                    if wideLayout && !wallDismissing {
-                        if showHUD && !isRotating {
-                            landscapeFloatingHUD
-                                .frame(width: safeGeo.size.width, height: safeGeo.size.height, alignment: .bottom)
-                                .transition(.opacity)
-                        }
-                    } else if !isLandscape && !isRotating && !wallDismissing {
+                    if !wideLayout {
                         portraitHeaderBar
                             .frame(width: safeGeo.size.width, height: portraitHeaderH)
 
@@ -5901,18 +6069,46 @@ private struct QuadCameraWallScreen: View {
                             )
                             .offset(y: portraitHeaderH + portraitGridH)
                     }
+
+                    // Single stably-mounted 4-tile canvas rotating 0° <-> 90° on pure 120Hz GPU!
+                    // ZERO window spin, ZERO portrait flash on entry, ZERO crooked list on exit, ZERO stream reconnect!
+                    ZStack {
+                        quadGridCanvas(
+                            width: stageW,
+                            height: stageH,
+                            wideLayout: wideLayout,
+                            safeInsets: wideLayout ? landSafeInsets : EdgeInsets()
+                        )
+                        .frame(width: stageW, height: stageH)
+
+                        if wideLayout && showHUD && !isRotating && pickingSlot == nil {
+                            landscapeFloatingHUD
+                                .padding(.leading, landSafeInsets.leading)
+                                .padding(.trailing, landSafeInsets.trailing)
+                                .frame(width: stageW, height: stageH, alignment: .bottom)
+                                .transition(.opacity)
+                        }
+
+                        if wideLayout, let slotIdx = pickingSlot {
+                            landscapeCameraPickerOverlay(for: slotIdx, safeInsets: landSafeInsets)
+                                .frame(width: stageW, height: stageH)
+                                .transition(.opacity)
+                                .zIndex(30)
+                        }
+                    }
+                    .frame(width: stageW, height: stageH)
+                    .rotationEffect(.degrees(wideLayout ? 90 : 0))
+                    .position(x: stageCenterX, y: stageCenterY)
                 }
                 .frame(width: safeGeo.size.width, height: safeGeo.size.height, alignment: .topLeading)
             }
         }
         .environment(\.colorScheme, .dark)
         .statusBar(hidden: isLandscape)
+        .hideSystemIndicatorsIfNeeded(isLandscape)
         .onAppear {
             FloatingCameraPIPManager.shared.dismiss()
             CameraVLCLogStore.shared.setCapturing(false)
-            if isLandscape {
-                AppOrientationDelegate.setOrientation(.landscape, rotateTo: .landscapeRight)
-            }
             initializeSlots()
             scheduleHUDHideIfNeeded()
         }
@@ -5921,7 +6117,6 @@ private struct QuadCameraWallScreen: View {
             rotateGuardTask?.cancel()
             wallDismissing = true
             CameraVLCLogStore.shared.setCapturing(true)
-            AppOrientationDelegate.setOrientation(.portrait, rotateTo: .portrait)
         }
         .onChange(of: pickingSlot != nil) { isPicking in
             if isPicking {
@@ -5931,7 +6126,7 @@ private struct QuadCameraWallScreen: View {
             }
         }
         .sheet(isPresented: Binding(
-            get: { pickingSlot != nil },
+            get: { !isLandscape && pickingSlot != nil },
             set: { if !$0 { pickingSlot = nil; pickerQuery = "" } }
         )) {
             if let slotIndex = pickingSlot {
@@ -6501,6 +6696,97 @@ private struct QuadCameraWallScreen: View {
         scheduleHUDHideIfNeeded()
     }
 
+    private func landscapeCameraPickerOverlay(for slotIndex: Int, safeInsets: EdgeInsets) -> some View {
+        ZStack(alignment: .trailing) {
+            Color.black.opacity(0.45)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        pickingSlot = nil
+                        pickerQuery = ""
+                    }
+                }
+
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("选择画面 \(slotIndex + 1) 镜头")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            pickingSlot = nil
+                            pickerQuery = ""
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .frame(width: 28, height: 28)
+                            .background(Color.white.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+
+                Divider().overlay(Color.white.opacity(0.12))
+
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(orderedCameras) { cam in
+                            let onlineState = reachability.effectiveOnlineState(for: cam)
+                            let assigned = slotNumberForCamera(cam)
+                            Button {
+                                assign(camera: cam, to: slotIndex)
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    pickingSlot = nil
+                                    pickerQuery = ""
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(onlineState == true ? Color.green : (onlineState == false ? Color.gray : Color.orange))
+                                        .frame(width: 7, height: 7)
+                                    Text(cam.title)
+                                        .font(.caption.weight(assigned != nil ? .semibold : .regular))
+                                        .foregroundStyle(onlineState == false ? .white.opacity(0.48) : .white)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    if let assigned {
+                                        Text("画面 \(assigned)")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(C.bar.opacity(0.85), in: Capsule())
+                                    } else if onlineState == false {
+                                        Text("离线")
+                                            .font(.caption2)
+                                            .foregroundStyle(.white.opacity(0.5))
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 9)
+                                .background(
+                                    slots[slotIndex]?.id == cam.id ? C.bar.opacity(0.28) : Color.white.opacity(0.08),
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(10)
+                }
+            }
+            .frame(width: 290)
+            .frame(maxHeight: .infinity)
+            .background(.ultraThinMaterial)
+            .background(Color.black.opacity(0.72))
+            .padding(.trailing, safeInsets.trailing)
+        }
+    }
+
     private func cameraPickerSheet(for slotIndex: Int) -> some View {
         StackNavigation {
             VStack(spacing: 0) {
@@ -6624,22 +6910,13 @@ private struct QuadCameraWallScreen: View {
     private func toggleOrientation() {
         hudHideTask?.cancel()
         rotateGuardTask?.cancel()
-        isRotating = true
-        isLandscape.toggle()
-        if isLandscape {
-            AppOrientationDelegate.setOrientation(.landscape, rotateTo: .landscapeRight)
-        } else {
-            AppOrientationDelegate.setOrientation(.portrait, rotateTo: .portrait)
+        pickingSlot = nil
+        pickerQuery = ""
+        withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.32)) {
+            isLandscape.toggle()
+            showHUD = true
         }
-        rotateGuardTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 280_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.16)) {
-                isRotating = false
-                showHUD = true
-            }
-            scheduleHUDHideIfNeeded()
-        }
+        scheduleHUDHideIfNeeded()
     }
 
     private func openCameraDetail(_ camera: GenericRow) {
@@ -6647,12 +6924,7 @@ private struct QuadCameraWallScreen: View {
         hudHideTask?.cancel()
         rotateGuardTask?.cancel()
         wallDismissing = true
-        isLandscape = false
-        AppOrientationDelegate.setOrientation(.portrait, rotateTo: .portrait)
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 180_000_000)
-            onOpenDetail(camera)
-        }
+        onOpenDetail(camera)
     }
 
     private func closeWall() {
@@ -6660,12 +6932,7 @@ private struct QuadCameraWallScreen: View {
         hudHideTask?.cancel()
         rotateGuardTask?.cancel()
         wallDismissing = true
-        isLandscape = false
-        AppOrientationDelegate.setOrientation(.portrait, rotateTo: .portrait)
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 180_000_000)
-            onClose()
-        }
+        onClose()
     }
 }
 
