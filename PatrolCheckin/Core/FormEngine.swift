@@ -188,7 +188,16 @@ struct FormView: View {
         var id: Self { self }
     }
 
+    private struct PhotoReviewPresentation: Identifiable {
+        let id = UUID()
+        let mode: WeChatPhotoReviewSheet.Mode
+        let drafts: [UploadPhotoDraft]
+        let initialIndex: Int
+    }
+
     @State private var photoSource: PhotoSource?
+    @State private var pendingBatchReview: [UploadPhotoDraft]?
+    @State private var reviewPresentation: PhotoReviewPresentation?
 
     var body: some View {
         ScrollView {
@@ -242,9 +251,57 @@ struct FormView: View {
         .softScrollEdges(.vertical)
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .keyboardDoneToolbar()
-        .sheet(item: $photoSource) { source in
-            CameraPicker(images: $store.photos, useCamera: source == .camera)
+        .sheet(item: $photoSource, onDismiss: {
+            presentPendingReviewIfReady()
+        }) { source in
+            if source == .camera {
+                SingleCameraDraftPicker(quality: 0.75) { draft in
+                    if let draft { queueReview([draft]) }
+                }
+            } else {
+                OrderedPhotoLibraryPicker(selectionLimit: 0, quality: 0.75) { imported in
+                    if !imported.isEmpty { queueReview(imported) }
+                }
+            }
         }
+        .fullScreenCover(item: $reviewPresentation) { presentation in
+            WeChatPhotoReviewSheet(
+                mode: presentation.mode,
+                drafts: presentation.drafts,
+                initialIndex: presentation.initialIndex,
+                confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
+                onUpdate: { updated in
+                    if presentation.mode == .browseExisting {
+                        store.photos = updated.map(\.image)
+                    }
+                },
+                onConfirm: { finalDrafts in
+                    if presentation.mode == .confirmBatch {
+                        store.photos.append(contentsOf: finalDrafts.map(\.image))
+                    } else {
+                        store.photos = finalDrafts.map(\.image)
+                    }
+                    reviewPresentation = nil
+                },
+                onCancel: {
+                    reviewPresentation = nil
+                }
+            )
+        }
+    }
+
+    private func queueReview(_ batch: [UploadPhotoDraft]) {
+        pendingBatchReview = batch
+        if photoSource == nil {
+            presentPendingReviewIfReady()
+        }
+    }
+
+    private func presentPendingReviewIfReady() {
+        guard photoSource == nil, reviewPresentation == nil,
+              let batch = pendingBatchReview, !batch.isEmpty else { return }
+        pendingBatchReview = nil
+        reviewPresentation = PhotoReviewPresentation(mode: .confirmBatch, drafts: batch, initialIndex: 0)
     }
 
     @ViewBuilder
@@ -373,10 +430,24 @@ struct FormView: View {
                     HStack(spacing: 8) {
                         ForEach(Array(store.photos.enumerated()), id: \.offset) { idx, img in
                             ZStack(alignment: .topTrailing) {
-                                Image(uiImage: img).resizable().scaledToFill()
-                                    .frame(width: 84, height: 84)
-                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                Button { store.photos.remove(at: idx) } label: {
+                                Button {
+                                    let drafts = store.photos.map { UploadPhotoDraft(image: $0) }
+                                    reviewPresentation = PhotoReviewPresentation(
+                                        mode: .browseExisting,
+                                        drafts: drafts,
+                                        initialIndex: idx
+                                    )
+                                } label: {
+                                    Image(uiImage: img).resizable().scaledToFill()
+                                        .frame(width: 84, height: 84)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("预览并编辑第 \(idx + 1) 张照片")
+
+                                Button {
+                                    if store.photos.indices.contains(idx) { store.photos.remove(at: idx) }
+                                } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .foregroundColor(.white)
                                         .background(Circle().fill(Color.black.opacity(0.55)))
@@ -385,9 +456,14 @@ struct FormView: View {
                                 .buttonStyle(.plain)
                             }
                         }
-                        Button { photoSource = .camera } label: {
-                            Image(systemName: "camera.fill")
-                                .font(.system(size: 20)).foregroundColor(C.blue)
+                        Menu {
+                            if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                                Button { photoSource = .camera } label: { Label("拍照", systemImage: "camera") }
+                            }
+                            Button { photoSource = .library } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 22, weight: .semibold)).foregroundColor(C.blue)
                                 .frame(width: 84, height: 84)
                                 .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 .overlay(
@@ -395,10 +471,9 @@ struct FormView: View {
                                         .strokeBorder(C.cardBorder, lineWidth: 0.8)
                                 )
                         }
-                        .buttonStyle(.plain)
                     }
                 }
-                Text("共 \(store.photos.count) 张").font(.system(size: 11)).foregroundColor(C.sub)
+                Text("共 \(store.photos.count) 张（点图可编辑）").font(.system(size: 11)).foregroundColor(C.sub)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

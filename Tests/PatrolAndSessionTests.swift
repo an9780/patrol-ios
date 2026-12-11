@@ -1,5 +1,6 @@
 import CoreLocation
 import Foundation
+import UIKit
 import XCTest
 @testable import PatrolCheckin
 
@@ -420,6 +421,47 @@ final class PatrolAndSessionTests: XCTestCase {
         configuration.protocolClasses = [SessionStub.self]
         let session = URLSession(configuration: configuration)
         return (Net(session: session, base: "https://patrol-test.invalid"), session)
+    }
+
+    func testPhotoDraftDeduplicationAndEditGeometry() async {
+        func makeSolidImage(size: CGSize, color: UIColor) -> UIImage {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+                color.setFill()
+                ctx.fill(CGRect(origin: .zero, size: size))
+            }
+        }
+
+        let redImage = makeSolidImage(size: CGSize(width: 400, height: 200), color: .red)
+        let blueImage = makeSolidImage(size: CGSize(width: 400, height: 200), color: .blue)
+
+        let d1 = await UploadPhotoDraft.make(from: redImage, assetID: "asset-1")
+        let d1DuplicateSameAsset = await UploadPhotoDraft.make(from: blueImage, assetID: "asset-1")
+        let d1DuplicateSameBytes = await UploadPhotoDraft.make(from: redImage, assetID: nil)
+        let d2 = await UploadPhotoDraft.make(from: blueImage, assetID: "asset-2")
+
+        let batch = UploadPhotoDraft.deduplicate(
+            incoming: [d1, d1DuplicateSameAsset, d1DuplicateSameBytes, d2],
+            existing: []
+        )
+        XCTAssertEqual(batch.accepted.count, 2)
+        XCTAssertEqual(batch.skipped, 2)
+
+        let secondRound = UploadPhotoDraft.deduplicate(
+            incoming: [d1DuplicateSameBytes, d2],
+            existing: batch.accepted
+        )
+        XCTAssertEqual(secondRound.accepted.count, 0)
+        XCTAssertEqual(secondRound.skipped, 2)
+
+        let rotated = redImage.rotated90Clockwise()
+        XCTAssertEqual(Int(rotated.size.width), 200)
+        XCTAssertEqual(Int(rotated.size.height), 400)
+
+        let cropped = redImage.cropped(normalizedRect: CGRect(x: 0.25, y: 0.0, width: 0.5, height: 0.5))
+        XCTAssertEqual(Int(cropped.size.width), 200)
+        XCTAssertEqual(Int(cropped.size.height), 100)
     }
 }
 

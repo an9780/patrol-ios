@@ -680,26 +680,29 @@ struct CameraPicker: UIViewControllerRepresentable {
 
     final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
         let parent: CameraPicker
+        private var didFinish = false
         init(_ parent: CameraPicker) { self.parent = parent }
 
         func imagePickerController(_ picker: UIImagePickerController,
                                    didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            guard !didFinish else { return }
+            didFinish = true
             let parent = self.parent
-            if let img = info[.originalImage] as? UIImage {
-                Task { @MainActor in
-                    // 在后台线程缩放，避免大图阻塞主线程
-                    let resized = await Task.detached(priority: .userInitiated) {
-                        img.resized(maxSide: 1600)
-                    }.value
-                    parent.images.append(resized)
-                    parent.dismiss()
-                }
-            } else {
-                parent.dismiss()
+            let img = info[.originalImage] as? UIImage
+            // 立即关闭拍摄/相册面板，杜绝连点「使用照片」造成重复追加
+            parent.dismiss()
+            guard let img else { return }
+            Task { @MainActor in
+                let resized = await Task.detached(priority: .userInitiated) {
+                    img.normalizedUpForEditing(maxSide: 1600)
+                }.value
+                parent.images.append(resized)
             }
         }
 
         func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            guard !didFinish else { return }
+            didFinish = true
             parent.dismiss()
         }
     }

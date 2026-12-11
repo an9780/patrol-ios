@@ -252,8 +252,9 @@ struct FaultAuditScreen: View {
     @State private var activeSheet: ActiveSheet?
     @State private var importingAttachments = false
     @State private var attachments: [PendingAttachment] = []
-    @State private var photos: [PendingPhoto] = []
-    @State private var photoPreview: PendingPhoto?
+    @State private var photos: [UploadPhotoDraft] = []
+    @State private var pendingBatchReview: [UploadPhotoDraft]?
+    @State private var reviewPresentation: PhotoReviewPresentation?
     @State private var uploadedCount = 0
     @State private var choosingParts = false
     @State private var flow: [WorkOrderFlowEntry] = []
@@ -265,20 +266,16 @@ struct FaultAuditScreen: View {
         let url: URL
     }
 
-    private struct PendingPhoto: Identifiable {
+    private struct PhotoReviewPresentation: Identifiable {
         let id = UUID()
-        let image: UIImage
+        let mode: WeChatPhotoReviewSheet.Mode
+        let drafts: [UploadPhotoDraft]
+        let initialIndex: Int
     }
 
     private enum ActiveSheet: String, Identifiable {
         case transfer, handler, camera, library
         var id: Self { self }
-    }
-
-    private var selectedImages: Binding<[UIImage]> {
-        Binding(get: { photos.map(\.image) }, set: { images in
-            photos.append(contentsOf: images.dropFirst(photos.count).map { PendingPhoto(image: $0) })
-        })
     }
 
     private var task: [String: Any] { Net.dict(order.raw["task"]) }
@@ -374,7 +371,9 @@ struct FaultAuditScreen: View {
         .task(id: recordID) {
             if node == .audit, flow.isEmpty { await loadFlow() }
         }
-        .sheet(item: $activeSheet) { sheet in
+        .sheet(item: $activeSheet, onDismiss: {
+            presentPendingReviewIfReady()
+        }) { sheet in
             switch sheet {
             case .transfer:
                 UserPickerScreen(multiple: false) { transfer = $0.first }
@@ -383,13 +382,42 @@ struct FaultAuditScreen: View {
                     selectedHandler = $0.first
                 }
             case .camera:
-                CameraPicker(images: selectedImages, useCamera: true)
+                SingleCameraDraftPicker(quality: 0.75) { draft in
+                    if let draft { handleImportedBatch([draft]) }
+                }
             case .library:
-                CameraPicker(images: selectedImages, useCamera: false)
+                OrderedPhotoLibraryPicker(selectionLimit: 0, quality: 0.75) { imported in
+                    handleImportedBatch(imported)
+                }
             }
         }
-        .fullScreenCover(item: $photoPreview) { photo in
-            ZoomableImageViewer(image: photo.image) { photoPreview = nil }
+        .fullScreenCover(item: $reviewPresentation) { presentation in
+            WeChatPhotoReviewSheet(
+                mode: presentation.mode,
+                drafts: presentation.drafts,
+                initialIndex: presentation.initialIndex,
+                confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
+                onUpdate: { updated in
+                    if presentation.mode == .browseExisting {
+                        photos = updated
+                    }
+                },
+                onConfirm: { finalDrafts in
+                    if presentation.mode == .confirmBatch {
+                        let deduped = UploadPhotoDraft.deduplicate(incoming: finalDrafts, existing: photos)
+                        if deduped.skipped > 0 {
+                            app.show("已自动跳过 \(deduped.skipped) 张重复照片")
+                        }
+                        photos.append(contentsOf: deduped.accepted)
+                    } else {
+                        photos = finalDrafts
+                    }
+                    reviewPresentation = nil
+                },
+                onCancel: {
+                    reviewPresentation = nil
+                }
+            )
         }
         .push(isPresented: $choosingParts) {
             WorkOrderPartsScreen()
@@ -555,14 +583,20 @@ struct FaultAuditScreen: View {
                         .buttonStyle(.borderless)
                 }
             }
-            ForEach(photos) { photo in
+            ForEach(Array(photos.enumerated()), id: \.element.id) { index, photo in
                 HStack {
-                    Button { photoPreview = photo } label: {
+                    Button {
+                        reviewPresentation = PhotoReviewPresentation(
+                            mode: .browseExisting,
+                            drafts: photos,
+                            initialIndex: index
+                        )
+                    } label: {
                         HStack {
                             Image(uiImage: photo.image).resizable().scaledToFill()
                                 .frame(width: 38, height: 38)
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            Text("查看照片")
+                            Text(photo.isEdited ? "查看 / 编辑照片（已编辑）" : "查看 / 编辑照片")
                         }
                     }
                     .buttonStyle(.borderless)
@@ -765,9 +799,35 @@ struct FaultAuditScreen: View {
         String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)
     }
 
-    private func uploadPhoto(_ photo: PendingPhoto, taskID: String) async throws {
-        let data = try await UIImage.uploadJPEGs([photo.image], quality: 0.75)
-        guard let image = data.first else { throw APIError.message("无法读取所选照片") }
+    private func handleImportedBatch(_ imported: [UploadPhotoDraft]) {
+        guard !imported.isEmpty else { return }
+        let deduped = UploadPhotoDraft.deduplicate(incoming: imported, existing: photos)
+        if deduped.skipped > 0 {
+            app.show("已自动跳过 \(deduped.skipped) 张重复照片")
+        }
+        guard !deduped.accepted.isEmpty else { return }
+        pendingBatchReview = deduped.accepted
+        if activeSheet == nil {
+            presentPendingReviewIfReady()
+        }
+    }
+
+    private func presentPendingReviewIfReady() {
+        guard activeSheet == nil, reviewPresentation == nil,
+              let batch = pendingBatchReview, !batch.isEmpty else { return }
+        pendingBatchReview = nil
+        reviewPresentation = PhotoReviewPresentation(mode: .confirmBatch, drafts: batch, initialIndex: 0)
+    }
+
+    private func uploadPhoto(_ photo: UploadPhotoDraft, taskID: String) async throws {
+        let image: Data
+        if let cached = photo.jpegData {
+            image = cached
+        } else {
+            let data = try await UIImage.uploadJPEGs([photo.image], quality: 0.75)
+            guard let first = data.first else { throw APIError.message("无法读取所选照片") }
+            image = first
+        }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("工单照片-\(photo.id.uuidString).jpg")
         try image.write(to: url, options: .atomic)
         defer { try? FileManager.default.removeItem(at: url) }

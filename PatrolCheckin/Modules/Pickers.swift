@@ -1,3 +1,4 @@
+import Photos
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -196,9 +197,10 @@ struct MultiPhotoLibraryPicker: UIViewControllerRepresentable {
     @Environment(\.dismiss) private var dismiss
 
     func makeUIViewController(context: Context) -> PHPickerViewController {
-        var config = PHPickerConfiguration()
+        var config = PHPickerConfiguration(photoLibrary: .shared())
         config.filter = .images
         config.selectionLimit = selectionLimit
+        config.selection = .ordered
         let picker = PHPickerViewController(configuration: config)
         picker.delegate = context.coordinator
         return picker
@@ -209,54 +211,80 @@ struct MultiPhotoLibraryPicker: UIViewControllerRepresentable {
 
     final class Coordinator: NSObject, PHPickerViewControllerDelegate {
         let parent: MultiPhotoLibraryPicker
+        private var didFinish = false
         init(parent: MultiPhotoLibraryPicker) { self.parent = parent }
 
         func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-            let providers = results.map(\.itemProvider).filter { $0.canLoadObject(ofClass: UIImage.self) }
+            guard !didFinish else { return }
+            didFinish = true
+            let entries: [(assetID: String?, provider: NSItemProvider)] = results.compactMap { result in
+                guard result.itemProvider.canLoadObject(ofClass: UIImage.self) else { return nil }
+                return (result.assetIdentifier, result.itemProvider)
+            }
             let onPick = parent.onPick
             parent.dismiss()
-            guard !providers.isEmpty else { return }
+            guard !entries.isEmpty else { return }
             Task { @MainActor in
-                var loaded: [UIImage] = []
-                for provider in providers {
+                var drafts: [UploadPhotoDraft] = []
+                for entry in entries {
                     let image: UIImage? = await withCheckedContinuation { continuation in
-                        _ = provider.loadObject(ofClass: UIImage.self) { object, _ in
+                        _ = entry.provider.loadObject(ofClass: UIImage.self) { object, _ in
                             continuation.resume(returning: object as? UIImage)
                         }
                     }
                     if let image {
-                        let resized = await Task.detached(priority: .userInitiated) {
-                            image.resized(maxSide: 1600)
-                        }.value
-                        loaded.append(resized)
+                        let draft = await UploadPhotoDraft.make(from: image, assetID: entry.assetID, quality: 0.72)
+                        drafts.append(draft)
                     }
                 }
-                if !loaded.isEmpty {
-                    onPick(loaded)
+                let deduped = UploadPhotoDraft.deduplicate(incoming: drafts, existing: [])
+                if !deduped.accepted.isEmpty {
+                    onPick(deduped.accepted.map(\.image))
                 }
             }
         }
     }
 }
 
-/// 120dp 高的图片网格（对应 GridView）
+/// 120dp 高的图片网格（对应 GridView，支持微信风格选图预览与编辑）
 struct PhotoGrid: View {
     private enum Source: String, Identifiable {
         case camera, library
         var id: String { rawValue }
     }
 
+    private struct ReviewPresentation: Identifiable {
+        let id = UUID()
+        let mode: WeChatPhotoReviewSheet.Mode
+        let drafts: [UploadPhotoDraft]
+        let initialIndex: Int
+    }
+
     @Binding var photos: [UIImage]
     @State private var photoSource: Source?
+    @State private var pendingBatchReview: [UploadPhotoDraft]?
+    @State private var reviewPresentation: ReviewPresentation?
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(Array(photos.enumerated()), id: \.offset) { idx, img in
                     ZStack(alignment: .topTrailing) {
-                        Image(uiImage: img).resizable().scaledToFill()
-                            .frame(width: 100, height: 100)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        Button {
+                            let existingDrafts = photos.map { UploadPhotoDraft(image: $0) }
+                            reviewPresentation = ReviewPresentation(
+                                mode: .browseExisting,
+                                drafts: existingDrafts,
+                                initialIndex: idx
+                            )
+                        } label: {
+                            Image(uiImage: img).resizable().scaledToFill()
+                                .frame(width: 100, height: 100)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("预览并编辑第 \(idx + 1) 张照片")
+
                         Button {
                             if photos.indices.contains(idx) { photos.remove(at: idx) }
                         } label: {
@@ -297,15 +325,57 @@ struct PhotoGrid: View {
             }
             .padding(.horizontal, 8)
         }
-        .sheet(item: $photoSource) { source in
+        .sheet(item: $photoSource, onDismiss: {
+            presentPendingReviewIfReady()
+        }) { source in
             if source == .camera {
-                CameraPicker(images: $photos, useCamera: true)
+                SingleCameraDraftPicker(quality: 0.72) { draft in
+                    if let draft { queueReview([draft]) }
+                }
             } else {
-                MultiPhotoLibraryPicker { picked in
-                    photos.append(contentsOf: picked)
+                OrderedPhotoLibraryPicker(selectionLimit: 0, quality: 0.72) { imported in
+                    if !imported.isEmpty { queueReview(imported) }
                 }
             }
         }
+        .fullScreenCover(item: $reviewPresentation) { presentation in
+            WeChatPhotoReviewSheet(
+                mode: presentation.mode,
+                drafts: presentation.drafts,
+                initialIndex: presentation.initialIndex,
+                confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
+                onUpdate: { updated in
+                    if presentation.mode == .browseExisting {
+                        photos = updated.map(\.image)
+                    }
+                },
+                onConfirm: { finalDrafts in
+                    if presentation.mode == .confirmBatch {
+                        photos.append(contentsOf: finalDrafts.map(\.image))
+                    } else {
+                        photos = finalDrafts.map(\.image)
+                    }
+                    reviewPresentation = nil
+                },
+                onCancel: {
+                    reviewPresentation = nil
+                }
+            )
+        }
+    }
+
+    private func queueReview(_ batch: [UploadPhotoDraft]) {
+        pendingBatchReview = batch
+        if photoSource == nil {
+            presentPendingReviewIfReady()
+        }
+    }
+
+    private func presentPendingReviewIfReady() {
+        guard photoSource == nil, reviewPresentation == nil,
+              let batch = pendingBatchReview, !batch.isEmpty else { return }
+        pendingBatchReview = nil
+        reviewPresentation = ReviewPresentation(mode: .confirmBatch, drafts: batch, initialIndex: 0)
     }
 }
 
