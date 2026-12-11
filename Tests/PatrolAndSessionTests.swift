@@ -341,6 +341,80 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertFalse(ph[0].isExceeded(by: 7.4))
     }
 
+    func testAIClientParsesOpenAIStreamDeltaAndNonStreamPayload() {
+        let sse = #"{"choices":[{"delta":{"content":"出水COD正常"}}]}"#
+        XCTAssertEqual(AIClient.extractStreamDelta(from: sse), "出水COD正常")
+        let full = Data(#"{"choices":[{"message":{"content":"建议维持当前PAC投加量"}}]}"#.utf8)
+        XCTAssertEqual(AIClient.extractNonStreamText(from: full), "建议维持当前PAC投加量")
+        XCTAssertEqual(AIVoiceEngine.stripMarkdownForSpeech("**【结论】** 正常 `COD`"), "，结论： 正常 COD")
+    }
+
+    func testAIOfflineAnalyzerDetectsDeadSensorFlatlineAndGB18918Exceedance() {
+        let base = Date(timeIntervalSince1970: 1_767_249_000)
+        let flatSamples = (0..<8).map { idx in
+            (time: base.addingTimeInterval(Double(idx) * 1800), value: 55.2)
+        }
+        let codLimit = SCADALimitPresets.presets(for: "出水 COD").first
+        let report = AIOfflineRuleAnalyzer.detectCurveAnomalies(seriesName: "出水 COD", samples: flatSamples, limit: codLimit)
+        XCTAssertTrue(report.hasDeadFlatline)
+        XCTAssertEqual(report.exceedanceCount, 8)
+
+        let health = AIOfflineRuleAnalyzer.analyzePlantReadings(
+            plantName: "示范厂",
+            readings: [
+                .quality: [
+                    .init(pointId: "1", name: "出水 COD", value: "58.4 mg/l", digital: false),
+                    .init(pointId: "2", name: "出水 氨氮", value: "1.2 mg/l", digital: false)
+                ]
+            ]
+        )
+        XCTAssertEqual(health.exceeded.count, 1)
+        XCTAssertEqual(health.normalCount, 1)
+    }
+
+    func testAIFaultMemoryMatchesRelevantPlantCases() {
+        let pool = [
+            AIFaultMemoryRecord(id: "1", unitId: "plant-a", plantName: "A厂", sectionName: "提升泵房",
+                                equipmentName: "2#潜污泵", symptom: "电流突增跳闸伴随异响",
+                                resolution: "清理叶轮缠绕纤维杂物后恢复正常", recordedAt: "2026-10-01"),
+            AIFaultMemoryRecord(id: "2", unitId: "plant-a", plantName: "A厂", sectionName: "二沉池",
+                                equipmentName: "刮泥机", symptom: "行车限位开关松动",
+                                resolution: "紧固限位开关并复位", recordedAt: "2026-10-05"),
+            AIFaultMemoryRecord(id: "3", unitId: "plant-b", plantName: "B厂", sectionName: "提升泵房",
+                                equipmentName: "2#潜污泵", symptom: "电流突增跳闸",
+                                resolution: "更换电容", recordedAt: "2026-10-08")
+        ]
+        let hits = AIFaultMemoryStore.matchCases(in: pool, unitId: "plant-a", query: "2#潜污泵电流偏高异响", limit: 2)
+        XCTAssertEqual(hits.first?.id, "1")
+        XCTAssertFalse(hits.contains { $0.unitId == "plant-b" })
+    }
+
+    func testDigitalPlantClassifiesStagesAndInterpolates24hTimeLapse() {
+        XCTAssertEqual(DigitalPlantStore.classifyStage(for: "出水 COD"), .effluent)
+        XCTAssertEqual(DigitalPlantStore.classifyStage(for: "好氧池溶解氧"), .biochemical)
+        XCTAssertEqual(DigitalPlantStore.classifyStage(for: "液体PAC加药泵"), .advanced)
+        XCTAssertEqual(DigitalPlantStore.classifyStage(for: "二沉池回流泵"), .clarifier)
+
+        let t0 = Date(timeIntervalSince1970: 1_767_200_000)
+        let t1 = t0.addingTimeInterval(3600)
+        let series = [(time: t0, value: 10.0), (time: t1, value: 20.0)]
+        let mid = DigitalPlantStore.interpolateValue(in: series, at: t0.addingTimeInterval(1800))
+        XCTAssertEqual(mid, 15.0, accuracy: 0.001)
+    }
+
+    func testIronManHUDParsesSeverityTagsAccurately() {
+        let sample = """
+        [高危] 池面异常浮渣：生化池东侧堆积大量褐色粘稠泡沫
+        [关注] 液位偏高：集水井接近高液位警戒线
+        [正常] 安全护栏：现场照明与护栏完好
+        """
+        let tags = IronManHUDScanView.parseHUDTags(from: sample)
+        XCTAssertEqual(tags.count, 3)
+        XCTAssertEqual(tags[0].severity.label, "高危")
+        XCTAssertEqual(tags[0].title, "池面异常浮渣")
+        XCTAssertEqual(tags[2].severity.label, "正常")
+    }
+
     @MainActor
     private func makeNetwork() -> (Net, URLSession) {
         SessionStub.fixture = SessionFixture()

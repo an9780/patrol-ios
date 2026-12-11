@@ -39,6 +39,8 @@ struct FaultReportScreen: View {
     @State private var message: String?
     @State private var showSectionPicker = false
     @State private var showEquPicker = false
+    @State private var aiContext: AICopilotContext? = nil
+    @State private var hudScanImage: UIImage? = nil
 
     init(
         patrolRecordID: String = "",
@@ -110,6 +112,23 @@ struct FaultReportScreen: View {
         .fullScreenCover(item: $previewItem) { item in
             ZoomableImageViewer(image: item.image) { previewItem = nil }
         }
+        .sheet(item: $aiContext) { ctx in
+            AICopilotSheet(context: ctx)
+        }
+        .fullScreenCover(isPresented: Binding(get: { hudScanImage != nil }, set: { if !$0 { hudScanImage = nil } })) {
+            if let img = hudScanImage {
+                IronManHUDScanView(
+                    image: img,
+                    unitId: targetUnit,
+                    plantName: targetUnitName,
+                    sourceTitle: equipmentName.isEmpty ? (sections.first { $0.id == sectionId }?.name ?? "异常现场") : equipmentName,
+                    contextHint: description.isEmpty ? "异常上报现场拍照识别" : description,
+                    onApplyFaultReport: { text, _ in
+                        description = text
+                    }
+                )
+            }
+        }
         .task(id: targetUnit) {
             if loadedSectionsUnit == targetUnit && !sections.isEmpty { return }
             loadedSectionsUnit = targetUnit
@@ -151,6 +170,39 @@ struct FaultReportScreen: View {
                         Text("填写异常描述").foregroundStyle(.secondary)
                             .padding(.top, 8).padding(.leading, 5).allowsHitTesting(false)
                     }
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        Haptics.selection()
+                        openFaultAICopilot()
+                    } label: {
+                        Label("AI 诊断生成描述", systemImage: "sparkles")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                LinearGradient(colors: [Color(hex: 0x3B82F6), Color(hex: 0x4F46E5)], startPoint: .leading, endPoint: .trailing),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.borderless)
+
+                    if let firstPhoto = photos.first {
+                        Button {
+                            Haptics.selection()
+                            hudScanImage = firstPhoto
+                        } label: {
+                            Label("极光扫描首图", systemImage: "scope")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color(hex: 0x0EA5E9))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color(hex: 0x0EA5E9).opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    Spacer()
                 }
             }
             Section("故障设备") {
@@ -312,11 +364,51 @@ struct FaultReportScreen: View {
                 }
             }
             Haptics.success()
+            let secName = sections.first { $0.id == sectionId }?.name ?? initialSectionName
+            AIFaultMemoryStore.shared.recordCase(
+                id: reportId,
+                unitId: targetUnit,
+                plantName: targetUnitName,
+                sectionName: secName,
+                equipmentName: equipmentName,
+                symptom: description.trimmingCharacters(in: .whitespacesAndNewlines),
+                resolution: "",
+                recordedAt: app.date
+            )
             app.show("异常上报成功")
             dismiss()
         } catch {
             message = saved ? "工单已保存，附件上传失败。\(error.localizedDescription)" : error.localizedDescription
         }
+    }
+
+    private func openFaultAICopilot() {
+        let secName = sections.first { $0.id == sectionId }?.name ?? initialSectionName
+        var ctxLines = ["厂区：\(targetUnitName)"]
+        if !secName.isEmpty { ctxLines.append("工艺段：\(secName)") }
+        if !equipmentName.isEmpty { ctxLines.append("故障设备：\(equipmentName)（编号：\(equipmentCode)）") }
+        if !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            ctxLines.append("已填文字描述：\(description)")
+        }
+        if !photos.isEmpty { ctxLines.append("已附现场照片：\(photos.count) 张") }
+
+        aiContext = AICopilotContext(
+            unitId: targetUnit,
+            plantName: targetUnitName,
+            sceneTitle: "AI 异常诊断 & 自动填单",
+            structuredData: ctxLines.joined(separator: "\n"),
+            initialImages: photos,
+            quickActions: [
+                AIQuickAction(title: "拍图自动写规范描述", icon: "text.badge.star", prompt: "请结合现场照片和当前工艺段/设备信息，直接输出一段规范、简明（60~120字）的异常上报工单描述，包含现象、疑似原因和紧急程度，方便我一键填入工单。", prefersCameraPhoto: photos.isEmpty),
+                AIQuickAction(title: "泡沫/污泥工艺诊断", icon: "aqi.medium", prompt: "请重点诊断照片中的泡沫颜色/粘稠度或活性污泥状态，判断是丝状菌膨胀、进水表面活性剂冲击还是污泥老化，并给出现场处置建议。", prefersCameraPhoto: photos.isEmpty),
+                AIQuickAction(title: "机电渗漏/异响排查", icon: "wrench.and.screwdriver.fill", prompt: "请判断设备外观是否存在渗漏、锈蚀、过热或机械异常，列出优先排查步骤和需准备的备件。", prefersCameraPhoto: photos.isEmpty)
+            ],
+            autoRunActionIndex: photos.isEmpty ? nil : 0,
+            applyButtonTitle: "一键填入异常描述",
+            onApplyResult: { answer in
+                description = answer
+            }
+        )
     }
 }
 

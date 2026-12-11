@@ -415,18 +415,6 @@ extension View {
         }
     }
 
-    /// Explicitly marks root tab views as showing the native `TabView` tab bar (prevents iOS 18–27 Liquid Glass TabBar pop-back flicker/stuck-hidden bugs).
-    @ViewBuilder
-    func showTabBar() -> some View {
-        if #available(iOS 18.0, *) {
-            toolbarVisibility(.visible, for: .tabBar)
-        } else if #available(iOS 16.0, *) {
-            toolbar(.visible, for: .tabBar)
-        } else {
-            self
-        }
-    }
-
     /// Consistently hides the system navigation bar using modern toolbar API on iOS 16–27 (avoids mixing deprecated `.navigationBarHidden(true)` with `.toolbarVisibility` on iOS 26/27).
     @ViewBuilder
     func hideSystemNavBar() -> some View {

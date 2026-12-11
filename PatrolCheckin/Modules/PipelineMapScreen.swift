@@ -200,6 +200,15 @@ struct PipelineMapScreen: View {
     @State private var plantDatum: PlantCoordinateDatum = .wgs84
     @State private var navTarget: MapNavigationTarget?
     @State private var showNavChooser = false
+    private struct PipelineAIFaultDraft: Identifiable {
+        let id = UUID()
+        let text: String
+        let image: UIImage
+    }
+    @State private var aiPipelinePhotoPicker: QuickPhotoSource? = nil
+    @State private var aiPipelinePickedPhotos: [UIImage] = []
+    @State private var aiPipelineHUDImage: UIImage? = nil
+    @State private var aiPipelineReportDraft: PipelineAIFaultDraft? = nil
 
     private let patrolRoot = "SIPAIIS_Patrol/timeEfficiency"
 
@@ -463,6 +472,38 @@ struct PipelineMapScreen: View {
             uploadedPhotoCount = 0
             await loadRecords(for: planID)
         }
+        .sheet(item: $aiPipelinePhotoPicker) { source in
+            CameraPicker(images: $aiPipelinePickedPhotos, useCamera: source == .camera)
+        }
+        .onChange(of: aiPipelinePickedPhotos.count) { count in
+            if count > 0, let first = aiPipelinePickedPhotos.first {
+                aiPipelinePickedPhotos = []
+                aiPipelineHUDImage = first
+            }
+        }
+        .fullScreenCover(isPresented: Binding(get: { aiPipelineHUDImage != nil }, set: { if !$0 { aiPipelineHUDImage = nil } })) {
+            if let img = aiPipelineHUDImage {
+                let targetName = selectedFeature?.name ?? activePlant
+                IronManHUDScanView(
+                    image: img,
+                    unitId: activeUnit,
+                    plantName: activePlant,
+                    sourceTitle: "管网巡检 · \(targetName)",
+                    contextHint: "市政污水管网破损、冒溢、沉陷或检查井隐患拍图定级与抢修机具建议（请列出建议调配机具如吸污车/高压清洗车/封堵气囊/发电机/潜水泵）",
+                    onApplyFaultReport: { text, snap in
+                        aiPipelineReportDraft = PipelineAIFaultDraft(text: text, image: snap)
+                    }
+                )
+            }
+        }
+        .push(item: $aiPipelineReportDraft) { draft in
+            FaultReportScreen(
+                unitOverride: activeUnit,
+                unitNameOverride: activePlant,
+                initialDescription: draft.text,
+                initialPhotos: [draft.image]
+            )
+        }
     }
 
     // MARK: - 顶栏右侧操作
@@ -526,7 +567,7 @@ struct PipelineMapScreen: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .liquidGlassChrome(in: RoundedRectangle(cornerRadius: 12, style: .continuous), shadowOpacity: 0.12)
+        .liquidGlassChrome(in: RoundedRectangle(cornerRadius: 12, style: .continuous), tint: C.surface.opacity(0.68), shadowOpacity: 0.14)
     }
 
     private func legendDot(color: Color, title: String) -> some View {
@@ -580,6 +621,34 @@ struct PipelineMapScreen: View {
                 }
                 .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
                 .accessibilityLabel("定位到当前位置")
+
+                if !locationOnly {
+                    Menu {
+                        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                            Button { aiPipelinePhotoPicker = .camera } label: {
+                                Label("拍照 AI 管网定级", systemImage: "camera")
+                            }
+                        }
+                        Button { aiPipelinePhotoPicker = .library } label: {
+                            Label("选图 AI 管网定级", systemImage: "photo.on.rectangle")
+                        }
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 13.5, weight: .bold))
+                            Text("AI定级")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .foregroundColor(.white)
+                        .frame(width: 40, height: 42)
+                        .background(
+                            LinearGradient(colors: [Color(hex: 0x3B82F6), Color(hex: 0x4F46E5)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .shadow(color: Color(hex: 0x4F46E5).opacity(0.35), radius: 5, y: 2)
+                    }
+                    .accessibilityLabel("AI 管网破损冒溢拍图定级")
+                }
 
                 Button {
                     Haptics.selection()
@@ -709,7 +778,7 @@ struct PipelineMapScreen: View {
             }
         }
         .padding(12)
-        .liquidGlassChrome(in: RoundedRectangle(cornerRadius: 16, style: .continuous), shadowOpacity: 0.14)
+        .liquidGlassChrome(in: RoundedRectangle(cornerRadius: 16, style: .continuous), tint: C.surface.opacity(0.76), shadowOpacity: 0.16)
     }
 
     // MARK: - 厂区位置模式底卡
@@ -813,7 +882,7 @@ struct PipelineMapScreen: View {
             content()
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
-                .liquidGlassChrome(in: RoundedRectangle(cornerRadius: 20, style: .continuous), shadowOpacity: 0.14)
+                .liquidGlassChrome(in: RoundedRectangle(cornerRadius: 20, style: .continuous), tint: C.surface.opacity(0.76), shadowOpacity: 0.16)
                 .padding(.horizontal, 10)
                 .padding(.bottom, 8)
         } else {
@@ -1688,6 +1757,7 @@ private struct PipelineMap: UIViewRepresentable {
             coordinator.lastID = data.id
             coordinator.completed = completed
             coordinator.selectedFeatureID = selectedFeatureID
+            coordinator.useLargePinMarkers = data.lines.isEmpty && data.points.count <= 3
             coordinator.completedOverlays = []
             coordinator.selectedOverlays = []
             coordinator.overlayFeatures = []
@@ -1719,6 +1789,7 @@ private struct PipelineMap: UIViewRepresentable {
 
             coordinator.completed = completed
             coordinator.selectedFeatureID = selectedFeatureID
+            coordinator.useLargePinMarkers = data.lines.isEmpty && data.points.count <= 3
             coordinator.completedOverlays = []
             coordinator.selectedOverlays = []
 
@@ -1737,13 +1808,14 @@ private struct PipelineMap: UIViewRepresentable {
                 guard let marker = ann as? MKPointAnnotation,
                       let feature = coordinator.annotationToFeature[ObjectIdentifier(marker)],
                       changedIDs.contains(feature.id),
-                      let view = map.view(for: marker) as? MKMarkerAnnotationView else { continue }
-                if feature.id == selectedFeatureID {
-                    view.markerTintColor = .systemOrange
-                } else if completed.contains(feature.id) {
-                    view.markerTintColor = .systemGreen
+                      let view = map.view(for: marker) else { continue }
+                let isSelected = feature.id == selectedFeatureID
+                let isDone = completed.contains(feature.id)
+                let color: UIColor = isSelected ? .systemOrange : (isDone ? .systemGreen : .systemBlue)
+                if let markerView = view as? MKMarkerAnnotationView {
+                    markerView.markerTintColor = color
                 } else {
-                    view.markerTintColor = .systemBlue
+                    coordinator.styleNodeView(view, color: color, selected: isSelected)
                 }
             }
         }
@@ -1783,6 +1855,7 @@ private struct PipelineMap: UIViewRepresentable {
         var lastFocusID: UUID?
         var completed: Set<String> = []
         var selectedFeatureID: String?
+        var useLargePinMarkers = false
         var completedOverlays: Set<ObjectIdentifier> = []
         var selectedOverlays: Set<ObjectIdentifier> = []
         var overlayFeatures: [(MKOverlay, PipelineMapData.Feature)] = []
@@ -1834,24 +1907,67 @@ private struct PipelineMap: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
             if annotation is MKUserLocation { return nil }
-            let identifier = "PipelinePointMarker"
-            let view = (mapView.dequeueReusableAnnotationView(withIdentifier: identifier) as? MKMarkerAnnotationView)
-                ?? MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: identifier)
+            let marker = annotation as? MKPointAnnotation
+            let feature = marker.flatMap { annotationToFeature[ObjectIdentifier($0)] }
+            let isSelected = feature?.id == selectedFeatureID
+            let isDone = feature.map { completed.contains($0.id) } ?? false
+            let color: UIColor = isSelected ? .systemOrange : (isDone ? .systemGreen : .systemBlue)
+
+            if useLargePinMarkers {
+                let identifier = "PipelinePlantPin"
+                let view = (mapView.dequeueReusableAnnotationView(withIdentifier: identifier) as? MKMarkerAnnotationView)
+                    ?? MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: identifier)
+                view.annotation = annotation
+                view.canShowCallout = false
+                view.displayPriority = .required
+                view.markerTintColor = color
+                view.glyphImage = UIImage(systemName: "building.2.fill")
+                return view
+            }
+
+            let identifier = "PipelineCompactDot"
+            let view = mapView.dequeueReusableAnnotationView(withIdentifier: identifier)
+                ?? MKAnnotationView(annotation: annotation, reuseIdentifier: identifier)
             view.annotation = annotation
             view.canShowCallout = false
-            view.displayPriority = .defaultHigh
-            if let marker = annotation as? MKPointAnnotation,
-               let feature = annotationToFeature[ObjectIdentifier(marker)] {
-                if feature.id == selectedFeatureID {
-                    view.markerTintColor = .systemOrange
-                } else if completed.contains(feature.id) {
-                    view.markerTintColor = .systemGreen
-                } else {
-                    view.markerTintColor = .systemBlue
-                }
-                view.glyphImage = UIImage(systemName: "drop.fill")
-            }
+            view.displayPriority = .required
+            view.collisionMode = .circle
+            styleNodeView(view, color: color, selected: isSelected)
             return view
+        }
+
+        func styleNodeView(_ view: MKAnnotationView, color: UIColor, selected: Bool) {
+            view.image = Self.nodeDotImage(color: color, selected: selected)
+            view.zPriority = selected ? .max : .defaultUnselected
+            view.centerOffset = .zero
+        }
+
+        private static var dotCache: [String: UIImage] = [:]
+
+        private static func nodeDotImage(color: UIColor, selected: Bool) -> UIImage {
+            let key = "\(color.description)|\(selected)"
+            if let cached = dotCache[key] { return cached }
+            let diameter: CGFloat = selected ? 20 : 11
+            let pad: CGFloat = selected ? 6 : 3
+            let canvas = CGSize(width: diameter + pad * 2, height: diameter + pad * 2)
+            let img = UIGraphicsImageRenderer(size: canvas).image { ctx in
+                let cg = ctx.cgContext
+                if selected {
+                    let haloRect = CGRect(x: 1, y: 1, width: canvas.width - 2, height: canvas.height - 2)
+                    cg.setFillColor(color.withAlphaComponent(0.28).cgColor)
+                    cg.fillEllipse(in: haloRect)
+                }
+                let circleRect = CGRect(x: pad, y: pad, width: diameter, height: diameter)
+                cg.setShadow(offset: CGSize(width: 0, height: 1), blur: 2.5, color: UIColor.black.withAlphaComponent(0.38).cgColor)
+                cg.setFillColor(color.cgColor)
+                cg.fillEllipse(in: circleRect)
+                cg.setShadow(offset: .zero, blur: 0, color: nil)
+                cg.setStrokeColor(UIColor.white.cgColor)
+                cg.setLineWidth(selected ? 2.4 : 1.7)
+                cg.strokeEllipse(in: circleRect.insetBy(dx: 0.8, dy: 0.8))
+            }
+            dotCache[key] = img
+            return img
         }
 
         func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {

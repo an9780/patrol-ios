@@ -541,6 +541,8 @@ struct VideoCatalogScreen: View {
             CameraDetail(
                 row: camera,
                 cameras: displayedRows,
+                plantName: app.unitName,
+                unitId: activeUnitID,
                 onClose: {
                     loadLocalPrefs()
                     selectedCamera = nil
@@ -944,6 +946,8 @@ private struct CameraDetail: View {
     @Environment(\.openURL) private var openURL
     let row: GenericRow
     var cameras: [GenericRow] = []
+    var plantName: String = ""
+    var unitId: String = ""
     var onClose: (() -> Void)? = nil
     var onStateChanged: (() -> Void)? = nil
     var onCameraContextChanged: ((String, Bool) -> Void)? = nil
@@ -1009,6 +1013,13 @@ private struct CameraDetail: View {
     @State private var recentSnapshot: CapturedSnapshot?
     @State private var shareSnapshot: CapturedSnapshot?
     @State private var reportSnapshot: CapturedSnapshot?
+    private struct AIFaultDraft: Identifiable {
+        let id = UUID()
+        let text: String
+        let image: UIImage
+    }
+    @State private var aiScanImage: UIImage? = nil
+    @State private var aiFaultReportDraft: AIFaultDraft? = nil
 
     private var activeRow: GenericRow { currentRow ?? row }
 
@@ -1332,6 +1343,9 @@ private struct CameraDetail: View {
             }
         }
         .onAppear {
+            if !Self.isCameraUITest {
+                FloatingCameraPIPManager.shared.dismiss()
+            }
             if resumeLiveOnAppear && mode == .live && !Self.isCameraUITest && request == nil {
                 resumeLiveOnAppear = false
                 startPlayback()
@@ -1359,6 +1373,63 @@ private struct CameraDetail: View {
         .push(item: $reportSnapshot) { snap in
             FaultReportScreen(initialDescription: snap.defaultDescription, initialPhotos: [snap.image])
         }
+        .push(item: $aiFaultReportDraft) { draft in
+            FaultReportScreen(
+                unitOverride: unitId,
+                unitNameOverride: plantName,
+                initialDescription: draft.text,
+                initialPhotos: [draft.image]
+            )
+        }
+        .fullScreenCover(isPresented: Binding(get: { aiScanImage != nil }, set: { if !$0 { aiScanImage = nil } })) {
+            if let img = aiScanImage {
+                IronManHUDScanView(
+                    image: img,
+                    unitId: unitId,
+                    plantName: plantName.isEmpty ? "厂区监控" : plantName,
+                    sourceTitle: activeRow.title,
+                    contextHint: mode == .live ? "实时视频监控抓拍巡查" : "历史监控录像回放抓拍巡查",
+                    onApplyFaultReport: { text, snap in
+                        aiFaultReportDraft = AIFaultDraft(text: text, image: snap)
+                    }
+                )
+            }
+        }
+    }
+
+    private func triggerAIScanSnapshot() {
+        guard playing else { return }
+        Haptics.light()
+        showBanner("正在抓拍画面启动 AI 极光扫描…")
+        controller.captureSnapshot { result in
+            switch result {
+            case .success(let img):
+                resumeLiveOnAppear = (mode == .live && !Self.isCameraUITest && !controller.isPaused)
+                exitFullscreenIfNeeded()
+                aiScanImage = img
+            case .failure(let err):
+                showBanner(err.localizedDescription)
+            }
+        }
+    }
+
+    private func minimizeToFloatingPIP() {
+        guard mode == .live, let url = lastStreamURL else {
+            showBanner("仅实时监控支持开启悬浮小窗")
+            return
+        }
+        Haptics.light()
+        let camID = Net.str(activeRow.raw, "cameraIndexCode")
+        FloatingCameraPIPManager.shared.present(
+            cameraID: camID.isEmpty ? activeRow.id : camID,
+            cameraName: activeRow.title,
+            plantName: plantName.isEmpty ? "厂区监控" : plantName,
+            unitId: unitId,
+            url: url
+        )
+        reset()
+        onClose?()
+        dismiss()
     }
 
     private var videoStage: some View {
@@ -1744,6 +1815,16 @@ private struct CameraDetail: View {
                             takeSnapshot()
                             scheduleHUDHide()
                         }
+                        if !Self.isCameraUITest {
+                            hudButton("sparkles", label: "AI极光巡查") {
+                                triggerAIScanSnapshot()
+                            }
+                            if mode == .live && lastStreamURL != nil {
+                                hudButton("pip.enter", label: "悬浮小窗") {
+                                    minimizeToFloatingPIP()
+                                }
+                            }
+                        }
                         hudButton(controller.zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放") {
                             cycleZoom()
                             scheduleHUDHide()
@@ -2107,6 +2188,11 @@ private struct CameraDetail: View {
                             hudButton("camera.fill", label: "截图") {
                                 takeSnapshot()
                                 scheduleHUDHide()
+                            }
+                            if !Self.isCameraUITest {
+                                hudButton("sparkles", label: "AI极光巡查") {
+                                    triggerAIScanSnapshot()
+                                }
                             }
                             hudButton(controller.zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放") {
                                 cycleZoom()
@@ -4402,7 +4488,7 @@ private struct QuadCameraWallScreen: View {
     @State private var selectedSlot = 0
     @State private var expandedSlot: Int? = nil
     @State private var unmutedSlot: Int? = nil
-    @State private var isLandscape = false
+    @State private var isLandscape = true
     @State private var wallDismissing = false
     @State private var pickingSlot: Int? = nil
     @State private var pickerQuery = ""
@@ -4422,37 +4508,48 @@ private struct QuadCameraWallScreen: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let wideLayout = geo.size.width > geo.size.height
-            ZStack {
-                Color.black.ignoresSafeArea()
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            GeometryReader { geo in
+                let wideLayout = geo.size.width > geo.size.height
+                let headerH: CGFloat = wideLayout ? 42 : 48
+                let gridW = max(1, geo.size.width)
+                let gridH = max(1, geo.size.height - headerH)
+                let gap: CGFloat = 2
+                let cellW = max(1, floor((gridW - gap) / 2))
+                let cellH = max(1, floor((gridH - gap) / 2))
 
                 VStack(spacing: 0) {
                     wallHeader(wideLayout: wideLayout)
+                        .frame(width: gridW, height: headerH)
 
                     if let expanded = expandedSlot, slots.indices.contains(expanded) {
-                        slotTile(index: expanded, wideLayout: wideLayout)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .padding(wideLayout ? 4 : 6)
-                    } else if wideLayout {
-                        quadGrid(spacing: 4)
-                            .padding(.horizontal, 4)
-                            .padding(.bottom, 4)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        slotTile(index: expanded, wideLayout: wideLayout, tileWidth: gridW, tileHeight: gridH)
                     } else {
-                        quadGrid(spacing: 5)
-                            .aspectRatio(16.0 / 10.5, contentMode: .fit)
-                            .padding(.horizontal, 6)
-                            .padding(.top, 4)
-
-                        portraitQuickSwitcher
+                        VStack(spacing: gap) {
+                            HStack(spacing: gap) {
+                                slotTile(index: 0, wideLayout: wideLayout, tileWidth: cellW, tileHeight: cellH)
+                                slotTile(index: 1, wideLayout: wideLayout, tileWidth: cellW, tileHeight: cellH)
+                            }
+                            HStack(spacing: gap) {
+                                slotTile(index: 2, wideLayout: wideLayout, tileWidth: cellW, tileHeight: cellH)
+                                slotTile(index: 3, wideLayout: wideLayout, tileWidth: cellW, tileHeight: cellH)
+                            }
+                        }
+                        .frame(width: gridW, height: gridH)
                     }
                 }
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
             }
-            .environment(\.colorScheme, .dark)
         }
+        .environment(\.colorScheme, .dark)
         .statusBar(hidden: isLandscape)
         .onAppear {
+            FloatingCameraPIPManager.shared.dismiss()
+            if isLandscape {
+                AppOrientationDelegate.setOrientation(.landscape, rotateTo: .landscapeRight)
+            }
             initializeSlots()
         }
         .onDisappear {
@@ -4505,12 +4602,30 @@ private struct QuadCameraWallScreen: View {
 
                 Button {
                     Haptics.selection()
+                    pickingSlot = selectedSlot
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.caption2.weight(.semibold))
+                        Text("换镜头")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .liquidGlassMedia(in: Capsule(), tint: Color.black.opacity(0.28), interactive: true)
+                }
+                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                .accessibilityLabel("更换当前选中画面的镜头")
+
+                Button {
+                    Haptics.selection()
                     refreshAllSlots()
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 30, height: 30)
                         .liquidGlassMedia(in: Circle(), tint: Color.black.opacity(0.28), interactive: true)
                 }
                 .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
@@ -4520,41 +4635,26 @@ private struct QuadCameraWallScreen: View {
                     Haptics.selection()
                     toggleOrientation()
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: isLandscape ? "rectangle.portrait" : "rectangle.landscape")
                             .font(.caption.weight(.semibold))
-                        if !wideLayout {
-                            Text("横屏大屏")
-                                .font(.caption.weight(.semibold))
-                        }
+                        Text(isLandscape ? "竖屏" : "横屏")
+                            .font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
                     .liquidGlassMedia(in: Capsule(), tint: Color.black.opacity(0.28), interactive: true)
                 }
                 .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
                 .accessibilityLabel(isLandscape ? "切回竖屏" : "横屏大屏")
             }
         }
-        .padding(.horizontal, wideLayout ? 10 : 12)
-        .padding(.vertical, wideLayout ? 5 : 8)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
     }
 
-    private func quadGrid(spacing: CGFloat) -> some View {
-        VStack(spacing: spacing) {
-            HStack(spacing: spacing) {
-                slotTile(index: 0, wideLayout: isLandscape)
-                slotTile(index: 1, wideLayout: isLandscape)
-            }
-            HStack(spacing: spacing) {
-                slotTile(index: 2, wideLayout: isLandscape)
-                slotTile(index: 3, wideLayout: isLandscape)
-            }
-        }
-    }
-
-    private func slotTile(index: Int, wideLayout: Bool) -> some View {
+    private func slotTile(index: Int, wideLayout: Bool, tileWidth: CGFloat, tileHeight: CGFloat) -> some View {
         let camera = slots[index]
         let status = statuses[index]
         let isFocused = selectedSlot == index
@@ -4566,15 +4666,18 @@ private struct QuadCameraWallScreen: View {
             && (expandedSlot == nil || expandedSlot == index)
 
         return ZStack {
-            Color(hex: 0x0D0F12)
+            Color(hex: 0x0B0D11)
 
             if let camera {
                 if !status.isPlaying, let thumb = CameraThumbnailCache.shared.cachedImage(for: camera) {
-                    Image(uiImage: thumb)
-                        .resizable()
-                        .scaledToFill()
-                        .blur(radius: 3)
-                        .opacity(0.45)
+                    Color.clear
+                        .overlay {
+                            Image(uiImage: thumb)
+                                .resizable()
+                                .scaledToFill()
+                                .blur(radius: 3)
+                                .opacity(0.42)
+                        }
                         .clipped()
                 }
 
@@ -4747,12 +4850,14 @@ private struct QuadCameraWallScreen: View {
                 }
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: wideLayout ? 8 : 10, style: .continuous))
+        .frame(width: tileWidth, height: tileHeight)
+        .clipped()
+        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: wideLayout ? 8 : 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
                 .strokeBorder(
                     isFocused && !isExpanded ? C.bar.opacity(0.95) : Color.white.opacity(0.14),
-                    lineWidth: isFocused && !isExpanded ? 1.8 : 0.7
+                    lineWidth: isFocused && !isExpanded ? 1.8 : 0.6
                 )
         }
         .contentShape(Rectangle())
@@ -4790,82 +4895,6 @@ private struct QuadCameraWallScreen: View {
         case .failed: return .red
         case .empty: return .gray
         }
-    }
-
-    private var portraitQuickSwitcher: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text("当前选中画面 \(selectedSlot + 1) · 点击下方镜头快速切入")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.75))
-                Spacer()
-                if let current = slots[selectedSlot] {
-                    Button {
-                        Haptics.selection()
-                        wallDismissing = true
-                        AppOrientationDelegate.setOrientation(.portrait, rotateTo: .portrait)
-                        onOpenDetail(current)
-                    } label: {
-                        Label("进回放", systemImage: "clock.arrow.circlepath")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(C.bar)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-
-            ScrollView {
-                LazyVStack(spacing: 6) {
-                    ForEach(cameras) { cam in
-                        let assignedSlot = slots.firstIndex(where: { $0?.id == cam.id })
-                        Button {
-                            assign(camera: cam, to: selectedSlot)
-                        } label: {
-                            HStack(spacing: 10) {
-                                if let thumb = CameraThumbnailCache.shared.cachedImage(for: cam) {
-                                    Image(uiImage: thumb)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 48, height: 32)
-                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                } else {
-                                    Image(systemName: "video.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(C.bar)
-                                        .frame(width: 48, height: 32)
-                                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                }
-                                Text(cam.title)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                                Spacer()
-                                if let assignedSlot {
-                                    Text("画面 \(assignedSlot + 1)")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(assignedSlot == selectedSlot ? .white : C.bar)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(
-                                            assignedSlot == selectedSlot ? C.bar : C.bar.opacity(0.20),
-                                            in: Capsule()
-                                        )
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 16)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func cameraPickerSheet(for slotIndex: Int) -> some View {
@@ -5037,9 +5066,9 @@ private struct QuadSlotPlayerContainer: View {
             useSoftwareFallback = false
             streamURL = nil
             onStatusChanged(.connecting)
-            // Stagger NVR RTSP handshakes so 4 streams never collide in the same millisecond
+            // Stagger NVR RTSP handshakes cleanly so 4 streams never starve each other or freeze UI
             if slotIndex > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(slotIndex) * 320_000_000)
+                try? await Task.sleep(nanoseconds: UInt64(slotIndex) * 580_000_000)
                 guard !Task.isCancelled else { return }
             }
             await fetchStreamURL()
@@ -5087,10 +5116,37 @@ private struct QuadSlotVLCView: UIViewRepresentable {
     let onMetricsUpdated: (String, String) -> Void
     let onFailure: (String) -> Void
 
+    private final class QuadVideoHostView: UIView {
+        weak var renderView: UIView?
+        var videoSize: CGSize = CGSize(width: 16, height: 9) {
+            didSet { if oldValue != videoSize { setNeedsLayout() } }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let rv = renderView, bounds.width > 1, bounds.height > 1 else { return }
+            rv.transform = .identity
+            rv.frame = bounds
+            let vw = videoSize.width > 0 ? videoSize.width : 16
+            let vh = videoSize.height > 0 ? videoSize.height : 9
+            let boxAspect = bounds.width / bounds.height
+            let vidAspect = vw / vh
+            // GPU-level edge-to-edge fill: stretches slightly when aspects are close, or clean aspect-fill without over-cropping portrait
+            if boxAspect >= 1.0 {
+                let sx = boxAspect > vidAspect ? (boxAspect / vidAspect) : 1.0
+                let sy = vidAspect > boxAspect ? (vidAspect / boxAspect) : 1.0
+                rv.transform = CGAffineTransform(scaleX: sx, y: sy)
+            } else {
+                let ratio = min(vidAspect / boxAspect, 1.45)
+                rv.transform = CGAffineTransform(scaleX: ratio, y: ratio)
+            }
+        }
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> UIView {
-        let host = UIView()
+        let host = QuadVideoHostView()
         host.backgroundColor = .clear
         host.clipsToBounds = true
         host.isUserInteractionEnabled = false
@@ -5100,11 +5156,12 @@ private struct QuadSlotVLCView: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         let c = context.coordinator
-        c.hostView = uiView
+        c.hostView = uiView as? QuadVideoHostView
         c.onPictureConfirmed = onPictureConfirmed
         c.onMetricsUpdated = onMetricsUpdated
         c.onFailure = onFailure
         c.update(url: url, revision: revision, softwareDecode: softwareDecode, muted: muted)
+        uiView.setNeedsLayout()
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
@@ -5124,7 +5181,7 @@ private struct QuadSlotVLCView: UIViewRepresentable {
         private static let setupQueue = DispatchQueue(label: "com.patrol.checkin.quad-wall.setup", qos: .userInitiated)
         private static let stopQueue = DispatchQueue(label: "com.patrol.checkin.quad-wall.stop", qos: .userInitiated, attributes: .concurrent)
 
-        weak var hostView: UIView?
+        weak var hostView: QuadVideoHostView?
         var onPictureConfirmed: ((String, String, UIImage?) -> Void)?
         var onMetricsUpdated: ((String, String) -> Void)?
         var onFailure: ((String) -> Void)?
@@ -5174,9 +5231,10 @@ private struct QuadSlotVLCView: UIViewRepresentable {
 
             let renderView = UIView(frame: host.bounds)
             renderView.backgroundColor = .black
-            renderView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             renderView.isUserInteractionEnabled = false
             host.addSubview(renderView)
+            host.renderView = renderView
+            host.setNeedsLayout()
             activeRenderView = renderView
 
             let flag = StopFlag()
@@ -5190,9 +5248,12 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                 let media = VLCMedia(url: url)
                 media.addOption(":rtsp-tcp")
                 media.addOption(":no-rtsp-mcast")
-                media.addOption(":network-caching=260")
-                media.addOption(":live-caching=260")
-                media.addOption(":rtsp-frame-buffer-size=600000")
+                media.addOption(":network-caching=450")
+                media.addOption(":live-caching=450")
+                media.addOption(":rtsp-frame-buffer-size=380000")
+                media.addOption(":avcodec-fast")
+                media.addOption(":avcodec-threads=2")
+                media.addOption(":avcodec-skip-loop-filter=4")
                 media.addOption(":drop-late-frames")
                 media.addOption(":skip-frames")
                 media.addOption(":clock-jitter=0")
@@ -5228,7 +5289,7 @@ private struct QuadSlotVLCView: UIViewRepresentable {
         }
 
         private func schedulePoll(player: VLCMediaPlayer, media: VLCMedia, queue: DispatchQueue, flag: StopFlag, revision: UUID) {
-            let interval: DispatchTimeInterval = pictureConfirmed ? .milliseconds(2500) : .milliseconds(120)
+            let interval: DispatchTimeInterval = pictureConfirmed ? .milliseconds(3500) : .milliseconds(150)
             queue.asyncAfter(deadline: .now() + interval) { [weak self] in
                 guard !flag.isStopped else { return }
                 let stats = media.statistics
@@ -5240,6 +5301,9 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                 let now = Date()
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.activeRevision == revision, !flag.isStopped else { return }
+                    if videoSize.width > 0 && videoSize.height > 0 {
+                        self.hostView?.videoSize = videoSize
+                    }
                     let res = Self.formatRes(videoSize)
                     var rate = ""
                     if let prev = self.lastDate {

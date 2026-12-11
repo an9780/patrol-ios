@@ -1618,6 +1618,13 @@ private struct MaintainResultScreen: View {
     @State private var completed = Date()
     @State private var busy = false
     @State private var error: String?
+    @State private var aiContext: AICopilotContext? = nil
+    @State private var qaPhotos: [UIImage] = []
+    private enum MaintainPhotoSource: String, Identifiable {
+        case camera, library
+        var id: String { rawValue }
+    }
+    @State private var photoSource: MaintainPhotoSource? = nil
 
     private let quickTemplates = [
         "已按保养标准完成全部检查与维护，设备运行正常。",
@@ -1684,6 +1691,34 @@ private struct MaintainResultScreen: View {
                                 .allowsHitTesting(false)
                         }
                     }
+                    HStack(spacing: 8) {
+                        Menu {
+                            if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                                Button { photoSource = .camera } label: {
+                                    Label("拍完工照 AI 验收", systemImage: "camera")
+                                }
+                            }
+                            Button { photoSource = .library } label: {
+                                Label("选完工照 AI 验收", systemImage: "photo.on.rectangle")
+                            }
+                            Button {
+                                openMaintainAICopilot(images: [])
+                            } label: {
+                                Label("仅按保养标准生成结果", systemImage: "text.badge.star")
+                            }
+                        } label: {
+                            Label("AI 完工质检 & 生成结果", systemImage: "sparkles")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(
+                                    LinearGradient(colors: [Color(hex: 0x3B82F6), Color(hex: 0x4F46E5)], startPoint: .leading, endPoint: .trailing),
+                                    in: Capsule()
+                                )
+                        }
+                        Spacer()
+                    }
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
@@ -1701,6 +1736,46 @@ private struct MaintainResultScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
+        .sheet(item: $photoSource) { src in
+            CameraPicker(images: $qaPhotos, useCamera: src == .camera)
+        }
+        .onChange(of: qaPhotos.count) { count in
+            if count > 0 {
+                let picked = qaPhotos
+                qaPhotos = []
+                openMaintainAICopilot(images: picked)
+            }
+        }
+        .sheet(item: $aiContext) { ctx in
+            AICopilotSheet(context: ctx)
+        }
+    }
+
+    private func openMaintainAICopilot(images: [UIImage]) {
+        let stdText = checklist.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+        let ctx = """
+厂区：\(app.unitName)
+保养设备：\(equipmentName.isEmpty ? "未注明" : equipmentName)
+保养要求清单：
+\(stdText.isEmpty ? "常规清洁、紧固、润滑与运行检查" : stdText)
+已填草稿：\(result.isEmpty ? "无" : result)
+"""
+        aiContext = AICopilotContext(
+            unitId: app.unit,
+            plantName: app.unitName,
+            sceneTitle: "AI 保养验收 & 结果起草",
+            structuredData: ctx,
+            initialImages: images,
+            quickActions: [
+                AIQuickAction(title: "完工照质检 & 写规范结果", icon: "checkmark.seal.fill", prompt: "请结合保养完工照片与保养标准清单，检查清洁除尘、接线/螺栓紧固、防渗漏情况，直接输出一段规范、可直接提交归档的《保养结果记录》（80~150字），并在末尾提醒有无漏项。"),
+                AIQuickAction(title: "核对漏检安全项", icon: "exclamationmark.shield.fill", prompt: "对照本设备保养清单，列出最容易遗漏的 3 个关键复检项（如绝缘电阻、机封油位、三相电流平衡等）。")
+            ],
+            autoRunActionIndex: 0,
+            applyButtonTitle: "一键填入保养结果",
+            onApplyResult: { answer in
+                result = answer
+            }
+        )
     }
 
     private func submit() async {

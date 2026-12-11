@@ -393,6 +393,7 @@ final class AppState: ObservableObject {
     func logout() {
         attemptedAutoLogin = true
         setAutoLogin(false)
+        FloatingCameraPIPManager.shared.dismiss()
         if !Net.shared.userid.isEmpty {
             UserDefaults.standard.removeObject(forKey: Self.orgUnitsCacheKey(userid: Net.shared.userid))
         }
@@ -875,9 +876,13 @@ struct MainTabView: View {
     @ObservedObject var tabRouter: TabRouter
 
     var body: some View {
-        tabScaffold
-            .tint(C.bar)
-            .onChange(of: tabRouter.selected) { _ in
+        ZStack {
+            tabScaffold
+                .tint(C.bar)
+            FloatingCameraPIPOverlay()
+                .environmentObject(app)
+        }
+        .onChange(of: tabRouter.selected) { _ in
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                                  to: nil, from: nil, for: nil)
             }
@@ -1000,7 +1005,6 @@ struct MainTabView: View {
         StackNavigation {
             content()
                 .hideSystemNavBar()
-                .showTabBar()
                 .background(alignment: .top) {
                     Color.clear.frame(height: 1).background(C.headerTop, ignoresSafeAreaEdges: .top)
                 }
@@ -1162,6 +1166,8 @@ private struct NavigationDestinationItemModifier<Item, Destination: View>: ViewM
                 ZStack {
                     if let selected = item ?? lastItem {
                         destination(selected)
+                            .hideTabBar()
+                            .hideSystemNavBar()
                     }
                 }
                 .hideTabBar()

@@ -15,6 +15,7 @@ struct EquipmentCardScreen: View {
     @State private var updatedAt: Date?
     @State private var lastLoadedKey = ""
     @State private var showReportFault = false
+    @State private var aiContext: AICopilotContext? = nil
 
     private let equipmentStatuses = ["0": "停用", "1": "在用", "2": "封存", "3": "报废待处理"]
     private let runningStatuses = ["0": "停止", "1": "运行", "2": "故障", "3": "检修"]
@@ -33,27 +34,51 @@ struct EquipmentCardScreen: View {
         VStack(spacing: 0) {
             BlueHeader(
                 title: "设备详情",
-                trailing: (!equipmentId.isEmpty && !reportTargetUnitId.isEmpty) ? AnyView(
-                    Button {
-                        Haptics.selection()
-                        showReportFault = true
-                    } label: {
-                        HeaderGlassPill {
-                            HStack(spacing: 4) {
-                                Image(systemName: "exclamationmark.triangle")
-                                    .font(.caption.weight(.semibold))
-                                Text("报障")
-                                    .font(.caption.weight(.semibold))
+                trailing: AnyView(
+                    HStack(spacing: 6) {
+                        Button {
+                            Haptics.selection()
+                            openEquipmentAICopilot()
+                        } label: {
+                            HeaderGlassPill {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "sparkles")
+                                        .font(.caption2.weight(.bold))
+                                    Text("AI维修")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
                             }
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                            .frame(minHeight: 44)
                         }
-                        .frame(minHeight: 44)
+                        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                        .accessibilityLabel("AI 机电维修大师")
+
+                        if !equipmentId.isEmpty && !reportTargetUnitId.isEmpty {
+                            Button {
+                                Haptics.selection()
+                                showReportFault = true
+                            } label: {
+                                HeaderGlassPill {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "exclamationmark.triangle")
+                                            .font(.caption2.weight(.semibold))
+                                        Text("报障")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                                }
+                                .frame(minHeight: 44)
+                            }
+                            .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                            .accessibilityLabel("上报此设备异常")
+                        }
                     }
-                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
-                    .accessibilityLabel("上报此设备异常")
-                ) : nil,
+                ),
                 back: { dismiss() }
             )
             MonitoringTabs(titles: ["设备详情", "维修记录", "测量点"], selection: $tab)
@@ -92,6 +117,53 @@ struct EquipmentCardScreen: View {
             lastLoadedKey = key
             await reload()
         }
+        .sheet(item: $aiContext) { ctx in
+            AICopilotSheet(context: ctx)
+        }
+    }
+
+    private func openEquipmentAICopilot() {
+        let eqName = field("equipmentname")
+        let eqCode = field("equipmentcardid")
+        let eqModel = field("equipmentmodelname")
+        let eqSec = field("processSection", "name")
+        let eqRun = runningStatuses[field("runningStatus")] ?? field("runningStatus")
+        let specs = configuredSpecs(from: equipmentRows("equipmentCardPropList"))
+            .map { "\($0.label)=\($0.value)" }.joined(separator: "；")
+        let pts = equipmentRows("mPoint4APP").prefix(12).compactMap { row -> String? in
+            let n = value(row, "parmname")
+            let v = value(row, "parmvalue")
+            guard !n.isEmpty, !v.isEmpty else { return nil }
+            return "\(n)=\(v)\(value(row, "unit"))"
+        }.joined(separator: "；")
+        let hist = records.prefix(6).map { rec -> String in
+            let p = value(rec, "problemcontent").isEmpty ? value(rec, "contents") : value(rec, "problemcontent")
+            let r = value(rec, "problemresult")
+            let t = String(value(rec, "insdt").prefix(10))
+            return "[\(t)] 故障：\(p)" + (r.isEmpty ? "" : " → 处置：\(r)")
+        }.joined(separator: "\n")
+
+        var lines: [String] = [
+            "厂区：\(reportTargetUnitName)",
+            "设备名称：\(eqName)（编号：\(eqCode)，型号：\(eqModel.isEmpty ? "未配置" : eqModel)）",
+            "工艺位置：\(eqSec.isEmpty ? "—" : eqSec)，当前状态：\(eqRun.isEmpty ? "—" : eqRun)"
+        ]
+        if !specs.isEmpty { lines.append("技术参数：\(specs)") }
+        if !pts.isEmpty { lines.append("实时测量点：\(pts)") }
+        if !hist.isEmpty { lines.append("历史维修记录：\n\(hist)") }
+
+        aiContext = AICopilotContext(
+            unitId: reportTargetUnitId,
+            plantName: reportTargetUnitName,
+            sceneTitle: "AI 机电维修大师",
+            structuredData: lines.joined(separator: "\n"),
+            quickActions: [
+                AIQuickAction(title: "常见故障排查路线", icon: "wrench.and.screwdriver.fill", prompt: "请结合本设备型号参数、实时测点和历史维修记录，列出最可能的故障隐患、由简到繁的排查顺序与安全断电注意点。"),
+                AIQuickAction(title: "备件与工具清单", icon: "shippingbox.fill", prompt: "请列出检修或保养这台设备前建议提前备齐的易损件、密封件、润滑耗材和检测工具清单。"),
+                AIQuickAction(title: "高频复发根因分析", icon: "arrow.triangle.2.circlepath", prompt: "结合上述历史维修记录，分析这台设备是否有重复性故障规律，如何彻底根治？")
+            ],
+            autoRunActionIndex: 0
+        )
     }
 
     private var detailTab: some View {
@@ -471,6 +543,26 @@ struct EquipmentCardScreen: View {
                 throw APIError.message(Net.message(raw))
             }
             records = Net.array(rows)
+            let eqName = field("equipmentname")
+            let eqSec = field("processSection", "name")
+            let memUnit = reportTargetUnitId.isEmpty ? app.unit : reportTargetUnitId
+            let memPlant = reportTargetUnitName.isEmpty ? app.unitName : reportTargetUnitName
+            for rec in records.prefix(15) {
+                let p = value(rec, "problemcontent").isEmpty ? value(rec, "contents") : value(rec, "problemcontent")
+                let r = value(rec, "problemresult")
+                if !p.isEmpty {
+                    AIFaultMemoryStore.shared.recordCase(
+                        id: value(rec, "id"),
+                        unitId: memUnit,
+                        plantName: memPlant,
+                        sectionName: eqSec,
+                        equipmentName: eqName,
+                        symptom: p,
+                        resolution: r,
+                        recordedAt: String(value(rec, "insdt").prefix(10))
+                    )
+                }
+            }
         } catch {
             if !Task.isCancelled { recordsError = "维修记录加载失败，可下拉重试" }
         }

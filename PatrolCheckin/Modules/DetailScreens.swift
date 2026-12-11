@@ -190,6 +190,20 @@ struct HistoryDetailScreen: View {
             let maintenance = Net.dict(resolved["maintenanceDetail"])
             detail = maintenance.isEmpty ? resolved : maintenance
             flow = WorkOrderFlowEntry.decode(resolved)
+            let symptom = first(Net.str(record, "abnormityDescription"), Net.str(record, "problemcontent"), Net.str(detail, "problemcontent"))
+            let resolution = first(Net.str(detail, "problemresult"), Net.str(record, "problemresult"))
+            if !symptom.isEmpty {
+                AIFaultMemoryStore.shared.recordCase(
+                    id: recordID,
+                    unitId: app.unit,
+                    plantName: app.unitName,
+                    sectionName: first(Net.str(Net.dict(record["processSection"]), "name"), Net.str(record, "processSectionName")),
+                    equipmentName: first(Net.str(record, "equipmentNames"), Net.str(record, "equipmentName"), Net.str(detail, "equipmentNames")),
+                    symptom: symptom,
+                    resolution: resolution,
+                    recordedAt: String(Net.str(record, "insdt").prefix(10))
+                )
+            }
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
         }
