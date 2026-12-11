@@ -1,17 +1,30 @@
 import SwiftUI
+import UIKit
 
 struct EquipmentCardScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     let equipment: [String: Any]
 
+    private struct PartItem: Identifiable {
+        let id: String
+        let name: String
+        let spec: String
+        let stock: String
+    }
+
     @State private var tab = 0
     @State private var detail: [String: Any] = [:]
     @State private var detailError: String?
     @State private var loadingDetail = true
     @State private var records: [[String: Any]] = []
+    @State private var maintainRecords: [[String: Any]] = []
+    @State private var recordKind = 0 // 0 维修记录, 1 保养记录
     @State private var recordsError: String?
     @State private var loadingRecords = true
+    @State private var parts: [PartItem] = []
+    @State private var loadingParts = false
+    @State private var pointQuery = ""
     @State private var updatedAt: Date?
     @State private var lastLoadedKey = ""
     @State private var showReportFault = false
@@ -35,26 +48,16 @@ struct EquipmentCardScreen: View {
             BlueHeader(
                 title: "设备详情",
                 trailing: AnyView(
-                    HStack(spacing: 6) {
-                        Button {
+                    HStack(spacing: 4) {
+                        HeaderGlassCircleButton(
+                            systemName: "sparkles",
+                            accessibilityLabel: "AI 机电维修大师",
+                            fontSize: 14,
+                            hitWidth: 38
+                        ) {
                             Haptics.selection()
                             openEquipmentAICopilot()
-                        } label: {
-                            HeaderGlassPill {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "sparkles")
-                                        .font(.caption2.weight(.bold))
-                                    Text("AI维修")
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
-                            }
-                            .frame(minHeight: 44)
                         }
-                        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
-                        .accessibilityLabel("AI 机电维修大师")
 
                         if !equipmentId.isEmpty && !reportTargetUnitId.isEmpty {
                             Button {
@@ -81,7 +84,7 @@ struct EquipmentCardScreen: View {
                 ),
                 back: { dismiss() }
             )
-            MonitoringTabs(titles: ["设备详情", "维修记录", "测量点"], selection: $tab)
+            MonitoringTabs(titles: ["设备详情", "维保记录", "测量点"], selection: $tab)
 
             PullRefreshScrollView(updatedAt: updatedAt, refresh: { await reload() }) {
                 LazyVStack(spacing: 10) {
@@ -99,6 +102,8 @@ struct EquipmentCardScreen: View {
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
+        .keyboardDoneToolbar()
+        .dismissKeyboardOnDrag()
         .push(isPresented: $showReportFault) {
             FaultReportScreen(
                 unitOverride: reportTargetUnitId,
@@ -126,10 +131,14 @@ struct EquipmentCardScreen: View {
         let eqName = field("equipmentname")
         let eqCode = field("equipmentcardid")
         let eqModel = field("equipmentmodelname")
+        let eqMaker = firstField("equipmentmanufacturer", "manufacturer", "factory")
         let eqSec = field("processSection", "name")
         let eqRun = runningStatuses[field("runningStatus")] ?? field("runningStatus")
         let specs = configuredSpecs(from: equipmentRows("equipmentCardPropList"))
             .map { "\($0.label)=\($0.value)" }.joined(separator: "；")
+        let partsText = parts.prefix(12).map { p in
+            p.spec.isEmpty ? p.name : "\(p.name)(\(p.spec))"
+        }.joined(separator: "、")
         let pts = equipmentRows("mPoint4APP").prefix(12).compactMap { row -> String? in
             let n = value(row, "parmname")
             let v = value(row, "parmvalue")
@@ -148,7 +157,9 @@ struct EquipmentCardScreen: View {
             "设备名称：\(eqName)（编号：\(eqCode)，型号：\(eqModel.isEmpty ? "未配置" : eqModel)）",
             "工艺位置：\(eqSec.isEmpty ? "—" : eqSec)，当前状态：\(eqRun.isEmpty ? "—" : eqRun)"
         ]
+        if !eqMaker.isEmpty { lines.append("制造厂家：\(eqMaker)") }
         if !specs.isEmpty { lines.append("技术参数：\(specs)") }
+        if !partsText.isEmpty { lines.append("本机配套备件：\(partsText)") }
         if !pts.isEmpty { lines.append("实时测量点：\(pts)") }
         if !hist.isEmpty { lines.append("历史维修记录：\n\(hist)") }
 
@@ -158,8 +169,8 @@ struct EquipmentCardScreen: View {
             sceneTitle: "AI 机电维修大师",
             structuredData: lines.joined(separator: "\n"),
             quickActions: [
-                AIQuickAction(title: "常见故障排查路线", icon: "wrench.and.screwdriver.fill", prompt: "请结合本设备型号参数、实时测点和历史维修记录，列出最可能的故障隐患、由简到繁的排查顺序与安全断电注意点。"),
-                AIQuickAction(title: "备件与工具清单", icon: "shippingbox.fill", prompt: "请列出检修或保养这台设备前建议提前备齐的易损件、密封件、润滑耗材和检测工具清单。"),
+                AIQuickAction(title: "常见故障排查路线", icon: "wrench.and.screwdriver.fill", prompt: "请结合本设备型号参数、配套备件、实时测点和历史维修记录，列出最可能的故障隐患、由简到繁的排查顺序与安全断电注意点。"),
+                AIQuickAction(title: "备件与工具清单", icon: "shippingbox.fill", prompt: "请结合本机配套备件目录，列出检修或保养前建议提前备齐的易损件、密封件、润滑耗材和检测工具清单。"),
                 AIQuickAction(title: "高频复发根因分析", icon: "arrow.triangle.2.circlepath", prompt: "结合上述历史维修记录，分析这台设备是否有重复性故障规律，如何彻底根治？")
             ],
             autoRunActionIndex: 0
@@ -170,10 +181,13 @@ struct EquipmentCardScreen: View {
         let status = field("equipmentstatus")
         let running = field("runningStatus")
         let model = field("equipmentmodelname")
+        let code = field("equipmentcardid")
         let configuredType = field("equipmentTypeNumber", "name")
         let properties = configuredSpecs(from: equipmentRows("equipmentCardPropList"))
         let statusLabel = equipmentStatuses[status] ?? status
         let runningLabel = runningStatuses[running] ?? running
+        let extendedArchive = extendedArchiveRows()
+
         return VStack(spacing: 10) {
             if let detailError {
                 HStack(spacing: 8) {
@@ -192,6 +206,8 @@ struct EquipmentCardScreen: View {
                 .padding(.vertical, 9)
                 .elevatedCard(cornerRadius: 11, shadowRadius: 3)
             }
+
+            // 基本档案卡片
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Text(field("equipmentname").isEmpty ? "设备档案" : field("equipmentname"))
@@ -208,15 +224,55 @@ struct EquipmentCardScreen: View {
                 }
                 .padding(12)
                 Divider().padding(.leading, 12)
-                detailRow("设备编号", field("equipmentcardid"))
+
+                // 设备编号（支持一键复制）
+                VStack(spacing: 0) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Text("设备编号")
+                            .font(.system(size: 14))
+                            .foregroundColor(C.sub)
+                            .frame(minWidth: 78, alignment: .leading)
+                        Text(code.isEmpty ? "—" : code)
+                            .font(.system(size: 15).monospacedDigit())
+                            .foregroundColor(C.text)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        if !code.isEmpty {
+                            Button {
+                                UIPasteboard.general.string = code
+                                Haptics.success()
+                                app.show("已复制设备编号")
+                            } label: {
+                                Label("复制", systemImage: "doc.on.doc")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(C.bar)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(C.bar.opacity(0.10), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    Divider().padding(.leading, 12)
+                }
+
                 detailRow("规格型号", model.isEmpty ? "暂未配置" : model)
                 detailRow("ABC分类", field("equipmentLevel", "levelname"))
                 detailRow("设备类型", configuredType.isEmpty ? field("equipmentClass", "name") : configuredType)
                 detailRow("工艺位置", field("processSection", "name"))
-                detailRow("所属厂区", field("unit", "name"), showDivider: false)
+                detailRow("所属厂区", field("unit", "name"), showDivider: !extendedArchive.isEmpty)
+
+                ForEach(extendedArchive.indices, id: \.self) { idx in
+                    let row = extendedArchive[idx]
+                    detailRow(row.label, row.value, showDivider: idx < extendedArchive.count - 1)
+                }
             }
             .elevatedCard(cornerRadius: 13, shadowRadius: 5)
 
+            // 技术参数卡片（仅展示有配置实测值的中文化参数）
             if !properties.isEmpty {
                 VStack(spacing: 0) {
                     HStack {
@@ -224,6 +280,9 @@ struct EquipmentCardScreen: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                         Spacer()
+                        Text("\(properties.count) 项")
+                            .font(.caption2)
+                            .foregroundStyle(C.sub)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
@@ -235,7 +294,103 @@ struct EquipmentCardScreen: View {
                 }
                 .elevatedCard(cornerRadius: 13, shadowRadius: 5)
             }
+
+            // 配套备件清单卡片
+            if !parts.isEmpty || loadingParts {
+                VStack(spacing: 0) {
+                    HStack {
+                        Label("配套备件清单", systemImage: "shippingbox.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if loadingParts {
+                            ProgressView().scaleEffect(0.75)
+                        } else {
+                            Text("\(parts.count) 种")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(C.bar)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(C.bar.opacity(0.10), in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    if !parts.isEmpty {
+                        Divider().padding(.leading, 12)
+                        ForEach(parts.indices, id: \.self) { idx in
+                            let part = parts[idx]
+                            VStack(spacing: 0) {
+                                HStack(alignment: .center, spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(part.name)
+                                            .font(.system(size: 14.5, weight: .medium))
+                                            .foregroundStyle(C.text)
+                                        if !part.spec.isEmpty {
+                                            Text(part.spec)
+                                                .font(.caption)
+                                                .foregroundStyle(C.sub)
+                                        }
+                                    }
+                                    Spacer()
+                                    if !part.stock.isEmpty {
+                                        Text(part.stock)
+                                            .font(.caption.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(C.infoTeal)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(C.infoTeal.opacity(0.11), in: Capsule())
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                if idx < parts.count - 1 {
+                                    Divider().padding(.leading, 12)
+                                }
+                            }
+                        }
+                    }
+                }
+                .elevatedCard(cornerRadius: 13, shadowRadius: 5)
+            }
         }
+    }
+
+    private func firstField(_ keys: String...) -> String {
+        for k in keys {
+            let v = field(k)
+            if !v.isEmpty { return v }
+        }
+        return ""
+    }
+
+    private func extendedArchiveRows() -> [(label: String, value: String)] {
+        let candidates: [(String, [String])] = [
+            ("制造厂家", ["equipmentmanufacturer", "manufacturer", "factory", "supplier"]),
+            ("出厂编号", ["factorynumber", "serialnumber", "leavefactoryno", "productno"]),
+            ("安装位置", ["installposition", "installationposition", "location", "address"]),
+            ("启用日期", ["enabledate", "usedate", "commissioningdate", "startdate", "installdate"]),
+            ("购置日期", ["buydate", "purchasedate", "indate"]),
+            ("使用年限", ["servicelife", "uselifeyear", "lifespan"]),
+            ("质保到期", ["warrantydate", "qualitydate", "guaranteeDate"]),
+            ("资产原值", ["originalvalue", "assetvalue", "price"]),
+            ("责任人员", ["manager", "dutyman", "responsibleperson", "owner"]),
+            ("档案备注", ["remark", "memo", "note"])
+        ]
+        var out: [(String, String)] = []
+        for (label, keys) in candidates {
+            for k in keys {
+                var v = field(k)
+                guard !v.isEmpty else { continue }
+                if v.hasPrefix("1900-01-01") || v.hasPrefix("0000-") { continue }
+                if label.contains("日期") || label.contains("到期") {
+                    v = String(v.replacingOccurrences(of: "T", with: " ").prefix(10))
+                }
+                out.append((label, v))
+                break
+            }
+        }
+        return out
     }
 
     private struct SpecItem {
@@ -351,13 +506,13 @@ struct EquipmentCardScreen: View {
                     .foregroundColor(C.sub)
                     .frame(minWidth: 78, alignment: .leading)
                 Text(value.isEmpty ? "—" : value)
-                    .font(.system(size: 15.5))
+                    .font(.system(size: 15))
                     .foregroundColor(C.text)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 11)
+            .padding(.vertical, 10)
             if showDivider {
                 Divider().padding(.leading, 12)
             }
@@ -365,48 +520,134 @@ struct EquipmentCardScreen: View {
     }
 
     private var recordTab: some View {
-        Group {
-            if records.isEmpty {
-                listStatus(loading: loadingRecords, error: recordsError, empty: "暂无维修记录")
+        let activeList = recordKind == 0 ? records : maintainRecords
+        return VStack(spacing: 10) {
+            Picker("记录类型", selection: $recordKind) {
+                Text("维修记录 (\(records.count))").tag(0)
+                Text("保养记录 (\(maintainRecords.count))").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .onChange(of: recordKind) { _ in Haptics.selection() }
+
+            if activeList.isEmpty {
+                listStatus(
+                    loading: loadingRecords,
+                    error: recordsError,
+                    empty: recordKind == 0 ? "暂无维修记录" : "暂无保养记录"
+                )
             } else {
-                ForEach(records.indices, id: \.self) { idx in
-                    let record = records[idx]
-                    VStack(alignment: .leading, spacing: 6) {
-                        let problem = value(record, "problemcontent")
-                        let result = value(record, "problemresult")
-                        Text(problem.isEmpty ? value(record, "contents") : problem)
-                            .font(.system(size: 15.5, weight: .semibold))
-                            .foregroundStyle(C.text)
-                        if !result.isEmpty {
-                            Text(result)
-                                .font(.system(size: 13.5))
-                                .foregroundColor(C.sub)
+                ForEach(activeList.indices, id: \.self) { idx in
+                    let record = activeList[idx]
+                    let recID = value(record, "id")
+                    let card = recordCardView(record, isMaintain: recordKind == 1, showChevron: !recID.isEmpty)
+                    if recID.isEmpty {
+                        card.id("rec-\(recordKind)-\(idx)")
+                    } else {
+                        NavigationLink {
+                            HistoryDetailScreen(record: record, abnormal: false)
+                                .environmentObject(app)
+                                .hideTabBar()
+                        } label: {
+                            card
                         }
-                        let timeText = String(value(record, "insdt").replacingOccurrences(of: "T", with: " ").prefix(16))
-                        if !timeText.isEmpty {
-                            Text(timeText)
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundColor(C.sub)
-                        }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+                        .id("\(recordKind)-\(recID)")
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                    .elevatedCard(cornerRadius: 14, shadowRadius: 5)
-                    .id(value(record, "id").isEmpty ? "rec-\(idx)" : value(record, "id"))
                 }
             }
         }
     }
 
+    private func recordCardView(_ record: [String: Any], isMaintain: Bool, showChevron: Bool) -> some View {
+        let problem = value(record, "problemcontent").isEmpty ? value(record, "contents") : value(record, "problemcontent")
+        let result = value(record, "problemresult")
+        let timeText = String(value(record, "insdt").replacingOccurrences(of: "T", with: " ").prefix(16))
+        let statusCode = value(record, "status")
+        let statusMap = ["0": "处理中", "1": "已完成", "2": "待处理", "3": "已关闭", "4": "已退回"]
+        let statusText = statusMap[statusCode] ?? ""
+        let statusColor: Color = statusCode == "1" || statusCode == "3" ? C.okGreen : (statusCode == "0" ? C.bar : C.warnOrange)
+        let money = value(record, "actualMoney")
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(problem.isEmpty ? (isMaintain ? "设备保养记录" : "设备维修记录") : problem)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(C.text)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 4)
+                if !statusText.isEmpty {
+                    statusPill(statusText, color: statusColor)
+                }
+            }
+            if !result.isEmpty {
+                Text(result)
+                    .font(.system(size: 13.5))
+                    .foregroundColor(C.sub)
+                    .lineLimit(3)
+                    .multilineTextAlignment(.leading)
+            }
+            HStack(spacing: 10) {
+                if !timeText.isEmpty {
+                    Label(timeText, systemImage: "clock")
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(C.sub)
+                }
+                if !money.isEmpty && money != "0" {
+                    Text("¥\(money)")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundColor(C.bar)
+                }
+                Spacer()
+                if showChevron {
+                    Text("详情")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(C.bar)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(13)
+        .elevatedCard(cornerRadius: 13, shadowRadius: 5)
+    }
+
     private var pointTab: some View {
-        let points = equipmentRows("mPoint4APP").filter {
+        let allPoints = equipmentRows("mPoint4APP").filter {
             let name = value($0, "parmname")
             return !name.isEmpty && FormOption.showsProcessItem(name)
         }
-        return Group {
+        let q = pointQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let points = q.isEmpty ? allPoints : allPoints.filter { value($0, "parmname").localizedCaseInsensitiveContains(q) }
+        return VStack(spacing: 8) {
+            if allPoints.count > 5 {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.footnote)
+                        .foregroundStyle(C.sub)
+                    TextField("筛选本设备测量点（共 \(allPoints.count) 个）", text: $pointQuery)
+                        .font(.system(size: 14))
+                    if !pointQuery.isEmpty {
+                        Button { pointQuery = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(C.sub)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+                .adaptiveSearchField()
+            }
+
             if points.isEmpty {
-                listStatus(loading: loadingDetail, error: detailError, empty: "暂无测量点")
+                listStatus(
+                    loading: loadingDetail,
+                    error: detailError,
+                    empty: q.isEmpty ? "暂无测量点" : "未找到匹配「\(q)」的测量点"
+                )
             } else {
                 VStack(spacing: 0) {
                     ForEach(points.indices, id: \.self) { idx in
@@ -496,7 +737,8 @@ struct EquipmentCardScreen: View {
     private func reload() async {
         async let card: Void = loadDetail()
         async let repair: Void = loadRecords()
-        _ = await (card, repair)
+        async let spareParts: Void = loadParts()
+        _ = await (card, repair, spareParts)
         updatedAt = Date()
     }
 
@@ -526,45 +768,94 @@ struct EquipmentCardScreen: View {
         }
     }
 
+    private func loadParts() async {
+        guard !equipmentId.isEmpty else { return }
+        loadingParts = true
+        defer { loadingParts = false }
+        do {
+            let raw = try await Net.shared.getQuery(
+                "SIPAIIS_Equipment/equipment/equipmentParts/selectEquipmentById.do",
+                ["id": equipmentId]
+            )
+            try Task.checkCancellation()
+            let res = Net.dict(Net.dict(raw)["result"])
+            let rows = Net.objectRows(res["equipmentPartsList"] ?? Net.dict(raw)["rows"] ?? res) ?? []
+            var seen = Set<String>()
+            parts = rows.enumerated().compactMap { idx, row in
+                let pid = value(row, "partsId").isEmpty ? value(row, "id") : value(row, "partsId")
+                let name = value(row, "partsName").isEmpty ? value(row, "name") : value(row, "partsName")
+                guard !name.isEmpty else { return nil }
+                let dedup = pid.isEmpty ? "\(idx)-\(name)" : pid
+                guard seen.insert(dedup).inserted else { return nil }
+                let spec = [value(row, "partsModel"), value(row, "spec"), value(row, "model")].first { !$0.isEmpty } ?? ""
+                let num = [value(row, "partsNum"), value(row, "num"), value(row, "stockNum")].first { !$0.isEmpty } ?? ""
+                let unit = value(row, "partsUnit").isEmpty ? value(row, "unit") : value(row, "partsUnit")
+                let stock = num.isEmpty ? "" : (unit.isEmpty ? "数量 \(num)" : "\(num) \(unit)")
+                return PartItem(id: dedup, name: name, spec: spec, stock: stock)
+            }
+        } catch {
+            // Optional endpoint; keep silent if backend has no parts configured for this device
+        }
+    }
+
     private func loadRecords() async {
         loadingRecords = true
         recordsError = nil
         defer { loadingRecords = false }
-        do {
-            let unitId = value(Net.dict(equipment["unit"]), "id")
-            let raw = try await Net.shared.query(
-                "SIPAIIS_Equipment/maintenance/getMaintenanceDetailList.do",
-                ["page": "1", "rows": "50", "sort": "id", "type": "2", "order": "desc",
-                 "unitId": unitId.isEmpty ? app.unit : unitId, "equipmentId": equipmentId])
-            try Task.checkCancellation()
-            let root = Net.dict(raw)
+        let unitId = value(Net.dict(equipment["unit"]), "id")
+        let targetUnit = unitId.isEmpty ? app.unit : unitId
+
+        async let repairRaw = try? Net.shared.query(
+            "SIPAIIS_Equipment/maintenance/getMaintenanceDetailList.do",
+            ["page": "1", "rows": "50", "sort": "id", "type": "2", "order": "desc",
+             "unitId": targetUnit, "equipmentId": equipmentId]
+        )
+        async let maintainRaw = try? Net.shared.query(
+            "SIPAIIS_Equipment/maintenance/getMaintenanceDetailList.do",
+            ["page": "1", "rows": "50", "sort": "id", "type": "1", "order": "desc",
+             "unitId": targetUnit, "equipmentId": equipmentId]
+        )
+        let (rRaw, mRaw) = await (repairRaw, maintainRaw)
+        guard !Task.isCancelled else { return }
+
+        if let rRaw {
+            let root = Net.dict(rRaw)
             let result = Net.dict(root["result"])
-            guard let rows = root["rows"] ?? result["rows"], !(rows is NSNull) else {
-                throw APIError.message(Net.message(raw))
+            if let rows = root["rows"] ?? result["rows"], !(rows is NSNull) {
+                records = Net.array(rows)
             }
-            records = Net.array(rows)
-            let eqName = field("equipmentname")
-            let eqSec = field("processSection", "name")
-            let memUnit = reportTargetUnitId.isEmpty ? app.unit : reportTargetUnitId
-            let memPlant = reportTargetUnitName.isEmpty ? app.unitName : reportTargetUnitName
-            for rec in records.prefix(15) {
-                let p = value(rec, "problemcontent").isEmpty ? value(rec, "contents") : value(rec, "problemcontent")
-                let r = value(rec, "problemresult")
-                if !p.isEmpty {
-                    AIFaultMemoryStore.shared.recordCase(
-                        id: value(rec, "id"),
-                        unitId: memUnit,
-                        plantName: memPlant,
-                        sectionName: eqSec,
-                        equipmentName: eqName,
-                        symptom: p,
-                        resolution: r,
-                        recordedAt: String(value(rec, "insdt").prefix(10))
-                    )
-                }
+        }
+        if let mRaw {
+            let root = Net.dict(mRaw)
+            let result = Net.dict(root["result"])
+            if let rows = root["rows"] ?? result["rows"], !(rows is NSNull) {
+                maintainRecords = Net.array(rows)
             }
-        } catch {
-            if !Task.isCancelled { recordsError = "维修记录加载失败，可下拉重试" }
+        }
+        if rRaw == nil && mRaw == nil {
+            recordsError = "维保记录加载失败，可下拉重试"
+            return
+        }
+
+        let eqName = field("equipmentname")
+        let eqSec = field("processSection", "name")
+        let memUnit = reportTargetUnitId.isEmpty ? app.unit : reportTargetUnitId
+        let memPlant = reportTargetUnitName.isEmpty ? app.unitName : reportTargetUnitName
+        for rec in records.prefix(15) {
+            let p = value(rec, "problemcontent").isEmpty ? value(rec, "contents") : value(rec, "problemcontent")
+            let r = value(rec, "problemresult")
+            if !p.isEmpty {
+                AIFaultMemoryStore.shared.recordCase(
+                    id: value(rec, "id"),
+                    unitId: memUnit,
+                    plantName: memPlant,
+                    sectionName: eqSec,
+                    equipmentName: eqName,
+                    symptom: p,
+                    resolution: r,
+                    recordedAt: String(value(rec, "insdt").prefix(10))
+                )
+            }
         }
     }
 }

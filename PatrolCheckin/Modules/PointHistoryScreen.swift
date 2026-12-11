@@ -366,7 +366,7 @@ struct PointHistoryScreen: View {
             offlinePreviewText: offlineMsg,
             quickActions: [
                 AIQuickAction(title: "多曲线根因诊断", icon: "waveform.path.ecg", prompt: "请结合上述主测点与叠加对比测点的波动统计、峰值与趋势，分析指标波动的工艺根因并给出调控方案。"),
-                AIQuickAction(title: "死数/探头漂移猎手", icon: "sensor.tag.radiowaves.forward.fill", prompt: "请重点研判上述曲线是否存在在线监测探头漂移、管路堵塞、清洗异常或数采仪通讯死数，并给出仪表现场校核步骤。"),
+                AIQuickAction(title: "死数/探头漂移猎手", icon: "antenna.radiowaves.left.and.right", prompt: "请重点研判上述曲线是否存在在线监测探头漂移、管路堵塞、清洗异常或数采仪通讯死数，并给出仪表现场校核步骤。"),
                 AIQuickAction(title: "达标风险预判", icon: "checkmark.shield.fill", prompt: "按当前趋势推演未来 6~12 小时是否存在 GB 18918 超标风险，是否需要提前干预？")
             ],
             autoRunActionIndex: 0

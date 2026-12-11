@@ -423,6 +423,7 @@ struct AIHistoryScreen: View {
 
 struct AICopilotSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ObservedObject private var config = AIConfigStore.shared
     @StateObject private var voice = AIVoiceEngine()
 
@@ -439,12 +440,15 @@ struct AICopilotSheet: View {
     @State private var copyToast = false
     @State private var matchedMemoryCount = 0
     @State private var didBootstrap = false
+    @State private var scrollTick = 0
+    @State private var lastScrollAt = Date.distantPast
 
     private enum PhotoPickMode: String, Identifiable {
         case camera, library
         var id: String { rawValue }
     }
     @State private var photoPickMode: PhotoPickMode?
+    @State private var pendingCameraAction: AIQuickAction? = nil
 
     private var latestAssistantText: String {
         messages.last(where: { $0.role == "assistant" })?.text ?? ""
@@ -511,8 +515,10 @@ struct AICopilotSheet: View {
                     }
                     .softScrollEdges(.vertical)
                     .dismissKeyboardOnDrag()
-                    .onChange(of: messages.last?.text.count ?? 0) { _ in
-                        withAnimation(.easeOut(duration: 0.15)) {
+                    .onChange(of: scrollTick) { _ in
+                        let now = Date()
+                        if now.timeIntervalSince(lastScrollAt) >= 0.24 {
+                            lastScrollAt = now
                             proxy.scrollTo("ai-bottom-anchor", anchor: .bottom)
                         }
                     }
@@ -531,7 +537,15 @@ struct AICopilotSheet: View {
                 AISettingsScreen()
             }
         }
-        .sheet(item: $photoPickMode) { mode in
+        .sheet(item: $photoPickMode, onDismiss: {
+            if let pending = pendingCameraAction {
+                pendingCameraAction = nil
+                if !attachedPhotos.isEmpty {
+                    inputText = ""
+                    runQuickAction(pending)
+                }
+            }
+        }) { mode in
             CameraPicker(images: $attachedPhotos, useCamera: mode == .camera)
         }
         .sheet(isPresented: Binding(get: { sharePayload != nil }, set: { if !$0 { sharePayload = nil } })) {
@@ -608,7 +622,7 @@ struct AICopilotSheet: View {
             .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
         }
         .padding(.horizontal, 8)
-        .frame(height: 52)
+        .frame(height: verticalSizeClass == .compact ? 44 : 52)
         .background(
             LinearGradient(
                 colors: [Color(hex: 0x1D3B9E), Color(hex: 0x162454)],
@@ -686,6 +700,7 @@ struct AICopilotSheet: View {
                         Button {
                             Haptics.selection()
                             if action.prefersCameraPhoto && attachedPhotos.isEmpty {
+                                pendingCameraAction = action
                                 inputText = action.prompt
                                 photoPickMode = UIImagePickerController.isSourceTypeAvailable(.camera) ? .camera : .library
                             } else {
@@ -792,7 +807,9 @@ struct AICopilotSheet: View {
                         let img = attachedPhotos.first
                         let text = latestAssistantText
                         dismiss()
-                        onFault(text, img)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) {
+                            onFault(text, img)
+                        }
                     } label: {
                         Label("带图转异常上报", systemImage: "exclamationmark.triangle.fill")
                             .font(.caption.weight(.semibold))
@@ -1017,18 +1034,33 @@ struct AICopilotSheet: View {
         let scene = context.sceneTitle
 
         streamTask = Task {
+            var pendingBuffer = ""
+            var lastFlush = Date()
             do {
                 let fullAnswer = try await AIClient.streamChat(
                     history: historySnapshot,
                     userText: fullUserPrompt,
                     images: photosToSend
                 ) { chunk in
-                    if let idx = messages.firstIndex(where: { $0.id == assistantID }) {
-                        messages[idx].text += chunk
+                    pendingBuffer += chunk
+                    let now = Date()
+                    if now.timeIntervalSince(lastFlush) >= 0.055 || pendingBuffer.count >= 24 {
+                        let flush = pendingBuffer
+                        pendingBuffer = ""
+                        lastFlush = now
+                        if let idx = messages.firstIndex(where: { $0.id == assistantID }) {
+                            messages[idx].text += flush
+                        }
+                        scrollTick += 1
                     }
+                }
+                if !pendingBuffer.isEmpty, let idx = messages.firstIndex(where: { $0.id == assistantID }) {
+                    messages[idx].text += pendingBuffer
+                    pendingBuffer = ""
                 }
                 try Task.checkCancellation()
                 streaming = false
+                scrollTick += 1
                 let finalReply = fullAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !finalReply.isEmpty {
                     AIHistoryStore.shared.save(
@@ -1058,8 +1090,8 @@ struct AICopilotSheet: View {
 // MARK: - 视觉王炸 #2：钢铁侠 HUD · AI 视觉极光扫描标注
 
 struct IronManHUDScanView: View {
-    struct HUDTag: Identifiable {
-        let id = UUID()
+    struct HUDTag: Identifiable, Equatable {
+        let id: String
         let severity: Severity
         let title: String
         let detail: String
@@ -1103,18 +1135,19 @@ struct IronManHUDScanView: View {
 
     var body: some View {
         StackNavigation {
+            GeometryReader { screenGeo in
             ZStack {
                 Color(hex: 0x060B16).ignoresSafeArea()
 
                 VStack(spacing: 0) {
                     hudTopBar
 
-                    // 顶部 16:10 极光扫描视窗
+                    // 顶部自适应极光扫描视窗（兼容 4.7" SE 至 6.9" Pro Max 及横竖屏）
                     ZStack {
                         Image(uiImage: image)
                             .resizable()
                             .scaledToFit()
-                            .frame(maxWidth: .infinity, maxHeight: 290)
+                            .frame(maxWidth: .infinity, maxHeight: min(260, max(140, screenGeo.size.height * 0.34)))
                             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                             .overlay {
                                 hudReticleOverlay
@@ -1240,6 +1273,7 @@ struct IronManHUDScanView: View {
                     hudBottomActions
                 }
             }
+            }
             .preferredColorScheme(.dark)
             .hideSystemNavBar()
             .push(isPresented: $showSettings) {
@@ -1322,7 +1356,9 @@ struct IronManHUDScanView: View {
                     Haptics.success()
                     let reportBody = answer.isEmpty ? "【\(sourceTitle)】现场画面异常，请及时核查。" : answer
                     dismiss()
-                    onApply(reportBody, image)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) {
+                        onApply(reportBody, image)
+                    }
                 } label: {
                     Label("一键带图转异常上报", systemImage: "exclamationmark.triangle.fill")
                         .font(.subheadline.weight(.semibold))
@@ -1388,14 +1424,32 @@ struct IronManHUDScanView: View {
 
         let modelUsed = config.effectiveModel
         scanTask = Task {
+            var pendingBuffer = ""
+            var lastFlush = Date()
             do {
                 let full = try await AIClient.streamChat(userText: prompt, images: [image], maxTokens: 1200) { chunk in
-                    answer += chunk
-                    parsedTags = Self.parseHUDTags(from: answer)
+                    pendingBuffer += chunk
+                    let now = Date()
+                    if now.timeIntervalSince(lastFlush) >= 0.065 || pendingBuffer.contains("\n") || pendingBuffer.count >= 28 {
+                        let flush = pendingBuffer
+                        let hasNewline = flush.contains("\n")
+                        pendingBuffer = ""
+                        lastFlush = now
+                        answer += flush
+                        if hasNewline {
+                            let nextTags = Self.parseHUDTags(from: answer)
+                            if nextTags != parsedTags { parsedTags = nextTags }
+                        }
+                    }
+                }
+                if !pendingBuffer.isEmpty {
+                    answer += pendingBuffer
+                    pendingBuffer = ""
                 }
                 try Task.checkCancellation()
                 scanning = false
-                parsedTags = Self.parseHUDTags(from: full)
+                let finalTags = Self.parseHUDTags(from: full)
+                if finalTags != parsedTags { parsedTags = finalTags }
                 AIHistoryStore.shared.save(
                     plantName: plantName,
                     sceneTitle: "HUD 视觉扫描",
@@ -1428,13 +1482,13 @@ struct IronManHUDScanView: View {
                 guard !rest.isEmpty else { continue }
                 let parts = rest.split(separator: "：", maxSplits: 1).map(String.init)
                 if parts.count == 2 {
-                    out.append(HUDTag(severity: sev, title: parts[0], detail: parts[1]))
+                    out.append(HUDTag(id: "\(out.count)-\(parts[0])", severity: sev, title: parts[0], detail: parts[1]))
                 } else {
                     let colonParts = rest.split(separator: ":", maxSplits: 1).map(String.init)
                     if colonParts.count == 2 {
-                        out.append(HUDTag(severity: sev, title: colonParts[0], detail: colonParts[1]))
+                        out.append(HUDTag(id: "\(out.count)-\(colonParts[0])", severity: sev, title: colonParts[0], detail: colonParts[1]))
                     } else {
-                        out.append(HUDTag(severity: sev, title: rest, detail: ""))
+                        out.append(HUDTag(id: "\(out.count)-\(rest)", severity: sev, title: rest, detail: ""))
                     }
                 }
             }
@@ -1444,27 +1498,25 @@ struct IronManHUDScanView: View {
     }
 }
 
-/// 120Hz 极光扫描激光动效
+/// 120Hz 极光扫描激光动效（纯 CoreAnimation GPU 驱动，零 SwiftUI 逐帧重排）
 private struct AuroraLaserSweepOverlay: View {
-    var body: some View {
-        TimelineView(.animation) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate
-            let phase = (sin(t * 2.4) + 1.0) * 0.5 // 0...1 smooth ping-pong
-            GeometryReader { geo in
-                let y = phase * geo.size.height
-                ZStack(alignment: .top) {
-                    LinearGradient(
-                        colors: [
-                            Color(hex: 0x06B6D4).opacity(0.0),
-                            Color(hex: 0x38BDF8).opacity(0.28),
-                            Color(hex: 0x818CF8).opacity(0.55),
-                            Color(hex: 0x38BDF8).opacity(0.0)
-                        ],
-                        startPoint: .top, endPoint: .bottom
-                    )
-                    .frame(height: 68)
-                    .offset(y: max(0, y - 34))
+    @State private var sweepDown = false
 
+    var body: some View {
+        GeometryReader { geo in
+            let travel = max(1, geo.size.height - 4)
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [
+                        Color(hex: 0x06B6D4).opacity(0.0),
+                        Color(hex: 0x38BDF8).opacity(0.28),
+                        Color(hex: 0x818CF8).opacity(0.55),
+                        Color(hex: 0x38BDF8).opacity(0.0)
+                    ],
+                    startPoint: .top, endPoint: .bottom
+                )
+                .frame(height: 58)
+                .overlay(alignment: .center) {
                     Rectangle()
                         .fill(
                             LinearGradient(
@@ -1473,8 +1525,12 @@ private struct AuroraLaserSweepOverlay: View {
                             )
                         )
                         .frame(height: 2)
-                        .shadow(color: Color(hex: 0x38BDF8), radius: 8)
-                        .offset(y: y)
+                }
+            }
+            .offset(y: sweepDown ? travel - 29 : -29)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 1.7).repeatForever(autoreverses: true)) {
+                    sweepDown = true
                 }
             }
         }

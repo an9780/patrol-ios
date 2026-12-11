@@ -136,7 +136,7 @@ struct HomePlantReadings: View {
         "com.patrol.checkin.homeReadings.\(Net.server).\(Net.shared.userid).\(unit)"
     }
 
-    private static func loadCachedReadings(unit: String) -> [Category: [Reading]]? {
+    static func loadCachedReadings(unit: String) -> [Category: [Reading]]? {
         guard !unit.isEmpty,
               let data = UserDefaults.standard.data(forKey: readingsCacheKey(unit: unit)),
               let raw = try? JSONDecoder().decode([String: [Reading]].self, from: data) else {

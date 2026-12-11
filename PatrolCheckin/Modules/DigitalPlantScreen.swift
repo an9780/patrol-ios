@@ -130,7 +130,17 @@ final class DigitalPlantStore: ObservableObject {
 
     func load(unit: String) async {
         guard !unit.isEmpty else { return }
-        loading = true
+        // Instant 0ms digital twin seed from cached live readings before background refresh!
+        if updatedAt == nil, let cached = HomePlantReadings.loadCachedReadings(unit: unit), !cached.isEmpty {
+            allReadings = cached
+            let seed = HomePlantReadings.Category.allCases.flatMap { cached[$0] ?? [] }
+            for item in seed where !item.pointId.isEmpty {
+                pointUnits[item.pointId] = extractUnit(from: item.value)
+            }
+            rebuildStages(from: seed, atReplayDate: nil)
+            updatedAt = Date()
+        }
+        loading = (updatedAt == nil)
         error = nil
         defer { loading = false }
 
@@ -227,10 +237,10 @@ final class DigitalPlantStore: ObservableObject {
         replayPlaying = true
         replayTimerTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 100_000_000) // 10 Hz smooth timeline advance
+                try? await Task.sleep(nanoseconds: 250_000_000) // 4 Hz smooth, low-CPU telemetry advance
                 guard !Task.isCancelled, let self, self.replayPlaying else { break }
                 // 30s full 24h sweep at 1x speed
-                let step = (0.1 / 30.0) * self.replaySpeed
+                let step = (0.25 / 30.0) * self.replaySpeed
                 var next = self.replayProgress + step
                 if next >= 1.0 { next = 0.0 }
                 self.replayProgress = next
@@ -496,17 +506,24 @@ struct DigitalPlantFlowCanvas: View {
     let onTapStage: (DigitalPlantStageSnapshot) -> Void
 
     var body: some View {
-        TimelineView(.animation) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate
-            GeometryReader { geo in
-                let w = max(geo.size.width, 280)
-                let h = max(geo.size.height, compact ? 220 : 380)
-                let coords = stageCenters(width: w, height: h)
+        GeometryReader { geo in
+            let w = max(geo.size.width, 240)
+            let h = max(geo.size.height, compact ? 180 : 320)
+            let coords = stageCenters(width: w, height: h)
+            let cardW: CGFloat = compact
+                ? min(114, max(76, floor((w - 22) / 3)))
+                : min(154, max(124, floor((w - 28) / 2)))
+            let cardH: CGFloat = compact
+                ? min(76, max(58, floor((h - 22) / 2)))
+                : min(98, max(76, floor((h - 36) / 3)))
 
-                ZStack {
-                    // 1. 120Hz 管道水流与粒子层
+            ZStack {
+                // 1. 仅纯 Metal Canvas 在 TimelineView 内驱动 60/120Hz 水流粒子与曝气气泡（零 SwiftUI 按钮重排！）
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+                    let t = timeline.date.timeIntervalSinceReferenceDate
+                    let flowSpeed = store.flowIntensity * 0.52
+                    let aeration = store.aerationIntensity
                     Canvas { context, _ in
-                        // Draw S-curve connecting pipes between stages 0->1->2->3->4->5
                         for i in 0..<(coords.count - 1) {
                             let a = coords[i]
                             let b = coords[i + 1]
@@ -522,17 +539,15 @@ struct DigitalPlantFlowCanvas: View {
                                     control2: CGPoint(x: b.x, y: midY)
                                 )
                             }
-                            context.stroke(pipe, with: .color(Color(hex: 0x38BDF8).opacity(0.24)), style: StrokeStyle(lineWidth: compact ? 5 : 7, lineCap: .round))
-                            context.stroke(pipe, with: .color(Color(hex: 0x0EA5E9).opacity(0.42)), style: StrokeStyle(lineWidth: compact ? 2 : 2.5, lineCap: .round))
+                            context.stroke(pipe, with: .color(Color(hex: 0x38BDF8).opacity(0.24)), style: StrokeStyle(lineWidth: compact ? 4.5 : 6.5, lineCap: .round))
+                            context.stroke(pipe, with: .color(Color(hex: 0x0EA5E9).opacity(0.45)), style: StrokeStyle(lineWidth: compact ? 2 : 2.5, lineCap: .round))
 
-                            // Flowing luminous water droplets along segment
-                            let speed = store.flowIntensity * 0.52
                             let dropletCount = compact ? 3 : 4
                             for d in 0..<dropletCount {
-                                let rawFrac = (t * speed + Double(d) / Double(dropletCount) + Double(i) * 0.17)
+                                let rawFrac = (t * flowSpeed + Double(d) / Double(dropletCount) + Double(i) * 0.17)
                                 let frac = rawFrac - floor(rawFrac)
                                 let pt = pointOnSegment(from: a, to: b, t: frac)
-                                let r: CGFloat = compact ? 2.6 : 3.4
+                                let r: CGFloat = compact ? 2.4 : 3.2
                                 let glowRect = CGRect(x: pt.x - r * 2, y: pt.y - r * 2, width: r * 4, height: r * 4)
                                 context.fill(Path(ellipseIn: glowRect), with: .color(Color(hex: 0x38BDF8).opacity(0.32)))
                                 let coreRect = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
@@ -540,119 +555,44 @@ struct DigitalPlantFlowCanvas: View {
                             }
                         }
 
-                        // Rising aeration micro-bubbles around biochemical tank (index 2)
                         if coords.indices.contains(2) {
                             let bioCenter = coords[2]
-                            let bubbleCount = Int(6.0 * store.aerationIntensity) + 4
+                            let bubbleCount = Int(5.0 * aeration) + 4
                             for b in 0..<bubbleCount {
                                 let seed = Double(b) * 1.37
-                                let rise = (t * (0.55 * store.aerationIntensity) + seed).truncatingRemainder(dividingBy: 1.0)
-                                let bx = bioCenter.x + CGFloat(sin(seed * 4.1 + t) * (compact ? 26 : 38))
-                                let by = bioCenter.y + (compact ? 22 : 30) - CGFloat(rise * (compact ? 44 : 60))
-                                let br: CGFloat = compact ? 1.8 : 2.4
+                                let rise = (t * (0.55 * aeration) + seed).truncatingRemainder(dividingBy: 1.0)
+                                let bx = bioCenter.x + CGFloat(sin(seed * 4.1 + t) * Double(cardW) * 0.34)
+                                let by = bioCenter.y + cardH * 0.32 - CGFloat(rise * Double(cardH) * 0.72)
+                                let br: CGFloat = compact ? 1.8 : 2.3
                                 let rect = CGRect(x: bx - br, y: by - br, width: br * 2, height: br * 2)
                                 context.fill(Path(ellipseIn: rect), with: .color(Color(hex: 0x67E8F9).opacity(0.62 * (1.0 - rise))))
                             }
                         }
                     }
-                    .allowsHitTesting(false)
+                }
+                .allowsHitTesting(false)
 
-                    // 2. 6 大活体工艺池节点
-                    ForEach(Array(store.stages.enumerated()), id: \.element.id) { idx, snap in
-                        if coords.indices.contains(idx) {
-                            stageNode(snap: snap, time: t)
-                                .position(coords[idx])
-                        }
+                // 2. 6 大工艺池交互卡片完全在 TimelineView 之外，零逐帧重绘，点击 0ms 响应！
+                ForEach(Array(store.stages.enumerated()), id: \.element.id) { idx, snap in
+                    if coords.indices.contains(idx) {
+                        DigitalPlantStageCard(
+                            snap: snap,
+                            compact: compact,
+                            width: cardW,
+                            height: cardH,
+                            onTap: { onTapStage(snap) }
+                        )
+                        .position(coords[idx])
                     }
                 }
             }
         }
-    }
-
-    private func stageNode(snap: DigitalPlantStageSnapshot, time: TimeInterval) -> some View {
-        let pulse = snap.hasAlarm ? (0.45 + 0.55 * abs(sin(time * 3.4))) : 0.0
-        let accent: Color = snap.hasAlarm ? Color(hex: 0xF87171) : snap.stage.baseColor
-        let cardW: CGFloat = compact ? 108 : 148
-        let cardH: CGFloat = compact ? 74 : 96
-
-        return Button {
-            Haptics.selection()
-            onTapStage(snap)
-        } label: {
-            VStack(alignment: .leading, spacing: compact ? 3 : 5) {
-                HStack(spacing: 4) {
-                    Image(systemName: snap.stage.icon)
-                        .font(.system(size: compact ? 11 : 13, weight: .bold))
-                        .foregroundStyle(accent)
-                    Text(snap.stage.title)
-                        .font(.system(size: compact ? 11.5 : 13, weight: .bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Spacer(minLength: 2)
-                    Circle()
-                        .fill(snap.hasAlarm ? Color(hex: 0xEF4444) : Color(hex: 0x34D399))
-                        .frame(width: 6, height: 6)
-                }
-
-                if let top = snap.headlineMetric {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(top.name)
-                            .font(.system(size: compact ? 9.5 : 10.5))
-                            .foregroundStyle(.white.opacity(0.68))
-                            .lineLimit(1)
-                        Text(top.valueText.isEmpty ? "—" : PlantReadingValue.displayValue(top.valueText))
-                            .font(.system(size: compact ? 13 : 15, weight: .bold).monospacedDigit())
-                            .foregroundStyle(top.isExceeded ? Color(hex: 0xFCA5A5) : .white)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                    }
-                } else {
-                    Text(snap.stage.subtitle)
-                        .font(.system(size: compact ? 9.5 : 10.5))
-                        .foregroundStyle(.white.opacity(0.62))
-                        .lineLimit(2)
-                }
-
-                if !compact && snap.metrics.count > 1 {
-                    let second = snap.metrics[1]
-                    HStack(spacing: 4) {
-                        Text(second.name)
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.white.opacity(0.62))
-                            .lineLimit(1)
-                        Spacer(minLength: 2)
-                        Text(second.valueText.isEmpty ? "—" : PlantReadingValue.displayValue(second.valueText))
-                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(second.isExceeded ? Color(hex: 0xFCA5A5) : Color(hex: 0xBAE6FD))
-                            .lineLimit(1)
-                    }
-                }
-            }
-            .padding(.horizontal, compact ? 8 : 10)
-            .padding(.vertical, compact ? 7 : 9)
-            .frame(width: cardW, height: cardH, alignment: .topLeading)
-            .background(
-                ZStack {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color(hex: 0x0F1C34).opacity(0.86))
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(accent.opacity(snap.hasAlarm ? 0.18 + 0.14 * pulse : 0.10))
-                }
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(accent.opacity(snap.hasAlarm ? 0.65 + 0.35 * pulse : 0.42), lineWidth: snap.hasAlarm ? 1.5 : 0.9)
-            )
-            .shadow(color: accent.opacity(snap.hasAlarm ? 0.45 * pulse : 0.18), radius: snap.hasAlarm ? 12 : 6)
-        }
-        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
     }
 
     private func stageCenters(width: CGFloat, height: CGFloat) -> [CGPoint] {
         if compact {
-            // 2 rows x 3 cols serpentine for landscape cockpit
-            let cols: [CGFloat] = [width * 0.18, width * 0.50, width * 0.82]
-            let rows: [CGFloat] = [height * 0.28, height * 0.74]
+            let cols: [CGFloat] = [width * 0.17, width * 0.50, width * 0.83]
+            let rows: [CGFloat] = [height * 0.27, height * 0.73]
             return [
                 CGPoint(x: cols[0], y: rows[0]),
                 CGPoint(x: cols[1], y: rows[0]),
@@ -662,8 +602,7 @@ struct DigitalPlantFlowCanvas: View {
                 CGPoint(x: cols[0], y: rows[1])
             ]
         } else {
-            // 3 rows x 2 cols serpentine for portrait Digital Plant
-            let cols: [CGFloat] = [width * 0.27, width * 0.73]
+            let cols: [CGFloat] = [width * 0.265, width * 0.735]
             let rows: [CGFloat] = [height * 0.17, height * 0.50, height * 0.83]
             return [
                 CGPoint(x: cols[0], y: rows[0]),
@@ -688,6 +627,106 @@ struct DigitalPlantFlowCanvas: View {
         let x = inv * inv * inv * a.x + 3 * inv * inv * u * c1.x + 3 * inv * u * u * c2.x + u * u * u * b.x
         let y = inv * inv * inv * a.y + 3 * inv * inv * u * c1.y + 3 * inv * u * u * c2.y + u * u * u * b.y
         return CGPoint(x: x, y: y)
+    }
+}
+
+private struct DigitalPlantStageCard: View {
+    let snap: DigitalPlantStageSnapshot
+    let compact: Bool
+    let width: CGFloat
+    let height: CGFloat
+    let onTap: () -> Void
+    @State private var pulseHigh = false
+
+    var body: some View {
+        let accent: Color = snap.hasAlarm ? Color(hex: 0xF87171) : snap.stage.baseColor
+        Button {
+            Haptics.selection()
+            onTap()
+        } label: {
+            VStack(alignment: .leading, spacing: compact ? 2 : 4) {
+                HStack(spacing: 4) {
+                    Image(systemName: snap.stage.icon)
+                        .font(.system(size: compact ? 10.5 : 13, weight: .bold))
+                        .foregroundStyle(accent)
+                    Text(snap.stage.title)
+                        .font(.system(size: compact ? 11 : 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Spacer(minLength: 2)
+                    Circle()
+                        .fill(snap.hasAlarm ? Color(hex: 0xEF4444) : Color(hex: 0x34D399))
+                        .frame(width: 6, height: 6)
+                }
+
+                if let top = snap.headlineMetric {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(top.name)
+                            .font(.system(size: compact ? 9 : 10.5))
+                            .foregroundStyle(.white.opacity(0.68))
+                            .lineLimit(1)
+                        Text(top.valueText.isEmpty ? "—" : PlantReadingValue.displayValue(top.valueText))
+                            .font(.system(size: compact ? 12 : 14.5, weight: .bold).monospacedDigit())
+                            .foregroundStyle(top.isExceeded ? Color(hex: 0xFCA5A5) : .white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                    }
+                } else {
+                    Text(snap.stage.subtitle)
+                        .font(.system(size: compact ? 9 : 10.5))
+                        .foregroundStyle(.white.opacity(0.62))
+                        .lineLimit(2)
+                }
+
+                if !compact && snap.metrics.count > 1 {
+                    let second = snap.metrics[1]
+                    HStack(spacing: 4) {
+                        Text(second.name)
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.white.opacity(0.62))
+                            .lineLimit(1)
+                        Spacer(minLength: 2)
+                        Text(second.valueText.isEmpty ? "—" : PlantReadingValue.displayValue(second.valueText))
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(second.isExceeded ? Color(hex: 0xFCA5A5) : Color(hex: 0xBAE6FD))
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .padding(.horizontal, compact ? 7 : 10)
+            .padding(.vertical, compact ? 6 : 8)
+            .frame(width: width, height: height, alignment: .topLeading)
+            .background(
+                ZStack {
+                    RoundedRectangle(cornerRadius: compact ? 11 : 14, style: .continuous)
+                        .fill(Color(hex: 0x0F1C34).opacity(0.88))
+                    RoundedRectangle(cornerRadius: compact ? 11 : 14, style: .continuous)
+                        .fill(accent.opacity(snap.hasAlarm ? (pulseHigh ? 0.28 : 0.14) : 0.10))
+                }
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: compact ? 11 : 14, style: .continuous)
+                    .strokeBorder(accent.opacity(snap.hasAlarm ? (pulseHigh ? 0.95 : 0.45) : 0.42), lineWidth: snap.hasAlarm ? 1.5 : 0.9)
+            )
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+        .onAppear {
+            if snap.hasAlarm {
+                withAnimation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true)) {
+                    pulseHigh = true
+                }
+            }
+        }
+        .onChange(of: snap.hasAlarm) { active in
+            if active {
+                withAnimation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true)) {
+                    pulseHigh = true
+                }
+            } else {
+                pulseHigh = false
+            }
+        }
     }
 }
 
@@ -791,11 +830,15 @@ struct DigitalPlantScreen: View {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 5) {
                     Text("活体数字水厂")
-                        .font(.system(size: 16.5, weight: .bold))
+                        .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                     Text(store.replayActive ? "时光回放" : "实时孪生")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(store.replayActive ? Color.black : Color(hex: 0x38BDF8))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(
@@ -808,21 +851,22 @@ struct DigitalPlantScreen: View {
                     .foregroundStyle(.white.opacity(0.72))
                     .lineLimit(1)
             }
-            Spacer()
+            Spacer(minLength: 4)
 
             Button {
                 Haptics.selection()
                 showCommandCenter = true
             } label: {
                 HeaderGlassPill {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: "rectangle.on.rectangle.angled")
                             .font(.caption2.weight(.semibold))
-                        Text("横屏大屏")
+                        Text("大屏")
                             .font(.caption.weight(.semibold))
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 6)
                 }
                 .frame(minHeight: 40)
@@ -931,9 +975,12 @@ struct DigitalPlantScreen: View {
                                 Image(systemName: "clock.arrow.2.circlepath")
                                     .font(.subheadline.weight(.bold))
                             }
-                            Text(store.replayLoading ? "正在拉取24h历史曲线…" : "24小时水厂时光回放 ▶")
+                            Text(store.replayLoading ? "正在拉取24h曲线…" : "24小时时光回放 ▶")
                                 .font(.subheadline.weight(.bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
                         }
+                        .padding(.horizontal, 10)
                         .foregroundStyle(.black)
                         .frame(maxWidth: .infinity, minHeight: 42)
                         .background(
@@ -979,8 +1026,11 @@ struct DigitalPlantScreen: View {
                     ForEach(snap.metrics) { m in
                         Button {
                             guard !m.pointId.isEmpty else { return }
+                            let target = CurveTarget(id: m.pointId, name: m.name)
                             selectedStage = nil
-                            curveTarget = CurveTarget(id: m.pointId, name: m.name)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) {
+                                curveTarget = target
+                            }
                         } label: {
                             HStack {
                                 PlantReadingIcon(name: m.name, size: 26)
@@ -1008,20 +1058,23 @@ struct DigitalPlantScreen: View {
                 Section("直达现场工具") {
                     Button {
                         selectedStage = nil
-                        showVideo = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) {
+                            showVideo = true
+                        }
                     } label: {
                         Label("查看厂区视频监控", systemImage: "video.fill")
                     }
                     Button {
                         selectedStage = nil
-                        showEquipment = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) {
+                            showEquipment = true
+                        }
                     } label: {
                         Label("查询工艺段机电设备", systemImage: "wrench.and.screwdriver.fill")
                     }
                     Button {
                         let summary = snap.metrics.map { "\($0.name): \($0.valueText)" }.joined(separator: "；")
-                        selectedStage = nil
-                        aiContext = AICopilotContext(
+                        let ctx = AICopilotContext(
                             unitId: app.unit,
                             plantName: app.unitName,
                             sceneTitle: "\(snap.stage.title) · AI 诊断",
@@ -1032,6 +1085,10 @@ struct DigitalPlantScreen: View {
                             ],
                             autoRunActionIndex: 0
                         )
+                        selectedStage = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) {
+                            aiContext = ctx
+                        }
                     } label: {
                         Label("AI 诊断「\(snap.stage.title)」", systemImage: "sparkles")
                     }

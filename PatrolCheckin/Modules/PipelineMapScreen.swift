@@ -472,14 +472,13 @@ struct PipelineMapScreen: View {
             uploadedPhotoCount = 0
             await loadRecords(for: planID)
         }
-        .sheet(item: $aiPipelinePhotoPicker) { source in
-            CameraPicker(images: $aiPipelinePickedPhotos, useCamera: source == .camera)
-        }
-        .onChange(of: aiPipelinePickedPhotos.count) { count in
-            if count > 0, let first = aiPipelinePickedPhotos.first {
+        .sheet(item: $aiPipelinePhotoPicker, onDismiss: {
+            if let first = aiPipelinePickedPhotos.first {
                 aiPipelinePickedPhotos = []
                 aiPipelineHUDImage = first
             }
+        }) { source in
+            CameraPicker(images: $aiPipelinePickedPhotos, useCamera: source == .camera)
         }
         .fullScreenCover(isPresented: Binding(get: { aiPipelineHUDImage != nil }, set: { if !$0 { aiPipelineHUDImage = nil } })) {
             if let img = aiPipelineHUDImage {
@@ -498,10 +497,10 @@ struct PipelineMapScreen: View {
         }
         .push(item: $aiPipelineReportDraft) { draft in
             FaultReportScreen(
-                unitOverride: activeUnit,
-                unitNameOverride: activePlant,
                 initialDescription: draft.text,
-                initialPhotos: [draft.image]
+                initialPhotos: [draft.image],
+                unitOverride: activeUnit,
+                unitNameOverride: activePlant
             )
         }
     }

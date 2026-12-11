@@ -21,6 +21,8 @@ final class FloatingCameraPIPManager: ObservableObject {
         let id = UUID()
         let text: String
         let image: UIImage?
+        let unitId: String
+        let plantName: String
     }
 
     struct ScanTarget: Identifiable {
@@ -97,48 +99,55 @@ struct FloatingCameraPIPOverlay: View {
         case topLeading, topTrailing, bottomLeading, bottomTrailing
     }
 
-    private var pipSize: CGSize {
-        manager.isExpanded ? CGSize(width: 248, height: 140) : CGSize(width: 184, height: 106)
+    private func pipSize(in screen: CGSize) -> CGSize {
+        let w = manager.isExpanded
+            ? min(252, max(204, floor(screen.width * 0.62)))
+            : min(184, max(156, floor(screen.width * 0.45)))
+        let h = floor(w * 9.0 / 16.0)
+        return CGSize(width: w, height: h)
     }
 
     var body: some View {
-        GeometryReader { geo in
+        ZStack {
             if let stream = manager.activeStream {
-                let targetPos = position(for: anchorCorner, in: geo.size)
-                pipCard(stream: stream)
-                    .frame(width: pipSize.width, height: pipSize.height)
-                    .position(
-                        x: clamp(targetPos.x + dragOffset.width, min: pipSize.width / 2 + 8, max: geo.size.width - pipSize.width / 2 - 8),
-                        y: clamp(targetPos.y + dragOffset.height, min: pipSize.height / 2 + 54, max: geo.size.height - pipSize.height / 2 - 96)
-                    )
-                    .gesture(
-                        DragGesture(minimumDistance: 6)
-                            .onChanged { value in
-                                dragOffset = value.translation
-                            }
-                            .onEnded { value in
-                                let finalX = targetPos.x + value.predictedEndTranslation.width
-                                let finalY = targetPos.y + value.predictedEndTranslation.height
-                                let left = finalX < geo.size.width * 0.5
-                                let top = finalY < geo.size.height * 0.5
-                                let nextCorner: Corner
-                                switch (top, left) {
-                                case (true, true):   nextCorner = .topLeading
-                                case (true, false):  nextCorner = .topTrailing
-                                case (false, true):  nextCorner = .bottomLeading
-                                case (false, false): nextCorner = .bottomTrailing
+                GeometryReader { geo in
+                    let size = pipSize(in: geo.size)
+                    let targetPos = position(for: anchorCorner, in: geo.size, pipSize: size)
+                    pipCard(stream: stream)
+                        .frame(width: size.width, height: size.height)
+                        .position(
+                            x: clamp(targetPos.x + dragOffset.width, min: size.width / 2 + 8, max: geo.size.width - size.width / 2 - 8),
+                            y: clamp(targetPos.y + dragOffset.height, min: size.height / 2 + 54, max: geo.size.height - size.height / 2 - 96)
+                        )
+                        .gesture(
+                            DragGesture(minimumDistance: 6)
+                                .onChanged { value in
+                                    dragOffset = value.translation
                                 }
-                                Haptics.selection()
-                                withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
-                                    anchorCorner = nextCorner
-                                    dragOffset = .zero
+                                .onEnded { value in
+                                    let finalX = targetPos.x + value.predictedEndTranslation.width
+                                    let finalY = targetPos.y + value.predictedEndTranslation.height
+                                    let left = finalX < geo.size.width * 0.5
+                                    let top = finalY < geo.size.height * 0.5
+                                    let nextCorner: Corner
+                                    switch (top, left) {
+                                    case (true, true):   nextCorner = .topLeading
+                                    case (true, false):  nextCorner = .topTrailing
+                                    case (false, true):  nextCorner = .bottomLeading
+                                    case (false, false): nextCorner = .bottomTrailing
+                                    }
+                                    Haptics.selection()
+                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
+                                        anchorCorner = nextCorner
+                                        dragOffset = .zero
+                                    }
                                 }
-                            }
-                    )
-                    .transition(.scale(scale: 0.82).combined(with: .opacity))
+                        )
+                        .transition(.scale(scale: 0.82).combined(with: .opacity))
+                }
+                .ignoresSafeArea(.keyboard)
             }
         }
-        .ignoresSafeArea(.keyboard)
         .fullScreenCover(item: $manager.hudScanTarget) { target in
             IronManHUDScanView(
                 image: target.image,
@@ -147,7 +156,12 @@ struct FloatingCameraPIPOverlay: View {
                 sourceTitle: target.cameraName,
                 contextHint: "来自悬浮监控画中画实时抓拍",
                 onApplyFaultReport: { text, snap in
-                    manager.pendingFaultDraft = FloatingCameraPIPManager.FaultDraft(text: text, image: snap)
+                    manager.pendingFaultDraft = FloatingCameraPIPManager.FaultDraft(
+                        text: text,
+                        image: snap,
+                        unitId: target.unitId,
+                        plantName: target.plantName
+                    )
                 }
             )
         }
@@ -155,7 +169,9 @@ struct FloatingCameraPIPOverlay: View {
             StackNavigation {
                 FaultReportScreen(
                     initialDescription: draft.text,
-                    initialPhotos: draft.image.map { [$0] } ?? []
+                    initialPhotos: draft.image.map { [$0] } ?? [],
+                    unitOverride: draft.unitId,
+                    unitNameOverride: draft.plantName
                 )
                 .environmentObject(app)
             }
@@ -312,7 +328,7 @@ struct FloatingCameraPIPOverlay: View {
         }
     }
 
-    private func position(for corner: Corner, in size: CGSize) -> CGPoint {
+    private func position(for corner: Corner, in size: CGSize, pipSize: CGSize) -> CGPoint {
         let halfW = pipSize.width / 2
         let halfH = pipSize.height / 2
         let padX: CGFloat = 12
@@ -341,7 +357,35 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
     let muted: Bool
     let onStateChange: @MainActor (Bool, String) -> Void
     let onRequestSoftwareFallback: @MainActor () -> Void
-    let onBindSnapshot: @MainActor ((@escaping (UIImage?) -> Void) -> Void) -> Void
+    let onBindSnapshot: @MainActor (@escaping (@escaping (UIImage?) -> Void) -> Void) -> Void
+
+    fileprivate final class PIPVideoHostView: UIView {
+        weak var renderView: UIView?
+        var videoSize: CGSize = CGSize(width: 16, height: 9) {
+            didSet { if oldValue != videoSize { setNeedsLayout() } }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let rv = renderView, bounds.width > 1, bounds.height > 1 else { return }
+            let center = CGPoint(x: bounds.width * 0.5, y: bounds.height * 0.5)
+            rv.transform = .identity
+            rv.bounds = CGRect(origin: .zero, size: bounds.size)
+            rv.center = center
+            for glView in rv.subviews {
+                glView.frame = rv.bounds
+                glView.setNeedsLayout()
+            }
+            rv.layoutIfNeeded()
+            let vw = videoSize.width > 0 ? videoSize.width : 16
+            let vh = videoSize.height > 0 ? videoSize.height : 9
+            let boxAspect = bounds.width / bounds.height
+            let vidAspect = vw / vh
+            let sx = boxAspect > vidAspect ? min(2.0, boxAspect / vidAspect) : 1.0
+            let sy = vidAspect > boxAspect ? min(2.0, vidAspect / boxAspect) : 1.0
+            rv.transform = CGAffineTransform(scaleX: sx, y: sy)
+        }
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -352,7 +396,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> UIView {
-        let container = UIView()
+        let container = PIPVideoHostView()
         container.backgroundColor = .black
         container.clipsToBounds = true
         context.coordinator.attach(to: container)
@@ -362,6 +406,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.configure(url: url, revision: revision, softwareDecode: softwareDecode, muted: muted)
+        uiView.setNeedsLayout()
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
@@ -381,9 +426,9 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
 
         private let onStateChange: @MainActor (Bool, String) -> Void
         private let onRequestSoftwareFallback: @MainActor () -> Void
-        private let onBindSnapshot: @MainActor ((@escaping (UIImage?) -> Void) -> Void) -> Void
+        private let onBindSnapshot: @MainActor (@escaping (@escaping (UIImage?) -> Void) -> Void) -> Void
 
-        private weak var containerView: UIView?
+        private weak var containerView: PIPVideoHostView?
         private var activeRenderView: UIView?
         private var player: VLCMediaPlayer?
         private var activeQueue: DispatchQueue?
@@ -397,14 +442,14 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
         init(
             onStateChange: @escaping @MainActor (Bool, String) -> Void,
             onRequestSoftwareFallback: @escaping @MainActor () -> Void,
-            onBindSnapshot: @escaping @MainActor ((@escaping (UIImage?) -> Void) -> Void) -> Void
+            onBindSnapshot: @escaping @MainActor (@escaping (@escaping (UIImage?) -> Void) -> Void) -> Void
         ) {
             self.onStateChange = onStateChange
             self.onRequestSoftwareFallback = onRequestSoftwareFallback
             self.onBindSnapshot = onBindSnapshot
         }
 
-        func attach(to view: UIView) {
+        func attach(to view: PIPVideoHostView) {
             containerView = view
         }
 
@@ -431,9 +476,10 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
 
             let renderView = UIView(frame: host.bounds)
             renderView.backgroundColor = .black
-            renderView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             renderView.isUserInteractionEnabled = false
             host.addSubview(renderView)
+            host.renderView = renderView
+            host.setNeedsLayout()
             activeRenderView = renderView
 
             let flag = StopFlag()
@@ -449,13 +495,16 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                 }
             }
 
-            Self.setupQueue.async {
+            Self.setupQueue.async { [weak self] in
                 let p = VLCMediaPlayer()
                 let media = VLCMedia(url: url)
                 media.addOption(":rtsp-tcp")
                 media.addOption(":no-rtsp-mcast")
                 media.addOption(":network-caching=320")
                 media.addOption(":live-caching=320")
+                media.addOption(":avcodec-fast")
+                media.addOption(":avcodec-threads=2")
+                media.addOption(":avcodec-skip-loop-filter=4")
                 media.addOption(":drop-late-frames")
                 media.addOption(":skip-frames")
                 media.addOption(":clock-jitter=0")
@@ -547,9 +596,19 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             hasReceivedPicture = true
             fallbackTimer?.cancel()
             fallbackTimer = nil
+            let size = player?.videoSize ?? .zero
             Task { @MainActor [weak self] in
-                self?.onStateChange(true, "实时播放")
+                guard let self else { return }
+                if size.width > 1 && size.height > 1 {
+                    self.containerView?.videoSize = size
+                }
+                self.onStateChange(true, "实时播放")
             }
+        }
+
+        private static func removeObserversRecursively(from view: UIView) {
+            NotificationCenter.default.removeObserver(view)
+            for sub in view.subviews { removeObserversRecursively(from: sub) }
         }
 
         private func teardownPlayerOnly() {
@@ -558,15 +617,26 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             fallbackTimer = nil
             let old = player
             let oldView = activeRenderView
+            let queue = activeQueue ?? Self.stopQueue
             player = nil
             activeQueue = nil
             activeRenderView = nil
-            old?.delegate = nil
-            old?.drawable = nil
-            oldView?.removeFromSuperview()
             if let old {
-                Self.stopQueue.async {
+                old.delegate = nil
+                NotificationCenter.default.removeObserver(old)
+            }
+            if let oldView {
+                Self.removeObserversRecursively(from: oldView)
+                oldView.isHidden = true
+                oldView.removeFromSuperview()
+            }
+            if let old {
+                queue.async {
                     old.stop()
+                    withExtendedLifetime(old) {}
+                    if let oldView {
+                        DispatchQueue.main.async { withExtendedLifetime(oldView) {} }
+                    }
                 }
             }
         }

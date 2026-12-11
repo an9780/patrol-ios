@@ -931,6 +931,7 @@ final class AIVoiceEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     }
 
     func stopListening() {
+        let wasRunning = audioEngine.isRunning || isListening
         if audioEngine.isRunning {
             audioEngine.stop()
             audioEngine.inputNode.removeTap(onBus: 0)
@@ -940,6 +941,9 @@ final class AIVoiceEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         recognitionTask?.cancel()
         recognitionTask = nil
         isListening = false
+        if wasRunning {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     func speak(_ rawText: String, dialect: AIVoiceDialect) {
@@ -964,18 +968,28 @@ final class AIVoiceEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     }
 
     func stopSpeaking() {
+        let wasSpeaking = synthesizer.isSpeaking || isSpeaking
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
         isSpeaking = false
+        if wasSpeaking {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor [weak self] in self?.isSpeaking = false }
+        Task { @MainActor [weak self] in
+            self?.isSpeaking = false
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        Task { @MainActor [weak self] in self?.isSpeaking = false }
+        Task { @MainActor [weak self] in
+            self?.isSpeaking = false
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     nonisolated static func stripMarkdownForSpeech(_ raw: String) -> String {

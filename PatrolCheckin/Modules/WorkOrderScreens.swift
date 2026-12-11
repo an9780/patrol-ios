@@ -1736,15 +1736,14 @@ private struct MaintainResultScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
-        .sheet(item: $photoSource) { src in
-            CameraPicker(images: $qaPhotos, useCamera: src == .camera)
-        }
-        .onChange(of: qaPhotos.count) { count in
-            if count > 0 {
+        .sheet(item: $photoSource, onDismiss: {
+            if !qaPhotos.isEmpty {
                 let picked = qaPhotos
                 qaPhotos = []
                 openMaintainAICopilot(images: picked)
             }
+        }) { src in
+            CameraPicker(images: $qaPhotos, useCamera: src == .camera)
         }
         .sheet(item: $aiContext) { ctx in
             AICopilotSheet(context: ctx)

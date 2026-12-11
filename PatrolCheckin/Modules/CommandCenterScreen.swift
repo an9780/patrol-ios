@@ -25,14 +25,12 @@ struct CommandCenterScreen: View {
     @State private var cameras: [GenericRow] = []
     @State private var aiContext: AICopilotContext? = nil
     @State private var openingCameraID: String? = nil
-    @State private var clockText = ""
-    @State private var clockTask: Task<Void, Never>? = nil
 
-    private static let clockFmt: DateFormatter = {
+    private static let dayFmt: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        f.dateFormat = "HH:mm:ss"
+        f.dateFormat = "yyyy-MM-dd"
         return f
     }()
 
@@ -44,26 +42,26 @@ struct CommandCenterScreen: View {
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 8) {
-                cockpitTopBar
+            GeometryReader { outerGeo in
+                VStack(spacing: 8) {
+                    cockpitTopBar(availableWidth: outerGeo.size.width)
 
-                if app.isAggregateUnit {
-                    multiPlantCockpitBody
-                } else {
-                    singlePlantCockpitBody
+                    if app.isAggregateUnit {
+                        multiPlantCockpitBody
+                    } else {
+                        singlePlantCockpitBody
+                    }
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
         }
         .preferredColorScheme(.dark)
         .statusBar(hidden: true)
         .onAppear {
             AppOrientationDelegate.setOrientation(.landscape, rotateTo: .landscapeRight)
-            startClock()
         }
         .onDisappear {
-            clockTask?.cancel()
             plantStore.stopTimeLapse()
             voice.stopSpeaking()
             AppOrientationDelegate.setOrientation(.portrait, rotateTo: .portrait)
@@ -82,18 +80,22 @@ struct CommandCenterScreen: View {
         }
     }
 
-    // MARK: - 顶栏
+    // MARK: - 顶栏（自适应 667pt iPhone SE 横屏至 Pro Max，零整页每秒重绘）
 
-    private var cockpitTopBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 6) {
+    private func cockpitTopBar(availableWidth: CGFloat) -> some View {
+        let compactBar = availableWidth < 740
+        return HStack(spacing: compactBar ? 6 : 10) {
+            HStack(spacing: 5) {
                 Image(systemName: app.isAggregateUnit ? "globe.asia.australia.fill" : "waveform.path.ecg")
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(Color(hex: 0x38BDF8))
-                Text(app.isAggregateUnit ? "\(app.unitName) · 战情指挥雷达" : "\(app.unitName) · 掌上中控大屏")
-                    .font(.system(size: 15.5, weight: .bold))
+                Text(app.isAggregateUnit
+                     ? (compactBar ? "\(app.unitName) · 战情雷达" : "\(app.unitName) · 战情指挥雷达")
+                     : (compactBar ? "\(app.unitName) · 中控大屏" : "\(app.unitName) · 掌上中控大屏"))
+                    .font(.system(size: compactBar ? 13.5 : 15.5, weight: .bold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
 
             if !app.isAggregateUnit {
@@ -101,27 +103,31 @@ struct CommandCenterScreen: View {
                     Circle()
                         .fill(plantStore.currentEffluentHealthy ? Color(hex: 0x34D399) : Color(hex: 0xF87171))
                         .frame(width: 7, height: 7)
-                    Text(plantStore.currentEffluentHealthy ? "GB 18918 达标" : "发现异常告警")
+                    Text(plantStore.currentEffluentHealthy ? (compactBar ? "达标" : "GB 18918 达标") : "异常告警")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(plantStore.currentEffluentHealthy ? Color(hex: 0x6EE7B7) : Color(hex: 0xFCA5A5))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 7)
                 .padding(.vertical, 4)
                 .background(Color.white.opacity(0.08), in: Capsule())
             } else if !aggregatePlants.isEmpty {
-                Text("管辖 \(aggregatePlants.count) 厂 · 实时 \(aggregateTotalFlow) m³/h")
+                Text(compactBar ? "\(aggregatePlants.count)厂 · \(aggregateTotalFlow)" : "管辖 \(aggregatePlants.count) 厂 · 实时 \(aggregateTotalFlow) m³/h")
                     .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(Color(hex: 0x7DD3FC))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(Color(hex: 0x38BDF8).opacity(0.15), in: Capsule())
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            Text(clockText)
-                .font(.caption.weight(.semibold).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.76))
+            if !compactBar {
+                CockpitClockLabel()
+            }
 
             if !app.isAggregateUnit {
                 Button {
@@ -131,11 +137,12 @@ struct CommandCenterScreen: View {
                     HStack(spacing: 4) {
                         Image(systemName: plantStore.replayActive ? "stop.circle.fill" : "clock.arrow.2.circlepath")
                             .font(.caption.weight(.bold))
-                        Text(plantStore.replayActive ? "退出回放" : "24h回放")
+                        Text(plantStore.replayActive ? (compactBar ? "停止" : "退出回放") : (compactBar ? "回放" : "24h回放"))
                             .font(.caption.weight(.semibold))
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .foregroundStyle(plantStore.replayActive ? .black : .white)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, compactBar ? 8 : 10)
                     .padding(.vertical, 6)
                     .background(
                         plantStore.replayActive ? Color(hex: 0xFBBF24) : Color.white.opacity(0.12),
@@ -156,11 +163,12 @@ struct CommandCenterScreen: View {
                 HStack(spacing: 4) {
                     Image(systemName: voice.isSpeaking ? "stop.fill" : "sparkles")
                         .font(.caption.weight(.bold))
-                    Text(voice.isSpeaking ? "停止播报" : (app.isAggregateUnit ? "AI 风险点名" : "AI 战情简报"))
+                    Text(voice.isSpeaking ? "停播" : (compactBar ? "AI简报" : (app.isAggregateUnit ? "AI 风险点名" : "AI 战情简报")))
                         .font(.caption.weight(.semibold))
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, compactBar ? 8 : 10)
                 .padding(.vertical, 6)
                 .background(Color(hex: 0x4F46E5), in: Capsule())
             }
@@ -175,15 +183,16 @@ struct CommandCenterScreen: View {
                         .font(.caption.weight(.bold))
                     Text("退出")
                         .font(.caption.weight(.semibold))
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, compactBar ? 8 : 10)
                 .padding(.vertical, 6)
                 .background(Color.white.opacity(0.14), in: Capsule())
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, compactBar ? 8 : 10)
         .padding(.vertical, 6)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.6))
@@ -192,45 +201,48 @@ struct CommandCenterScreen: View {
     // MARK: - 普通单厂横屏中控大屏
 
     private var singlePlantCockpitBody: some View {
-        HStack(spacing: 10) {
-            // 左侧：活体数字水厂实时工艺流
-            VStack(spacing: 4) {
-                HStack {
-                    Text(plantStore.replayActive ? "24小时工艺演化回放" : "全工艺链实时数字孪生")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color(hex: 0x7DD3FC))
-                    Spacer()
-                    if plantStore.replayActive {
-                        Button {
-                            plantStore.toggleReplayPlayPause()
-                        } label: {
-                            Image(systemName: plantStore.replayPlaying ? "pause.fill" : "play.fill")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.black)
-                                .padding(5)
-                                .background(Color(hex: 0xFBBF24), in: Circle())
+        GeometryReader { geo in
+            let rightW = min(305, max(230, floor(geo.size.width * 0.42)))
+            HStack(spacing: 10) {
+                // 左侧：活体数字水厂实时工艺流
+                VStack(spacing: 4) {
+                    HStack {
+                        Text(plantStore.replayActive ? "24小时工艺演化回放" : "全工艺链实时数字孪生")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color(hex: 0x7DD3FC))
+                        Spacer()
+                        if plantStore.replayActive {
+                            Button {
+                                plantStore.toggleReplayPlayPause()
+                            } label: {
+                                Image(systemName: plantStore.replayPlaying ? "pause.fill" : "play.fill")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.black)
+                                    .padding(5)
+                                    .background(Color(hex: 0xFBBF24), in: Circle())
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
-                }
-                .padding(.horizontal, 10)
-                .padding(.top, 8)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 8)
 
-                DigitalPlantFlowCanvas(store: plantStore, compact: true) { _ in
-                    openCockpitAI()
+                    DigitalPlantFlowCanvas(store: plantStore, compact: true) { _ in
+                        openCockpitAI()
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color(hex: 0x38BDF8).opacity(0.22), lineWidth: 0.7))
+                .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color(hex: 0x38BDF8).opacity(0.22), lineWidth: 0.7))
 
-            // 右侧：核心出水遥测 + 快速画中画摄像头 + 告警滚动栏
-            VStack(spacing: 8) {
-                effluentTelemetryPanel
-                cameraAndAlarmsPanel
+                // 右侧：核心出水遥测 + 快速画中画摄像头 + 告警滚动栏
+                VStack(spacing: 8) {
+                    effluentTelemetryPanel
+                    cameraAndAlarmsPanel
+                }
+                .frame(width: rightW)
             }
-            .frame(width: 310)
         }
     }
 
@@ -372,81 +384,88 @@ struct CommandCenterScreen: View {
         let highLoadCount = aggregatePlants.filter { $0.loadRate >= 90 && $0.loadRate <= 100 }.count
         let normalCount = max(0, aggregatePlants.count - overloadCount - highLoadCount)
 
-        return HStack(spacing: 10) {
-            // 左侧：多厂区暗夜态势雷达 + 汇总 KPI
-            VStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    cockpitKPI(title: "总实时流量", value: aggregateTotalFlow, unit: "m³/h", color: Color(hex: 0x38BDF8))
-                    cockpitKPI(title: "昨日总处理", value: aggregateYesterday, unit: "万吨", color: Color(hex: 0x34D399))
-                    cockpitKPI(title: "本月累计", value: aggregateMonth, unit: "万吨", color: Color(hex: 0xA78BFA))
-                }
-
-                ZStack {
-                    RadarSweepBackdrop()
-                    VStack(spacing: 10) {
-                        HStack(spacing: 16) {
-                            radarPill(label: "运行正常", count: normalCount, color: Color(hex: 0x34D399))
-                            radarPill(label: "高负荷 ≥90%", count: highLoadCount, color: Color(hex: 0xFBBF24))
-                            radarPill(label: "超负荷 >100%", count: overloadCount, color: Color(hex: 0xF87171))
-                        }
-                        Text("点击右侧任意厂区，可立即切入该厂「单厂数字孪生中控大屏」")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.65))
+        return GeometryReader { geo in
+            let rightW = min(305, max(230, floor(geo.size.width * 0.42)))
+            HStack(spacing: 10) {
+                // 左侧：多厂区暗夜态势雷达 + 汇总 KPI
+                VStack(spacing: 10) {
+                    HStack(spacing: 8) {
+                        cockpitKPI(title: "总实时流量", value: aggregateTotalFlow, unit: "m³/h", color: Color(hex: 0x38BDF8))
+                        cockpitKPI(title: "昨日总处理", value: aggregateYesterday, unit: "万吨", color: Color(hex: 0x34D399))
+                        cockpitKPI(title: "本月累计", value: aggregateMonth, unit: "万吨", color: Color(hex: 0xA78BFA))
                     }
+
+                    ZStack {
+                        RadarSweepBackdrop()
+                        VStack(spacing: 10) {
+                            HStack(spacing: 12) {
+                                radarPill(label: "运行正常", count: normalCount, color: Color(hex: 0x34D399))
+                                radarPill(label: "高负荷", count: highLoadCount, color: Color(hex: 0xFBBF24))
+                                radarPill(label: "超负荷", count: overloadCount, color: Color(hex: 0xF87171))
+                            }
+                            Text("点击右侧任意厂区，可立即切入该厂单厂数字孪生大屏")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.65))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .padding(.horizontal, 8)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color(hex: 0x38BDF8).opacity(0.22), lineWidth: 0.7))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color(hex: 0x38BDF8).opacity(0.22), lineWidth: 0.7))
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // 右侧：厂区负荷率实时排行榜
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Label("下属厂区负荷实时排行", systemImage: "chart.bar.xaxis")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color(hex: 0x7DD3FC))
-                    Spacer()
-                    if loadingAggregate { ProgressView().tint(.white).scaleEffect(0.7) }
-                }
-                ScrollView {
-                    LazyVStack(spacing: 6) {
-                        ForEach(aggregatePlants.sorted { $0.loadRate > $1.loadRate }) { p in
-                            let color: Color = p.loadRate > 100 ? Color(hex: 0xF87171) : (p.loadRate >= 90 ? Color(hex: 0xFBBF24) : Color(hex: 0x34D399))
-                            Button {
-                                if !p.id.isEmpty && app.orgUnits.contains(where: { $0.id == p.id }) {
-                                    Haptics.selection()
-                                    app.unit = p.id
+                // 右侧：厂区负荷率实时排行榜
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Label("下属厂区负荷实时排行", systemImage: "chart.bar.xaxis")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color(hex: 0x7DD3FC))
+                        Spacer()
+                        if loadingAggregate { ProgressView().tint(.white).scaleEffect(0.7) }
+                    }
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
+                            ForEach(aggregatePlants.sorted { $0.loadRate > $1.loadRate }) { p in
+                                let color: Color = p.loadRate > 100 ? Color(hex: 0xF87171) : (p.loadRate >= 90 ? Color(hex: 0xFBBF24) : Color(hex: 0x34D399))
+                                Button {
+                                    if !p.id.isEmpty && app.orgUnits.contains(where: { $0.id == p.id }) {
+                                        Haptics.selection()
+                                        app.unit = p.id
+                                    }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Circle().fill(color).frame(width: 7, height: 7)
+                                        Text(p.name)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("\(p.flow) m³/h")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.white.opacity(0.72))
+                                            .lineLimit(1)
+                                        Text(p.loadRateText == "—" ? "—" : "\(p.loadRateText)%")
+                                            .font(.caption.weight(.bold).monospacedDigit())
+                                            .foregroundStyle(color)
+                                            .frame(width: 48, alignment: .trailing)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Circle().fill(color).frame(width: 7, height: 7)
-                                    Text(p.name)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text("\(p.flow) m³/h")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.white.opacity(0.72))
-                                    Text(p.loadRateText == "—" ? "—" : "\(p.loadRateText)%")
-                                        .font(.caption.weight(.bold).monospacedDigit())
-                                        .foregroundStyle(color)
-                                        .frame(width: 52, alignment: .trailing)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
+                .padding(10)
+                .frame(width: rightW)
+                .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.6))
             }
-            .padding(10)
-            .frame(width: 310)
-            .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.6))
         }
     }
 
@@ -481,18 +500,6 @@ struct CommandCenterScreen: View {
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(color.opacity(0.45), lineWidth: 0.8))
     }
 
-    private func startClock() {
-        clockText = Self.clockFmt.string(from: Date())
-        clockTask?.cancel()
-        clockTask = Task { @MainActor in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard !Task.isCancelled else { break }
-                clockText = Self.clockFmt.string(from: Date())
-            }
-        }
-    }
-
     private func extractKeyCockpitMetrics() -> [DigitalPlantMetric] {
         let all = plantStore.stages.flatMap(\.metrics).filter { !$0.digital && !$0.valueText.isEmpty }
         let priority = ["出水cod", "出水氨氮", "出水总磷", "出水tp", "出水总氮", "出水tn", "出水ph", "瞬时流量", "溶解氧"]
@@ -513,15 +520,28 @@ struct CommandCenterScreen: View {
         guard !app.unit.isEmpty else { return }
         do {
             let raw = try await Net.shared.query(
-                "SIPAIIS_Visual/work/camera/getList4App.do",
-                ["unitId": app.unit, "page": "1", "rows": "20", "sort": "insdt", "order": "desc"]
+                "SIPAIIS_Visual/work/camera/getStatusList.do",
+                ["unitId": app.unit, "page": "1", "rows": "30", "sort": "unit_id", "order": "asc", "search_name": ""]
             )
             let root = Net.dict(raw)
             let rows = Net.objectRows(root["rows"] ?? Net.dict(root["result"])["rows"] ?? root["result"] ?? raw) ?? []
-            cameras = rows.enumerated().map { GenericRow.from($0.element, index: $0.offset) }
+            let mapped = rows.enumerated().map { GenericRow.from($0.element, index: $0.offset) }
+            let online = mapped.filter { !Self.isCameraOffline($0) }
+            let offline = mapped.filter { Self.isCameraOffline($0) }
+            cameras = online + offline
         } catch {
             cameras = []
         }
+    }
+
+    private static func isCameraOffline(_ camera: GenericRow) -> Bool {
+        for key in ["online", "isOnline", "cameraStatus", "status", "onlineStatus", "state"] {
+            let val = Net.str(camera.raw, key).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if val.isEmpty { continue }
+            if ["0", "false", "offline", "离线", "断开"].contains(val) { return true }
+            if ["1", "true", "online", "在线", "正常"].contains(val) { return false }
+        }
+        return false
     }
 
     private func launchCameraInPIP(_ cam: GenericRow) async {
@@ -554,9 +574,16 @@ struct CommandCenterScreen: View {
     private func loadAggregateCockpit() async {
         loadingAggregate = true
         defer { loadingAggregate = false }
+        let now = Date()
+        let todayStr = Self.dayFmt.string(from: now)
+        let monthStart = String(todayStr.prefix(8)) + "01"
+        let endStr = Self.dayFmt.string(from: now.addingTimeInterval(20 * 86_400))
         do {
             async let monRaw = Net.shared.getQuery("SIPAIIS_DataCenter/zone/monitorInfo4Visual.do", ["unitId": app.unit])
-            async let runRaw = try? Net.shared.getQuery("SIPAIIS_DataCenter/zone/runInfo4Visual.do", ["unitId": app.unit])
+            async let runRaw = try? Net.shared.getQuery(
+                "SIPAIIS_DataCenter/zone/runInfo4Visual.do",
+                ["unitId": app.unit, "stdt": monthStart, "eddt": endStr]
+            )
             let mRes = try await monRaw
             let rRes = await runRaw
 
@@ -625,28 +652,51 @@ struct CommandCenterScreen: View {
     }
 }
 
-private struct RadarSweepBackdrop: View {
+private struct CockpitClockLabel: View {
+    private static let clockFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
     var body: some View {
-        TimelineView(.animation) { timeline in
-            let angle = (timeline.date.timeIntervalSinceReferenceDate * 48).truncatingRemainder(dividingBy: 360)
-            GeometryReader { geo in
-                let d = min(geo.size.width, geo.size.height) * 0.82
-                ZStack {
-                    ForEach([0.35, 0.65, 1.0], id: \.self) { scale in
-                        Circle()
-                            .stroke(Color(hex: 0x38BDF8).opacity(0.16), lineWidth: 0.8)
-                            .frame(width: d * scale, height: d * scale)
-                    }
-                    AngularGradient(
-                        gradient: Gradient(colors: [Color(hex: 0x38BDF8).opacity(0.28), Color.clear, Color.clear]),
-                        center: .center
-                    )
-                    .frame(width: d, height: d)
-                    .clipShape(Circle())
-                    .rotationEffect(.degrees(angle))
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            Text(Self.clockFmt.string(from: context.date))
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.76))
+                .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+}
+
+private struct RadarSweepBackdrop: View {
+    @State private var spinning = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let d = min(geo.size.width, geo.size.height) * 0.82
+            ZStack {
+                ForEach([0.35, 0.65, 1.0], id: \.self) { scale in
+                    Circle()
+                        .stroke(Color(hex: 0x38BDF8).opacity(0.16), lineWidth: 0.8)
+                        .frame(width: d * scale, height: d * scale)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                AngularGradient(
+                    gradient: Gradient(colors: [Color(hex: 0x38BDF8).opacity(0.28), Color.clear, Color.clear]),
+                    center: .center
+                )
+                .frame(width: d, height: d)
+                .clipShape(Circle())
+                .rotationEffect(.degrees(spinning ? 360 : 0))
+                .onAppear {
+                    withAnimation(.linear(duration: 6.0).repeatForever(autoreverses: false)) {
+                        spinning = true
+                    }
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .allowsHitTesting(false)
     }

@@ -413,6 +413,19 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertEqual(tags[0].severity.label, "高危")
         XCTAssertEqual(tags[0].title, "池面异常浮渣")
         XCTAssertEqual(tags[2].severity.label, "正常")
+        XCTAssertEqual(tags, IronManHUDScanView.parseHUDTags(from: sample))
+    }
+
+    func testVideoCatalogResolvesOnlineAndOfflineCameraStates() {
+        let onlineCam = GenericRow(id: "c1", title: "二沉池", subtitle: "", status: "", raw: ["online": "1"])
+        let offlineZero = GenericRow(id: "c2", title: "泵站1", subtitle: "", status: "", raw: ["online": "0"])
+        let offlineText = GenericRow(id: "c3", title: "泵站2", subtitle: "", status: "", raw: ["statusName": "离线"])
+        let unknownCam = GenericRow(id: "c4", title: "配电房", subtitle: "", status: "", raw: [:])
+
+        XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(onlineCam), true)
+        XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(offlineZero), false)
+        XCTAssertEqual(VideoCatalogScreen.resolveOnlineState(offlineText), false)
+        XCTAssertNil(VideoCatalogScreen.resolveOnlineState(unknownCam))
     }
 
     @MainActor

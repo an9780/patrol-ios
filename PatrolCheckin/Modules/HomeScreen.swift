@@ -320,7 +320,9 @@ struct HomeScreen: View {
                     Text("AI 随身厂长")
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                 }
+                .padding(.horizontal, 6)
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity, minHeight: 38)
                 .background(
@@ -344,7 +346,9 @@ struct HomeScreen: View {
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(C.text)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.82)
                     }
+                    .padding(.horizontal, 6)
                     .frame(maxWidth: .infinity, minHeight: 38)
                     .elevatedCard(cornerRadius: 11, shadowOpacity: 0.03, shadowRadius: 4, shadowY: 1)
                 }
@@ -363,7 +367,9 @@ struct HomeScreen: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(C.text)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                 }
+                .padding(.horizontal, 6)
                 .frame(maxWidth: .infinity, minHeight: 38)
                 .elevatedCard(cornerRadius: 11, shadowOpacity: 0.03, shadowRadius: 4, shadowY: 1)
             }
@@ -378,7 +384,12 @@ struct HomeScreen: View {
 
         if app.isAggregateUnit {
             var lines: [String] = ["当前管辖单位：\(app.unitName)（共 \(app.plants.count) 座厂区）"]
-            if let raw = try? await Net.shared.getQuery("SIPAIIS_DataCenter/zone/monitorInfo4Visual.do", ["unitId": app.unit]) {
+            let cachedPlants = HomeAggregateOverview.loadCachedPlants(unit: app.unit)
+            if !cachedPlants.isEmpty {
+                for p in cachedPlants.prefix(20) {
+                    lines.append("· \(p.name)：实时流量 \(p.flow) m³/h，负荷率 \(p.loadRateText)%")
+                }
+            } else if let raw = try? await Net.shared.getQuery("SIPAIIS_DataCenter/zone/monitorInfo4Visual.do", ["unitId": app.unit]) {
                 let packed = Net.dict(raw)["result"] ?? Net.dict(raw)["data"] ?? raw
                 let rows = Net.objectRows(packed) ?? []
                 for row in rows.prefix(20) {
@@ -404,7 +415,14 @@ struct HomeScreen: View {
             return
         }
 
-        let readings = (try? await HomePlantReadings.fetch(unit: app.unit)) ?? [:]
+        // Instant 0ms open using cached live readings; only hit network when cache is empty!
+        let cached = HomePlantReadings.loadCachedReadings(unit: app.unit)
+        let readings: [HomePlantReadings.Category: [HomePlantReadings.Reading]]
+        if let cached, !cached.isEmpty {
+            readings = cached
+        } else {
+            readings = (try? await HomePlantReadings.fetch(unit: app.unit)) ?? [:]
+        }
         let health = AIOfflineRuleAnalyzer.analyzePlantReadings(plantName: app.unitName, readings: readings)
         let patrolLine = "今日巡检：总任务 \(store.total) 项，已提交 \(store.submitted)，未提交 \(store.unsubmitted)" + (store.currentTask.isEmpty ? "" : "（当前时段：\(store.currentTask) \(store.duration)）")
         let fullData = health.structuredSummary + "\n" + patrolLine
@@ -995,6 +1013,13 @@ private struct HomeAggregateOverview: View {
 
     private static func cacheKey(unit: String) -> String {
         "com.patrol.checkin.aggregateOverview.\(Net.server).\(Net.shared.userid).\(unit)"
+    }
+
+    static func loadCachedPlants(unit: String) -> [PlantSummary] {
+        guard !unit.isEmpty,
+              let data = UserDefaults.standard.data(forKey: cacheKey(unit: unit)),
+              let payload = try? JSONDecoder().decode(CachePayload.self, from: data) else { return [] }
+        return payload.plants
     }
 
     @discardableResult
