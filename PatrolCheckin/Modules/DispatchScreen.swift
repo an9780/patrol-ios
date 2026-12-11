@@ -180,12 +180,35 @@ final class DispatchStore: ObservableObject {
         }
     }
 
+    // MARK: 删除调度单（与网页端 omp.gdgyep.com 完全同一接口，手机端删除后网站实时同步删除）
+    /// POST SIPAIIS_DataCenter/work/processAdjustment/delete.do  form: id=<businessId>
+    static func deleteOrder(id: String) async throws {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw APIError.message("缺少调度单编号，无法删除")
+        }
+        let raw = try await Net.shared.post(
+            "SIPAIIS_DataCenter/work/processAdjustment/delete.do",
+            ["id": trimmed]
+        )
+        guard Net.isOK(raw) else {
+            throw APIError.message(Net.message(raw, fallback: "删除调度单失败"))
+        }
+    }
+
+    func removeOrder(businessId: String) {
+        orders.removeAll { $0.businessId == businessId }
+    }
+
 }
 
 struct DispatchScreen: View {
     @EnvironmentObject var app: AppState
     @StateObject private var store = DispatchStore()
     @State private var lastLoadedUnit = ""
+    @State private var pendingDeleteOrder: DispatchOrder?
+    @State private var deletingOrderID: String?
+    @State private var deleteErrorMessage: String?
     let keyword: String
 
     private var visibleOrders: [DispatchOrder] {
@@ -221,7 +244,10 @@ struct DispatchScreen: View {
                                 if order.taskId.isEmpty {
                                     DispatchDetailScreen(orderId: order.businessId, previewContents: order.contents,
                                                          previewOrder: order.previewOrder,
-                                                         previewStatus: order.statusText)
+                                                         previewStatus: order.statusText,
+                                                         onDeleted: {
+                                        store.removeOrder(businessId: order.businessId)
+                                    })
                                 } else {
                                     ScheduleAuditScreen(taskId: order.taskId, businessId: order.businessId,
                                                         previewContents: order.contents, previewOrder: order.previewOrder,
@@ -234,6 +260,14 @@ struct DispatchScreen: View {
                             card(order)
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                Haptics.selection()
+                                pendingDeleteOrder = order
+                            } label: {
+                                Label("删除调度单", systemImage: "trash")
+                            }
+                        }
                         .onAppear {
                             if store.hasMore && !store.loading && order.id == visibleOrders.last?.id {
                                 Task { await store.loadList(nextPage: true) }
@@ -260,6 +294,45 @@ struct DispatchScreen: View {
         }
         .onChange(of: app.foregroundRefresh) { _ in
             Task { await store.loadList() }
+        }
+        .alert("确认删除调度单", isPresented: Binding(
+            get: { pendingDeleteOrder != nil },
+            set: { if !$0 { pendingDeleteOrder = nil } }
+        )) {
+            Button("取消", role: .cancel) { pendingDeleteOrder = nil }
+            Button("删除", role: .destructive) {
+                if let target = pendingDeleteOrder {
+                    pendingDeleteOrder = nil
+                    Task { await performDelete(target) }
+                }
+            }
+        } message: {
+            let preview = pendingDeleteOrder?.contents.prefix(36) ?? ""
+            Text("确定要删除「\(preview)」这条调度单吗？删除后网页端与手机端将同步删除，不可恢复。")
+        }
+        .alert("删除失败", isPresented: Binding(
+            get: { deleteErrorMessage != nil },
+            set: { if !$0 { deleteErrorMessage = nil } }
+        )) {
+            Button("知道了", role: .cancel) { deleteErrorMessage = nil }
+        } message: {
+            Text(deleteErrorMessage ?? "")
+        }
+    }
+
+    private func performDelete(_ order: DispatchOrder) async {
+        guard deletingOrderID == nil else { return }
+        deletingOrderID = order.businessId
+        defer { deletingOrderID = nil }
+        do {
+            try await DispatchStore.deleteOrder(id: order.businessId)
+            Haptics.success()
+            withAnimation(.easeOut(duration: 0.2)) {
+                store.removeOrder(businessId: order.businessId)
+            }
+            app.show("调度单已同步删除")
+        } catch {
+            deleteErrorMessage = error.localizedDescription
         }
     }
 
@@ -307,16 +380,21 @@ struct DispatchScreen: View {
 }
 
 struct DispatchDetailScreen: View {
+    @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     let orderId: String
     var previewContents = ""
     var previewOrder: [String: Any] = [:]
     var previewStatus = ""
+    var onDeleted: (() -> Void)? = nil
     @StateObject private var store = DispatchStore()
     @State private var downloadingPath: String?
     @State private var downloadedCache: [String: URL] = [:]
     @State private var attachmentFailure: AttachmentFailure?
     @State private var attachmentPreview: URL?
+    @State private var confirmDelete = false
+    @State private var deleting = false
+    @State private var deleteError: String?
 
     private struct AttachmentFailure: Identifiable {
         let id = UUID()
@@ -327,7 +405,36 @@ struct DispatchDetailScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "调度单详情", back: { dismiss() })
+            BlueHeader(
+                title: "调度单详情",
+                trailing: orderId.isEmpty ? nil : AnyView(
+                    Button {
+                        Haptics.selection()
+                        confirmDelete = true
+                    } label: {
+                        HeaderGlassPill {
+                            HStack(spacing: 4) {
+                                if deleting {
+                                    ProgressView().tint(.white).scaleEffect(0.75)
+                                } else {
+                                    Image(systemName: "trash")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                Text(deleting ? "删除中" : "删除")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                        }
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                    .disabled(deleting)
+                    .accessibilityLabel("删除调度单")
+                ),
+                back: { if !deleting { dismiss() } }
+            )
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     orderCard
@@ -367,6 +474,39 @@ struct DispatchDetailScreen: View {
             }
             return Alert(title: Text("附件无法打开"), message: Text(failure.message),
                          dismissButton: .default(Text("关闭")))
+        }
+        .alert("确认删除调度单", isPresented: $confirmDelete) {
+            Button("取消", role: .cancel) {}
+            Button("确认删除", role: .destructive) {
+                Task { await deleteCurrentOrder() }
+            }
+        } message: {
+            let text = store.contents.isEmpty ? previewContents : store.contents
+            let snippet = text.isEmpty ? "该条调度单" : "「\(text.prefix(40))」"
+            Text("确定要删除\(snippet)吗？删除后网页端与手机端将同步删除，不可恢复。")
+        }
+        .alert("删除失败", isPresented: Binding(
+            get: { deleteError != nil },
+            set: { if !$0 { deleteError = nil } }
+        )) {
+            Button("知道了", role: .cancel) { deleteError = nil }
+        } message: {
+            Text(deleteError ?? "")
+        }
+    }
+
+    private func deleteCurrentOrder() async {
+        guard !deleting, !orderId.isEmpty else { return }
+        deleting = true
+        defer { deleting = false }
+        do {
+            try await DispatchStore.deleteOrder(id: orderId)
+            Haptics.success()
+            app.show("调度单已同步删除")
+            onDeleted?()
+            dismiss()
+        } catch {
+            deleteError = error.localizedDescription
         }
     }
 

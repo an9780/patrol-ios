@@ -1444,22 +1444,9 @@ struct HeaderArtwork: View {
         GeometryReader { bounds in
             ZStack {
                 if colorScheme == .dark {
-                    LinearGradient(
-                        colors: [C.headerTop, Color(hex: 0x16171B), Color(hex: 0x111111)],
-                        startPoint: .top, endPoint: .bottom
-                    )
-                    Image(asset)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: bounds.size.width, height: bounds.size.height)
-                        .clipped()
-                        .saturation(0.25)
-                        .opacity(0.08)
-                        .mask(LinearGradient(stops: [
-                            .init(color: .clear, location: 0),
-                            .init(color: .black, location: 0.48),
-                            .init(color: .clear, location: 1.0)
-                        ], startPoint: .top, endPoint: .bottom))
+                    // Dark Mode uses the unified #19191B -> #111111 top backdrop on the parent screen
+                    // so status bar, Dynamic Island, and header flow seamlessly with zero black seam.
+                    Color.clear
                 } else {
                     C.headerTop
                     Image(asset)
@@ -1473,7 +1460,7 @@ struct HeaderArtwork: View {
                         ], startPoint: .top, endPoint: .bottom))
                 }
             }
-            .clipShape(RoundCorners(corners: [.bottomLeft, .bottomRight], radius: bottomCornerRadius))
+            .clipShape(RoundCorners(corners: [.bottomLeft, .bottomRight], radius: colorScheme == .dark ? 0 : bottomCornerRadius))
         }
         .accessibilityHidden(true)
     }

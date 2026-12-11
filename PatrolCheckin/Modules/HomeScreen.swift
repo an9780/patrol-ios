@@ -113,13 +113,28 @@ final class HomeStore: ObservableObject {
 
 struct HomeScreen: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @StateObject private var store = HomeStore()
     @State private var pullRefreshTick = 0
     @State private var lastLoadedHomeKey = ""
 
     var body: some View {
-        ScrollView {
+        ZStack(alignment: .top) {
+            if colorScheme == .dark {
+                C.bg.ignoresSafeArea()
+                VStack(spacing: 0) {
+                    C.headerTop.frame(height: 150)
+                    LinearGradient(colors: [C.headerTop, C.bg], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 68)
+                }
+                .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
+            } else {
+                C.bg.ignoresSafeArea(edges: .bottom)
+            }
+
+            ScrollView {
             VStack(spacing: 0) {
                 if app.isAggregateUnit {
                     aggregateHeaderAndModules
@@ -180,7 +195,7 @@ struct HomeScreen: View {
                 }
             }
         }
-        .softScrollEdges(.bottom)
+        .softScrollEdges(colorScheme == .dark ? .vertical : .bottom)
         .refreshable {
             pullRefreshTick += 1
             if !app.isAggregateUnit {
@@ -189,7 +204,7 @@ struct HomeScreen: View {
                 try? await Task.sleep(nanoseconds: 450_000_000)
             }
         }
-        .background(C.bg, ignoresSafeAreaEdges: .bottom)
+        }
         .hideSystemNavBar()
         .task(id: [app.unit, String(app.foregroundRefresh), String(app.isAggregateUnit)]) {
             guard !app.isAggregateUnit else { return }
@@ -226,7 +241,7 @@ struct HomeScreen: View {
                 .padding(.top, -18)
                 .padding(.bottom, 6)
         }
-        .background(C.bg)
+        .background(colorScheme == .dark ? Color.clear : C.bg)
     }
 
     private var moduleGrid: some View {

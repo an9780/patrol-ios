@@ -53,6 +53,8 @@ struct ScheduleAuditScreen: View {
     @State private var busy = false
     @State private var loadError: String?
     @State private var submitError: String?
+    @State private var confirmDelete = false
+    @State private var deleting = false
     private enum PhotoSource: Identifiable {
         case library, camera
         var id: Self { self }
@@ -104,7 +106,36 @@ struct ScheduleAuditScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "调度审核", back: { if !busy { dismiss() } })
+            BlueHeader(
+                title: "调度审核",
+                trailing: (!previewOnly && !businessId.isEmpty) ? AnyView(
+                    Button {
+                        Haptics.selection()
+                        confirmDelete = true
+                    } label: {
+                        HeaderGlassPill {
+                            HStack(spacing: 4) {
+                                if deleting {
+                                    ProgressView().tint(.white).scaleEffect(0.75)
+                                } else {
+                                    Image(systemName: "trash")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                Text(deleting ? "删除中" : "删除")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                        }
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                    .disabled(busy || deleting)
+                    .accessibilityLabel("删除调度单")
+                ) : nil,
+                back: { if !busy && !deleting { dismiss() } }
+            )
             Form {
                 details
                 if loading {
@@ -153,6 +184,32 @@ struct ScheduleAuditScreen: View {
         }
         .push(item: $selecting) { selection in
             userPicker(selection, selected: selection == .recipients ? recipientSelection : $copies)
+        }
+        .alert("确认删除调度单", isPresented: $confirmDelete) {
+            Button("取消", role: .cancel) {}
+            Button("确认删除", role: .destructive) {
+                Task { await deleteOrder() }
+            }
+        } message: {
+            let text = Net.str(order, "contents").isEmpty ? previewContents : Net.str(order, "contents")
+            let snippet = text.isEmpty ? "该条调度单" : "「\(text.prefix(40))」"
+            Text("确定要删除\(snippet)吗？删除后网页端与手机端将同步删除，不可恢复。")
+        }
+    }
+
+    private func deleteOrder() async {
+        guard !deleting, !busy, !businessId.isEmpty else { return }
+        deleting = true
+        submitError = nil
+        defer { deleting = false }
+        do {
+            try await DispatchStore.deleteOrder(id: businessId)
+            Haptics.success()
+            app.show("调度单已同步删除")
+            onSubmitted()
+            dismiss()
+        } catch {
+            submitError = error.localizedDescription
         }
     }
 

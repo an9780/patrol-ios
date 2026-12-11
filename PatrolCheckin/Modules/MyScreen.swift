@@ -4,6 +4,7 @@ import SwiftUI
 
 struct MyScreen: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage("alarmSoundEnabled") private var voiceOn = true
     @AppStorage("appAppearanceMode") private var appearanceModeRaw = 0
     @State private var confirmExit = false
@@ -15,7 +16,18 @@ struct MyScreen: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            C.bg.ignoresSafeArea(.container, edges: .bottom)
+            if colorScheme == .dark {
+                C.bg.ignoresSafeArea()
+                VStack(spacing: 0) {
+                    C.headerTop.frame(height: 126)
+                    LinearGradient(colors: [C.headerTop, C.bg], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 64)
+                }
+                .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
+            } else {
+                C.bg.ignoresSafeArea(.container, edges: .bottom)
+            }
             ScrollView {
                 VStack(spacing: 0) {
                     ZStack(alignment: .topLeading) {
@@ -156,7 +168,7 @@ struct MyScreen: View {
                     Spacer(minLength: 30)
                 }
             }
-            .softScrollEdges(.bottom)
+            .softScrollEdges(colorScheme == .dark ? .vertical : .bottom)
         }
         .hideSystemNavBar()
         .onAppear { refreshCacheSize() }
