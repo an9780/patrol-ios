@@ -1242,7 +1242,8 @@ struct PatrolDetailScreen: View {
                             }
                             .foregroundColor(.white)
                             .padding(.horizontal, 14)
-                            .frame(minWidth: 88, height: 46)
+                            .frame(minWidth: 88, minHeight: 46)
+                            .frame(height: 46)
                             .liquidGlassChrome(
                                 in: Capsule(),
                                 tint: (s?.isSubmitted == true ? C.sub : C.bar).opacity(0.72),
