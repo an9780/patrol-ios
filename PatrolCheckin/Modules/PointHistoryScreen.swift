@@ -1247,9 +1247,16 @@ private struct HistoryChart: View {
                 }
 
                 // Draw GB / Custom threshold dashed reference lines (clipped to plot)
-                let drawLimitLine: (Double, String) -> Void = { value, label in
+                var limitLines: [(Double, String)] = []
+                if let upper = limit?.upper {
+                    limitLines.append((upper, "上限 \(PlantReadingValue.displayValue(String(upper)))"))
+                }
+                if let lower = limit?.lower {
+                    limitLines.append((lower, "下限 \(PlantReadingValue.displayValue(String(lower)))"))
+                }
+                for (value, label) in limitLines {
                     let norm = (value - primaryRange.bottom) / max(1e-9, primaryRange.top - primaryRange.bottom)
-                    guard norm >= 0 && norm <= 1 else { return }
+                    guard norm >= 0 && norm <= 1 else { continue }
                     let y = plot.maxY - plot.height * norm
                     var dash = Path()
                     dash.move(to: CGPoint(x: plot.minX, y: y))
@@ -1258,12 +1265,6 @@ private struct HistoryChart: View {
                                    style: StrokeStyle(lineWidth: 1.1, dash: [5, 3]))
                     let tag = Text(label).font(.system(size: 9.5, weight: .semibold)).foregroundColor(C.dangerRed)
                     context.draw(tag, at: CGPoint(x: plot.maxX - 3, y: max(plot.minY + 7, y - 8)), anchor: .trailing)
-                }
-                if let upper = limit?.upper {
-                    drawLimitLine(upper, "上限 \(PlantReadingValue.displayValue(String(upper)))")
-                }
-                if let lower = limit?.lower {
-                    drawLimitLine(lower, "下限 \(PlantReadingValue.displayValue(String(lower)))")
                 }
 
                 // Draw all curves inside clipped plot area
