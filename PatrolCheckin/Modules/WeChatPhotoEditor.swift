@@ -339,37 +339,46 @@ struct SingleCameraDraftPicker: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - 双代原生玻璃按钮组件（iOS 26/27 液态玻璃 + iOS 15–25 经典深色磨砂）
+// MARK: - 双代原生玻璃按钮组件（iOS 26/27 纯净液态玻璃 + iOS 15–25 经典暗色磨砂玻璃）
 
-private struct EditorConfirmGreenCapsule: View {
+private struct EditorConfirmGlassCapsule: View {
     let title: String
     let enabled: Bool
     let action: () -> Void
-
-    private let wechatGreen = Color(red: 7 / 255, green: 193 / 255, blue: 96 / 255)
 
     var body: some View {
         Button(action: action) {
             if #available(iOS 26.0, *) {
                 Text(title)
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(.white)
+                    .foregroundColor(enabled ? .white : .white.opacity(0.45))
                     .padding(.horizontal, 18)
                     .padding(.vertical, 9)
                     .liquidGlassMedia(
                         in: Capsule(),
-                        tint: enabled ? wechatGreen.opacity(0.84) : Color.gray.opacity(0.45),
+                        tint: enabled ? Color.white.opacity(0.20) : Color.black.opacity(0.20),
                         interactive: enabled,
-                        fallbackFill: enabled ? wechatGreen : Color.gray
+                        fallbackFill: Color.white.opacity(0.24)
                     )
             } else {
                 Text(title)
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(.white)
+                    .foregroundColor(enabled ? .white : .white.opacity(0.45))
                     .padding(.horizontal, 18)
                     .padding(.vertical, 9)
-                    .background(enabled ? wechatGreen : Color.gray.opacity(0.65), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(enabled ? 0.22 : 0.1), lineWidth: 0.6))
+                    .background {
+                        ZStack {
+                            Capsule()
+                                .fill(.ultraThinMaterial)
+                                .environment(\.colorScheme, .dark)
+                            Capsule()
+                                .fill(Color.white.opacity(enabled ? 0.22 : 0.08))
+                        }
+                    }
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(enabled ? 0.42 : 0.16), lineWidth: 0.75)
+                    )
             }
         }
         .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
@@ -380,8 +389,6 @@ private struct EditorConfirmGreenCapsule: View {
 private struct OriginalQualityTogglePill: View {
     @Binding var isOriginal: Bool
 
-    private let wechatGreen = Color(red: 7 / 255, green: 193 / 255, blue: 96 / 255)
-
     var body: some View {
         Button {
             Haptics.selection()
@@ -390,7 +397,7 @@ private struct OriginalQualityTogglePill: View {
             HStack(spacing: 6) {
                 Image(systemName: isOriginal ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(isOriginal ? wechatGreen : .white.opacity(0.85))
+                    .foregroundColor(isOriginal ? C.bar : .white.opacity(0.85))
                 Text("原图")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundColor(.white)
@@ -399,7 +406,7 @@ private struct OriginalQualityTogglePill: View {
             .padding(.vertical, 8)
             .liquidGlassMedia(
                 in: Capsule(),
-                tint: isOriginal ? wechatGreen.opacity(0.22) : Color.black.opacity(0.26),
+                tint: isOriginal ? C.bar.opacity(0.24) : Color.black.opacity(0.26),
                 interactive: true,
                 fallbackFill: Color.black.opacity(0.48)
             )
@@ -409,7 +416,7 @@ private struct OriginalQualityTogglePill: View {
     }
 }
 
-// MARK: - 微信风格选图预览页（全屏左右滑 + 左下「编辑」 + 中间「原图」 + 右下绿「使用/上传/完成」）
+// MARK: - 选图预览页（全屏左右滑 + 左下「编辑」 + 中间「原图」 + 右下液态玻璃「使用/上传/完成」）
 
 struct WeChatPhotoReviewSheet: View {
     enum Mode {
@@ -432,7 +439,7 @@ struct WeChatPhotoReviewSheet: View {
     @State private var editingIndex: Int?
     @State private var processingOverlayText: String?
 
-    private let wechatGreen = Color(red: 7 / 255, green: 193 / 255, blue: 96 / 255)
+    private let activeAccent = C.bar
 
     init(mode: Mode,
          drafts: [UploadPhotoDraft],
@@ -657,13 +664,13 @@ struct WeChatPhotoReviewSheet: View {
                                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                             .overlay(
                                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                    .stroke(idx == currentIndex ? wechatGreen : Color.white.opacity(0.22),
+                                                    .stroke(idx == currentIndex ? Color.white : Color.white.opacity(0.22),
                                                             lineWidth: idx == currentIndex ? 2.2 : 0.8)
                                             )
                                         if item.isEdited {
                                             Image(systemName: "pencil.circle.fill")
                                                 .font(.system(size: 13))
-                                                .foregroundColor(wechatGreen)
+                                                .foregroundColor(activeAccent)
                                                 .background(Circle().fill(Color.black.opacity(0.8)))
                                                 .padding(2)
                                         }
@@ -706,7 +713,7 @@ struct WeChatPhotoReviewSheet: View {
                                     .font(.system(size: 15, weight: .medium))
                                 if currentDraft?.isEdited == true {
                                     Circle()
-                                        .fill(wechatGreen)
+                                        .fill(activeAccent)
                                         .frame(width: 6, height: 6)
                                 }
                             }
@@ -740,11 +747,11 @@ struct WeChatPhotoReviewSheet: View {
 
                     Spacer(minLength: 4)
 
-                    // 右下角：微信绿液态玻璃确认胶囊
+                    // 右下角：液态玻璃确认胶囊
                     let countLabel = mode == .confirmBatch && !drafts.isEmpty
                         ? "\(confirmTitle)(\(drafts.count))"
                         : confirmTitle
-                    EditorConfirmGreenCapsule(
+                    EditorConfirmGlassCapsule(
                         title: countLabel,
                         enabled: !(drafts.isEmpty && mode == .confirmBatch) && processingOverlayText == nil
                     ) {
@@ -958,7 +965,7 @@ struct WeChatPhotoEditorView: View {
     let onCancel: () -> Void
     let onFinish: (UIImage) -> Void
 
-    private let wechatGreen = Color(red: 7 / 255, green: 193 / 255, blue: 96 / 255)
+    private let activeAccent = C.bar
     /// 严格对齐微信 10 色色板：白/黑/红/橙/黄/浅绿/微信绿/天蓝/深蓝/紫
     private let palette: [UIColor] = [
         .white,
@@ -1724,7 +1731,7 @@ struct WeChatPhotoEditorView: View {
 
                     Spacer(minLength: 4)
 
-                    EditorConfirmGreenCapsule(title: "完成", enabled: !exporting) {
+                    EditorConfirmGlassCapsule(title: "完成", enabled: !exporting) {
                         Haptics.success()
                         exportAndFinish()
                     }
@@ -2022,11 +2029,11 @@ struct WeChatPhotoEditorView: View {
                 Text(label)
                     .font(.system(size: 10, weight: .medium))
             }
-            .foregroundColor(isActive ? wechatGreen : .white)
+            .foregroundColor(isActive ? activeAccent : .white)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 5)
             .background(
-                Capsule().fill(isActive ? wechatGreen.opacity(0.18) : Color.clear)
+                Capsule().fill(isActive ? activeAccent.opacity(0.22) : Color.clear)
             )
         }
         .buttonStyle(.plain)
@@ -2259,7 +2266,7 @@ struct WeChatPhotoEditorView: View {
 
                     Spacer()
 
-                    EditorConfirmGreenCapsule(title: "确认裁剪", enabled: true) {
+                    EditorConfirmGlassCapsule(title: "确认裁剪", enabled: true) {
                         Haptics.success()
                         commitCrop()
                     }
@@ -2329,7 +2336,7 @@ struct WeChatPhotoEditorView: View {
 
                         Spacer()
 
-                        EditorConfirmGreenCapsule(title: "完成", enabled: true) {
+                        EditorConfirmGlassCapsule(title: "完成", enabled: true) {
                             commitTextInput()
                         }
                     }

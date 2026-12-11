@@ -432,7 +432,7 @@ struct ScheduleAuditScreen: View {
                                         } else if draft.isEdited {
                                             Image(systemName: "pencil.circle.fill")
                                                 .font(.system(size: 15))
-                                                .foregroundColor(Color(red: 7 / 255, green: 193 / 255, blue: 96 / 255))
+                                                .foregroundColor(C.bar)
                                                 .background(Circle().fill(Color.black.opacity(0.75)))
                                                 .padding(3)
                                         }
