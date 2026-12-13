@@ -1344,12 +1344,15 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
                 }
             }
             guard let navigation else { return }
+            let newlyAttached = (attachedNavigation !== navigation)
             attachedNavigation = navigation
             if navigation.view.backgroundColor != C.bgUIColor {
                 navigation.view.backgroundColor = C.bgUIColor
             }
             if let edgePop = navigation.interactivePopGestureRecognizer {
-                if !edgePop.isEnabled { edgePop.isEnabled = true }
+                if newlyAttached && AppOrientationDelegate.orientationMask == .portrait && !edgePop.isEnabled {
+                    edgePop.isEnabled = true
+                }
                 if edgePop.delegate !== self { edgePop.delegate = self }
             }
         }

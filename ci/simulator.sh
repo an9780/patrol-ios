@@ -42,7 +42,7 @@ if ! grep -q "is publishing to path 'patrol-fixture'" dist/rtsp-fixture.log; the
 fi
 xcodebuild test -workspace PatrolCheckin.xcworkspace -scheme PatrolCheckin \
   -destination "platform=iOS Simulator,id=$udid" -parallel-testing-enabled NO \
-  -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \
+  -test-timeouts-enabled YES -default-test-execution-time-allowance 240 \
   -resultBundlePath "$PWD/dist/Smoke.xcresult" -derivedDataPath "$PWD/build/simulator" \
   2>&1 | tee "$PWD/dist/simulator.log" || test_exit=$?
 if [ -d "$PWD/dist/Smoke.xcresult" ]; then

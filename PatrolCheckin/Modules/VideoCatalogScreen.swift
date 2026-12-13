@@ -5440,7 +5440,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             // Skip transient portrait-tall frame while rotating into landscape fullscreen
             if fillScreen && isFullscreen && effectiveSize.height > effectiveSize.width { return }
             let key = VLCVideoAspectHelper.ratioString(fillScreen: fillScreen, containerSize: effectiveSize) ?? "native"
-            if !force && key == lastAppliedAspectKey { return }
+            if key == lastAppliedAspectKey && (!force || !fillScreen) { return }
             lastAppliedAspectKey = key
             let fill = fillScreen
             queue.async {
@@ -6098,8 +6098,9 @@ private struct FullscreenPopGestureGuard: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: GuardView, context: Context) {
-        uiView.shouldDisable = disabled
-        uiView.apply()
+        if uiView.shouldDisable != disabled {
+            uiView.shouldDisable = disabled
+        }
     }
 
     static func dismantleUIView(_ uiView: GuardView, coordinator: ()) {
@@ -7888,7 +7889,7 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                 ? containerSize
                 : (hostView?.bounds.size ?? .zero)
             let key = VLCVideoAspectHelper.ratioString(fillScreen: currentFillStretch, containerSize: effectiveSize) ?? "native"
-            if !force && key == lastAppliedAspectKey { return }
+            if key == lastAppliedAspectKey && (!force || !currentFillStretch) { return }
             lastAppliedAspectKey = key
             let fill = currentFillStretch
             queue.async {
