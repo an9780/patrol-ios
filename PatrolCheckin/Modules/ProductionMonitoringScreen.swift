@@ -1,5 +1,60 @@
 import SwiftUI
 
+/// 持久化生产监视页上次选中的工艺段（「所有点」）与监视范围（「集控监视」），按厂区隔离存储。
+/// 首次打开某厂区时默认展示工艺段网格；选定后自动记住，重启应用直接进入上次工艺段。
+enum MonitoringSelectionStore {
+    private static let sectionPrefix = "com.patrol.checkin.monitor.section.v1."
+    private static let groupPrefix = "com.patrol.checkin.monitor.group.v1."
+
+    static func savedSection(
+        for unit: String,
+        server: String = Net.server,
+        defaults: UserDefaults = .standard
+    ) -> String {
+        guard !unit.isEmpty else { return "" }
+        return defaults.string(forKey: "\(sectionPrefix)\(server).\(unit)") ?? ""
+    }
+
+    static func saveSection(
+        _ code: String,
+        for unit: String,
+        server: String = Net.server,
+        defaults: UserDefaults = .standard
+    ) {
+        guard !unit.isEmpty else { return }
+        let key = "\(sectionPrefix)\(server).\(unit)"
+        if code.isEmpty {
+            defaults.removeObject(forKey: key)
+        } else {
+            defaults.set(code, forKey: key)
+        }
+    }
+
+    static func savedGroup(
+        for unit: String,
+        server: String = Net.server,
+        defaults: UserDefaults = .standard
+    ) -> String {
+        guard !unit.isEmpty else { return "" }
+        return defaults.string(forKey: "\(groupPrefix)\(server).\(unit)") ?? ""
+    }
+
+    static func saveGroup(
+        _ groupID: String,
+        for unit: String,
+        server: String = Net.server,
+        defaults: UserDefaults = .standard
+    ) {
+        guard !unit.isEmpty else { return }
+        let key = "\(groupPrefix)\(server).\(unit)"
+        if groupID.isEmpty {
+            defaults.removeObject(forKey: key)
+        } else {
+            defaults.set(groupID, forKey: key)
+        }
+    }
+}
+
 struct ProductionMonitoringScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.scenePhase) private var scenePhase
@@ -65,10 +120,11 @@ struct ProductionMonitoringScreen: View {
         let section: String
         let signal: String
         let refresh: Int
+        let ready: Bool
     }
 
     private var filter: PointFilter {
-        PointFilter(unit: app.unit, section: sectionCode, signal: signal, refresh: app.foregroundRefresh)
+        PointFilter(unit: app.unit, section: sectionCode, signal: signal, refresh: app.foregroundRefresh, ready: sectionsLoaded)
     }
 
     private struct LiveKey: Equatable {
@@ -200,17 +256,26 @@ struct ProductionMonitoringScreen: View {
             lastLoadedCentralKey = ""
             if let cachedGroups = groupCache[unitKey], !cachedGroups.isEmpty {
                 groups = cachedGroups
-                let nextGroup = cachedGroups.contains { $0.id == group } ? group : cachedGroups.first?.id ?? ""
+                let rememberedGroup = MonitoringSelectionStore.savedGroup(for: unitKey)
+                let nextGroup: String
+                if cachedGroups.contains(where: { $0.id == group }) {
+                    nextGroup = group
+                } else if !rememberedGroup.isEmpty, cachedGroups.contains(where: { $0.id == rememberedGroup }) {
+                    nextGroup = rememberedGroup
+                } else {
+                    nextGroup = cachedGroups.first?.id ?? ""
+                }
                 group = nextGroup
                 centralPoints = centralCache["\(unitKey)|\(nextGroup)"] ?? []
             } else {
                 groups = []
-                group = ""
+                group = MonitoringSelectionStore.savedGroup(for: unitKey)
                 centralPoints = []
             }
             points = []
             sections = []
-            sectionCode = ""
+            sectionsLoaded = false
+            sectionCode = MonitoringSelectionStore.savedSection(for: unitKey)
             async let allPointOptions: Void = loadSections()
             async let centralOptions: Void = loadGroups()
             _ = await (allPointOptions, centralOptions)
@@ -247,7 +312,7 @@ struct ProductionMonitoringScreen: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Picker("工艺段", selection: $sectionCode) {
-                    Text(sections.isEmpty ? "工艺段" : "请选择工艺段").tag("")
+                    Text(sections.isEmpty ? "工艺段" : (sectionCode.isEmpty ? "请选择工艺段" : "全部工艺段（网格）")).tag("")
                     ForEach(sections) { section in Text(section.name).tag(section.id) }
                 }
                 .pickerStyle(.menu)
@@ -255,6 +320,10 @@ struct ProductionMonitoringScreen: View {
                 .accessibilityLabel("工艺段")
                 .frame(maxWidth: .infinity, minHeight: 38)
                 .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+                .onChange(of: sectionCode) { newCode in
+                    guard sectionsLoaded else { return }
+                    MonitoringSelectionStore.saveSection(newCode, for: app.unit)
+                }
 
                 Picker("信号类型", selection: $signal) {
                     Text("全部信号").tag("")
@@ -369,6 +438,10 @@ struct ProductionMonitoringScreen: View {
             .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
+            .onChange(of: group) { newGroup in
+                guard !groups.isEmpty, !newGroup.isEmpty else { return }
+                MonitoringSelectionStore.saveGroup(newGroup, for: app.unit)
+            }
 
             let centralAlerts = limitAlerts(for: centralPoints)
             if !centralAlerts.isEmpty {
@@ -476,7 +549,15 @@ struct ProductionMonitoringScreen: View {
                 return FormOption(id: id, name: name)
             }
             groupCache[app.unit] = groups
-            let newGroup = groups.contains { $0.id == group } ? group : groups.first?.id ?? ""
+            let rememberedGroup = MonitoringSelectionStore.savedGroup(for: app.unit)
+            let newGroup: String
+            if groups.contains(where: { $0.id == group }) {
+                newGroup = group
+            } else if !rememberedGroup.isEmpty, groups.contains(where: { $0.id == rememberedGroup }) {
+                newGroup = rememberedGroup
+            } else {
+                newGroup = groups.first?.id ?? ""
+            }
             if group == newGroup { await loadGroupPoints(quiet: !centralPoints.isEmpty) }
             else { group = newGroup }
         } catch {
@@ -539,12 +620,14 @@ struct ProductionMonitoringScreen: View {
 
     private func load(page requestedPage: Int, quiet: Bool = false) async {
         let current = filter
-        guard !current.section.isEmpty else {
-            points = []
-            page = 0
-            more = false
-            loading = false
-            error = nil
+        guard current.ready, !current.section.isEmpty else {
+            if current.section.isEmpty {
+                points = []
+                page = 0
+                more = false
+                loading = false
+                error = nil
+            }
             return
         }
         guard requestedPage == 1 || !loading else { return }
@@ -596,12 +679,14 @@ struct ProductionMonitoringScreen: View {
     }
 
     private func loadSections() async {
+        let requestedUnit = app.unit
         sectionError = nil
         sectionsLoaded = false
         do {
             let raw = try await Net.shared.query("SIPAIIS_DataCenter/work/processSection/getlist.do",
-                ["unitId": app.unit, "page": "1", "rows": "1000"])
+                ["unitId": requestedUnit, "page": "1", "rows": "1000"])
             try Task.checkCancellation()
+            guard app.unit == requestedUnit else { return }
             let root = Net.dict(raw)
             let records = root["rows"] ?? Net.dict(root["result"])["rows"] ?? root["result"] ?? raw
             guard let rows = Net.objectRows(records) else {
@@ -613,7 +698,17 @@ struct ProductionMonitoringScreen: View {
                 guard !code.isEmpty, !name.isEmpty, FormOption.showsProcessItem(name) else { return nil }
                 return FormOption(id: code, name: name)
             }
-            if !sections.contains(where: { $0.id == sectionCode }) {
+            let preferredCode = sectionCode.isEmpty
+                ? MonitoringSelectionStore.savedSection(for: requestedUnit)
+                : sectionCode
+            if !preferredCode.isEmpty && sections.contains(where: { $0.id == preferredCode }) {
+                if sectionCode != preferredCode {
+                    sectionCode = preferredCode
+                }
+            } else {
+                if !preferredCode.isEmpty {
+                    MonitoringSelectionStore.saveSection("", for: requestedUnit)
+                }
                 sectionCode = ""
                 points = []
                 page = 0

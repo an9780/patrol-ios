@@ -598,6 +598,30 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertEqual(fields.first { $0.0 == "下发人" }?.1, "黄彬威")
         XCTAssertEqual(fields.first { $0.0 == "下发时间" }?.1, "2026-12-11 16:58")
     }
+
+    func testMonitoringSelectionStorePersistsPerPlantAndClearsCleanly() {
+        let suiteName = "com.patrol.checkin.tests.monitor.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // First launch has no saved section -> defaults to grid ("")
+        XCTAssertEqual(MonitoringSelectionStore.savedSection(for: "plant-A", server: "https://test.local", defaults: defaults), "")
+
+        // Saving a section persists across launches and stays isolated per plant
+        MonitoringSelectionStore.saveSection("bio-pool", for: "plant-A", server: "https://test.local", defaults: defaults)
+        MonitoringSelectionStore.saveSection("blower-room", for: "plant-B", server: "https://test.local", defaults: defaults)
+        XCTAssertEqual(MonitoringSelectionStore.savedSection(for: "plant-A", server: "https://test.local", defaults: defaults), "bio-pool")
+        XCTAssertEqual(MonitoringSelectionStore.savedSection(for: "plant-B", server: "https://test.local", defaults: defaults), "blower-room")
+
+        // Clearing returns plant-A to grid without touching plant-B
+        MonitoringSelectionStore.saveSection("", for: "plant-A", server: "https://test.local", defaults: defaults)
+        XCTAssertEqual(MonitoringSelectionStore.savedSection(for: "plant-A", server: "https://test.local", defaults: defaults), "")
+        XCTAssertEqual(MonitoringSelectionStore.savedSection(for: "plant-B", server: "https://test.local", defaults: defaults), "blower-room")
+
+        // Central group selection also persists per plant
+        MonitoringSelectionStore.saveGroup("grp-1", for: "plant-A", server: "https://test.local", defaults: defaults)
+        XCTAssertEqual(MonitoringSelectionStore.savedGroup(for: "plant-A", server: "https://test.local", defaults: defaults), "grp-1")
+    }
 }
 
 private final class SessionFixture {
