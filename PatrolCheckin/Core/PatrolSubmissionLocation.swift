@@ -195,8 +195,12 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        let isDenied = (error as? CLError)?.code == .denied
         Task { @MainActor [weak self] in
-            self?.finish(.failure(APIError.message("未获取到现场定位，请检查定位权限后重试")))
+            let msg = isDenied
+                ? "定位权限未开启，请在系统设置中允许定位后重试"
+                : "未获取到现场定位，请到信号较好的位置重试"
+            self?.finish(.failure(APIError.message(msg)))
         }
     }
 }

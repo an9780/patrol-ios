@@ -40,6 +40,8 @@ struct HistoryTaskRow: View {
                 Text(status)
                     .font(.caption.weight(.semibold))
                     .foregroundColor(C.okGreen)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .background(C.okGreen.opacity(0.14), in: Capsule())
@@ -51,7 +53,7 @@ struct HistoryTaskRow: View {
                     Text(f.0)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .frame(width: 64, alignment: .leading)
+                        .frame(minWidth: 64, alignment: .leading)
                     Text(f.1)
                         .font(.subheadline)
                         .foregroundStyle(.primary)
@@ -77,12 +79,14 @@ struct SelectableGreenRow: View {
             Text(title)
                 .font(.body.weight(checked ? .semibold : .regular))
                 .foregroundStyle(checked ? C.bar : .primary)
+                .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: checked ? "checkmark.circle.fill" : "circle")
                 .font(.system(size: 21))
                 .foregroundStyle(checked ? C.bar : Color.secondary.opacity(0.45))
         }
         .padding(.horizontal, 16)
+        .padding(.vertical, 8)
         .frame(minHeight: 50)
         .elevatedCard(
             fill: checked ? C.bar.opacity(0.14) : C.surface,

@@ -12,9 +12,40 @@ struct RouteOption: Identifiable {
 // MARK: - 新建排班
 // 接口：processAdjustment/dostart.do { id }
 
+@MainActor
+final class ScheduleOptionsCache {
+    struct Entry {
+        let plants: [FormOption]
+        let reviewers: [FormOption]
+        let types: [FormOption]
+    }
+
+    static let shared = ScheduleOptionsCache()
+    private var entries: [String: Entry] = [:]
+
+    private func key(for unit: String) -> String {
+        "\(Net.server)|\(unit)"
+    }
+
+    func entry(for unit: String) -> Entry? {
+        guard !unit.isEmpty else { return nil }
+        return entries[key(for: unit)]
+    }
+
+    func store(_ entry: Entry, for unit: String) {
+        guard !unit.isEmpty, !entry.plants.isEmpty, !entry.types.isEmpty, !entry.reviewers.isEmpty else { return }
+        entries[key(for: unit)] = entry
+    }
+
+    func clear() {
+        entries.removeAll()
+    }
+}
+
 struct ScheduleCreateScreen: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
+    var onCreated: () -> Void = {}
     @State private var plants: [FormOption] = []
     @State private var reviewers: [FormOption] = []
     @State private var types: [FormOption] = []
@@ -25,7 +56,7 @@ struct ScheduleCreateScreen: View {
     @State private var start: Date?
     @State private var end: Date?
     @State private var content = ""
-    @State private var loadingOptions = true
+    @State private var loadingOptions = false
     @State private var busy = false
     @State private var message: String?
 
@@ -92,43 +123,59 @@ struct ScheduleCreateScreen: View {
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .strokeBorder(C.cardHairline, lineWidth: 0.6)
                     )
-                    Button {
-                        Task { await submit() }
-                    } label: {
-                        HStack(spacing: 8) {
-                            if busy { ProgressView().tint(.white) }
-                            Text(busy ? "提交中…" : "提交申请")
-                                .font(.body.weight(.semibold))
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 34)
-                    }
-                    .adaptiveGlassButton(prominent: true, tint: C.bar)
-                    .controlSize(.large)
-                    .disabled(busy || loadingOptions)
-                    .padding(.top, 4)
-                    if loadingOptions { ProgressView() }
+                }
+                .font(.system(size: 15))
+                .padding(12)
+            }
+            .softScrollEdges(.bottom)
+            .dismissKeyboardOnDrag()
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 6) {
                     if let message = message {
-                        VStack(spacing: 8) {
-                            Text(message).font(.footnote).foregroundColor(.red)
+                        VStack(spacing: 6) {
+                            Text(message)
+                                .font(.footnote)
+                                .foregroundColor(C.dangerRed)
+                                .multilineTextAlignment(.center)
                             if plants.isEmpty || types.isEmpty {
                                 Button("重新加载选项") { Task { await loadOptions() } }
                                     .font(.footnote.weight(.medium))
                                     .buttonStyle(.bordered)
                             }
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 6)
                     }
+                    workOrderSubmit(busy ? "提交中…" : (loadingOptions ? "正在读取选项…" : "提交申请"), busy: busy || loadingOptions) {
+                        Task { await submit() }
+                    }
+                    .disabled(busy || loadingOptions)
                 }
-                .font(.system(size: 15))
-                .padding(12)
             }
-            .softScrollEdges(.vertical)
-            .dismissKeyboardOnDrag()
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .interactiveDismissDisabled(busy)
-        .task { await loadOptions() }
+        .onAppear { applyCachedOptionsIfAvailable() }
+        .task(id: app.unit) {
+            if applyCachedOptionsIfAvailable() { return }
+            await loadOptions()
+        }
+    }
+
+    @discardableResult
+    private func applyCachedOptionsIfAvailable() -> Bool {
+        guard plants.isEmpty || types.isEmpty,
+              let cached = ScheduleOptionsCache.shared.entry(for: app.unit) else {
+            return !plants.isEmpty && !types.isEmpty
+        }
+        plants = cached.plants
+        reviewers = cached.reviewers
+        types = cached.types
+        if type.isEmpty { type = types.first?.id ?? "" }
+        loadingOptions = false
+        return true
     }
 
     private func optionsRow(_ title: String, options: [FormOption], selection: Binding<String>) -> some View {
@@ -167,7 +214,9 @@ struct ScheduleCreateScreen: View {
     }
 
     private func loadOptions() async {
+        guard !loadingOptions else { return }
         loadingOptions = true
+        message = nil
         defer { loadingOptions = false }
         do {
             async let plantData = Net.shared.getQuery("SIPAIIS_Base/user/getUnitForTree_Workshop.do", [:])
@@ -177,6 +226,9 @@ struct ScheduleCreateScreen: View {
             plants = try FormOption.treeOptions(from: await plantData, users: false)
             if let directory = await reviewerData {
                 reviewers = FormOption.treeOptions(from: directory, users: true)
+                for opt in reviewers {
+                    UserDirectoryCache.shared.learn(id: opt.id, name: opt.name)
+                }
             }
             types = try Net.array(await typeData, key: "result").compactMap { row in
                 let id = Net.str(row, "value")
@@ -184,12 +236,19 @@ struct ScheduleCreateScreen: View {
                 guard !id.isEmpty, !name.isEmpty else { return nil }
                 return FormOption(id: id, name: name)
             }
+            try Task.checkCancellation()
             type = types.first?.id ?? ""
+            if !plants.isEmpty && !types.isEmpty && !reviewers.isEmpty {
+                ScheduleOptionsCache.shared.store(
+                    .init(plants: plants, reviewers: reviewers, types: types),
+                    for: app.unit
+                )
+            }
             if plants.isEmpty || reviewerOptions.isEmpty || types.isEmpty {
                 message = "厂区、审核人或调度类型未返回，请重新打开申请页重试。"
             }
         } catch {
-            message = error.localizedDescription
+            if !Task.isCancelled { message = error.localizedDescription }
         }
     }
 
@@ -222,6 +281,7 @@ struct ScheduleCreateScreen: View {
             }
             Haptics.success()
             app.show("调度已创建")
+            onCreated()
             dismiss()
         } catch {
             message = error.localizedDescription

@@ -58,6 +58,7 @@ struct ScheduleAuditScreen: View {
     @State private var submitError: String?
     @State private var confirmDelete = false
     @State private var deleting = false
+    @State private var deleteError: String?
     private enum PhotoSource: Identifiable {
         case library, camera
         var id: Self { self }
@@ -71,6 +72,7 @@ struct ScheduleAuditScreen: View {
     }
 
     @State private var photoSource: PhotoSource?
+    @State private var photoSheetDismissed = true
     @State private var pendingBatchReview: [UploadPhotoDraft]?
     @State private var reviewPresentation: PhotoReviewPresentation?
     @State private var selecting: UserSelection?
@@ -165,9 +167,6 @@ struct ScheduleAuditScreen: View {
                     if !flow.isEmpty {
                         WorkOrderFlowSection(flow: flow)
                     }
-                    if let error = submitError {
-                        Text(error).font(.footnote).foregroundColor(.red)
-                    }
                 }
             }
             .hideScrollBackground()
@@ -196,6 +195,7 @@ struct ScheduleAuditScreen: View {
             if !previewOnly && typeNames.isEmpty { await loadTypeNames() }
         }
         .sheet(item: $photoSource, onDismiss: {
+            photoSheetDismissed = true
             presentPendingReviewIfReady()
         }) { source in
             if source == .library {
@@ -261,12 +261,20 @@ struct ScheduleAuditScreen: View {
             let snippet = text.isEmpty ? "该条调度单" : "「\(text.prefix(40))」"
             Text("确定要删除\(snippet)吗？删除后网页端与手机端将同步删除，不可恢复。")
         }
+        .alert("删除失败", isPresented: Binding(
+            get: { deleteError != nil },
+            set: { if !$0 { deleteError = nil } }
+        )) {
+            Button("知道了", role: .cancel) { deleteError = nil }
+        } message: {
+            Text(deleteError ?? "")
+        }
     }
 
     private func deleteOrder() async {
         guard !deleting, !busy, !businessId.isEmpty else { return }
         deleting = true
-        submitError = nil
+        deleteError = nil
         defer { deleting = false }
         do {
             try await DispatchStore.deleteOrder(id: businessId)
@@ -275,7 +283,7 @@ struct ScheduleAuditScreen: View {
             onSubmitted()
             dismiss()
         } catch {
-            submitError = error.localizedDescription
+            deleteError = error.localizedDescription
         }
     }
 
@@ -287,13 +295,13 @@ struct ScheduleAuditScreen: View {
         }
         guard !deduped.accepted.isEmpty else { return }
         pendingBatchReview = deduped.accepted
-        if photoSource == nil {
+        if photoSource == nil && photoSheetDismissed {
             presentPendingReviewIfReady()
         }
     }
 
     private func presentPendingReviewIfReady() {
-        guard photoSource == nil, reviewPresentation == nil,
+        guard photoSource == nil, photoSheetDismissed, reviewPresentation == nil,
               let batch = pendingBatchReview, !batch.isEmpty else { return }
         pendingBatchReview = nil
         reviewPresentation = PhotoReviewPresentation(
@@ -304,10 +312,20 @@ struct ScheduleAuditScreen: View {
     }
 
     private var submitBar: some View {
-        workOrderSubmit(uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : "提交审核"), busy: busy) {
-            Task { await submit() }
+        VStack(spacing: 4) {
+            if let error = submitError {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(C.dangerRed)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+            }
+            workOrderSubmit(uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : "提交审核"), busy: busy) {
+                Task { await submit() }
+            }
+            .disabled(busy || importingPhotoCount > 0 || previewOnly)
         }
-        .disabled(busy || importingPhotoCount > 0 || previewOnly)
     }
 
     private var details: some View {
@@ -482,14 +500,16 @@ struct ScheduleAuditScreen: View {
                                             .symbolRenderingMode(.palette)
                                             .foregroundStyle(.white, Color.black.opacity(0.72))
                                             .background(Circle().fill(Color.black.opacity(0.25)).padding(2))
+                                            .frame(width: 28, height: 28)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.borderless)
-                                    .offset(x: 5, y: -5)
+                                    .offset(x: 6, y: -6)
                                     .accessibilityLabel("删除第 \(index + 1) 张附件")
                                 }
                             }
-                            .padding(.top, 5)
-                            .padding(.trailing, 5)
+                            .padding(.top, 8)
+                            .padding(.trailing, 8)
                         }
                     }
                 }
@@ -504,9 +524,15 @@ struct ScheduleAuditScreen: View {
                         .foregroundStyle(.secondary)
                 }
                 Menu {
-                    Button { photoSource = .library } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
+                    Button {
+                        photoSheetDismissed = false
+                        photoSource = .library
+                    } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
                     if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                        Button { photoSource = .camera } label: { Label("拍照", systemImage: "camera") }
+                        Button {
+                            photoSheetDismissed = false
+                            photoSource = .camera
+                        } label: { Label("拍照", systemImage: "camera") }
                     }
                 } label: {
                     Label("添加附件", systemImage: "plus.circle")
@@ -542,10 +568,14 @@ struct ScheduleAuditScreen: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundColor(C.sub).accessibilityHidden(true)
                 TextField("搜索姓名", text: $userQuery)
+                    .submitLabel(.search)
                     .accessibilityLabel("搜索姓名")
                 if !userQuery.isEmpty {
                     Button { userQuery = "" } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundColor(C.sub)
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundColor(C.sub)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("清空搜索")

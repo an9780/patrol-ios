@@ -6,6 +6,7 @@ import SwiftUI
 final class ScheduleListStore: ObservableObject {
     @Published var rows: [[String: Any]] = []
     @Published var loading = false
+    @Published private(set) var loadingMore = false
     @Published var error: String?
     @Published private(set) var hasMore = false
     @Published private(set) var updatedAt: Date?
@@ -19,10 +20,11 @@ final class ScheduleListStore: ObservableObject {
                            "searchName": keyword.trimmingCharacters(in: .whitespacesAndNewlines)]
         if filters != nextFilters {
             rows = []
+            page = 0
             hasMore = false
+            updatedAt = nil
         }
         filters = nextFilters
-        page = 0
         await loadPage(requestedPage: 1)
     }
 
@@ -39,8 +41,14 @@ final class ScheduleListStore: ObservableObject {
         requestNumber += 1
         let request = requestNumber
         loading = true
+        if requestedPage > 1 { loadingMore = true }
         error = nil
-        defer { if requestNumber == request { loading = false } }
+        defer {
+            if requestNumber == request {
+                loading = false
+                loadingMore = false
+            }
+        }
         var parameters = filters
         parameters["page"] = String(requestedPage)
         do {
@@ -61,6 +69,7 @@ final class ScheduleListStore: ObservableObject {
                 return !id.isEmpty && seen.insert(id).inserted
             })
             rows = existing
+            UserDirectoryCache.shared.learn(from: incoming)
             page = requestedPage
             if requestedPage == 1 { updatedAt = Date() }
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
@@ -169,11 +178,16 @@ struct ScheduleListScreen: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("清除搜索")
                 }
-                Button("搜索") { Task { await store.load(unit: app.unit, keyword: keyword) } }
+                Button("搜索") {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    Task { await store.load(unit: app.unit, keyword: keyword) }
+                }
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(C.bar)
                     .disabled(store.loading)
@@ -184,11 +198,12 @@ struct ScheduleListScreen: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
 
+            let showInitialLoading = store.loading && store.updatedAt == nil && store.rows.isEmpty
             PullRefreshScrollView(updatedAt: store.updatedAt,
-                                  centerShortContent: store.rows.isEmpty,
+                                  centerShortContent: !showInitialLoading && store.rows.isEmpty,
                                   refresh: { await store.load(unit: app.unit, keyword: keyword) }) {
-                if store.loading && store.rows.isEmpty {
-                    ProgressView()
+                if showInitialLoading {
+                    WorkOrderSkeletonList()
                 } else if store.rows.isEmpty {
                     VStack {
                         EmptyHint(text: store.error ?? "暂无调度单")
@@ -213,7 +228,7 @@ struct ScheduleListScreen: View {
                                     }
                                 }
                         }
-                        if store.loading {
+                        if store.loadingMore {
                             ProgressView().padding()
                         } else if let error = store.error {
                             Text(error).font(.footnote).foregroundColor(.red).padding(6)
@@ -231,7 +246,9 @@ struct ScheduleListScreen: View {
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
         .push(isPresented: $creating) {
-            ScheduleCreateScreen().environmentObject(app)
+            ScheduleCreateScreen(onCreated: {
+                Task { await store.load(unit: app.unit, keyword: keyword) }
+            }).environmentObject(app)
         }
         .push(item: $selectedRow) { item in
             DispatchDetailScreen(
@@ -272,13 +289,10 @@ struct ScheduleListScreen: View {
         } message: {
             Text(deleteError ?? "")
         }
-        .onChange(of: creating) { showing in
-            if !showing { Task { await store.load(unit: app.unit, keyword: keyword) } }
-        }
         .task(id: [app.unit, String(app.foregroundRefresh)]) {
             Task { await userDirectory.ensureLoaded() }
             let key = "\(app.unit)|\(app.foregroundRefresh)"
-            if !store.rows.isEmpty && lastLoadedKey == key { return }
+            if store.updatedAt != nil && store.error == nil && lastLoadedKey == key { return }
             lastLoadedKey = key
             await store.load(unit: app.unit, keyword: keyword)
             userDirectory.learn(from: store.rows)
@@ -351,6 +365,8 @@ struct ScheduleListScreen: View {
                     Text(startDate)
                         .font(.caption)
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(.secondary)
                 }
                 if !rowID.isEmpty {
@@ -367,11 +383,15 @@ struct ScheduleListScreen: View {
                             }
                             Text(isDeleting ? "删除中" : "删除")
                                 .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
                         }
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(C.dangerRed)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
                         .background(C.dangerRed.opacity(0.11), in: Capsule())
+                        .frame(minHeight: 30)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(deletingID != nil)

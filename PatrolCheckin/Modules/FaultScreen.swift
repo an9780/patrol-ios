@@ -59,14 +59,17 @@ enum FaultTab: String, CaseIterable, Identifiable {
 final class FaultStore: ObservableObject {
     @Published var rows: [GenericRow] = []
     @Published var loading = false
+    @Published private(set) var loadingMore = false
     @Published var error: String?
     @Published private(set) var hasMore = false
     @Published private(set) var updatedAt: Date?
+    @Published private(set) var hasLoadedCurrent = false
     private var page = 0
     private let pageSize = 20
     private var requestNumber = 0
     private var filter: Filter?
     private var cache: [Filter: [GenericRow]] = [:]
+    private var cacheDates: [Filter: Date] = [:]
 
     private struct Filter: Equatable, Hashable {
         let tab: FaultTab
@@ -84,17 +87,30 @@ final class FaultStore: ObservableObject {
         }
         if !sameFilter {
             filter = next
-            rows = cache[next] ?? []
+            if let cached = cache[next] {
+                rows = cached
+                hasLoadedCurrent = true
+                updatedAt = cacheDates[next]
+            } else {
+                rows = []
+                hasLoadedCurrent = false
+                updatedAt = nil
+            }
             page = rows.isEmpty ? 0 : 1
             hasMore = false
-            updatedAt = nil
         }
         let requestedPage = nextPage ? page + 1 : 1
         requestNumber += 1
         let request = requestNumber
         loading = true
+        if nextPage { loadingMore = true }
         error = nil
-        defer { if requestNumber == request { loading = false } }
+        defer {
+            if requestNumber == request {
+                loading = false
+                loadingMore = false
+            }
+        }
         do {
             let raw = try await Net.shared.query(tab.path, tab.params(unit: unit, search: search, page: requestedPage, pageSize: pageSize))
             try Task.checkCancellation()
@@ -108,7 +124,10 @@ final class FaultStore: ObservableObject {
             } else {
                 rows = decoded
                 cache[next] = decoded
-                updatedAt = Date()
+                let now = Date()
+                cacheDates[next] = now
+                updatedAt = now
+                hasLoadedCurrent = true
             }
             page = requestedPage
             let root = Net.dict(raw)
@@ -153,6 +172,7 @@ struct FaultScreen: View {
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @State private var tab: FaultTab = .abnormity
     @State private var visitedDispatch = false
+    @State private var dispatchRefreshTrigger = 0
     @State private var search = ""
     @State private var lastLoadedKey = ""
 
@@ -177,7 +197,10 @@ struct FaultScreen: View {
                 Button {
                     Haptics.selection()
                     app.pushRootView {
-                        ScheduleCreateScreen().environmentObject(app)
+                        ScheduleCreateScreen(onCreated: {
+                            dispatchRefreshTrigger += 1
+                        })
+                        .environmentObject(app)
                     }
                 } label: {
                     Label("新增调度单", systemImage: "doc.badge.plus")
@@ -310,6 +333,8 @@ struct FaultScreen: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("清除搜索")
@@ -350,7 +375,7 @@ struct FaultScreen: View {
                     .zIndex(tab == .dispatch ? 0 : 1)
 
                 if tab == .dispatch || visitedDispatch {
-                    DispatchScreen(keyword: search)
+                    DispatchScreen(keyword: search, refreshTrigger: dispatchRefreshTrigger)
                         .environmentObject(app)
                         .opacity(tab == .dispatch ? 1 : 0)
                         .allowsHitTesting(tab == .dispatch)
@@ -364,29 +389,38 @@ struct FaultScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
-        .task(id: [app.unit, String(app.foregroundRefresh)]) {
+        .task(id: [app.unit, String(app.foregroundRefresh), String(app.faultListRevision)]) {
             Task { await userDirectory.ensureLoaded() }
-            let key = "\(app.unit)|\(app.foregroundRefresh)"
-            if !store.rows.isEmpty && lastLoadedKey == key { return }
+            guard tab != .dispatch else { return }
+            let key = "\(app.unit)|\(app.foregroundRefresh)|\(app.faultListRevision)"
+            if store.hasLoadedCurrent && store.error == nil && lastLoadedKey == key { return }
             lastLoadedKey = key
             await reload()
         }
     }
 
     private var faultList: some View {
-        PullRefreshScrollView(updatedAt: store.updatedAt, centerShortContent: store.rows.isEmpty,
-                              refresh: { await reload() }) {
-            if store.loading && store.rows.isEmpty {
-                ProgressView()
+        let showInitialLoading = store.loading && !store.hasLoadedCurrent && store.rows.isEmpty
+        return PullRefreshScrollView(updatedAt: store.updatedAt,
+                                     centerShortContent: !showInitialLoading && store.rows.isEmpty,
+                                     refresh: { await reload() }) {
+            if showInitialLoading {
+                WorkOrderSkeletonList()
             } else if store.rows.isEmpty {
-                EmptyHint(text: store.error ?? "暂无工单")
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
+                VStack(spacing: 8) {
+                    EmptyHint(text: store.error ?? "暂无工单")
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                    if store.error != nil {
+                        Button("重新加载") { Task { await reload() } }
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(C.bar)
+                            .frame(minHeight: 44)
+                            .disabled(store.loading)
+                    }
+                }
             } else {
                 LazyVStack(spacing: 10) {
-                    if let error = store.error {
-                        Text(error).font(.footnote).foregroundColor(C.sub)
-                    }
                     ForEach(store.rows) { row in
                         Button {
                             app.pushRootView {
@@ -402,8 +436,12 @@ struct FaultScreen: View {
                             }
                         }
                     }
-                    if store.loading {
+                    if store.loadingMore {
                         ProgressView().padding()
+                    } else if let error = store.error {
+                        Text(error).font(.footnote).foregroundColor(C.sub)
+                        Button("重试") { Task { await reload(nextPage: store.hasMore) } }
+                            .frame(minHeight: 40)
                     } else if store.hasMore {
                         Button("加载更多") { Task { await reload(nextPage: true) } }
                             .frame(minHeight: 44)
@@ -420,8 +458,9 @@ struct FaultScreen: View {
     private func faultRow(_ r: GenericRow) -> some View {
         let entity = Net.dict(r.raw["businessEntity"])
         let task = Net.dict(r.raw["task"])
+        let nestedAbnormal = Net.dict(entity["abnormity"]).isEmpty ? Net.dict(entity["abnormal"]) : Net.dict(entity["abnormity"])
         let issuerInfo = WorkOrderIssuerInfo.resolve(
-            dicts: tab == .abnormity ? [r.raw] : [entity, r.raw, task],
+            dicts: tab == .abnormity ? [r.raw] : [entity, nestedAbnormal, r.raw, task],
             userDirectory: userDirectory.namesByID
         )
         let displayTime = issuerInfo.time.isEmpty ? WorkOrderIssuerInfo.cleanTimestamp(r.subtitle) : issuerInfo.time
@@ -438,6 +477,8 @@ struct FaultScreen: View {
                 if !r.status.isEmpty {
                     Text(statusText(r.status))
                         .font(.system(size: 12, weight: .medium)).foregroundColor(C.bar)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 10).frame(height: 22)
                         .background(C.doingBg, in: Capsule())
                 }
@@ -473,6 +514,9 @@ struct FaultScreen: View {
 
     private func reload(nextPage: Bool = false) async {
         guard tab != .dispatch else { return }
+        if !nextPage {
+            lastLoadedKey = "\(app.unit)|\(app.foregroundRefresh)|\(app.faultListRevision)"
+        }
         await store.load(tab: tab, unit: app.unit, search: search, nextPage: nextPage)
         userDirectory.learn(from: store.rows.flatMap { row -> [[String: Any]] in
             [row.raw, Net.dict(row.raw["businessEntity"]), Net.dict(row.raw["task"])]

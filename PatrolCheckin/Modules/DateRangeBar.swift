@@ -48,7 +48,7 @@ struct DateRangeBar: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
                 .padding(.horizontal, 8)
-                .frame(maxWidth: .infinity, minHeight: 38)
+                .frame(maxWidth: .infinity, minHeight: 40)
                 .foregroundColor(C.text)
                 .adaptiveInputControl(in: RoundedRectangle(cornerRadius: 11, style: .continuous), legacyCornerRadius: 10)
         }
@@ -95,12 +95,16 @@ struct BusinessDateButton: View {
 
     var body: some View {
         let value = date.map { DateRangeBar.display($0, includesTime: includesTime) } ?? "点击选择"
-        Button { showing = true } label: {
+        Button {
+            Haptics.selection()
+            showing = true
+        } label: {
             Text(value)
                 .monospacedDigit()
                 .lineLimit(1)
                 .foregroundColor(date == nil ? C.sub : C.text)
-                .frame(minHeight: 36)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -133,28 +137,34 @@ struct BusinessDatePickerSheet: View {
 
     var body: some View {
         if #available(iOS 16.0, *) {
-            controls.presentationDetents([.height(312)])
+            controls.presentationDetents([.height(340)])
         } else {
             controls.frame(maxHeight: .infinity, alignment: .top)
         }
     }
 
     private var controls: some View {
-        VStack(spacing: 4) {
+        let valid = isValid(draft)
+        return VStack(spacing: 4) {
             HStack {
-                Button("取消") { dismiss() }.frame(minHeight: 44)
+                Button("取消") { dismiss() }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                 Spacer()
                 Text(title).font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button("确定") {
+                    Haptics.selection()
                     let calendar = DateRangeBar.calendar
                     let value = includesTime ? calendar.dateInterval(of: .minute, for: draft)?.start ?? draft
                                              : calendar.startOfDay(for: draft)
                     onSelect(value)
                     dismiss()
                 }
-                .frame(minHeight: 44)
-                .disabled(!isValid(draft))
+                .font(.body.weight(.semibold))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+                .disabled(!valid)
             }
             DatePicker(title, selection: $draft, displayedComponents: includesTime ? [.date, .hourAndMinute] : .date)
                 .labelsHidden()
@@ -162,10 +172,16 @@ struct BusinessDatePickerSheet: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 216)
                 .clipped()
-            if !isValid(draft) { Text(invalidMessage).font(.footnote).foregroundColor(.red) }
+            Text(invalidMessage)
+                .font(.footnote)
+                .foregroundColor(C.dangerRed)
+                .frame(minHeight: 18)
+                .opacity(valid ? 0 : 1)
+                .accessibilityHidden(valid)
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)
+        .padding(.bottom, 8)
         .environment(\.calendar, DateRangeBar.calendar)
         .environment(\.timeZone, DateRangeBar.zone)
         .environment(\.locale, Locale(identifier: "zh_CN"))

@@ -42,6 +42,7 @@ final class FloatingCameraPIPManager: ObservableObject {
         let plantName: String
         let unitId: String
         let url: URL
+        let urlFetchedAt: Date
         let preferSoftwareDecode: Bool
         let revision: UUID
 
@@ -60,11 +61,12 @@ final class FloatingCameraPIPManager: ObservableObject {
         let cameras: [GenericRow]
         let plantName: String
         let unitId: String
-        let initialStreamURL: URL
+        let initialStreamURL: URL?
         let startInFullscreen: Bool
     }
 
     private static let widthFractionKey = "com.patrol.checkin.pip.widthFraction"
+    private var reconnectTask: Task<Void, Never>?
 
     @Published var activeStream: ActiveStream? = nil
     @Published var returnTarget: ReturnTarget? = nil
@@ -110,6 +112,8 @@ final class FloatingCameraPIPManager: ObservableObject {
                  unitId: String,
                  url: URL,
                  preferSoftwareDecode: Bool) {
+        reconnectTask?.cancel()
+        reconnectTask = nil
         let code = Net.str(camera.raw, "cameraIndexCode")
         isMuted = true
         isPlaying = false
@@ -123,6 +127,7 @@ final class FloatingCameraPIPManager: ObservableObject {
             plantName: plantName,
             unitId: unitId,
             url: url,
+            urlFetchedAt: Date(),
             preferSoftwareDecode: preferSoftwareDecode,
             revision: UUID()
         )
@@ -134,12 +139,13 @@ final class FloatingCameraPIPManager: ObservableObject {
         guard let stream = activeStream else { return }
         Haptics.light()
         ProMotion120Hz.shared.boost(duration: 0.9)
+        let freshURL: URL? = Date().timeIntervalSince(stream.urlFetchedAt) < 20 ? stream.url : nil
         let target = ReturnTarget(
             camera: stream.camera,
             cameras: stream.cameras,
             plantName: stream.plantName,
             unitId: stream.unitId,
-            initialStreamURL: stream.url,
+            initialStreamURL: freshURL,
             startInFullscreen: fullscreen
         )
         // 先关闭小窗释放 RTSP 并发通道，再平滑弹出完整播放页
@@ -150,9 +156,77 @@ final class FloatingCameraPIPManager: ObservableObject {
     }
 
     func dismiss() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
         activeStream = nil
         isPlaying = false
         statusText = ""
+    }
+
+    func handleForegroundResume() {
+        guard let cur = activeStream else { return }
+        if Date().timeIntervalSince(cur.urlFetchedAt) > 20 {
+            reconnectActiveStream()
+        }
+    }
+
+    func reconnectActiveStream() {
+        guard let cur = activeStream else { return }
+        reconnectTask?.cancel()
+        isPlaying = false
+        statusText = "正在重连…"
+        let code = Net.str(cur.camera.raw, "cameraIndexCode").trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = CameraStreamAddress.parse(Net.str(cur.camera.raw, "url")) ?? cur.url
+        let expectedCameraID = cur.cameraID
+
+        guard !code.isEmpty else {
+            activeStream = ActiveStream(
+                camera: cur.camera,
+                cameras: cur.cameras,
+                cameraID: cur.cameraID,
+                cameraName: cur.cameraName,
+                plantName: cur.plantName,
+                unitId: cur.unitId,
+                url: cur.url,
+                urlFetchedAt: Date(),
+                preferSoftwareDecode: cur.preferSoftwareDecode,
+                revision: UUID()
+            )
+            return
+        }
+
+        reconnectTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var resolvedURL = cur.url
+            do {
+                let response = try await Net.shared.queryJSON(
+                    "SIPAIIS_Visual/work/camera/getCameraPreview.do",
+                    ["indexCode": code, "type": "hikvision", "previewType": "rtsp"]
+                )
+                try Task.checkCancellation()
+                let fresh = try CameraStreamAddress.fromResponse(response, liveFallback: fallback)
+                if CameraStreamAddress.isRTSP(fresh) {
+                    resolvedURL = fresh
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                // Keep previous URL as fallback if transient network error occurred
+            }
+            guard !Task.isCancelled, let latest = self.activeStream, latest.cameraID == expectedCameraID else { return }
+            self.activeStream = ActiveStream(
+                camera: latest.camera,
+                cameras: latest.cameras,
+                cameraID: latest.cameraID,
+                cameraName: latest.cameraName,
+                plantName: latest.plantName,
+                unitId: latest.unitId,
+                url: resolvedURL,
+                urlFetchedAt: Date(),
+                preferSoftwareDecode: latest.preferSoftwareDecode,
+                revision: UUID()
+            )
+        }
     }
 }
 
@@ -189,6 +263,7 @@ struct FloatingCameraPIPReturnHost: View {
 // MARK: - 悬浮小窗视图（120Hz 纯 GPU 拖拽/双指缩放 + 左右吸边 + 一键全屏/回监控播放页）
 
 struct FloatingCameraPIPOverlay: View {
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var manager = FloatingCameraPIPManager.shared
 
     @State private var dockedRight = true
@@ -198,6 +273,7 @@ struct FloatingCameraPIPOverlay: View {
     @State private var isDragging = false
     @State private var showControls = true
     @State private var hideControlsTask: Task<Void, Never>?
+    @State private var wasBackgrounded = false
 
     private func basePipSize(in screen: CGSize) -> CGSize {
         let minW = max(158, floor(screen.width * 0.42))
@@ -212,22 +288,27 @@ struct FloatingCameraPIPOverlay: View {
             if let stream = manager.activeStream {
                 GeometryReader { geo in
                     let size = basePipSize(in: geo.size)
+                    let minScale = max(0.65, 158 / max(1, size.width))
+                    let maxScale = min(1.65, max(1.0, (geo.size.width - 16) / max(1, size.width)))
+                    let clampedScale = clamp(pinchScale, min: minScale, max: maxScale)
+                    let scaledW = size.width * clampedScale
+                    let scaledH = size.height * clampedScale
                     let basePos = restPosition(in: geo.size, pipSize: size)
                     let livePosX = clamp(
                         basePos.x + dragOffset.width,
-                        min: size.width * 0.5 + 8,
-                        max: geo.size.width - size.width * 0.5 - 8
+                        min: scaledW * 0.5 + 8,
+                        max: geo.size.width - scaledW * 0.5 - 8
                     )
                     let livePosY = clamp(
                         basePos.y + dragOffset.height,
-                        min: size.height * 0.5 + 54,
-                        max: geo.size.height - size.height * 0.5 - 98
+                        min: scaledH * 0.5 + 54,
+                        max: geo.size.height - scaledH * 0.5 - 98
                     )
 
                     pipCard(stream: stream)
                         .frame(width: size.width, height: size.height)
                         // 纯 GPU 缩放（捏合过程中零 OpenGL framebuffer 重分配，满帧 120Hz 零卡顿）
-                        .scaleEffect(clamp(pinchScale, min: 0.65, max: 1.65))
+                        .scaleEffect(clampedScale)
                         .position(x: livePosX, y: livePosY)
                         .gesture(
                             DragGesture(minimumDistance: 5)
@@ -278,6 +359,23 @@ struct FloatingCameraPIPOverlay: View {
                         .transition(.scale(scale: 0.84).combined(with: .opacity))
                 }
                 .ignoresSafeArea(.keyboard)
+                .onChange(of: scenePhase) { phase in
+                    if phase != .active {
+                        isDragging = false
+                        dragOffset = .zero
+                        pinchScale = 1.0
+                    }
+                    if phase == .background {
+                        wasBackgrounded = true
+                    } else if phase == .active && wasBackgrounded {
+                        wasBackgrounded = false
+                        manager.handleForegroundResume()
+                    }
+                }
+                .onChange(of: manager.activeStream?.revision) { _ in
+                    showControls = true
+                    scheduleControlAutoHide()
+                }
             }
         }
     }
@@ -295,6 +393,7 @@ struct FloatingCameraPIPOverlay: View {
                 FloatingPIPVLCView(
                     url: stream.url,
                     revision: stream.revision,
+                    isActive: scenePhase != .background,
                     softwareDecode: manager.softwareDecode,
                     muted: manager.isMuted,
                     onStateChange: { playing, text in
@@ -308,21 +407,45 @@ struct FloatingCameraPIPOverlay: View {
                 )
 
                 if !manager.isPlaying {
-                    VStack(spacing: 4) {
-                        ProgressView().tint(.white).scaleEffect(0.8)
-                        Text(manager.statusText)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.90))
+                    if manager.statusText == "视频流已断开" {
+                        Button {
+                            Haptics.selection()
+                            manager.reconnectActiveStream()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 11, weight: .bold))
+                                Text("已断开 · 点击重连")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .liquidGlassMedia(
+                                in: Capsule(),
+                                tint: Color.black.opacity(0.42),
+                                interactive: true,
+                                fallbackFill: Color.black.opacity(0.72)
+                            )
+                        }
+                        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                    } else {
+                        VStack(spacing: 4) {
+                            ProgressView().tint(.white).scaleEffect(0.8)
+                            Text(manager.statusText)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.90))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .liquidGlassMedia(
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous),
+                            tint: Color.black.opacity(0.35),
+                            interactive: false,
+                            fallbackFill: Color.black.opacity(0.62)
+                        )
+                        .allowsHitTesting(false)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .liquidGlassMedia(
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous),
-                        tint: Color.black.opacity(0.35),
-                        interactive: false,
-                        fallbackFill: Color.black.opacity(0.62)
-                    )
-                    .allowsHitTesting(false)
                 }
 
                 // 顶部栏 + 底部控制栏
@@ -355,13 +478,15 @@ struct FloatingCameraPIPOverlay: View {
                                 Image(systemName: "pip.exit")
                                     .font(.system(size: 10, weight: .bold))
                                     .foregroundStyle(.white)
-                                    .frame(width: 24, height: 24)
+                                    .frame(width: 26, height: 26)
                                     .liquidGlassMedia(
                                         in: Circle(),
                                         tint: Color.black.opacity(0.28),
                                         interactive: true,
                                         fallbackFill: Color.black.opacity(0.58)
                                     )
+                                    .frame(width: 32, height: 32)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
                             .accessibilityLabel("回到监控播放页")
@@ -374,27 +499,29 @@ struct FloatingCameraPIPOverlay: View {
                             Image(systemName: "xmark")
                                 .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(.white)
-                                .frame(width: 24, height: 24)
+                                .frame(width: 26, height: 26)
                                 .liquidGlassMedia(
                                     in: Circle(),
                                     tint: Color.black.opacity(0.28),
                                     interactive: true,
                                     fallbackFill: Color.black.opacity(0.58)
                                 )
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
                         .accessibilityLabel("关闭悬浮窗")
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.top, 5)
-                    .padding(.bottom, 6)
+                    .padding(.horizontal, 6)
+                    .padding(.top, 2)
+                    .padding(.bottom, 4)
                     .background(
                         LinearGradient(colors: [Color.black.opacity(0.68), .clear], startPoint: .top, endPoint: .bottom)
                     )
 
                     Spacer(minLength: 0)
 
-                    HStack(spacing: 6) {
+                    HStack(spacing: 4) {
                         if showControls {
                             Button {
                                 Haptics.selection()
@@ -404,13 +531,15 @@ struct FloatingCameraPIPOverlay: View {
                                 Image(systemName: manager.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(.white)
-                                    .frame(width: 26, height: 26)
+                                    .frame(width: 28, height: 28)
                                     .liquidGlassMedia(
                                         in: Circle(),
                                         tint: Color.black.opacity(0.28),
                                         interactive: true,
                                         fallbackFill: Color.black.opacity(0.58)
                                     )
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
                             .accessibilityLabel(manager.isMuted ? "取消静音" : "静音")
@@ -429,14 +558,16 @@ struct FloatingCameraPIPOverlay: View {
                                         .font(.system(size: 10, weight: .semibold))
                                 }
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .frame(height: 26)
+                                .padding(.horizontal, 9)
+                                .frame(height: 28)
                                 .liquidGlassMedia(
                                     in: Capsule(),
                                     tint: Color.black.opacity(0.28),
                                     interactive: true,
                                     fallbackFill: Color.black.opacity(0.58)
                                 )
+                                .frame(minHeight: 34)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
                             .accessibilityLabel("切换小中大尺寸")
@@ -458,20 +589,22 @@ struct FloatingCameraPIPOverlay: View {
                             }
                             .foregroundStyle(.white)
                             .padding(.horizontal, showControls ? 9 : 0)
-                            .frame(minWidth: 26, minHeight: 26)
+                            .frame(minWidth: 28, minHeight: 28)
                             .liquidGlassMedia(
                                 in: Capsule(),
                                 tint: showControls ? Color.white.opacity(0.22) : Color.black.opacity(0.26),
                                 interactive: true,
                                 fallbackFill: Color.black.opacity(showControls ? 0.65 : 0.42)
                             )
+                            .frame(minWidth: 34, minHeight: 34)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
                         .accessibilityLabel("全屏查看监控")
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.top, 6)
-                    .padding(.bottom, 6)
+                    .padding(.horizontal, 6)
+                    .padding(.top, 2)
+                    .padding(.bottom, 3)
                     .background(
                         LinearGradient(colors: [.clear, Color.black.opacity(showControls ? 0.68 : 0.24)], startPoint: .top, endPoint: .bottom)
                     )
@@ -535,6 +668,7 @@ struct FloatingCameraPIPOverlay: View {
 private struct FloatingPIPVLCView: UIViewRepresentable {
     let url: URL
     let revision: UUID
+    let isActive: Bool
     let softwareDecode: Bool
     let muted: Bool
     let onStateChange: @MainActor (Bool, String) -> Void
@@ -594,12 +728,14 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             coordinator?.updateContainerSize(size)
         }
         context.coordinator.attach(to: container)
-        context.coordinator.configure(url: url, revision: revision, softwareDecode: softwareDecode, muted: muted)
+        context.coordinator.configure(url: url, revision: revision, isActive: isActive, softwareDecode: softwareDecode, muted: muted)
         return container
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
-        context.coordinator.configure(url: url, revision: revision, softwareDecode: softwareDecode, muted: muted)
+        context.coordinator.onStateChange = onStateChange
+        context.coordinator.onRequestDecodeFallback = onRequestDecodeFallback
+        context.coordinator.configure(url: url, revision: revision, isActive: isActive, softwareDecode: softwareDecode, muted: muted)
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
@@ -620,8 +756,8 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
         }
 
-        private let onStateChange: @MainActor (Bool, String) -> Void
-        private let onRequestDecodeFallback: @MainActor () -> Void
+        var onStateChange: @MainActor (Bool, String) -> Void
+        var onRequestDecodeFallback: @MainActor () -> Void
 
         private weak var containerView: PIPVideoHostView?
         private var activeRenderView: UIView?
@@ -629,6 +765,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
         private var activeQueue: DispatchQueue?
         private var currentURL: URL?
         private var currentRevision: UUID?
+        private var currentActive = false
         private var currentSoftware = true
         private var currentMuted: Bool?
         private var didFallback = false
@@ -636,6 +773,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
         private var hasReceivedPicture = false
         private var containerSize: CGSize = .zero
         private var appliedAspectKey: String?
+        private var aspectSettleWork: DispatchWorkItem?
         private var fallbackTimer: DispatchWorkItem?
 
         init(
@@ -657,10 +795,29 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             guard size.width > 2, size.height > 2 else { return }
             containerSize = size
             applyAspectRatioIfNeeded(force: false)
+            aspectSettleWork?.cancel()
+            let flag = stopFlag
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !flag.isCancelled else { return }
+                self.containerView?.applyLayout()
+                self.applyAspectRatioIfNeeded(force: true)
+            }
+            aspectSettleWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: work)
         }
 
-        func configure(url: URL, revision: UUID, softwareDecode: Bool, muted: Bool) {
-            if currentURL == url && currentRevision == revision && currentSoftware == softwareDecode {
+        func configure(url: URL, revision: UUID, isActive: Bool, softwareDecode: Bool, muted: Bool) {
+            if !isActive {
+                if currentActive || player != nil {
+                    currentActive = false
+                    teardownPlayerOnly()
+                    Task { @MainActor [weak self] in
+                        self?.onStateChange(false, "已暂停")
+                    }
+                }
+                return
+            }
+            if currentActive && currentURL == url && currentRevision == revision && currentSoftware == softwareDecode {
                 // 仅在静音状态真正变化时才触碰 libvlc，彻底避免拖拽 120Hz 重绘风暴阻塞解码器
                 if currentMuted != muted, let player, let queue = activeQueue {
                     currentMuted = muted
@@ -672,9 +829,10 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                 }
                 return
             }
-            if currentURL != url || currentRevision != revision {
+            if currentURL != url || currentRevision != revision || !currentActive {
                 didFallback = false
             }
+            currentActive = true
             start(url: url, revision: revision, softwareDecode: softwareDecode, muted: muted)
         }
 
@@ -739,6 +897,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.currentRevision == revision, !flag.isCancelled else {
+                        NotificationCenter.default.removeObserver(p)
                         queue.async { withExtendedLifetime(p) {} }
                         return
                     }
@@ -765,6 +924,14 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                 }
                 fallbackTimer = timer
                 DispatchQueue.main.asyncAfter(deadline: .now() + 7.5, execute: timer)
+            } else {
+                let timer = DispatchWorkItem { [weak self] in
+                    guard let self, !flag.isCancelled, !self.hasReceivedPicture else { return }
+                    self.teardownPlayerOnly()
+                    Task { @MainActor in self.onStateChange(false, "视频流已断开") }
+                }
+                fallbackTimer = timer
+                DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: timer)
             }
         }
 
@@ -819,21 +986,18 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             }
         }
 
-        func mediaPlayerTimeChanged(_ aNotification: Notification) {
-            guard let changed = aNotification.object as? VLCMediaPlayer else { return }
-            let pid = ObjectIdentifier(changed)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let p = self.player, ObjectIdentifier(p) == pid,
-                      !self.stopFlag.isCancelled, !self.hasReceivedPicture else { return }
-                self.markPictureReady()
-            }
-        }
-
         private func markPictureReady() {
             guard !hasReceivedPicture else { return }
             hasReceivedPicture = true
             fallbackTimer?.cancel()
             fallbackTimer = nil
+            if let player, let queue = activeQueue, let muted = currentMuted {
+                let flag = stopFlag
+                queue.async {
+                    guard !flag.isCancelled else { return }
+                    player.audio?.isMuted = muted
+                }
+            }
             applyAspectRatioIfNeeded(force: true)
             // MobileVLCKit vout 稳定后再补一次拉伸比例，杜绝首帧黑边
             let flag = stopFlag
@@ -857,6 +1021,8 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             stopFlag.markCancelled()
             fallbackTimer?.cancel()
             fallbackTimer = nil
+            aspectSettleWork?.cancel()
+            aspectSettleWork = nil
             let old = player
             let oldView = activeRenderView
             let queue = activeQueue ?? Self.stopQueue

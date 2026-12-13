@@ -103,7 +103,10 @@ final class SCADALimitStore: ObservableObject {
     private let defaults: UserDefaults
     private let storageKey: String
     private let namespaceProvider: () -> String
+    private let cooldownInterval: TimeInterval
+    private let nowProvider: () -> Date
     private var notifiedSignatures: [String: String] = [:]
+    private var lastNotifiedAt: [String: Date] = [:]
     private var lastAlertSoundDate: Date = .distantPast
 
     private static let leadingNumberRegex = try? NSRegularExpression(
@@ -113,11 +116,15 @@ final class SCADALimitStore: ObservableObject {
     init(
         defaults: UserDefaults = .standard,
         storageKey: String = "com.patrol.checkin.scada.limits.v1",
-        namespaceProvider: @escaping () -> String = { Net.server }
+        namespaceProvider: @escaping () -> String = { Net.server },
+        cooldownInterval: TimeInterval = 300,
+        nowProvider: @escaping () -> Date = Date.init
     ) {
         self.defaults = defaults
         self.storageKey = storageKey
         self.namespaceProvider = namespaceProvider
+        self.cooldownInterval = cooldownInterval
+        self.nowProvider = nowProvider
         loadFromDisk()
     }
 
@@ -146,12 +153,15 @@ final class SCADALimitStore: ObservableObject {
             if keys.primary != nil, let fallback = keys.fallback {
                 limits.removeValue(forKey: fallback)
             }
+            notifiedSignatures.removeValue(forKey: targetKey)
+            lastNotifiedAt.removeValue(forKey: targetKey)
         } else {
             limits.removeValue(forKey: targetKey)
             if let fallback = keys.fallback {
                 limits.removeValue(forKey: fallback)
             }
             notifiedSignatures.removeValue(forKey: targetKey)
+            lastNotifiedAt.removeValue(forKey: targetKey)
         }
         saveToDisk()
     }
@@ -179,8 +189,10 @@ final class SCADALimitStore: ObservableObject {
         return range.violation(for: numeric)
     }
 
-    /// 检测新触发的超限测点并给出单次震动与警示音提醒（同一超限方向不重复骚扰，恢复正常后自动复位）。
-    func notifyIfNewlyExceeded(_ readings: [(pointID: String, name: String, valueText: String, digital: Bool)]) {
+    /// 检测新触发的超限测点并给出单次震动与警示音提醒（同测点 5 分钟冷却，避免临界值抖动反复响铃）。
+    @discardableResult
+    func notifyIfNewlyExceeded(_ readings: [(pointID: String, name: String, valueText: String, digital: Bool)], playFeedback: Bool = true) -> Bool {
+        let now = nowProvider()
         var hasNewViolation = false
         for item in readings {
             let keys = normalizedKeys(pointID: item.pointID, name: item.name)
@@ -188,21 +200,27 @@ final class SCADALimitStore: ObservableObject {
             if let violation = evaluate(valueText: item.valueText, digital: item.digital, pointID: item.pointID, name: item.name) {
                 if notifiedSignatures[key] != violation.signature {
                     notifiedSignatures[key] = violation.signature
-                    hasNewViolation = true
+                    let lastTime = lastNotifiedAt[key] ?? .distantPast
+                    if now.timeIntervalSince(lastTime) >= cooldownInterval {
+                        lastNotifiedAt[key] = now
+                        hasNewViolation = true
+                    }
                 }
             } else {
                 notifiedSignatures.removeValue(forKey: key)
             }
         }
-        guard hasNewViolation else { return }
-        let now = Date()
-        guard now.timeIntervalSince(lastAlertSoundDate) >= 3.0 else { return }
+        guard hasNewViolation else { return false }
+        guard now.timeIntervalSince(lastAlertSoundDate) >= 3.0 else { return false }
         lastAlertSoundDate = now
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
-        let soundEnabled = UserDefaults.standard.object(forKey: "alarmSoundEnabled") as? Bool ?? true
-        if soundEnabled {
-            AudioServicesPlaySystemSound(1007)
+        if playFeedback {
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            let soundEnabled = UserDefaults.standard.object(forKey: "alarmSoundEnabled") as? Bool ?? true
+            if soundEnabled {
+                AudioServicesPlaySystemSound(1007)
+            }
         }
+        return true
     }
 
     private func loadFromDisk() {
@@ -297,6 +315,13 @@ struct SCADALimitAlarmBanner: View {
 }
 
 enum SCADALimitPresets {
+    static func isPHName(_ pointName: String) -> Bool {
+        if pointName.contains("酸碱") { return true }
+        let lower = pointName.lowercased()
+        guard lower.contains("ph") else { return false }
+        return lower.range(of: #"(?<![a-z])ph(?![a-z])"#, options: .regularExpression) != nil
+    }
+
     static func presets(for pointName: String) -> [SCADALimitRange] {
         let lower = pointName.lowercased()
         if lower.contains("cod") || pointName.contains("化学需氧量") {
@@ -311,30 +336,30 @@ enum SCADALimitPresets {
                 SCADALimitRange(lower: nil, upper: 8, label: "一级B")
             ]
         }
-        if pointName.contains("总磷") || lower.contains("tp") {
+        if pointName.contains("总磷") || lower.range(of: #"(?<![a-z])tp(?![a-z])"#, options: .regularExpression) != nil {
             return [
                 SCADALimitRange(lower: nil, upper: 0.5, label: "一级A"),
                 SCADALimitRange(lower: nil, upper: 1.0, label: "一级B")
             ]
         }
-        if pointName.contains("总氮") || lower.contains("tn") {
+        if pointName.contains("总氮") || lower.range(of: #"(?<![a-z])tn(?![a-z])"#, options: .regularExpression) != nil {
             return [
                 SCADALimitRange(lower: nil, upper: 15, label: "一级A"),
                 SCADALimitRange(lower: nil, upper: 20, label: "一级B")
             ]
         }
-        if lower.contains("ph") {
+        if isPHName(pointName) {
             return [
                 SCADALimitRange(lower: 6.0, upper: 9.0, label: "国标pH")
             ]
         }
-        if pointName.contains("悬浮物") || lower.contains("ss") {
+        if !lower.contains("mlss") && (pointName.contains("悬浮物") || lower.range(of: #"(?<![a-z])ss(?![a-z])"#, options: .regularExpression) != nil) {
             return [
                 SCADALimitRange(lower: nil, upper: 10, label: "一级A"),
                 SCADALimitRange(lower: nil, upper: 20, label: "一级B")
             ]
         }
-        if pointName.contains("溶解氧") || lower == "do" || lower.contains(" do") || lower.contains("do ") {
+        if pointName.contains("溶解氧") || lower.range(of: #"(?<![a-z])do(?![a-z])"#, options: .regularExpression) != nil {
             return [
                 SCADALimitRange(lower: 2.0, upper: nil, label: "工艺参考")
             ]
@@ -354,6 +379,7 @@ struct PointHistoryScreen: View {
     @State private var interval: DateInterval
     @State private var query: DateInterval
     @State private var reloadCount = 0
+    @State private var lastForegroundRefresh = 0
     @State private var samples: [HistorySample] = []
     @State private var loading = true
     @State private var error: String?
@@ -401,10 +427,15 @@ struct PointHistoryScreen: View {
         _activeLimit = State(initialValue: SCADALimitStore.shared.limit(forPointID: pointId, name: pointName))
     }
 
+    private var isNearRealTime: Bool {
+        guard let latest = samples.last else { return false }
+        return abs(latest.time.timeIntervalSinceNow) <= 3600 && abs(query.end.timeIntervalSinceNow) <= 3600
+    }
+
     private func applyLimit(_ next: SCADALimitRange?) {
         activeLimit = next
         limitStore.setLimit(next, forPointID: pointId, name: pointName)
-        if let latest = samples.last, next != nil {
+        if let latest = samples.last, next != nil, isNearRealTime {
             limitStore.notifyIfNewlyExceeded([(pointID: pointId, name: pointName, valueText: String(latest.value), digital: false)])
         }
     }
@@ -524,21 +555,24 @@ struct PointHistoryScreen: View {
 
             if !loading && error == nil, let latest = samples.last, let violation = latestViolation {
                 HStack(spacing: 8) {
-                    Image(systemName: "bell.badge.fill")
+                    Image(systemName: isNearRealTime ? "bell.badge.fill" : "exclamationmark.triangle.fill")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundColor(C.dangerRed)
-                    Text("实时超限报警：最新值 \(SCADALimitRange.fmt(latest.value)) 已\(violation.detailText)")
+                        .foregroundColor(isNearRealTime ? C.dangerRed : C.warnOrange)
+                    Text(isNearRealTime
+                         ? "实时超限报警：最新值 \(SCADALimitRange.fmt(latest.value)) 已\(violation.detailText)"
+                         : "时段末值超限：末点值 \(SCADALimitRange.fmt(latest.value)) 已\(violation.detailText)")
                         .font(.caption.weight(.semibold))
-                        .foregroundColor(C.dangerRed)
+                        .foregroundColor(isNearRealTime ? C.dangerRed : C.warnOrange)
                         .lineLimit(2)
                     Spacer(minLength: 4)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(C.dangerRed.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .background((isNearRealTime ? C.dangerRed : C.warnOrange).opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(C.dangerRed.opacity(0.28), lineWidth: 0.9)
+                        .strokeBorder((isNearRealTime ? C.dangerRed : C.warnOrange).opacity(0.28), lineWidth: 0.9)
                 )
                 .padding(.horizontal, 12)
             }
@@ -556,9 +590,13 @@ struct PointHistoryScreen: View {
                 if loading {
                     ProgressView("正在读取历史曲线…")
                 } else if let error {
-                    EmptyHint(text: error)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16)
+                    VStack(spacing: 10) {
+                        EmptyHint(text: error)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
+                        Button("重试") { runQuery() }
+                            .buttonStyle(.bordered)
+                    }
                 } else if samples.isEmpty {
                     EmptyHint(text: "该时段暂无历史数据")
                 } else {
@@ -578,7 +616,15 @@ struct PointHistoryScreen: View {
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .task(id: [reloadCount, app.foregroundRefresh]) {
-            await loadAll(window: query)
+            let foregroundOnly = app.foregroundRefresh != lastForegroundRefresh && !samples.isEmpty
+            lastForegroundRefresh = app.foregroundRefresh
+            await loadAll(window: query, quiet: foregroundOnly)
+        }
+        .onAppear {
+            let stored = limitStore.limit(forPointID: pointId, name: pointName)
+            if activeLimit != stored {
+                activeLimit = stored
+            }
         }
         .sheet(item: $editingDate) { boundary in
             BusinessDatePickerSheet(title: "选择" + boundary.rawValue,
@@ -654,11 +700,33 @@ struct PointHistoryScreen: View {
                 (activeLimit != nil ? C.dangerRed : C.bar).opacity(0.11),
                 in: Capsule()
             )
+            .fixedSize(horizontal: true, vertical: false)
         }
     }
 
+    private static func parseCustomBound(_ raw: String) -> (valid: Bool, value: Double?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "，", with: ".")
+            .replacingOccurrences(of: ",", with: ".")
+        if trimmed.isEmpty { return (true, nil) }
+        guard let val = Double(trimmed), val.isFinite else { return (false, nil) }
+        return (true, val)
+    }
+
     private var customLimitEditorSheet: some View {
-        StackNavigation {
+        let lowerParsed = Self.parseCustomBound(customLowerText)
+        let upperParsed = Self.parseCustomBound(customUpperText)
+        let validationError: String? = {
+            if !upperParsed.valid { return "上限值格式不正确，请输入有效数字（如 50 或 -10）" }
+            if !lowerParsed.valid { return "下限值格式不正确，请输入有效数字（如 6 或 -200）" }
+            if let l = lowerParsed.value, let u = upperParsed.value, l >= u {
+                return "下限值必须小于上限值"
+            }
+            return nil
+        }()
+        let canSave = validationError == nil && (lowerParsed.value != nil || upperParsed.value != nil)
+
+        return StackNavigation {
             Form {
                 Section(header: Text("为「\(pointName)」设置警戒阈值"),
                         footer: Text("警戒线将自动永久保存，重启应用不丢失；首页及生产监视页测点超限时会自动标红报警提醒。")) {
@@ -666,15 +734,20 @@ struct PointHistoryScreen: View {
                         Text("上限值")
                         Spacer()
                         TextField("例如 50（留空不限）", text: $customUpperText)
-                            .keyboardType(.decimalPad)
+                            .keyboardType(.numbersAndPunctuation)
                             .multilineTextAlignment(.trailing)
                     }
                     HStack {
                         Text("下限值")
                         Spacer()
-                        TextField("例如 6（留空不限）", text: $customLowerText)
-                            .keyboardType(.decimalPad)
+                        TextField("例如 6 或 -200（留空不限）", text: $customLowerText)
+                            .keyboardType(.numbersAndPunctuation)
                             .multilineTextAlignment(.trailing)
+                    }
+                    if let validationError {
+                        Text(validationError)
+                            .font(.caption)
+                            .foregroundColor(C.dangerRed)
                     }
                 }
                 if activeLimit != nil {
@@ -688,6 +761,8 @@ struct PointHistoryScreen: View {
             }
             .hideScrollBackground()
             .background(C.bg)
+            .keyboardDoneToolbar()
+            .dismissKeyboardOnDrag()
             .navigationTitle("自定义警戒线")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -696,19 +771,13 @@ struct PointHistoryScreen: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存并启用") {
-                        let lowerVal = Double(customLowerText.trimmingCharacters(in: .whitespaces))
-                        let upperVal = Double(customUpperText.trimmingCharacters(in: .whitespaces))
-                        if lowerVal == nil && upperVal == nil {
-                            applyLimit(nil)
-                        } else if let l = lowerVal, let u = upperVal, l >= u {
-                            applyLimit(SCADALimitRange(lower: u, upper: l, label: "自定义"))
-                        } else {
-                            applyLimit(SCADALimitRange(lower: lowerVal, upper: upperVal, label: "自定义"))
-                        }
+                        guard canSave else { return }
+                        applyLimit(SCADALimitRange(lower: lowerParsed.value, upper: upperParsed.value, label: "自定义"))
                         Haptics.selection()
                         showCustomLimitSheet = false
                     }
                     .font(.body.weight(.semibold))
+                    .disabled(!canSave)
                 }
             }
         }
@@ -736,15 +805,31 @@ struct PointHistoryScreen: View {
                     let isBusy = compareLoading.contains(target.id)
                     let failed = compareErrors[target.id] != nil
                     HStack(spacing: 5) {
-                        if isBusy {
-                            ProgressView().scaleEffect(0.6)
+                        if failed {
+                            Button {
+                                Haptics.selection()
+                                Task { await loadCompareSeries(window: query) }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Circle().fill(C.dangerRed).frame(width: 7, height: 7)
+                                    Text("\(target.name) · 重试")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundColor(C.dangerRed)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
                         } else {
-                            Circle().fill(failed ? C.dangerRed : color).frame(width: 7, height: 7)
+                            if isBusy {
+                                ProgressView().scaleEffect(0.6)
+                            } else {
+                                Circle().fill(color).frame(width: 7, height: 7)
+                            }
+                            Text(target.name)
+                                .font(.caption2.weight(.medium))
+                                .foregroundColor(C.text)
+                                .lineLimit(1)
                         }
-                        Text(target.name)
-                            .font(.caption2.weight(.medium))
-                            .foregroundColor(failed ? C.dangerRed : C.text)
-                            .lineLimit(1)
                         Button {
                             Haptics.selection()
                             compareTargets.removeAll { $0.id == target.id }
@@ -768,7 +853,7 @@ struct PointHistoryScreen: View {
                     independentAxes.toggle()
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: independentAxes ? "arrow.up.and.down.text.horizontal" : "equal.circle")
+                        Image(systemName: dualAxisIconName)
                             .font(.caption2.weight(.semibold))
                         Text(independentAxes ? "双轴缩放" : "同轴数值")
                             .font(.caption2.weight(.semibold))
@@ -782,6 +867,12 @@ struct PointHistoryScreen: View {
             }
             .padding(.vertical, 1)
         }
+    }
+
+    private var dualAxisIconName: String {
+        guard independentAxes else { return "equal.circle" }
+        if #available(iOS 16.0, *) { return "arrow.up.and.down.text.horizontal" }
+        return "arrow.up.arrow.down"
     }
 
     private func quickRangeChip(_ title: String, hours: Double) -> some View {
@@ -822,8 +913,14 @@ struct PointHistoryScreen: View {
     }
 
     private func updateDate(_ date: Date, start: Bool) {
-        interval = start ? DateInterval(start: date, end: max(date, interval.end))
-                         : DateInterval(start: min(date, interval.start), end: date)
+        let span = max(3600, interval.duration)
+        if start {
+            let newEnd = date < interval.end ? interval.end : date.addingTimeInterval(span)
+            interval = DateInterval(start: date, end: newEnd)
+        } else {
+            let newStart = date > interval.start ? interval.start : date.addingTimeInterval(-span)
+            interval = DateInterval(start: newStart, end: date)
+        }
     }
 
     private func action(_ title: String, primary: Bool, perform: @escaping () -> Void) -> some View {
@@ -850,13 +947,13 @@ struct PointHistoryScreen: View {
 
     private func autoTuneAxisMode() {
         guard !compareTargets.isEmpty else { return }
-        let primaryPH = pointName.lowercased().contains("ph")
-        let allPH = primaryPH && compareTargets.allSatisfy { $0.name.lowercased().contains("ph") }
+        let primaryPH = SCADALimitPresets.isPHName(pointName)
+        let allPH = primaryPH && compareTargets.allSatisfy { SCADALimitPresets.isPHName($0.name) }
         independentAxes = !allPH
     }
 
-    private func loadAll(window: DateInterval) async {
-        async let primary: Void = loadPrimary(window: window)
+    private func loadAll(window: DateInterval, quiet: Bool = false) async {
+        async let primary: Void = loadPrimary(window: window, quiet: quiet)
         async let compares: Void = loadCompareSeries(window: window)
         _ = await (primary, compares)
     }
@@ -872,10 +969,12 @@ struct PointHistoryScreen: View {
         return ids
     }
 
-    private func loadPrimary(window: DateInterval) async {
-        loading = true
+    private func loadPrimary(window: DateInterval, quiet: Bool = false) async {
+        if !quiet || samples.isEmpty {
+            loading = true
+            samples = []
+        }
         error = nil
-        samples = []
         defer { if !Task.isCancelled { loading = false } }
         let id = PlantReadingValue.clean(pointId)
         guard !id.isEmpty else {
@@ -895,11 +994,15 @@ struct PointHistoryScreen: View {
             let fetched = try await fetchSeries(pointID: id, bizIDs: bizIDs, window: window)
             try Task.checkCancellation()
             samples = fetched
-            if let latest = fetched.last {
+            if let latest = fetched.last,
+               abs(latest.time.timeIntervalSinceNow) <= 3600,
+               abs(window.end.timeIntervalSinceNow) <= 3600 {
                 limitStore.notifyIfNewlyExceeded([(pointID: pointId, name: pointName, valueText: String(latest.value), digital: false)])
             }
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && (!quiet || samples.isEmpty) {
+                self.error = error.localizedDescription
+            }
         }
     }
 
@@ -1081,11 +1184,17 @@ private struct ComparePointPickerSheet: View {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField("搜索叠加测点（如 进水氨氮、溶解氧、流量）", text: $query)
                         .font(.subheadline)
+                        .submitLabel(.search)
+                        .disableAutocorrection(true)
                     if !query.isEmpty {
                         Button { query = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索")
                     }
                 }
                 .padding(.horizontal, 12)
@@ -1151,8 +1260,10 @@ private struct ComparePointPickerSheet: View {
                 .listStyle(.insetGrouped)
                 .hideScrollBackground()
                 .background(C.bg)
+                .dismissKeyboardOnDrag()
             }
             .background(C.bg)
+            .keyboardDoneToolbar()
             .navigationTitle("叠加对比测点")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1203,29 +1314,42 @@ private struct ComparePointPickerSheet: View {
             }
         }
 
-        // Also enrich from SCADA central monitoring groups so blowers/DO/levels are available
+        // Also enrich from SCADA central monitoring groups in parallel so blowers/DO/levels are available
         if let rawGroups = try? await Net.shared.query(
             "SIPAIIS_DataCenter/work/scadaPic/getlist4Combo.do",
             ["companyId": unit, "type": "1"]
         ), let groupRows = Net.objectRows(rawGroups) {
-            for grp in groupRows.prefix(4) {
+            let targets: [(idx: Int, id: String, name: String)] = groupRows.prefix(4).enumerated().compactMap { idx, grp in
                 let gid = Net.str(grp, "id")
-                let gname = Net.str(grp, "text")
-                guard !gid.isEmpty else { continue }
-                if let rawPts = try? await Net.shared.query(
-                    "SIPAIIS_DataCenter/work/scadaPic/getMPointList.do",
-                    ["companyId": unit, "pid": gid]
-                ), let ptRows = Net.objectRows(rawPts) {
-                    for row in ptRows {
-                        let pt = Net.dict(row["mPoint"])
-                        let pid = PlantReadingValue.clean(Net.str(pt, "id"))
-                        let pname = Net.str(pt, "parmname").replacingOccurrences(of: "入水", with: "进水")
-                        let sig = (Net.str(pt, "signaltype").isEmpty ? Net.str(pt, "signalType") : Net.str(pt, "signaltype")).uppercased()
-                        guard sig != "DI", sig != "DO", !pid.isEmpty, !pname.isEmpty,
-                              FormOption.showsProcessItem(pname),
-                              seen.insert(pid).inserted else { continue }
-                        collected.append(ComparePointOption(id: pid, name: pname, group: gname.isEmpty ? "集控测点" : gname))
+                guard !gid.isEmpty else { return nil }
+                return (idx, gid, Net.str(grp, "text"))
+            }
+            let fetchedGroups = await withTaskGroup(of: (Int, String, [[String: Any]]).self) { group -> [(Int, String, [[String: Any]])] in
+                for item in targets {
+                    group.addTask {
+                        let rawPts = try? await Net.shared.query(
+                            "SIPAIIS_DataCenter/work/scadaPic/getMPointList.do",
+                            ["companyId": unit, "pid": item.id]
+                        )
+                        let ptRows = rawPts.flatMap { Net.objectRows($0) } ?? []
+                        return (item.idx, item.name, ptRows)
                     }
+                }
+                var results: [(Int, String, [[String: Any]])] = []
+                for await res in group { results.append(res) }
+                return results.sorted { $0.0 < $1.0 }
+            }
+            guard !Task.isCancelled else { return }
+            for (_, gname, ptRows) in fetchedGroups {
+                for row in ptRows {
+                    let pt = Net.dict(row["mPoint"])
+                    let pid = PlantReadingValue.clean(Net.str(pt, "id"))
+                    let pname = Net.str(pt, "parmname").replacingOccurrences(of: "入水", with: "进水")
+                    let sig = (Net.str(pt, "signaltype").isEmpty ? Net.str(pt, "signalType") : Net.str(pt, "signaltype")).uppercased()
+                    guard sig != "DI", sig != "DO", !pid.isEmpty, !pname.isEmpty,
+                          FormOption.showsProcessItem(pname),
+                          seen.insert(pid).inserted else { continue }
+                    collected.append(ComparePointOption(id: pid, name: pname, group: gname.isEmpty ? "集控测点" : gname))
                 }
             }
         }
@@ -1331,8 +1455,12 @@ private struct HistoryChart: View {
         seriesList.first?.samples ?? []
     }
 
+    private var secondarySeries: ChartSeries? {
+        seriesList.dropFirst().first { !$0.samples.isEmpty }
+    }
+
     private var hasRightAxis: Bool {
-        independentAxes && seriesList.count >= 2 && !(seriesList[1].samples.isEmpty)
+        independentAxes && secondarySeries != nil
     }
 
     private func plotRect(_ size: CGSize) -> CGRect {
@@ -1367,10 +1495,12 @@ private struct HistoryChart: View {
         let minVal = values.min() ?? 0
         let maxVal = values.max() ?? 1
         let span = maxVal - minVal
-        let usesPHScale = series.name.lowercased().contains("ph") && minVal >= 0 && maxVal <= 14
+        let usesPHScale = SCADALimitPresets.isPHName(series.name) && minVal >= 0 && maxVal <= 14
         if usesPHScale {
             return (0, 14, 7)
         }
+        let hasLimit = includeLimit?.upper != nil || includeLimit?.lower != nil
+        let headroom = max(span * 0.10, max(abs(maxVal), abs(minVal)) * 0.03, 0.2)
         let low: Double
         let high: Double
         if minVal > 0 && span < maxVal * 0.5 {
@@ -1378,8 +1508,8 @@ private struct HistoryChart: View {
             low = max(0, minVal - pad)
             high = maxVal + pad
         } else {
-            low = min(0, minVal)
-            high = max(maxVal, low + 0.0001)
+            low = minVal < 0 ? (minVal - headroom) : (hasLimit && includeLimit?.lower != nil ? max(0, minVal - headroom) : min(0, minVal))
+            high = max(maxVal + (hasLimit ? headroom : 0), low + 0.0001)
         }
         let rawStep = max((high - low) / 5, 1e-6)
         let magnitude = pow(10, floor(log10(rawStep)))
@@ -1396,8 +1526,10 @@ private struct HistoryChart: View {
         let minVal = values.min() ?? 0
         let maxVal = values.max() ?? 1
         let span = maxVal - minVal
-        let allPH = seriesList.allSatisfy { $0.name.lowercased().contains("ph") } && minVal >= 0 && maxVal <= 14
+        let allPH = seriesList.allSatisfy { SCADALimitPresets.isPHName($0.name) } && minVal >= 0 && maxVal <= 14
         if allPH { return (0, 14, 7) }
+        let hasLimit = limit?.upper != nil || limit?.lower != nil
+        let headroom = max(span * 0.10, max(abs(maxVal), abs(minVal)) * 0.03, 0.2)
         let low: Double
         let high: Double
         if minVal > 0 && span < maxVal * 0.5 {
@@ -1405,8 +1537,8 @@ private struct HistoryChart: View {
             low = max(0, minVal - pad)
             high = maxVal + pad
         } else {
-            low = min(0, minVal)
-            high = max(maxVal, low + 0.0001)
+            low = minVal < 0 ? (minVal - headroom) : (hasLimit && limit?.lower != nil ? max(0, minVal - headroom) : min(0, minVal))
+            high = max(maxVal + (hasLimit ? headroom : 0), low + 0.0001)
         }
         let rawStep = max((high - low) / 5, 1e-6)
         let magnitude = pow(10, floor(log10(rawStep)))
@@ -1492,8 +1624,8 @@ private struct HistoryChart: View {
                     return shared
                 }()
                 let secondaryRange: (bottom: Double, top: Double, steps: Int)? = {
-                    guard hasRightAxis else { return nil }
-                    return axisRange(for: seriesList[1], includeLimit: nil)
+                    guard hasRightAxis, let secSeries = secondarySeries else { return nil }
+                    return axisRange(for: secSeries, includeLimit: nil)
                 }()
 
                 // Grid lines + left primary Y-axis (+ right secondary Y-axis when dual-scale)
@@ -1512,12 +1644,12 @@ private struct HistoryChart: View {
                         at: CGPoint(x: plot.minX - 5, y: y),
                         anchor: .trailing
                     )
-                    if let sec = secondaryRange {
+                    if let sec = secondaryRange, let secSeries = secondarySeries {
                         let rightVal = sec.bottom + (sec.top - sec.bottom) * fraction
                         context.draw(
                             Text(Self.formatAxisValue(rightVal))
                                 .font(.system(size: 10))
-                                .foregroundColor(seriesList[1].color),
+                                .foregroundColor(secSeries.color),
                             at: CGPoint(x: plot.maxX + 5, y: y),
                             anchor: .leading
                         )
@@ -1551,15 +1683,16 @@ private struct HistoryChart: View {
                 }
 
                 // Draw GB / Custom threshold dashed reference lines (clipped to plot)
-                var limitLines: [(Double, String)] = []
+                var limitLines: [(value: Double, label: String, isLower: Bool)] = []
                 if let upper = limit?.upper {
-                    limitLines.append((upper, "上限 \(PlantReadingValue.displayValue(String(upper)))"))
+                    limitLines.append((upper, "上限 \(PlantReadingValue.displayValue(String(upper)))", false))
                 }
                 if let lower = limit?.lower {
-                    limitLines.append((lower, "下限 \(PlantReadingValue.displayValue(String(lower)))"))
+                    limitLines.append((lower, "下限 \(PlantReadingValue.displayValue(String(lower)))", true))
                 }
-                for (value, label) in limitLines {
-                    let norm = (value - primaryRange.bottom) / max(1e-9, primaryRange.top - primaryRange.bottom)
+                var drawnLabelYs: [CGFloat] = []
+                for item in limitLines {
+                    let norm = (item.value - primaryRange.bottom) / max(1e-9, primaryRange.top - primaryRange.bottom)
                     guard norm >= 0 && norm <= 1 else { continue }
                     let y = plot.maxY - plot.height * norm
                     var dash = Path()
@@ -1567,8 +1700,22 @@ private struct HistoryChart: View {
                     dash.addLine(to: CGPoint(x: plot.maxX, y: y))
                     context.stroke(dash, with: .color(C.dangerRed.opacity(0.85)),
                                    style: StrokeStyle(lineWidth: 1.1, dash: [5, 3]))
-                    let tag = Text(label).font(.system(size: 9.5, weight: .semibold)).foregroundColor(C.dangerRed)
-                    context.draw(tag, at: CGPoint(x: plot.maxX - 3, y: max(plot.minY + 7, y - 8)), anchor: .trailing)
+                    var labelY = item.isLower ? min(plot.maxY - 9, y + 9) : max(plot.minY + 9, y - 9)
+                    if drawnLabelYs.contains(where: { abs($0 - labelY) < 15 }) {
+                        labelY = item.isLower ? min(plot.maxY - 9, y + 11) : max(plot.minY + 9, y - 11)
+                    }
+                    drawnLabelYs.append(labelY)
+                    let tag = Text(item.label).font(.system(size: 9.5, weight: .semibold)).foregroundColor(C.dangerRed)
+                    let resolved = context.resolve(tag)
+                    let tagSize = resolved.measure(in: CGSize(width: plot.width, height: 20))
+                    let pillRect = CGRect(
+                        x: plot.maxX - tagSize.width - 10,
+                        y: labelY - tagSize.height / 2 - 2,
+                        width: tagSize.width + 8,
+                        height: tagSize.height + 4
+                    )
+                    context.fill(Path(roundedRect: pillRect, cornerRadius: 4), with: .color(C.surface.opacity(0.86)))
+                    context.draw(resolved, at: CGPoint(x: plot.maxX - 6, y: labelY), anchor: .trailing)
                 }
 
                 // Draw all curves inside clipped plot area
@@ -1590,13 +1737,36 @@ private struct HistoryChart: View {
                         let ySpan = max(1e-9, range.top - range.bottom)
 
                         var points: [(CGPoint, Double)] = []
-                        points.reserveCapacity(series.samples.count)
-                        for sample in series.samples {
+                        let list = series.samples
+                        points.reserveCapacity(list.count)
+                        var firstVisibleIdx: Int?
+                        var lastVisibleIdx: Int?
+                        for (idx, sample) in list.enumerated() {
                             let frac = duration > 0 ? sample.time.timeIntervalSince(first) / duration : 0.5
-                            if frac < -0.15 || frac > 1.15 { continue }
-                            let x = plot.minX + plot.width * frac
-                            let y = plot.maxY - plot.height * ((sample.value - range.bottom) / ySpan)
-                            points.append((CGPoint(x: x, y: y), sample.value))
+                            if frac >= 0 && frac <= 1 {
+                                if firstVisibleIdx == nil { firstVisibleIdx = idx }
+                                lastVisibleIdx = idx
+                            }
+                        }
+                        let startIdx: Int
+                        let endIdx: Int
+                        if let fIdx = firstVisibleIdx, let lIdx = lastVisibleIdx {
+                            startIdx = max(0, fIdx - 1)
+                            endIdx = min(list.count - 1, lIdx + 1)
+                        } else {
+                            // Sparse curve bridging across the entire zoomed viewport: find bracketing pair
+                            let after = list.firstIndex(where: { $0.time >= first }) ?? list.count
+                            startIdx = max(0, after - 1)
+                            endIdx = min(list.count - 1, after)
+                        }
+                        if startIdx <= endIdx {
+                            for idx in startIdx...endIdx {
+                                let sample = list[idx]
+                                let frac = duration > 0 ? sample.time.timeIntervalSince(first) / duration : 0.5
+                                let x = plot.minX + plot.width * frac
+                                let y = plot.maxY - plot.height * ((sample.value - range.bottom) / ySpan)
+                                points.append((CGPoint(x: x, y: y), sample.value))
+                            }
                         }
                         guard !points.isEmpty else { continue }
 
@@ -1766,10 +1936,12 @@ private struct HistoryChart: View {
                         panFraction = max(0, panFraction - 0.25)
                     } label: {
                         Image(systemName: "chevron.left").font(.caption2.weight(.semibold))
-                            .frame(width: 24, height: 22)
+                            .frame(width: 36, height: 34)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(panFraction <= 0.01)
+                    .accessibilityLabel("向左平移")
 
                     Button("重置 \(String(format: "%.1f×", zoomScale))") {
                         Haptics.selection()
@@ -1780,16 +1952,19 @@ private struct HistoryChart: View {
                         }
                     }
                     .font(.caption2.weight(.semibold).monospacedDigit())
+                    .frame(minHeight: 34)
 
                     Button {
                         Haptics.selection()
                         panFraction = min(1, panFraction + 0.25)
                     } label: {
                         Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-                            .frame(width: 24, height: 22)
+                            .frame(width: 36, height: 34)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(panFraction >= 0.99)
+                    .accessibilityLabel("向右平移")
                 }
                 .foregroundColor(C.bar)
                 .padding(.horizontal, 8)

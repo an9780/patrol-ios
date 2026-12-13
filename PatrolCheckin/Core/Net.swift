@@ -355,7 +355,16 @@ final class Net {
             || (statusCode == 200 && (mimeType == "application/json" || mimeType == "text/html"))
         if maybeExpired {
             try Task.checkCancellation()
-            let recovered = (try? await restoreSession(identity: identity, revision: revision)) ?? false
+            let recovered: Bool
+            do {
+                recovered = try await restoreSession(identity: identity, revision: revision)
+            } catch where error is CancellationError {
+                throw error
+            } catch where Self.isUnconfirmedNetworkError(error) {
+                throw Self.friendlyNetworkError(error)
+            } catch {
+                recovered = false
+            }
             try Task.checkCancellation()
             guard identity == sessionID else { throw CancellationError() }
             if recovered {
@@ -726,7 +735,7 @@ extension Net {
         ], includeToken: false)
         let any: Any
         do {
-            any = try await send(request)
+            any = try await send(request, notifyOnAuthFailure: false)
         } catch APIError.authenticationRequired {
             throw APIError.message("账号验证失败，请检查账号或密码")
         }

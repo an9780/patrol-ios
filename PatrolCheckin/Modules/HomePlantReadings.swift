@@ -72,12 +72,13 @@ struct HomePlantReadings: View {
         }
     }
 
-    private var flowRefreshEnabled: Bool {
-        scenePhase == .active && Category.allCases[selection] == .flow && !unit.isEmpty
+    private var autoRefreshEnabled: Bool {
+        scenePhase == .active && !unit.isEmpty && (Category.allCases[selection] == .flow || !limitStore.limits.isEmpty)
     }
 
     var body: some View {
-        let alerts = activeThresholdAlerts
+        let alerts = displayedUnit == unit ? activeThresholdAlerts : []
+        let waitingInitial = loading || (displayedUnit != unit && error == nil && !unit.isEmpty)
         VStack(alignment: .leading, spacing: 0) {
             MonitoringTabs(titles: Category.allCases.map(\.title), selection: $selection, horizontalPadding: 0)
                 .padding(.horizontal, 12)
@@ -94,17 +95,38 @@ struct HomePlantReadings: View {
                 .padding(.top, 4)
                 .padding(.bottom, 6)
             }
-            if loading {
-                ProgressView("读取厂区指标")
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 32)
-            } else if let error = error {
+            if waitingInitial && readings.isEmpty {
+                VStack(spacing: 10) {
+                    ForEach(0..<4, id: \.self) { idx in
+                        HStack(spacing: 10) {
+                            Circle().fill(Color.primary.opacity(0.08)).frame(width: 28, height: 28)
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color.primary.opacity(0.08))
+                                .frame(width: idx % 2 == 0 ? 128 : 104, height: 13)
+                            Spacer()
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color.primary.opacity(0.08))
+                                .frame(width: 56, height: 13)
+                        }
+                        .frame(minHeight: 40)
+                        if idx < 3 { Divider().padding(.leading, 38) }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .allowsHitTesting(false)
+            } else if let error = error, readings.isEmpty {
                 VStack(spacing: 8) {
-                    Text(error).foregroundColor(.secondary)
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
                     Button("重试") { Task { await load() } }
+                        .buttonStyle(.bordered)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 20)
+                .padding(.horizontal, 16)
             } else if let rows = readings[Category.allCases[selection]], !rows.isEmpty {
                 LazyVStack(spacing: 0) {
                     ForEach(rows) { row in
@@ -180,7 +202,11 @@ struct HomePlantReadings: View {
                     .padding(.bottom, 8)
                 }
             } else {
-                Text("暂无指标").foregroundColor(.secondary).padding(16)
+                Text("暂无指标")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
             }
         }
         .background(C.surface)
@@ -188,7 +214,7 @@ struct HomePlantReadings: View {
             TabScopedPoller(
                 tabRouter: app.tabRouter,
                 activeTab: 0,
-                enabled: flowRefreshEnabled,
+                enabled: autoRefreshEnabled,
                 key: unit,
                 intervalSeconds: 30,
                 runImmediately: false
@@ -196,11 +222,21 @@ struct HomePlantReadings: View {
                 if !loading { await load(quiet: true) }
             }
         )
+        .onAppear {
+            if displayedUnit != unit, !unit.isEmpty, let cached = Self.loadCachedReadings(unit: unit) {
+                readings = cached
+                displayedUnit = unit
+                updatedAt = nil
+                error = nil
+            }
+        }
         .task(id: [unit, String(app.foregroundRefresh), String(refreshTrigger)]) {
             let key = "\(unit)|\(app.foregroundRefresh)|\(refreshTrigger)"
-            if displayedUnit == unit && !readings.isEmpty && lastLoadedKey == key { return }
-            lastLoadedKey = key
+            if displayedUnit == unit && lastLoadedKey == key && error == nil { return }
             await load(quiet: displayedUnit == unit && !readings.isEmpty)
+            if !Task.isCancelled && error == nil && displayedUnit == unit {
+                lastLoadedKey = key
+            }
         }
     }
 
@@ -236,11 +272,17 @@ struct HomePlantReadings: View {
     private func load(quiet: Bool = false) async {
         guard !unit.isEmpty else { return }
         var effectiveQuiet = quiet
-        if displayedUnit != unit, let cached = Self.loadCachedReadings(unit: unit) {
-            readings = cached
-            displayedUnit = unit
+        if displayedUnit != unit {
+            updatedAt = nil
             error = nil
-            effectiveQuiet = true
+            if let cached = Self.loadCachedReadings(unit: unit) {
+                readings = cached
+                effectiveQuiet = true
+            } else {
+                readings = [:]
+                effectiveQuiet = false
+            }
+            displayedUnit = unit
         }
         let id = UUID()
         loadID = id
@@ -261,7 +303,9 @@ struct HomePlantReadings: View {
             let flat = next.values.flatMap { $0 }.map { (pointID: $0.pointId, name: $0.name, valueText: $0.value, digital: $0.digital) }
             limitStore.notifyIfNewlyExceeded(flat)
         } catch {
-            if !Task.isCancelled, loadID == id, !effectiveQuiet || displayedUnit != unit { self.error = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && loadID == id && (!effectiveQuiet || readings.isEmpty) {
+                self.error = error.localizedDescription
+            }
         }
     }
 
@@ -420,17 +464,22 @@ struct PlantReadingValue: View {
                 Text(parts.number)
                     .font(.system(size: numberSize, weight: numberWeight))
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundColor(valueColor)
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
                     Text(parts.number)
                         .font(.system(size: numberSize, weight: numberWeight))
                         .monospacedDigit()
+                        .lineLimit(1)
                         .foregroundColor(valueColor)
                     Text(parts.unit)
                         .font(.system(size: unitSize, weight: .regular))
+                        .lineLimit(1)
                         .foregroundColor(C.sub)
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
     }

@@ -69,11 +69,16 @@ final class UserDirectoryCache: ObservableObject {
         }
     }
 
+    func resetForNewSession() {
+        loadedServer = ""
+        loading = false
+    }
+
     func learn(from dicts: [[String: Any]]) {
         var updated = namesByID
         var changed = false
         let nestedKeys = [
-            "user", "insertUser", "createUser", "submitUser", "startUser",
+            "user", "insertUser", "createUser", "submitUser", "sumitMan", "submitMan", "startUser",
             "applyUser", "sendUser", "issueUser", "initiator", "creatorUser"
         ]
         for dict in dicts {
@@ -189,7 +194,7 @@ struct WorkOrderIssuerInfo: Equatable {
 
         // 1. Nested user objects across priority-ordered dictionaries
         let nestedUserKeys = [
-            "insertUser", "createUser", "submitUser", "startUser", "applyUser",
+            "insertUser", "createUser", "submitUser", "sumitMan", "submitMan", "startUser", "applyUser",
             "sendUser", "issueUser", "initiator", "creatorUser", "ownerUser", "user"
         ]
         for dict in dicts where !dict.isEmpty {
@@ -209,11 +214,11 @@ struct WorkOrderIssuerInfo: Equatable {
         if resolvedPerson.isEmpty {
             let directKeys = [
                 "insuserName", "insUserName", "insertUserName", "createUserName", "createByName",
-                "creatorName", "submitUserName", "startUserName", "applyUserName", "sendUserName",
+                "creatorName", "submitUserName", "sumitManName", "submitManName", "startUserName", "applyUserName", "sendUserName",
                 "issuerName", "issueUserName", "assignerName", "dispatchUserName", "reportUserName",
                 "reporterName", "initiatorName", "operatorName", "userName", "creator", "createBy",
                 "applyUser", "insuser", "insUser", "insuserid", "insUserId", "insertUserId",
-                "createUserId", "creatorId", "submitUserId", "startUserId", "applyUserId",
+                "createUserId", "creatorId", "submitUserId", "sumitMan", "submitMan", "startUserId", "applyUserId",
                 "sendUserId", "issuerId", "submitUser", "startUser", "sendUser", "issuer", "owner"
             ]
             for dict in dicts where !dict.isEmpty {
@@ -314,6 +319,10 @@ struct WorkOrderIssuerLine: View {
                             .foregroundColor(C.bodyText)
                             .lineLimit(1)
                     }
+                    .layoutPriority(1)
+                }
+                if !info.person.isEmpty && trailingText.isEmpty && !info.time.isEmpty {
+                    Spacer(minLength: 6)
                 }
                 if !info.time.isEmpty {
                     HStack(spacing: 3) {
@@ -324,14 +333,79 @@ struct WorkOrderIssuerLine: View {
                             .lineLimit(1)
                     }
                     .foregroundColor(C.sub)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
-                Spacer(minLength: 4)
+                if !trailingText.isEmpty || info.person.isEmpty {
+                    Spacer(minLength: 4)
+                }
                 if !trailingText.isEmpty {
                     Text(trailingText)
                         .font(.caption.weight(.medium))
                         .foregroundColor(trailingColor)
                         .lineLimit(1)
                 }
+            }
+        }
+    }
+}
+
+/// 轻量工单卡片骨架占位视图：仅在首次冷加载（尚无任何缓存/历史结果）时展示，
+/// 顶部对齐并贴合真实工单卡片比例，彻底替代空白页中央孤立的菊花转圈。
+struct WorkOrderSkeletonList: View {
+    var count: Int = 3
+    var horizontalPadding: CGFloat = 12
+    var topPadding: CGFloat = 6
+    @State private var pulsing = false
+
+    private var barFill: Color {
+        Color.primary.opacity(pulsing ? 0.05 : 0.105)
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            ForEach(0..<max(1, count), id: \.self) { index in
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 10) {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(barFill)
+                            .frame(width: index % 2 == 0 ? 156 : 132, height: 15)
+                        Spacer(minLength: 8)
+                        Capsule()
+                            .fill(barFill)
+                            .frame(width: 54, height: 20)
+                    }
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(barFill)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 12)
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(barFill)
+                        .frame(width: index % 2 == 0 ? 196 : 164, height: 12)
+                    Divider().opacity(0.45)
+                    HStack {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(barFill)
+                            .frame(width: 82, height: 11)
+                        Spacer(minLength: 8)
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(barFill)
+                            .frame(width: 96, height: 11)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .elevatedCard(cornerRadius: 12)
+            }
+        }
+        .padding(.horizontal, horizontalPadding)
+        .padding(.top, topPadding)
+        .padding(.bottom, 16)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("正在加载列表")
+        .onAppear {
+            withAnimation(.easeInOut(duration: 0.95).repeatForever(autoreverses: true)) {
+                pulsing = true
             }
         }
     }
@@ -382,7 +456,7 @@ struct WorkOrderFlowSection: View {
                     VStack(alignment: .leading, spacing: 5) {
                         Text(entry.node.isEmpty ? "流程节点" : entry.node).font(.subheadline.weight(.semibold))
                         if !entry.record.isEmpty { Text(entry.record).font(.subheadline).textSelection(.enabled) }
-                        let metadata = [entry.user, String(entry.time.replacingOccurrences(of: "T", with: " ").prefix(16))].filter { !$0.isEmpty }.joined(separator: "  ")
+                        let metadata = [entry.user, WorkOrderIssuerInfo.cleanTimestamp(entry.time)].filter { !$0.isEmpty }.joined(separator: "  ")
                         if !metadata.isEmpty { Text(metadata).font(.footnote).foregroundStyle(.secondary) }
                         ForEach(entry.files) { file in
                             Button { Task { await openFlowFile(file) } } label: {
@@ -404,6 +478,10 @@ struct WorkOrderFlowSection: View {
 
     private func openFlowFile(_ file: FlowFileItem) async {
         if let cached = downloadedCache[file.filepath], FileManager.default.fileExists(atPath: cached.path) {
+            guard QLPreviewController.canPreview(cached as NSURL) else {
+                attachmentError = "当前设备暂不支持直接预览该格式附件"
+                return
+            }
             previewFile = cached
             return
         }
@@ -414,6 +492,10 @@ struct WorkOrderFlowSection: View {
         do {
             let url = try await Net.shared.downloadTaskAttachment(path: file.filepath, displayName: file.filename)
             downloadedCache[file.filepath] = url
+            guard QLPreviewController.canPreview(url as NSURL) else {
+                attachmentError = "当前设备暂不支持直接预览该格式附件"
+                return
+            }
             previewFile = url
         } catch {
             attachmentError = error.localizedDescription
@@ -429,6 +511,8 @@ struct HistoryDetailScreen: View {
     let abnormal: Bool
     @State private var detail: [String: Any] = [:]
     @State private var loading = true
+    @State private var hasLoaded = false
+    @State private var loadedRecordID = ""
     @State private var error: String?
     @State private var flow: [WorkOrderFlowEntry] = []
 
@@ -506,14 +590,21 @@ struct HistoryDetailScreen: View {
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
-        .task(id: recordID) { await load() }
+        .task(id: recordID) {
+            Task { await userDirectory.ensureLoaded() }
+            if hasLoaded && loadedRecordID == recordID && error == nil { return }
+            await load()
+        }
     }
 
     private func load() async {
         loading = true
         error = nil
         defer { loading = false }
-        guard !recordID.isEmpty else { return }
+        guard !recordID.isEmpty else {
+            hasLoaded = true
+            return
+        }
         do {
             let path = abnormal ? "getMaintenanceDetailsByAbnormal" : "showMaintenanceDetailView"
             let raw = try await Net.shared.query("SIPAIIS_Equipment/maintenance/\(path).do",
@@ -528,8 +619,9 @@ struct HistoryDetailScreen: View {
             let maintenance = Net.dict(resolved["maintenanceDetail"])
             detail = maintenance.isEmpty ? resolved : maintenance
             flow = WorkOrderFlowEntry.decode(resolved)
+            hasLoaded = true
+            loadedRecordID = recordID
             userDirectory.learn(from: [record, detail] + Net.array(resolved, key: "businessUnitRecords"))
-            Task { await userDirectory.ensureLoaded() }
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
         }

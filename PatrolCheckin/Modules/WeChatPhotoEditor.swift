@@ -511,6 +511,7 @@ struct WeChatPhotoReviewSheet: View {
 
     @State private var editingIndex: Int?
     @State private var processingOverlayText: String?
+    @State private var confirmDiscardBatch = false
 
     private let activeAccent = C.bar
 
@@ -595,6 +596,12 @@ struct WeChatPhotoReviewSheet: View {
             }
         }
         .statusBarHidden(false)
+        .alert("放弃当前编辑？", isPresented: $confirmDiscardBatch) {
+            Button("继续编辑", role: .cancel) {}
+            Button("放弃", role: .destructive) { onCancel() }
+        } message: {
+            Text("已标注或编辑的照片尚未保存，确定放弃吗？")
+        }
         .fullScreenCover(isPresented: Binding(
             get: { editingIndex != nil },
             set: { if !$0 { editingIndex = nil } }
@@ -602,13 +609,13 @@ struct WeChatPhotoReviewSheet: View {
             if let idx = editingIndex, drafts.indices.contains(idx) {
                 let target = drafts[idx]
                 WeChatPhotoEditorView(
-                    sourceImage: useOriginalQuality ? (target.originalImage ?? target.image) : target.image,
+                    sourceImage: target.originalImage ?? target.image,
                     useOriginalQuality: $useOriginalQuality,
                     onCancel: { editingIndex = nil },
                     onFinish: { editedImage in
                         editingIndex = nil
+                        processingOverlayText = "正在保存编辑…"
                         Task {
-                            processingOverlayText = "正在保存编辑…"
                             let updated = await UploadPhotoDraft.make(
                                 from: editedImage,
                                 id: target.id,
@@ -637,6 +644,8 @@ struct WeChatPhotoReviewSheet: View {
                     Haptics.selection()
                     if mode == .browseExisting {
                         confirmAndClose()
+                    } else if drafts.contains(where: \.isEdited) {
+                        confirmDiscardBatch = true
                     } else {
                         onCancel()
                     }
@@ -845,13 +854,14 @@ struct WeChatPhotoReviewSheet: View {
     }
 
     private func confirmAndClose() {
+        guard processingOverlayText == nil else { return }
         let needsReencode = drafts.contains { !lockedIDs.contains($0.id) && $0.useOriginalQuality != useOriginalQuality }
         if !needsReencode {
             onConfirm(drafts)
             return
         }
+        processingOverlayText = useOriginalQuality ? "正在准备原图…" : "正在优化画质…"
         Task {
-            processingOverlayText = useOriginalQuality ? "正在准备原图…" : "正在优化画质…"
             var updated: [UploadPhotoDraft] = []
             updated.reserveCapacity(drafts.count)
             for item in drafts {
@@ -1199,6 +1209,7 @@ struct WeChatPhotoEditorView: View {
     @State private var activeCropHandle: CropHandle?
 
     @State private var exporting = false
+    @State private var confirmDiscardEdits = false
 
     private enum CropHandle {
         case topLeft, topRight, bottomLeft, bottomRight
@@ -1214,7 +1225,7 @@ struct WeChatPhotoEditorView: View {
         _useOriginalQuality = useOriginalQuality
         self.onCancel = onCancel
         self.onFinish = onFinish
-        let maxSide: CGFloat = useOriginalQuality.wrappedValue ? 2400 : 1600
+        let maxSide: CGFloat = 2400
         _baseImage = State(initialValue: sourceImage.normalizedUpForEditing(maxSide: maxSide))
     }
 
@@ -1328,6 +1339,12 @@ struct WeChatPhotoEditorView: View {
                 )
             }
         }
+        .alert("放弃当前编辑？", isPresented: $confirmDiscardEdits) {
+            Button("继续编辑", role: .cancel) {}
+            Button("放弃", role: .destructive) { onCancel() }
+        } message: {
+            Text("当前涂鸦、标注或裁剪尚未保存，确定放弃吗？")
+        }
         .task(id: RenderCacheKey(imageID: ObjectIdentifier(baseImage), enhanceRaw: enhancementMode.rawValue)) {
             let current = baseImage
             let mode = enhancementMode
@@ -1350,7 +1367,11 @@ struct WeChatPhotoEditorView: View {
             HStack {
                 Button {
                     Haptics.selection()
-                    onCancel()
+                    if hasAnyEdits {
+                        confirmDiscardEdits = true
+                    } else {
+                        onCancel()
+                    }
                 } label: {
                     Text("取消")
                         .font(.system(size: 15, weight: .medium))
@@ -1369,9 +1390,11 @@ struct WeChatPhotoEditorView: View {
                 Spacer()
 
                 if hasSelectedOverlay {
-                    Text("可双指缩放旋转 · 拖右下角缩放")
+                    Text("双指捏合 / 拖右下角缩放")
                         .font(.caption2.weight(.medium))
-                        .foregroundColor(.white.opacity(0.82))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                        .foregroundColor(.white.opacity(0.84))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .liquidGlassMedia(
@@ -1475,14 +1498,17 @@ struct WeChatPhotoEditorView: View {
                 }
                 .allowsHitTesting(false)
 
-                // 贴纸 / 印章层
+                // 贴纸 / 印章层（绘图/标注/马赛克模式下关闭命中，防止误拖干扰下笔）
+                let drawingActive = activeTool == .brush || activeTool == .mosaic || activeTool == .shape
                 ForEach(stickers) { item in
                     stickerOverlayView(item, in: frame, canvasSize: geo.size)
+                        .allowsHitTesting(!drawingActive)
                 }
 
                 // 文字 / 水印标注层
                 ForEach(texts) { item in
                     textAnnotationView(item, in: frame, canvasSize: geo.size)
+                        .allowsHitTesting(!drawingActive)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -1530,7 +1556,7 @@ struct WeChatPhotoEditorView: View {
     private func applyPinchScaleToSelectedOverlay(_ factor: CGFloat) {
         if let id = selectedTextID, let idx = texts.firstIndex(where: { $0.id == id }) {
             if pinchStartScale == nil {
-                pushUndoSnapshot()
+                if rotateStartDeg == nil { pushUndoSnapshot() }
                 pinchStartScale = texts[idx].scale
             }
             if let base = pinchStartScale {
@@ -1538,7 +1564,7 @@ struct WeChatPhotoEditorView: View {
             }
         } else if let id = selectedStickerID, let idx = stickers.firstIndex(where: { $0.id == id }) {
             if pinchStartScale == nil {
-                pushUndoSnapshot()
+                if rotateStartDeg == nil { pushUndoSnapshot() }
                 pinchStartScale = stickers[idx].scale
             }
             if let base = pinchStartScale {
@@ -1550,7 +1576,7 @@ struct WeChatPhotoEditorView: View {
     private func applyRotationToSelectedOverlay(_ deltaDegrees: Double) {
         if let id = selectedTextID, let idx = texts.firstIndex(where: { $0.id == id }) {
             if rotateStartDeg == nil {
-                pushUndoSnapshot()
+                if pinchStartScale == nil { pushUndoSnapshot() }
                 rotateStartDeg = texts[idx].rotationDegrees
             }
             if let base = rotateStartDeg {
@@ -1558,7 +1584,7 @@ struct WeChatPhotoEditorView: View {
             }
         } else if let id = selectedStickerID, let idx = stickers.firstIndex(where: { $0.id == id }) {
             if rotateStartDeg == nil {
-                pushUndoSnapshot()
+                if pinchStartScale == nil { pushUndoSnapshot() }
                 rotateStartDeg = stickers[idx].rotationDegrees
             }
             if let base = rotateStartDeg {
@@ -1569,9 +1595,9 @@ struct WeChatPhotoEditorView: View {
 
     private func snappedAngle(_ raw: Double) -> Double {
         let normalized = raw.truncatingRemainder(dividingBy: 360)
-        for snap in [-180.0, -90.0, 0.0, 90.0, 180.0, 270.0, -270.0] {
+        for snap in [-360.0, -270.0, -180.0, -90.0, 0.0, 90.0, 180.0, 270.0, 360.0] {
             if abs(normalized - snap) <= 3.5 {
-                return snap
+                return abs(snap) == 360.0 ? 0.0 : snap
             }
         }
         return raw
@@ -1806,6 +1832,7 @@ struct WeChatPhotoEditorView: View {
         .gesture(
             DragGesture(coordinateSpace: .named("editorCanvasSpace"))
                 .onChanged { value in
+                    guard pinchStartScale == nil && rotateStartDeg == nil else { return }
                     selectedTextID = nil
                     selectedStickerID = item.id
                     if dragStartPos == nil {
@@ -1813,7 +1840,7 @@ struct WeChatPhotoEditorView: View {
                         dragStartPos = item.position
                     }
                     draggingOverlayToTrash = true
-                    hoveringTrashZone = value.location.y > canvasSize.height - 68
+                    hoveringTrashZone = value.location.y > canvasSize.height + 16
                     guard let origin = dragStartPos,
                           let idx = stickers.firstIndex(where: { $0.id == item.id }) else { return }
                     let nx = origin.x + value.translation.width / max(1, frame.width)
@@ -1842,8 +1869,8 @@ struct WeChatPhotoEditorView: View {
         let fontSize = max(18, minSide * Self.baseTextRatio * item.scale)
         let pos = denormalize(item.position, in: frame)
         let isSelected = selectedTextID == item.id
-        let isDarkText = isLightColor(item.color) && item.style == .solidPill
-        let strokeColor: Color = isLightColor(item.color) ? Color.black.opacity(0.92) : Color.white.opacity(0.94)
+        let isDarkText = Self.isLightColor(item.color) && (item.style == .solidPill || item.style == .softPill)
+        let strokeColor: Color = Self.isLightColor(item.color) ? Color.black.opacity(0.92) : Color.white.opacity(0.94)
 
         ZStack {
             if item.style == .outlined {
@@ -1868,6 +1895,7 @@ struct WeChatPhotoEditorView: View {
                 )
                 .multilineTextAlignment(.center)
         }
+        .frame(maxWidth: max(120, frame.width * 0.90))
         .padding(.horizontal, (item.style == .plain || item.style == .outlined) ? 8 : max(12, fontSize * 0.44))
         .padding(.vertical, (item.style == .plain || item.style == .outlined) ? 6 : max(6, fontSize * 0.24))
         .background {
@@ -1937,6 +1965,7 @@ struct WeChatPhotoEditorView: View {
         .gesture(
             DragGesture(coordinateSpace: .named("editorCanvasSpace"))
                 .onChanged { value in
+                    guard pinchStartScale == nil && rotateStartDeg == nil else { return }
                     selectedStickerID = nil
                     selectedTextID = item.id
                     if dragStartPos == nil {
@@ -1944,7 +1973,7 @@ struct WeChatPhotoEditorView: View {
                         dragStartPos = item.position
                     }
                     draggingOverlayToTrash = true
-                    hoveringTrashZone = value.location.y > canvasSize.height - 68
+                    hoveringTrashZone = value.location.y > canvasSize.height + 16
                     guard let origin = dragStartPos,
                           let idx = texts.firstIndex(where: { $0.id == item.id }) else { return }
                     let nx = origin.x + value.translation.width / max(1, frame.width)
@@ -2427,30 +2456,36 @@ struct WeChatPhotoEditorView: View {
     private var brushAndShapeParameterBar: some View {
         VStack(spacing: 7) {
             if activeTool == .shape {
-                HStack(spacing: 6) {
-                    ForEach(ShapeKind.allCases, id: \.self) { kind in
-                        Button {
-                            Haptics.selection()
-                            shapeKind = kind
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: kind.iconName)
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(kind.rawValue)
-                                    .font(.caption2.weight(.semibold))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(ShapeKind.allCases, id: \.self) { kind in
+                            Button {
+                                Haptics.selection()
+                                shapeKind = kind
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: kind.iconName)
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(kind.rawValue)
+                                        .font(.caption2.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundColor(shapeKind == kind ? .black : .white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(shapeKind == kind ? Color.white : Color.white.opacity(0.14), in: Capsule())
                             }
-                            .foregroundColor(shapeKind == kind ? .black : .white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(shapeKind == kind ? Color.white : Color.white.opacity(0.14), in: Capsule())
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
-                    }
-                    Spacer(minLength: 2)
-                    if shapeKind == .numberBadge {
-                        Text("轻点画面落序号 \(nextBadgeNumber)")
-                            .font(.caption2)
-                            .foregroundColor(.white.opacity(0.72))
+                        if shapeKind == .numberBadge {
+                            Text("轻点落号 \(nextBadgeNumber)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(.white.opacity(0.76))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.leading, 4)
+                        }
                     }
                 }
             }
@@ -2521,6 +2556,9 @@ struct WeChatPhotoEditorView: View {
                     Haptics.selection()
                     pushUndoSnapshot()
                     enhancementMode = mode
+                    enhancedBaseImage = nil
+                    pixelMosaicImage = nil
+                    blurMosaicImage = nil
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: mode.iconName)
@@ -2741,11 +2779,12 @@ struct WeChatPhotoEditorView: View {
         let ts = currentTimestampText(date: date)
         let userCaption = Net.shared.caption.trimmingCharacters(in: .whitespacesAndNewlines)
         var plantName = ""
-        if let saved = PersistedSession.load(),
-           !saved.userid.isEmpty,
-           let data = UserDefaults.standard.data(forKey: "com.patrol.checkin.orgUnits.\(Net.server).\(saved.userid)"),
+        let uid = PersistedSession.load()?.userid ?? Net.shared.userid
+        let activeUnit = PersistedSession.load()?.unit ?? Net.shared.bizid
+        if !uid.isEmpty,
+           let data = UserDefaults.standard.data(forKey: "com.patrol.checkin.orgUnits.\(Net.server).\(uid)"),
            let units = try? JSONDecoder().decode([OrgUnit].self, from: data),
-           let matched = units.first(where: { $0.id == saved.unit }) {
+           let matched = units.first(where: { $0.id == activeUnit }) {
             plantName = matched.name
         }
         let headerParts = [plantName, userCaption].filter { !$0.isEmpty }
@@ -2885,8 +2924,12 @@ struct WeChatPhotoEditorView: View {
                         guard let startRect = cropDragStartRect, let handle = activeCropHandle else { return }
                         let dx = value.translation.width / max(1, frame.width)
                         let dy = value.translation.height / max(1, frame.height)
-                        cropRect = updatedCropRect(from: startRect, handle: handle, dx: dx, dy: dy)
-                        if handle != .move { cropAspect = .free }
+                        let imgRatio = (cropWorkingImage?.size.width ?? frame.width) / max(1, cropWorkingImage?.size.height ?? frame.height)
+                        cropRect = updatedCropRect(from: startRect, handle: handle, dx: dx, dy: dy,
+                                                   lockedRatio: cropAspect.ratio, imageRatio: imgRatio)
+                        if handle == .top || handle == .bottom || handle == .left || handle == .right {
+                            cropAspect = .free
+                        }
                     }
                     .onEnded { _ in
                         cropDragStartRect = nil
@@ -2928,7 +2971,8 @@ struct WeChatPhotoEditorView: View {
         return .move
     }
 
-    private func updatedCropRect(from r: CGRect, handle: CropHandle, dx: CGFloat, dy: CGFloat) -> CGRect {
+    private func updatedCropRect(from r: CGRect, handle: CropHandle, dx: CGFloat, dy: CGFloat,
+                                 lockedRatio: CGFloat? = nil, imageRatio: CGFloat = 1) -> CGRect {
         let minSpan: CGFloat = 0.14
         var minX = r.minX, minY = r.minY, maxX = r.maxX, maxY = r.maxY
         switch handle {
@@ -2958,7 +3002,29 @@ struct WeChatPhotoEditorView: View {
             let ny = max(0, min(1 - h, minY + dy))
             return CGRect(x: nx, y: ny, width: w, height: h)
         }
-        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        if let targetRatio = lockedRatio,
+           [.topLeft, .topRight, .bottomLeft, .bottomRight].contains(handle) {
+            let normRatio = targetRatio / max(0.01, imageRatio)
+            var w = maxX - minX
+            var h = w / max(0.01, normRatio)
+            if handle == .topLeft || handle == .topRight {
+                let maxAvailH = maxY
+                if h > maxAvailH { h = maxAvailH; w = h * normRatio }
+                if h < minSpan { h = minSpan; w = h * normRatio }
+                minY = max(0, maxY - h)
+            } else {
+                let maxAvailH = 1 - minY
+                if h > maxAvailH { h = maxAvailH; w = h * normRatio }
+                if h < minSpan { h = minSpan; w = h * normRatio }
+                maxY = min(1, minY + h)
+            }
+            if handle == .topLeft || handle == .bottomLeft {
+                minX = max(0, maxX - w)
+            } else {
+                maxX = min(1, minX + w)
+            }
+        }
+        return CGRect(x: minX, y: minY, width: max(minSpan, maxX - minX), height: max(minSpan, maxY - minY))
     }
 
     private func applyCropAspect(_ aspect: CropAspect) {
@@ -3088,6 +3154,8 @@ struct WeChatPhotoEditorView: View {
         baseImage = cropped
         enhancementMode = .original
         enhancedBaseImage = nil
+        pixelMosaicImage = nil
+        blurMosaicImage = nil
         strokes = []
         shapes = []
         texts = []
@@ -3117,7 +3185,7 @@ struct WeChatPhotoEditorView: View {
 
     private var textInputOverlay: some View {
         let chosenColor = palette.indices.contains(draftTextColorIndex) ? palette[draftTextColorIndex] : .systemRed
-        let darkFg = isLightColor(chosenColor) && draftTextStyle == .solidPill
+        let darkFg = Self.isLightColor(chosenColor) && (draftTextStyle == .solidPill || draftTextStyle == .softPill)
         return ZStack {
             Rectangle()
                 .fill(.ultraThinMaterial)
@@ -3208,7 +3276,7 @@ struct WeChatPhotoEditorView: View {
                             get: { Double(draftTextScale) },
                             set: { draftTextScale = CGFloat($0) }
                         ),
-                        in: Double(Self.minTextScale)...2.6
+                        in: Double(Self.minTextScale)...Double(Self.maxTextScale)
                     )
                     .tint(.white)
                     Text("大")
@@ -3396,8 +3464,15 @@ struct WeChatPhotoEditorView: View {
             baseImage: baseImage, enhancementMode: enhancementMode,
             strokes: strokes, shapes: shapes, texts: texts, stickers: stickers
         ))
+        let baseChanged = ObjectIdentifier(baseImage) != ObjectIdentifier(prev.baseImage)
+            || enhancementMode != prev.enhancementMode
         baseImage = prev.baseImage
         enhancementMode = prev.enhancementMode
+        if baseChanged {
+            enhancedBaseImage = nil
+            pixelMosaicImage = nil
+            blurMosaicImage = nil
+        }
         strokes = prev.strokes
         shapes = prev.shapes
         texts = prev.texts
@@ -3412,8 +3487,15 @@ struct WeChatPhotoEditorView: View {
             baseImage: baseImage, enhancementMode: enhancementMode,
             strokes: strokes, shapes: shapes, texts: texts, stickers: stickers
         ))
+        let baseChanged = ObjectIdentifier(baseImage) != ObjectIdentifier(next.baseImage)
+            || enhancementMode != next.enhancementMode
         baseImage = next.baseImage
         enhancementMode = next.enhancementMode
+        if baseChanged {
+            enhancedBaseImage = nil
+            pixelMosaicImage = nil
+            blurMosaicImage = nil
+        }
         strokes = next.strokes
         shapes = next.shapes
         texts = next.texts
@@ -3424,10 +3506,12 @@ struct WeChatPhotoEditorView: View {
 
     private func resetAllEdits() {
         pushUndoSnapshot()
-        let maxSide: CGFloat = useOriginalQuality ? 2400 : 1600
+        let maxSide: CGFloat = 2400
         baseImage = sourceImage.normalizedUpForEditing(maxSide: maxSide)
         enhancementMode = .original
         enhancedBaseImage = nil
+        pixelMosaicImage = nil
+        blurMosaicImage = nil
         strokes = []
         shapes = []
         texts = []
@@ -3443,12 +3527,60 @@ struct WeChatPhotoEditorView: View {
         selectedTextID = nil
         selectedStickerID = nil
         exporting = true
-        let composite = renderCompositeImage()
-        exporting = false
-        onFinish(composite)
+        let snapBase = baseImage
+        let snapEnhance = enhancementMode
+        let snapEnhanced = enhancedBaseImage
+        let snapPixel = pixelMosaicImage
+        let snapBlur = blurMosaicImage
+        let snapStrokes = strokes
+        let snapShapes = shapes
+        let snapTexts = texts
+        let snapStickers = stickers
+        let finish = onFinish
+        Task {
+            let composite = await Task.detached(priority: .userInitiated) {
+                Self.renderCompositeImage(
+                    baseImage: snapBase,
+                    enhancementMode: snapEnhance,
+                    enhancedBaseImage: snapEnhanced,
+                    pixelMosaicImage: snapPixel,
+                    blurMosaicImage: snapBlur,
+                    strokes: snapStrokes,
+                    shapes: snapShapes,
+                    texts: snapTexts,
+                    stickers: snapStickers
+                )
+            }.value
+            exporting = false
+            finish(composite)
+        }
     }
 
     private func renderCompositeImage() -> UIImage {
+        Self.renderCompositeImage(
+            baseImage: baseImage,
+            enhancementMode: enhancementMode,
+            enhancedBaseImage: enhancedBaseImage,
+            pixelMosaicImage: pixelMosaicImage,
+            blurMosaicImage: blurMosaicImage,
+            strokes: strokes,
+            shapes: shapes,
+            texts: texts,
+            stickers: stickers
+        )
+    }
+
+    private static func renderCompositeImage(
+        baseImage: UIImage,
+        enhancementMode: PhotoEnhancementMode,
+        enhancedBaseImage: UIImage?,
+        pixelMosaicImage: UIImage?,
+        blurMosaicImage: UIImage?,
+        strokes: [BrushStroke],
+        shapes: [ShapeItem],
+        texts: [TextItem],
+        stickers: [StickerItem]
+    ) -> UIImage {
         let img = enhancementMode == .original ? baseImage : (enhancedBaseImage ?? baseImage.applyingEnhancement(enhancementMode))
         let size = img.size
         guard size.width > 0, size.height > 0 else { return img }
@@ -3478,7 +3610,7 @@ struct WeChatPhotoEditorView: View {
                         cg.addEllipse(in: CGRect(x: p.x - width / 2, y: p.y - width / 2, width: width, height: width))
                         cg.clip()
                     } else {
-                        let path = smoothedPath(points: stroke.points, in: fullRect)
+                        let path = Self.smoothedPath(points: stroke.points, in: fullRect)
                         cg.setLineCap(.round)
                         cg.setLineJoin(.round)
                         cg.setLineWidth(width)
@@ -3504,7 +3636,7 @@ struct WeChatPhotoEditorView: View {
                     let p = CGPoint(x: first.x * size.width, y: first.y * size.height)
                     cg.fillEllipse(in: CGRect(x: p.x - width / 2, y: p.y - width / 2, width: width, height: width))
                 } else {
-                    let path = smoothedPath(points: stroke.points, in: fullRect)
+                    let path = Self.smoothedPath(points: stroke.points, in: fullRect)
                     cg.addPath(path.cgPath)
                     cg.strokePath()
                 }
@@ -3534,7 +3666,7 @@ struct WeChatPhotoEditorView: View {
                                      width: abs(p2.x - p1.x), height: abs(p2.y - p1.y))
                     cg.strokeEllipse(in: box)
                 case .arrow:
-                    let arrowPath = buildArrowPath(from: p1, to: p2, lineWidth: width)
+                    let arrowPath = Self.buildArrowPath(from: p1, to: p2, lineWidth: width)
                     cg.addPath(arrowPath.cgPath)
                     cg.strokePath()
                 case .numberBadge:
@@ -3547,7 +3679,7 @@ struct WeChatPhotoEditorView: View {
                     cg.strokeEllipse(in: circleRect)
                     let numText = NSString(string: "\(shape.number)")
                     let numFont = UIFont.systemFont(ofSize: radius * 1.18, weight: .heavy)
-                    let numFg: UIColor = isLightColor(shape.color) ? .black : .white
+                    let numFg: UIColor = Self.isLightColor(shape.color) ? .black : .white
                     let numAttrs: [NSAttributedString.Key: Any] = [.font: numFont, .foregroundColor: numFg]
                     let measured = numText.size(withAttributes: numAttrs)
                     numText.draw(
@@ -3605,7 +3737,7 @@ struct WeChatPhotoEditorView: View {
             for item in texts {
                 let fontSize = max(24, minSide * Self.baseTextRatio * item.scale)
                 let font = UIFont.systemFont(ofSize: fontSize, weight: .bold)
-                let darkFg = isLightColor(item.color) && item.style == .solidPill
+                let darkFg = Self.isLightColor(item.color) && (item.style == .solidPill || item.style == .softPill)
                 let textColor: UIColor = (item.style == .plain || item.style == .outlined) ? item.color : (darkFg ? .black : .white)
                 let para = NSMutableParagraphStyle()
                 para.alignment = .center
@@ -3688,6 +3820,10 @@ struct WeChatPhotoEditorView: View {
     }
 
     private func denormalize(_ norm: CGPoint, in frame: CGRect) -> CGPoint {
+        Self.denormalize(norm, in: frame)
+    }
+
+    private static func denormalize(_ norm: CGPoint, in frame: CGRect) -> CGPoint {
         CGPoint(x: frame.minX + norm.x * frame.width, y: frame.minY + norm.y * frame.height)
     }
 
@@ -3700,6 +3836,10 @@ struct WeChatPhotoEditorView: View {
     }
 
     private func smoothedPath(points: [CGPoint], in frame: CGRect) -> Path {
+        Self.smoothedPath(points: points, in: frame)
+    }
+
+    private static func smoothedPath(points: [CGPoint], in frame: CGRect) -> Path {
         var path = Path()
         guard let first = points.first else { return path }
         let p0 = denormalize(first, in: frame)
@@ -3721,6 +3861,10 @@ struct WeChatPhotoEditorView: View {
     }
 
     private func buildArrowPath(from p1: CGPoint, to p2: CGPoint, lineWidth: CGFloat) -> Path {
+        Self.buildArrowPath(from: p1, to: p2, lineWidth: lineWidth)
+    }
+
+    private static func buildArrowPath(from p1: CGPoint, to p2: CGPoint, lineWidth: CGFloat) -> Path {
         var path = Path()
         path.move(to: p1)
         path.addLine(to: p2)
@@ -3770,6 +3914,10 @@ struct WeChatPhotoEditorView: View {
     }
 
     private func isLightColor(_ color: UIColor) -> Bool {
+        Self.isLightColor(color)
+    }
+
+    private static func isLightColor(_ color: UIColor) -> Bool {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         guard color.getRed(&r, green: &g, blue: &b, alpha: &a) else { return false }
         let luminance = 0.299 * r + 0.587 * g + 0.114 * b

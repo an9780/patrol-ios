@@ -89,11 +89,20 @@ struct FlowStep: Identifiable {
 final class DispatchStore: ObservableObject {
     @Published var orders: [DispatchOrder] = []
     @Published var loading = false
+    @Published private(set) var loadingMore = false
     @Published var listError: String?
     @Published private(set) var hasMore = false
     @Published private(set) var updatedAt: Date?
     private var listPage = 0
     private let pageSize = 20
+
+    func resetForUnitChange() {
+        orders = []
+        listPage = 0
+        hasMore = false
+        updatedAt = nil
+        listError = nil
+    }
 
     @Published var contents = ""
     @Published var status = ""
@@ -109,8 +118,12 @@ final class DispatchStore: ObservableObject {
         guard !loading, !nextPage || hasMore else { return }
         let page = nextPage ? listPage + 1 : 1
         loading = true
+        if nextPage { loadingMore = true }
         listError = nil
-        defer { loading = false }
+        defer {
+            loading = false
+            loadingMore = false
+        }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/processAdjustment/getTaskList.do",
@@ -242,6 +255,7 @@ struct DispatchScreen: View {
     @State private var deletingOrderID: String?
     @State private var deleteErrorMessage: String?
     let keyword: String
+    var refreshTrigger: Int = 0
 
     private var visibleOrders: [DispatchOrder] {
         let query = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -254,10 +268,12 @@ struct DispatchScreen: View {
     }
 
     var body: some View {
-        PullRefreshScrollView(updatedAt: store.updatedAt, centerShortContent: store.orders.isEmpty,
-                              refresh: { await store.loadList() }) {
-            if store.loading && store.orders.isEmpty {
-                ProgressView()
+        let showInitialLoading = store.loading && store.updatedAt == nil && store.orders.isEmpty
+        return PullRefreshScrollView(updatedAt: store.updatedAt,
+                                     centerShortContent: !showInitialLoading && visibleOrders.isEmpty,
+                                     refresh: { await store.loadList() }) {
+            if showInitialLoading {
+                WorkOrderSkeletonList(topPadding: 10)
             } else if let error = store.listError, store.orders.isEmpty {
                 VStack(spacing: 0) {
                     EmptyHint(text: error)
@@ -307,7 +323,9 @@ struct DispatchScreen: View {
                             }
                         }
                     }
-                    if let error = store.listError {
+                    if store.loadingMore {
+                        ProgressView().padding()
+                    } else if let error = store.listError {
                         Text(error).font(.footnote).foregroundColor(C.sub)
                         retryButton
                     } else if store.hasMore {
@@ -322,11 +340,17 @@ struct DispatchScreen: View {
         .background(C.bg)
         .task(id: app.unit) {
             Task { await userDirectory.ensureLoaded() }
-            if !store.orders.isEmpty && lastLoadedUnit == app.unit { return }
+            if store.updatedAt != nil && store.listError == nil && lastLoadedUnit == app.unit { return }
+            if !lastLoadedUnit.isEmpty && lastLoadedUnit != app.unit {
+                store.resetForUnitChange()
+            }
             lastLoadedUnit = app.unit
             await store.loadList()
         }
         .onChange(of: app.foregroundRefresh) { _ in
+            Task { await store.loadList() }
+        }
+        .onChange(of: refreshTrigger) { _ in
             Task { await store.loadList() }
         }
         .alert("确认删除调度单", isPresented: Binding(
@@ -386,7 +410,17 @@ struct DispatchScreen: View {
                 Text(order.statusText)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
-                Spacer()
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if !order.company.isEmpty {
+                    Text(order.company)
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(C.bar)
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(C.bar.opacity(0.10), in: Capsule())
+                }
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.tertiary)
@@ -397,12 +431,7 @@ struct DispatchScreen: View {
                 .lineLimit(3)
                 .multilineTextAlignment(.leading)
             Divider()
-            WorkOrderIssuerLine(
-                label: "下发",
-                info: issuer,
-                trailingText: order.company,
-                trailingColor: C.bar
-            )
+            WorkOrderIssuerLine(label: "下发", info: issuer)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -474,13 +503,17 @@ struct DispatchDetailScreen: View {
                         ProgressView("正在读取流程记录")
                             .frame(maxWidth: .infinity)
                             .padding()
-                    } else if let error = store.detailError {
+                    } else if let error = store.detailError, store.steps.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(error).font(.footnote).foregroundColor(.red)
+                            Text(error).font(.footnote).foregroundColor(C.dangerRed)
                             Button("重新加载") { Task { await store.loadDetail(orderId) } }
+                                .buttonStyle(.bordered)
                         }
                         .padding(14)
                     } else {
+                        if let error = store.detailError {
+                            Text(error).font(.footnote).foregroundColor(C.dangerRed)
+                        }
                         timeline
                     }
                 }
@@ -560,7 +593,7 @@ struct DispatchDetailScreen: View {
                     .font(.headline).foregroundColor(C.text)
                 Spacer()
                 if !previewStatus.isEmpty {
-                    StatusPill(text: previewStatus, color: previewStatus == "已完成" ? .green : C.bar)
+                    StatusPill(text: previewStatus, color: previewStatus == "已完成" ? C.okGreen : C.bar)
                 }
             }
 
@@ -615,7 +648,7 @@ struct DispatchDetailScreen: View {
                         if !step.record.isEmpty {
                             Text(step.record).font(.subheadline).foregroundColor(C.sub)
                         }
-                        let time = step.time.replacingOccurrences(of: "T", with: " ")
+                        let time = WorkOrderIssuerInfo.cleanTimestamp(step.time)
                         let metadata = [step.userName, time].filter { !$0.isEmpty }.joined(separator: "  ")
                         if !metadata.isEmpty {
                             Text(metadata).font(.caption).foregroundColor(C.sub)

@@ -6,6 +6,7 @@ import SwiftUI
 final class MaintainStore: ObservableObject {
     @Published var rows: [GenericRow] = []
     @Published var loading = false
+    @Published private(set) var loadingMore = false
     @Published var error: String?
     @Published private(set) var hasMore = false
     @Published private(set) var updatedAt: Date?
@@ -40,13 +41,20 @@ final class MaintainStore: ObservableObject {
             rows = []
             page = 0
             hasMore = false
+            updatedAt = nil
         }
         let requestedPage = nextPage ? page + 1 : 1
         requestNumber += 1
         let request = requestNumber
         loading = true
+        if nextPage { loadingMore = true }
         error = nil
-        defer { if requestNumber == request { loading = false } }
+        defer {
+            if requestNumber == request {
+                loading = false
+                loadingMore = false
+            }
+        }
         do {
             var fields = ["page": String(requestedPage), "rows": String(pageSize), "sort": "insdt", "order": "desc",
                           "companyid": unit, "begin_time": from,
@@ -91,6 +99,7 @@ struct MaintainScreen: View {
 
     private func reload(nextPage: Bool = false) async {
         await store.load(unit: app.unit, start: start, end: end, status: status, nextPage: nextPage)
+        userDirectory.learn(from: store.rows.map(\.raw))
     }
 
     var body: some View {
@@ -148,11 +157,12 @@ struct MaintainScreen: View {
                 Text(error).font(.footnote).foregroundColor(.red).padding(.bottom, 4)
             }
 
+            let showInitialLoading = store.loading && store.updatedAt == nil && store.rows.isEmpty
             PullRefreshScrollView(updatedAt: store.updatedAt,
-                                  centerShortContent: store.rows.isEmpty,
+                                  centerShortContent: !showInitialLoading && store.rows.isEmpty,
                                   refresh: { await reload() }) {
-                if store.loading && store.rows.isEmpty {
-                    ProgressView()
+                if showInitialLoading {
+                    WorkOrderSkeletonList()
                 } else if store.rows.isEmpty {
                     VStack(spacing: 10) {
                         EmptyHint(text: store.error ?? "暂无维保工单")
@@ -177,7 +187,7 @@ struct MaintainScreen: View {
                                 }
                             }
                         }
-                        if store.loading {
+                        if store.loadingMore {
                             ProgressView().padding()
                         } else if store.hasMore {
                             Button("加载更多") { Task { await reload(nextPage: true) } }
@@ -194,7 +204,7 @@ struct MaintainScreen: View {
         .task(id: "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)") {
             Task { await userDirectory.ensureLoaded() }
             let key = "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)"
-            if !store.rows.isEmpty && lastLoadedTaskKey == key { return }
+            if store.updatedAt != nil && store.error == nil && lastLoadedTaskKey == key { return }
             lastLoadedTaskKey = key
             await reload()
             userDirectory.learn(from: store.rows.map(\.raw))
@@ -215,6 +225,8 @@ struct MaintainScreen: View {
                     Text(meta.monthText)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(C.bar)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(C.bar.opacity(0.11), in: Capsule())
@@ -223,6 +235,8 @@ struct MaintainScreen: View {
                 Text(meta.statusText)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(badgeColor)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 3)
                     .background(badgeColor.opacity(0.12), in: Capsule())

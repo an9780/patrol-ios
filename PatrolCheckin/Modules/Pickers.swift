@@ -34,28 +34,40 @@ struct UserPickerScreen: View {
                     Image(systemName: "magnifyingglass").foregroundColor(C.sub)
                     TextField("姓名", text: $keyword)
                         .font(.system(size: 15))
+                        .submitLabel(.search)
+                        .disableAutocorrection(true)
                     if !keyword.isEmpty {
                         Button {
                             keyword = ""
                         } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundColor(C.sub)
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(C.sub)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索")
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 9)
+                .padding(.vertical, 6)
                 .adaptiveSearchField()
                 .padding(12)
 
-                if loading {
+                if loading && users.isEmpty {
                     ProgressView().padding(.top, 50); Spacer()
                 } else if filtered.isEmpty {
                     VStack(spacing: 10) {
-                        EmptyHint(text: error ?? "没有人员")
-                        if error != nil {
-                            Button("重试") { Task { await load() } }
+                        if !users.isEmpty {
+                            EmptyHint(text: "未找到匹配人员")
+                            Button("清除筛选") { keyword = "" }
                                 .buttonStyle(.bordered)
+                        } else {
+                            EmptyHint(text: error ?? "没有人员")
+                            if error != nil {
+                                Button("重试") { Task { await load() } }
+                                    .buttonStyle(.bordered)
+                            }
                         }
                     }
                     Spacer()
@@ -63,7 +75,7 @@ struct UserPickerScreen: View {
                     List {
                         if let error {
                             HStack {
-                                Text(error).font(.footnote).foregroundColor(.red)
+                                Text(error).font(.footnote).foregroundColor(C.dangerRed)
                                 Spacer()
                                 Button("重试") { Task { await load() } }.font(.footnote)
                             }
@@ -84,6 +96,17 @@ struct UserPickerScreen: View {
                             }
                             .buttonStyle(.plain)
                             .listRowInsets(EdgeInsets())
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                        }
+                        if loading {
+                            HStack {
+                                Spacer()
+                                ProgressView("正在加载全部人员…")
+                                    .font(.footnote)
+                                Spacer()
+                            }
+                            .padding(.vertical, 12)
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
                         }
@@ -130,11 +153,14 @@ struct UserPickerScreen: View {
     }
 
     private func load() async {
+        guard !loading else { return }
         loading = true
         error = nil
+        defer { loading = false }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Base/user/getUsers.do", ["unitId": app.unit])
+            try Task.checkCancellation()
             let root = Net.dict(raw)
             let resolved: [[String: Any]]? = {
                 if let a = Net.objectRows(raw) { return a }
@@ -152,7 +178,9 @@ struct UserPickerScreen: View {
                 let cap = Net.str($0, "caption")
                 let name = Net.str($0, "name")
                 guard !id.isEmpty else { return nil }
-                return FormOption(id: id, name: cap.isEmpty ? name : cap)
+                let display = cap.isEmpty ? name : cap
+                UserDirectoryCache.shared.learn(id: id, name: display)
+                return FormOption(id: id, name: display)
             }
             let selectedIDs = Set(preselected.map(\.id))
             users = preselected + directory.filter { !selectedIDs.contains($0.id) }
@@ -161,7 +189,6 @@ struct UserPickerScreen: View {
                 self.error = error.localizedDescription
             }
         }
-        loading = false
     }
 }
 
@@ -311,6 +338,7 @@ struct PhotoGrid: View {
 
     @Binding var photos: [UIImage]
     @State private var photoSource: Source?
+    @State private var photoSheetDismissed = true
     @State private var pendingBatchReview: [UploadPhotoDraft]?
     @State private var reviewPresentation: ReviewPresentation?
 
@@ -340,20 +368,24 @@ struct PhotoGrid: View {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundColor(.white)
                                 .background(Circle().fill(Color.black.opacity(0.55)))
-                                .padding(4)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("删除第 \(idx + 1) 张照片")
                     }
                 }
                 Menu {
                     if UIImagePickerController.isSourceTypeAvailable(.camera) {
                         Button {
+                            photoSheetDismissed = false
                             photoSource = .camera
                         } label: {
                             Label("拍照", systemImage: "camera")
                         }
                     }
                     Button {
+                        photoSheetDismissed = false
                         photoSource = .library
                     } label: {
                         Label("从相册选择", systemImage: "photo.on.rectangle")
@@ -375,6 +407,7 @@ struct PhotoGrid: View {
             .padding(.horizontal, 8)
         }
         .sheet(item: $photoSource, onDismiss: {
+            photoSheetDismissed = true
             presentPendingReviewIfReady()
         }) { source in
             if source == .camera {
@@ -415,13 +448,13 @@ struct PhotoGrid: View {
 
     private func queueReview(_ batch: [UploadPhotoDraft]) {
         pendingBatchReview = batch
-        if photoSource == nil {
+        if photoSource == nil && photoSheetDismissed {
             presentPendingReviewIfReady()
         }
     }
 
     private func presentPendingReviewIfReady() {
-        guard photoSource == nil, reviewPresentation == nil,
+        guard photoSource == nil, photoSheetDismissed, reviewPresentation == nil,
               let batch = pendingBatchReview, !batch.isEmpty else { return }
         pendingBatchReview = nil
         reviewPresentation = ReviewPresentation(mode: .confirmBatch, drafts: batch, initialIndex: 0)

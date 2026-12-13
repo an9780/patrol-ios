@@ -568,10 +568,11 @@ final class CameraMP4Recorder {
                 Task { @MainActor in completion(.failure(APIError.message("录制器未就绪"))) }
                 return
             }
-            guard frames >= 2 else {
-                writer.cancelWriting()
+            guard writer.status == .writing, frames >= 2 else {
+                let err = writer.error ?? APIError.message(frames < 2 ? "录制时间过短，未采集到足够画面" : "视频写入异常，请检查存储空间")
+                if writer.status == .writing { writer.cancelWriting() }
                 try? FileManager.default.removeItem(at: url)
-                Task { @MainActor in completion(.failure(APIError.message("录制时间过短，未采集到足够画面"))) }
+                Task { @MainActor in completion(.failure(err)) }
                 return
             }
 
@@ -675,6 +676,11 @@ struct CameraMotionEventsPanel: View {
     @State private var selectedEvent: CameraMotionEvent? = nil
     @State private var confirmClear = false
 
+    private static var motionSymbol: String {
+        if #available(iOS 17.0, *) { return "figure.walk.motion" }
+        return "figure.walk"
+    }
+
     private enum DayFilter: String, CaseIterable, Identifiable {
         case today = "今日"
         case yesterday = "昨日"
@@ -775,7 +781,7 @@ struct CameraMotionEventsPanel: View {
 
             if groupedByHour.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: guardEnabled ? "checkmark.shield.fill" : "figure.walk.motion")
+                    Image(systemName: guardEnabled ? "checkmark.shield.fill" : Self.motionSymbol)
                         .font(.system(size: 32))
                         .foregroundStyle(guardEnabled ? C.okGreen : C.sub.opacity(0.65))
                     Text(guardEnabled ? "哨兵动检正在值守中…" : "暂无动检报警记录")
@@ -793,7 +799,7 @@ struct CameraMotionEventsPanel: View {
                 .padding(.vertical, 30)
                 .elevatedCard(cornerRadius: 14, shadowRadius: 4)
             } else {
-                VStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 14) {
                     ForEach(groupedByHour, id: \.header) { group in
                         VStack(alignment: .leading, spacing: 8) {
                             Text(group.header)
@@ -801,9 +807,8 @@ struct CameraMotionEventsPanel: View {
                                 .foregroundStyle(C.sub)
                                 .padding(.leading, 4)
 
-                            VStack(spacing: 0) {
-                                ForEach(group.items.indices, id: \.self) { idx in
-                                    let event = group.items[idx]
+                            LazyVStack(spacing: 0) {
+                                ForEach(Array(group.items.enumerated()), id: \.element.id) { idx, event in
                                     eventTimelineRow(event, isLast: idx == group.items.count - 1)
                                 }
                             }
@@ -815,6 +820,9 @@ struct CameraMotionEventsPanel: View {
         }
         .onAppear {
             store.markAllRead(for: cameraKey)
+        }
+        .onChange(of: cameraKey) { nextKey in
+            store.markAllRead(for: nextKey)
         }
         .alert("清空本路动检记录？", isPresented: $confirmClear) {
             Button("取消", role: .cancel) {}
@@ -850,7 +858,7 @@ struct CameraMotionEventsPanel: View {
                     Circle()
                         .fill((guardEnabled ? C.warnOrange : C.bar).opacity(0.14))
                         .frame(width: 36, height: 36)
-                    Image(systemName: guardEnabled ? "bell.badge.fill" : "figure.walk.motion")
+                    Image(systemName: guardEnabled ? "bell.badge.fill" : Self.motionSymbol)
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(guardEnabled ? C.warnOrange : C.bar)
                 }
@@ -910,10 +918,11 @@ struct CameraMotionEventsPanel: View {
                             .frame(width: 30, alignment: .trailing)
                     }
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Text("灵敏度")
                             .font(.caption)
                             .foregroundStyle(C.sub)
+                            .fixedSize(horizontal: true, vertical: false)
                         Picker("灵敏度", selection: $sensitivity) {
                             ForEach(MotionSensitivity.allCases) { level in
                                 Text(level.title).tag(level)
@@ -921,9 +930,9 @@ struct CameraMotionEventsPanel: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .frame(width: 126)
+                        .frame(width: 112)
 
-                        Spacer()
+                        Spacer(minLength: 2)
 
                         Button {
                             Haptics.selection()
@@ -934,11 +943,13 @@ struct CameraMotionEventsPanel: View {
                                     .font(.caption2)
                                 Text("鸣警")
                                     .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
                             }
                             .foregroundStyle(alertSoundEnabled ? .white : C.sub)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
                             .background(alertSoundEnabled ? C.bar : Color.primary.opacity(0.08), in: Capsule())
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                         .buttonStyle(.plain)
 
@@ -951,11 +962,13 @@ struct CameraMotionEventsPanel: View {
                                     .font(.caption2)
                                 Text("自动录10s")
                                     .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
                             }
                             .foregroundStyle(autoRecordClip ? .white : C.sub)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
                             .background(autoRecordClip ? C.dangerRed : Color.primary.opacity(0.08), in: Capsule())
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                         .buttonStyle(.plain)
                     }
@@ -985,7 +998,7 @@ struct CameraMotionEventsPanel: View {
                             )
                             .frame(width: 30, height: 30)
                             .overlay {
-                                Image(systemName: "figure.walk.motion")
+                                Image(systemName: Self.motionSymbol)
                                     .font(.system(size: 13, weight: .bold))
                                     .foregroundStyle(.white)
                             }
@@ -1077,6 +1090,7 @@ private struct CameraMotionEventDetailSheet: View {
     let onDelete: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var store = CameraMotionEventStore.shared
     @State private var playClipURL: URL? = nil
     @State private var shareItems: [Any]? = nil
     @State private var toast: String? = nil
@@ -1090,9 +1104,9 @@ private struct CameraMotionEventDetailSheet: View {
     }()
 
     var body: some View {
-        let store = CameraMotionEventStore.shared
-        let image = store.image(for: event)
-        let clipURL = store.clipURL(for: event)
+        let liveEvent = store.events.first(where: { $0.id == event.id }) ?? event
+        let image = store.image(for: liveEvent)
+        let clipURL = store.clipURL(for: liveEvent)
 
         return StackNavigation {
             ScrollView {
@@ -1110,12 +1124,12 @@ private struct CameraMotionEventDetailSheet: View {
                     }
 
                     VStack(spacing: 0) {
-                        detailRow("报警点位", event.cameraTitle)
+                        detailRow("报警点位", liveEvent.cameraTitle)
                         Divider().padding(.leading, 12)
-                        detailRow("触发时间", Self.fullTimeFormatter.string(from: event.timestamp))
+                        detailRow("触发时间", Self.fullTimeFormatter.string(from: liveEvent.timestamp))
                         Divider().padding(.leading, 12)
-                        detailRow("画面变动", "\(event.intensityPercent)%")
-                        if let secs = event.clipDurationSeconds {
+                        detailRow("画面变动", "\(liveEvent.intensityPercent)%")
+                        if let secs = liveEvent.clipDurationSeconds {
                             Divider().padding(.leading, 12)
                             detailRow("自动录像", "已录 \(secs) 秒（MP4 原画）")
                         }
@@ -1128,7 +1142,7 @@ private struct CameraMotionEventDetailSheet: View {
                                 Haptics.selection()
                                 playClipURL = clipURL
                             } label: {
-                                Label("播放现场自动录像（\(event.clipDurationSeconds ?? 10)s）", systemImage: "play.circle.fill")
+                                Label("播放现场自动录像（\(liveEvent.clipDurationSeconds ?? 10)s）", systemImage: "play.circle.fill")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.white)
                                     .frame(maxWidth: .infinity)
@@ -1140,7 +1154,7 @@ private struct CameraMotionEventDetailSheet: View {
 
                         Button {
                             Haptics.selection()
-                            onJumpReplay(event.timestamp)
+                            onJumpReplay(liveEvent.timestamp)
                         } label: {
                             Label("跳转 NVR 录像回放（报警前 15 秒）", systemImage: "clock.arrow.circlepath")
                                 .font(.subheadline.weight(.semibold))
@@ -1175,7 +1189,7 @@ private struct CameraMotionEventDetailSheet: View {
 
                                 Button {
                                     Haptics.selection()
-                                    onReportEvent(image, event.timestamp)
+                                    onReportEvent(image, liveEvent.timestamp)
                                 } label: {
                                     Label("带图报异常", systemImage: "exclamationmark.triangle.fill")
                                         .font(.subheadline.weight(.medium))

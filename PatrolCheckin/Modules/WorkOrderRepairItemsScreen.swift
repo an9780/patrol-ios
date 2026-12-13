@@ -96,16 +96,17 @@ struct WorkOrderRepairItemsScreen: View {
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .keyboardDoneToolbar()
-        .task { await loadDevices() }
+        .task {
+            if devices.isEmpty { await loadDevices() }
+        }
         .task(id: selectedID) {
-            if !selectedID.isEmpty { await loadDetails(selectedID) }
+            if !selectedID.isEmpty, loadedDeviceID != selectedID { await loadDetails(selectedID) }
         }
     }
 
     private func loadDevices() async {
         loading = true
         message = nil
-        defer { loading = false }
         do {
             let raw = try await Net.shared.getQuery(
                 "SIPAIIS_Equipment/maintenancePlanRecordEquipment/getList", ["recordId": recordID])
@@ -122,18 +123,30 @@ struct WorkOrderRepairItemsScreen: View {
                 return Device(id: id, name: name.isEmpty ? id : name, recordID: workRecord,
                               taskDescription: PlantReadingValue.clean(Net.str($0, "taskDesc")))
             }
-            selectedID = devices.first?.id ?? ""
-            if devices.isEmpty { message = "此工单暂无可登记的设备" }
+            if let first = devices.first?.id {
+                selectedID = first
+                await loadDetails(first)
+            } else {
+                selectedID = ""
+                loading = false
+                message = "此工单暂无可登记的设备"
+            }
         } catch {
+            loading = false
             if !Task.isCancelled { message = error.localizedDescription }
         }
     }
 
-    private func loadDetails(_ id: String) async {
-        guard let device = devices.first(where: { $0.id == id }) else { return }
-        loading = true
-        loadedDeviceID = ""
-        message = nil
+    private func loadDetails(_ id: String, quiet: Bool = false) async {
+        guard let device = devices.first(where: { $0.id == id }) else {
+            loading = false
+            return
+        }
+        if !quiet {
+            loading = true
+            loadedDeviceID = ""
+            message = nil
+        }
         defer { if id == selectedID && !Task.isCancelled { loading = false } }
         do {
             async let faultReply = Net.shared.getQuery(
@@ -205,7 +218,7 @@ struct WorkOrderRepairItemsScreen: View {
             guard Net.str(Net.dict(raw), "code") == "1" else {
                 throw APIError.message(Net.message(raw, fallback: "后台未确认保存"))
             }
-            await loadDetails(device.id)
+            await loadDetails(device.id, quiet: true)
             if message == nil {
                 Haptics.success()
                 message = "登记已保存"

@@ -4,6 +4,7 @@ import UIKit
 struct EquipmentCardScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var userDirectory = UserDirectoryCache.shared
     let equipment: [String: Any]
 
     private struct PartItem: Identifiable {
@@ -17,11 +18,14 @@ struct EquipmentCardScreen: View {
     @State private var detail: [String: Any] = [:]
     @State private var detailError: String?
     @State private var loadingDetail = true
+    @State private var hasLoadedDetail = false
     @State private var records: [[String: Any]] = []
     @State private var maintainRecords: [[String: Any]] = []
     @State private var recordKind = 0 // 0 维修记录, 1 保养记录
-    @State private var recordsError: String?
+    @State private var repairError: String?
+    @State private var maintainError: String?
     @State private var loadingRecords = true
+    @State private var hasLoadedRecords = false
     @State private var parts: [PartItem] = []
     @State private var loadingParts = false
     @State private var pointQuery = ""
@@ -238,6 +242,8 @@ struct EquipmentCardScreen: View {
                         Text("\(parts.count) 种")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(C.bar)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background(C.bar.opacity(0.10), in: Capsule())
@@ -264,6 +270,8 @@ struct EquipmentCardScreen: View {
                                     Text(part.stock)
                                         .font(.caption.weight(.semibold).monospacedDigit())
                                         .foregroundStyle(C.infoTeal)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 3)
                                         .background(C.infoTeal.opacity(0.11), in: Capsule())
@@ -410,6 +418,8 @@ struct EquipmentCardScreen: View {
         Text(title)
             .font(.caption.weight(.semibold))
             .foregroundStyle(color)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(color.opacity(0.12), in: Capsule())
@@ -447,6 +457,7 @@ struct EquipmentCardScreen: View {
 
     private var recordTab: some View {
         let activeList = recordKind == 0 ? records : maintainRecords
+        let activeError = recordKind == 0 ? repairError : maintainError
         return VStack(spacing: 10) {
             Picker("记录类型", selection: $recordKind) {
                 Text("维修记录 (\(records.count))").tag(0)
@@ -456,11 +467,30 @@ struct EquipmentCardScreen: View {
             .labelsHidden()
             .onChange(of: recordKind) { _ in Haptics.selection() }
 
+            if let activeError, !activeList.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundColor(C.warnOrange)
+                    Text(activeError)
+                        .font(.footnote)
+                        .foregroundColor(C.sub)
+                    Spacer()
+                    Button("重试") { Task { await loadRecords() } }
+                        .font(.footnote.weight(.medium))
+                        .foregroundColor(C.bar)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .elevatedCard(cornerRadius: 11, shadowRadius: 3)
+            }
+
             if activeList.isEmpty {
                 listStatus(
-                    loading: loadingRecords,
-                    error: recordsError,
-                    empty: recordKind == 0 ? "暂无维修记录" : "暂无保养记录"
+                    loading: loadingRecords && !hasLoadedRecords,
+                    error: activeError,
+                    empty: recordKind == 0 ? "暂无维修记录" : "暂无保养记录",
+                    onRetry: activeError != nil ? { Task { await loadRecords() } } : nil
                 )
             } else {
                 ForEach(activeList.indices, id: \.self) { idx in
@@ -488,12 +518,13 @@ struct EquipmentCardScreen: View {
     private func recordCardView(_ record: [String: Any], isMaintain: Bool, showChevron: Bool) -> some View {
         let problem = value(record, "problemcontent").isEmpty ? value(record, "contents") : value(record, "problemcontent")
         let result = value(record, "problemresult")
-        let timeText = String(value(record, "insdt").replacingOccurrences(of: "T", with: " ").prefix(16))
+        let timeText = WorkOrderIssuerInfo.cleanTimestamp(value(record, "insdt"))
         let statusCode = value(record, "status")
         let statusMap = ["0": "处理中", "1": "已完成", "2": "待处理", "3": "已关闭", "4": "已退回"]
         let statusText = statusMap[statusCode] ?? ""
         let statusColor: Color = statusCode == "1" || statusCode == "3" ? C.okGreen : (statusCode == "0" ? C.bar : C.warnOrange)
         let money = value(record, "actualMoney")
+        let issuer = WorkOrderIssuerInfo.resolve(dicts: [record], userDirectory: userDirectory.namesByID)
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -514,8 +545,11 @@ struct EquipmentCardScreen: View {
                     .lineLimit(3)
                     .multilineTextAlignment(.leading)
             }
+            if !issuer.isEmpty {
+                WorkOrderIssuerLine(label: isMaintain ? "下发" : "报障", info: issuer)
+            }
             HStack(spacing: 10) {
-                if !timeText.isEmpty {
+                if !timeText.isEmpty && issuer.time.isEmpty {
                     Label(timeText, systemImage: "clock")
                         .font(.caption.monospacedDigit())
                         .foregroundColor(C.sub)
@@ -556,11 +590,17 @@ struct EquipmentCardScreen: View {
                         .foregroundStyle(C.sub)
                     TextField("筛选本设备测量点（共 \(allPoints.count) 个）", text: $pointQuery)
                         .font(.system(size: 14))
+                        .submitLabel(.search)
+                        .disableAutocorrection(true)
                     if !pointQuery.isEmpty {
                         Button { pointQuery = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(C.sub)
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(C.sub)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索")
                     }
                 }
                 .padding(.horizontal, 12)
@@ -570,9 +610,10 @@ struct EquipmentCardScreen: View {
 
             if points.isEmpty {
                 listStatus(
-                    loading: loadingDetail,
-                    error: detailError,
-                    empty: q.isEmpty ? "暂无测量点" : "未找到匹配「\(q)」的测量点"
+                    loading: loadingDetail && !hasLoadedDetail && allPoints.isEmpty,
+                    error: allPoints.isEmpty ? detailError : nil,
+                    empty: q.isEmpty ? "暂无测量点" : "未找到匹配「\(q)」的测量点",
+                    onRetry: allPoints.isEmpty && detailError != nil ? { Task { await loadDetail() } } : nil
                 )
             } else {
                 VStack(spacing: 0) {
@@ -634,11 +675,19 @@ struct EquipmentCardScreen: View {
     }
 
     @ViewBuilder
-    private func listStatus(loading: Bool, error: String?, empty: String) -> some View {
+    private func listStatus(loading: Bool, error: String?, empty: String, onRetry: (() -> Void)? = nil) -> some View {
         if loading {
             ProgressView().frame(maxWidth: .infinity).padding(.vertical, 36)
         } else {
-            EmptyHint(text: error ?? empty)
+            VStack(spacing: 10) {
+                EmptyHint(text: error ?? empty)
+                if let onRetry {
+                    Button("重试", action: onRetry)
+                        .buttonStyle(.bordered)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
         }
     }
 
@@ -664,7 +713,8 @@ struct EquipmentCardScreen: View {
         async let card: Void = loadDetail()
         async let repair: Void = loadRecords()
         async let spareParts: Void = loadParts()
-        _ = await (card, repair, spareParts)
+        async let users: Void = userDirectory.ensureLoaded()
+        _ = await (card, repair, spareParts, users)
         updatedAt = Date()
     }
 
@@ -685,12 +735,15 @@ struct EquipmentCardScreen: View {
                 if returnedId == equipmentId && !returnedId.isEmpty
                     || returnedId.isEmpty && !value(row, "equipmentname").isEmpty {
                     detail = row
+                    hasLoadedDetail = true
                     return
                 }
             }
             throw APIError.message(Net.message(raw))
         } catch {
-            if !Task.isCancelled { detailError = "设备档案与测量点加载失败，可下拉重试" }
+            if !Task.isCancelled && !(error is CancellationError) {
+                detailError = "设备档案与测量点加载失败，可点击重试"
+            }
         }
     }
 
@@ -748,7 +801,8 @@ struct EquipmentCardScreen: View {
 
     private func loadRecords() async {
         loadingRecords = true
-        recordsError = nil
+        repairError = nil
+        maintainError = nil
         defer { loadingRecords = false }
         let unitId = value(Net.dict(equipment["unit"]), "id")
         let targetUnit = unitId.isEmpty ? app.unit : unitId
@@ -770,19 +824,29 @@ struct EquipmentCardScreen: View {
             let root = Net.dict(rRaw)
             let result = Net.dict(root["result"])
             if let rows = root["rows"] ?? result["rows"], !(rows is NSNull) {
-                records = Net.array(rows)
+                let parsed = Net.array(rows)
+                records = parsed
+                userDirectory.learn(from: parsed)
+            } else if !Net.isOK(rRaw) {
+                repairError = Net.message(rRaw, fallback: "维修记录加载失败，可点击重试")
             }
+        } else {
+            repairError = "维修记录加载失败，可点击重试"
         }
+
         if let mRaw {
             let root = Net.dict(mRaw)
             let result = Net.dict(root["result"])
             if let rows = root["rows"] ?? result["rows"], !(rows is NSNull) {
-                maintainRecords = Net.array(rows)
+                let parsed = Net.array(rows)
+                maintainRecords = parsed
+                userDirectory.learn(from: parsed)
+            } else if !Net.isOK(mRaw) {
+                maintainError = Net.message(mRaw, fallback: "保养记录加载失败，可点击重试")
             }
+        } else {
+            maintainError = "保养记录加载失败，可点击重试"
         }
-        if rRaw == nil && mRaw == nil {
-            recordsError = "维保记录加载失败，可下拉重试"
-            return
-        }
+        hasLoadedRecords = true
     }
 }

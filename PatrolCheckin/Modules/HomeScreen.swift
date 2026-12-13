@@ -10,8 +10,10 @@ final class HomeStore: ObservableObject {
     @Published var submitted = 0
     @Published var currentTask = ""
     @Published var duration = ""
+    @Published private(set) var hasLoaded = false
     private var loadedUnit = ""
     private var loadedDate = ""
+    private var loadID = UUID()
 
     private static let clockFormatter: DateFormatter = {
         let clock = DateFormatter()
@@ -48,13 +50,18 @@ final class HomeStore: ObservableObject {
 
     func load(unit: String, date: String, isAggregate: Bool = false) async {
         guard !unit.isEmpty else { return }
+        let reqID = UUID()
+        loadID = reqID
         if loadedUnit != unit || loadedDate != date {
-            if !restoreCached(unit: unit, date: date) {
+            if restoreCached(unit: unit, date: date) {
+                hasLoaded = true
+            } else {
                 total = 0
                 unsubmitted = 0
                 submitted = 0
                 currentTask = ""
                 duration = ""
+                hasLoaded = false
             }
             loadError = nil
             loadedUnit = unit
@@ -66,6 +73,7 @@ final class HomeStore: ObservableObject {
                 ["unitId": unit, "userid": Net.shared.userid, "type": "P",
                  "patrolDate": date, "page": "1", "rows": "100"])
             try Task.checkCancellation()
+            guard loadID == reqID, loadedUnit == unit, loadedDate == date else { return }
             let arr: [[String: Any]]
             if let tasks = Net.dict(raw)["content1"], !(tasks is NSNull) {
                 arr = Net.array(tasks)
@@ -83,6 +91,7 @@ final class HomeStore: ObservableObject {
             submitted = done
             unsubmitted = max(0, total - done)
             loadError = nil
+            hasLoaded = true
             currentTask = ""
             duration = ""
             let now = Self.clockFormatter.string(from: Date())
@@ -107,7 +116,11 @@ final class HomeStore: ObservableObject {
                     UserDefaults.standard.set(encoded, forKey: key)
                 }
             }
-        } catch { if !Task.isCancelled { loadError = error.localizedDescription } }
+        } catch {
+            if !Task.isCancelled && !(error is CancellationError) && loadID == reqID {
+                loadError = error.localizedDescription
+            }
+        }
     }
 }
 
@@ -196,6 +209,7 @@ struct HomeScreen: View {
             }
         }
         .softScrollEdges(colorScheme == .dark ? .vertical : .bottom)
+        .dismissKeyboardOnDrag()
         .refreshable {
             pullRefreshTick += 1
             if !app.isAggregateUnit {
@@ -206,12 +220,15 @@ struct HomeScreen: View {
         }
         }
         .hideSystemNavBar()
+        .keyboardDoneToolbar()
         .task(id: [app.unit, String(app.foregroundRefresh), String(app.isAggregateUnit)]) {
             guard !app.isAggregateUnit else { return }
             let key = "\(app.unit)|\(app.foregroundRefresh)|\(app.date)"
-            if lastLoadedHomeKey == key && store.loadError == nil { return }
-            lastLoadedHomeKey = key
+            if lastLoadedHomeKey == key && store.hasLoaded && store.loadError == nil { return }
             await store.load(unit: app.unit, date: app.date, isAggregate: false)
+            if !Task.isCancelled && store.hasLoaded && store.loadError == nil {
+                lastLoadedHomeKey = key
+            }
         }
     }
 
@@ -371,7 +388,7 @@ struct HomeScreen: View {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
                         if store.duration.isEmpty && store.currentTask.isEmpty {
-                            Text("当前暂无进行中的巡检任务")
+                            Text(store.hasLoaded || store.loadError != nil ? "当前暂无进行中的巡检任务" : "正在同步今日巡检任务…")
                                 .font(.system(size: 15, weight: .medium))
                                 .foregroundColor(C.text)
                             Text("点击进入今日巡检任务列表")
@@ -406,8 +423,12 @@ struct HomeScreen: View {
                     Task { await store.load(unit: app.unit, date: app.date) }
                 } label: {
                     Label("任务读取失败，点击重试", systemImage: "arrow.clockwise")
-                        .font(.footnote)
+                        .font(.footnote.weight(.medium))
+                        .foregroundColor(C.bar)
+                        .frame(minHeight: 36, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityHint(error)
             }
         }
@@ -426,7 +447,7 @@ struct HomeScreen: View {
                     .font(.system(size: 12, weight: .medium)).foregroundColor(.white.opacity(0.88))
             }
             .frame(maxWidth: .infinity)
-            Text(store.loadError == nil ? String(value) : "—")
+            Text((store.loadError == nil && store.hasLoaded) ? String(value) : "—")
                 .font(.system(size: 24, weight: .bold))
                 .monospacedDigit()
                 .foregroundColor(.white)
@@ -534,6 +555,8 @@ private struct HomeAggregateOverview: View {
                         Text("\(plants.count) 座")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(C.bar)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background(C.bar.opacity(0.10), in: Capsule())
@@ -559,11 +582,16 @@ private struct HomeAggregateOverview: View {
                                     .font(.caption2)
                                 Text(sortOrder.rawValue)
                                     .font(.caption.weight(.medium))
+                                    .lineLimit(1)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(C.bar)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
                             .background(C.surface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.6))
+                            .frame(minHeight: 34)
+                            .contentShape(Rectangle())
                         }
                     }
                 }
@@ -583,34 +611,45 @@ private struct HomeAggregateOverview: View {
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("清空搜索")
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .frame(height: 34)
+                    .padding(.leading, 12)
+                    .padding(.trailing, plantQuery.isEmpty ? 12 : 4)
+                    .frame(minHeight: 38)
                     .adaptiveSearchField()
                     .padding(.horizontal, 12)
                 }
 
-                if loading && plants.isEmpty {
-                    ProgressView("正在读取各厂区运行数据")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 32)
+                let waitingInitial = loading || (displayedUnit != unit && error == nil && !unit.isEmpty)
+                if waitingInitial && plants.isEmpty {
+                    WorkOrderSkeletonList(count: 3, horizontalPadding: 12, topPadding: 4)
                 } else if let error, plants.isEmpty {
                     VStack(spacing: 8) {
-                        Text(error).font(.footnote).foregroundStyle(.secondary)
+                        Text(error).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                         Button("重试") { Task { await load() } }
                             .buttonStyle(.bordered)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 24)
+                    .padding(.horizontal, 16)
                 } else if sortedPlants.isEmpty {
-                    Text(plantQuery.isEmpty ? "暂无下属厂区运行数据" : "未找到匹配「\(plantQuery)」的厂区")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 24)
+                    VStack(spacing: 8) {
+                        Text(plantQuery.isEmpty ? "暂无下属厂区运行数据" : "未找到匹配「\(plantQuery)」的厂区")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        if !plantQuery.isEmpty {
+                            Button("清除筛选") { plantQuery = "" }
+                                .font(.footnote.weight(.medium))
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
                 } else {
                     LazyVStack(spacing: 10) {
                         ForEach(sortedPlants) { item in
@@ -624,11 +663,18 @@ private struct HomeAggregateOverview: View {
         }
         .padding(.top, 6)
         .background(C.bg)
+        .onAppear {
+            if displayedUnit != unit, !unit.isEmpty, restoreCached() {
+                displayedUnit = unit
+            }
+        }
         .task(id: [unit, String(showsRunOverview), String(app.foregroundRefresh), String(refreshTrigger)]) {
             let key = "\(unit)|\(showsRunOverview)|\(app.foregroundRefresh)|\(refreshTrigger)"
-            if displayedUnit == unit && !plants.isEmpty && lastLoadedKey == key { return }
-            lastLoadedKey = key
+            if displayedUnit == unit && lastLoadedKey == key && error == nil { return }
             await load()
+            if !Task.isCancelled && error == nil && displayedUnit == unit {
+                lastLoadedKey = key
+            }
         }
     }
 
@@ -738,7 +784,9 @@ private struct HomeAggregateOverview: View {
                         Text(item.flow == "—" ? "—" : "\(item.flow) m³/h")
                             .font(.system(size: 13, weight: .semibold))
                             .monospacedDigit()
+                            .lineLimit(1)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(C.bar)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
@@ -841,6 +889,7 @@ private struct HomeAggregateOverview: View {
     private func load() async {
         guard !unit.isEmpty else { return }
         if displayedUnit != unit {
+            plantQuery = ""
             if !restoreCached() {
                 plants = []
                 runOverview = nil
@@ -867,7 +916,7 @@ private struct HomeAggregateOverview: View {
                 }
             }
         } catch {
-            if !Task.isCancelled {
+            if !Task.isCancelled && !(error is CancellationError) {
                 self.error = error.localizedDescription
             }
         }

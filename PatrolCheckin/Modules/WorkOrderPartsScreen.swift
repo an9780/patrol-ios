@@ -10,10 +10,19 @@ struct WorkOrderPartsScreen: View {
     @State private var code = ""
     @State private var specification = ""
     @State private var loading = false
+    @State private var hasLoaded = false
     @State private var saving = false
     @State private var loadedEquipmentID = ""
     @State private var error: String?
     @State private var confirmSave = false
+    private enum Field: Hashable { case name, code, specification }
+    @FocusState private var focusedField: Field?
+
+    private var canSave: Bool {
+        equipment != nil && !saving
+            && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -22,9 +31,9 @@ struct WorkOrderPartsScreen: View {
                 Section("设备") {
                     Button(equipment?.name ?? "选择设备") { choosingEquipment = true }.disabled(saving)
                 }
-                if let equipment {
+                if equipment != nil {
                     Section("已登记备件") {
-                        if loading { ProgressView("正在读取备件") }
+                        if loading && !hasLoaded && parts.isEmpty { ProgressView("正在读取备件") }
                         if parts.isEmpty && !loading { Text("暂无备件").foregroundStyle(.secondary) }
                         ForEach(parts.indices, id: \.self) { index in
                             let part = parts[index]
@@ -33,37 +42,68 @@ struct WorkOrderPartsScreen: View {
                     }
                     Section("新增备件") {
                         TextField("备件名称", text: $name)
+                            .submitLabel(.next)
+                            .focused($focusedField, equals: .name)
+                            .onSubmit { focusedField = .code }
                         TextField("备件编号", text: $code)
+                            .submitLabel(.next)
+                            .focused($focusedField, equals: .code)
+                            .onSubmit { focusedField = .specification }
                         TextField("规格型号", text: $specification)
-                        Button(saving ? "正在保存…" : "保存备件") { confirmSave = true }
-                            .disabled(saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                      || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .submitLabel(.done)
+                            .focused($focusedField, equals: .specification)
+                            .onSubmit { focusedField = nil }
                     }
                     .disabled(saving)
-                    .alert("登记备件", isPresented: $confirmSave) {
-                        Button("取消", role: .cancel) {}
-                        Button("确认保存") { Task { await save(for: equipment) } }
-                    } message: {
-                        Text("确认将备件登记到「\(equipment.name)」？")
-                    }
                 }
-                if let error { Text(error).foregroundStyle(.red) }
             }
             .hideScrollBackground()
             .background(C.bg)
-            .softScrollEdges(.vertical)
-            .refreshable { if let equipment { await load(equipment.id) } }
+            .softScrollEdges(.bottom)
+            .refreshable { if let equipment { await load(equipment.id, quiet: true) } }
             .dismissKeyboardOnDrag()
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if equipment != nil {
+                    VStack(spacing: 4) {
+                        if let error {
+                            Text(error)
+                                .font(.footnote)
+                                .foregroundStyle(C.dangerRed)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 16)
+                                .padding(.top, 6)
+                        }
+                        workOrderSubmit(saving ? "正在保存…" : "保存备件", busy: saving) {
+                            focusedField = nil
+                            confirmSave = true
+                        }
+                        .disabled(!canSave)
+                    }
+                }
+            }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .keyboardDoneToolbar()
+        .alert("登记备件", isPresented: $confirmSave) {
+            Button("取消", role: .cancel) {}
+            Button("确认保存") {
+                if let equipment { Task { await save(for: equipment) } }
+            }
+        } message: {
+            Text("确认将备件登记到「\(equipment?.name ?? "")」？")
+        }
         .push(isPresented: $choosingEquipment) {
             EquipmentSearchScreen(onSelect: { row in
                 let id = Net.str(row, "id")
                 guard !id.isEmpty else { return }
+                let changed = equipment?.id != id
                 equipment = FormOption(id: id, name: Net.str(row, "equipmentname"))
-                parts = []
+                if changed || error != nil {
+                    parts = []
+                    hasLoaded = false
+                    loadedEquipmentID = ""
+                }
                 error = nil
                 name = ""
                 code = ""
@@ -71,15 +111,14 @@ struct WorkOrderPartsScreen: View {
             })
         }
         .task(id: equipment?.id) {
-            if let equipment, loadedEquipmentID != equipment.id {
-                loadedEquipmentID = equipment.id
+            if let equipment, (loadedEquipmentID != equipment.id || !hasLoaded || error != nil) {
                 await load(equipment.id)
             }
         }
     }
 
-    private func load(_ id: String) async {
-        loading = true
+    private func load(_ id: String, quiet: Bool = false) async {
+        if !quiet { loading = true }
         defer { if equipment?.id == id { loading = false } }
         do {
             let raw = try await Net.shared.getQuery("SIPAIIS_Equipment/equipment/equipmentParts/getList.do", [
@@ -94,6 +133,8 @@ struct WorkOrderPartsScreen: View {
                 throw APIError.message(Net.message(raw, fallback: "后台未返回设备备件列表"))
             }
             parts = rows
+            hasLoaded = true
+            loadedEquipmentID = id
             error = nil
         } catch {
             if !Task.isCancelled, equipment?.id == id { self.error = error.localizedDescription }
@@ -118,7 +159,7 @@ struct WorkOrderPartsScreen: View {
             specification = ""
             Haptics.success()
             app.show("备件已保存")
-            await load(selected.id)
+            await load(selected.id, quiet: true)
         } catch { self.error = error.localizedDescription }
     }
 }

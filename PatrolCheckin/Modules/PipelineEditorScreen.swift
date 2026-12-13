@@ -160,12 +160,17 @@ struct PipelineEditorScreen: View {
                         .foregroundColor(C.sub)
                     TextField("搜索名称、编号或路名", text: $query)
                         .font(.system(size: 14.5))
+                        .submitLabel(.search)
+                        .disableAutocorrection(true)
                     if !query.isEmpty {
                         Button { query = "" } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundColor(C.sub)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索")
                     }
                 }
                 .padding(.horizontal, 12)
@@ -206,6 +211,8 @@ struct PipelineEditorScreen: View {
                                                 Text("已更新")
                                                     .font(.caption2.weight(.semibold))
                                                     .foregroundColor(C.okGreen)
+                                                    .lineLimit(1)
+                                                    .fixedSize(horizontal: true, vertical: false)
                                                     .padding(.horizontal, 6)
                                                     .padding(.vertical, 2)
                                                     .background(C.okGreen.opacity(0.12), in: Capsule())
@@ -259,11 +266,16 @@ struct PipelineAssetForm: View {
     @State private var edits: [String: String] = [:]
     @State private var saving = false
     @State private var confirming = false
+    @State private var confirmDiscard = false
     @State private var error: String?
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: asset.name, back: { if !saving { dismiss() } })
+            BlueHeader(title: asset.name, back: {
+                guard !saving else { return }
+                if edits.isEmpty { dismiss() }
+                else { confirmDiscard = true }
+            })
             Form {
                 Section("归属信息") {
                     workOrderValue("所属厂区", plant)
@@ -284,19 +296,16 @@ struct PipelineAssetForm: View {
                                 TextField("未填写", text: Binding(
                                     get: { edits[field.key] ?? original },
                                     set: { value in
-                                        edits[field.key] = value == original ? nil : value
+                                        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        edits[field.key] = trimmed == original ? nil : value
                                     }))
                                     .font(.system(size: 14.5))
                                     .foregroundColor(C.text)
                                     .multilineTextAlignment(.trailing)
+                                    .submitLabel(.done)
                                     .accessibilityLabel(field.label)
                             }
                         }
-                    }
-                }
-                if let error {
-                    Section {
-                        Text(error).font(.footnote).foregroundStyle(C.dangerRed)
                     }
                 }
             }
@@ -306,13 +315,24 @@ struct PipelineAssetForm: View {
             .dismissKeyboardOnDrag()
             .disabled(saving)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                workOrderSubmit(
-                    edits.isEmpty ? "暂无修改" : "保存修改（\(edits.count) 项）",
-                    busy: saving
-                ) {
-                    confirming = true
+                VStack(spacing: 0) {
+                    if let error {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(C.dangerRed)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(C.surface)
+                    }
+                    workOrderSubmit(
+                        edits.isEmpty ? "暂无修改" : "保存修改（\(edits.count) 项）",
+                        busy: saving
+                    ) {
+                        confirming = true
+                    }
+                    .disabled(edits.isEmpty || saving)
                 }
-                .disabled(edits.isEmpty || saving)
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
@@ -324,13 +344,25 @@ struct PipelineAssetForm: View {
         } message: {
             Text("确认保存对「\(asset.name)」的 \(edits.count) 项管网资料修改？")
         }
+        .alert("放弃未保存的修改？", isPresented: $confirmDiscard) {
+            Button("继续编辑", role: .cancel) {}
+            Button("放弃", role: .destructive) { dismiss() }
+        } message: {
+            Text("当前有 \(edits.count) 项管网资料修改尚未保存，返回将丢失这些更改。")
+        }
     }
 
     private func save() async {
-        guard !saving, !edits.isEmpty, !Net.shared.token.isEmpty else { return }
+        guard !saving, !edits.isEmpty else { return }
+        guard !Net.shared.token.isEmpty else {
+            error = "登录状态已失效，请重新登录"
+            return
+        }
         let fields = asset.kind.fields.map(\.key)
         var payload = asset.attributes.filter { fields.contains($0.key) }
-        for (key, value) in edits { payload[key] = value }
+        for (key, value) in edits {
+            payload[key] = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         payload["TABLE_NAME"] = asset.table
         payload["OBJECTID"] = asset.attributes["OBJECTID"]
         saving = true
@@ -344,7 +376,9 @@ struct PipelineAssetForm: View {
             Haptics.success()
             app.show("管网资料已保存 ✓")
             var merged = asset.attributes
-            for (key, value) in edits { merged[key] = value }
+            for (key, value) in edits {
+                merged[key] = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             onAttributesSaved?(merged)
             dismiss()
             onSaved()

@@ -26,12 +26,15 @@ struct TaskRemarksDialog: View {
     var onSaved: () -> Void = {}
 
     @State private var remarks = ""
+    @State private var initialRemarks = ""
+    @State private var confirmDiscard = false
+    @FocusState private var editorFocused: Bool
 
     var body: some View {
         ZStack {
             Color.black.opacity(0.45)
                 .ignoresSafeArea()
-                .onTapGesture { dismissDialog() }
+                .onTapGesture { handleBackdropTap() }
 
             GeometryReader { geo in
                 ScrollView(showsIndicators: false) {
@@ -46,14 +49,23 @@ struct TaskRemarksDialog: View {
                     .background(
                         Color.clear
                             .contentShape(Rectangle())
-                            .onTapGesture { dismissDialog() }
+                            .onTapGesture { handleBackdropTap() }
                     )
                 }
+                .dismissKeyboardOnDrag()
             }
         }
         .keyboardDoneToolbar()
         .onAppear {
-            remarks = TaskRemarksScreen.draft(userID: Net.shared.userid, unit: app.unit, recordID: recordId)
+            let loaded = TaskRemarksScreen.draft(userID: Net.shared.userid, unit: app.unit, recordID: recordId)
+            remarks = loaded
+            initialRemarks = loaded
+        }
+        .alert("放弃未保存的备注？", isPresented: $confirmDiscard) {
+            Button("继续编辑", role: .cancel) {}
+            Button("放弃", role: .destructive) { dismissDialog() }
+        } message: {
+            Text("当前备注内容尚未保存，关闭将丢失已修改的文字。")
         }
     }
 
@@ -66,15 +78,18 @@ struct TaskRemarksDialog: View {
                     .foregroundStyle(.primary)
                 Spacer()
                 Button {
-                    dismissDialog()
+                    requestDismiss()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title3)
                         .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭")
             }
+            .padding(.trailing, -10)
 
             ZStack(alignment: .topLeading) {
                 remarksEditor
@@ -102,7 +117,7 @@ struct TaskRemarksDialog: View {
             AdaptiveGlassContainer(spacing: 10) {
                 HStack(spacing: 10) {
                     Button {
-                        dismissDialog()
+                        requestDismiss()
                     } label: {
                         Text("取消")
                             .font(.subheadline.weight(.medium))
@@ -141,13 +156,35 @@ struct TaskRemarksDialog: View {
     private var remarksEditor: some View {
         if #available(iOS 16.0, *) {
             TextEditor(text: $remarks)
+                .focused($editorFocused)
                 .scrollContentBackground(.hidden)
         } else {
             TextEditor(text: $remarks)
+                .focused($editorFocused)
+        }
+    }
+
+    private func handleBackdropTap() {
+        if editorFocused {
+            editorFocused = false
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            return
+        }
+        requestDismiss()
+    }
+
+    private func requestDismiss() {
+        if remarks != initialRemarks {
+            editorFocused = false
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            confirmDiscard = true
+        } else {
+            dismissDialog()
         }
     }
 
     private func dismissDialog() {
+        editorFocused = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         withAnimation(.easeInOut(duration: 0.18)) {
             isPresented = false

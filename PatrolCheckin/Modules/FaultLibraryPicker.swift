@@ -30,13 +30,28 @@ struct FaultLibraryPicker: View {
                     Picker("设备分类", selection: $categoryID) {
                         ForEach(categories) { Text($0.name).tag($0.id) }
                     }
-                    TextField("搜索故障名称", text: $keyword)
-                        .submitLabel(.search)
-                        .onSubmit { searchedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    HStack(spacing: 6) {
+                        TextField("搜索故障名称", text: $keyword)
+                            .submitLabel(.search)
+                            .onSubmit { searchedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        if !keyword.isEmpty {
+                            Button {
+                                keyword = ""
+                                searchedKeyword = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 32, height: 32)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清除搜索")
+                        }
+                    }
                 }
                 if loading && entries.isEmpty {
                     ProgressView("正在读取故障库")
-                } else if let error {
+                } else if let error, entries.isEmpty {
                     Text(error).foregroundStyle(.secondary)
                     Button("重试") {
                         Task {
@@ -66,7 +81,9 @@ struct FaultLibraryPicker: View {
                     }
                 }
                 if hasMore {
-                    if let error, !entries.isEmpty {
+                    if loading && !entries.isEmpty {
+                        ProgressView().frame(maxWidth: .infinity)
+                    } else if let error, !entries.isEmpty {
                         Text(error).font(.footnote).foregroundStyle(.secondary)
                         Button("重试加载") {
                             Task { await readEntries(category: categoryID, search: searchedKeyword, page: retryPage) }
@@ -103,7 +120,6 @@ struct FaultLibraryPicker: View {
     private func readCategories() async {
         loading = true
         error = nil
-        defer { loading = false }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Equipment/equipment/equipmentClass/getEquipmentClassForSelect.do")
@@ -117,8 +133,14 @@ struct FaultLibraryPicker: View {
                 let name = Net.str($0, "text")
                 return id.isEmpty || name.isEmpty ? nil : FormOption(id: id, name: name)
             }
-            categoryID = categories.first?.id ?? ""
+            if let first = categories.first?.id {
+                categoryID = first
+            } else {
+                categoryID = ""
+                loading = false
+            }
         } catch {
+            loading = false
             if !Task.isCancelled { self.error = error.localizedDescription }
         }
     }

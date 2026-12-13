@@ -9,6 +9,7 @@ struct MyScreen: View {
     @AppStorage("appAppearanceMode") private var appearanceModeRaw = 0
     @State private var confirmExit = false
     @State private var confirmClearCache = false
+    @State private var clearingCache = false
     @State private var cacheSizeText = "计算中…"
 
     private let titleColor = C.text
@@ -51,6 +52,8 @@ struct MyScreen: View {
                                 Text(badge)
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(C.bar)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
                                     .background(C.bar.opacity(0.14), in: Capsule())
@@ -60,6 +63,8 @@ struct MyScreen: View {
                                     .font(.caption2.weight(.medium))
                                     .monospacedDigit()
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
                                     .background(Color(uiColor: .secondarySystemFill), in: Capsule())
@@ -127,11 +132,13 @@ struct MyScreen: View {
                                 .labelsHidden()
                                 .tint(C.bar)
                                 .padding(.trailing, 14)
+                                .accessibilityLabel("报警声音")
                         }
                         .frame(height: 52)
                         divider
 
                         Button {
+                            guard !clearingCache else { return }
                             confirmClearCache = true
                         } label: {
                             HStack(spacing: 0) {
@@ -230,7 +237,11 @@ struct MyScreen: View {
     }
 
     private func clearLocalCache() {
+        guard !clearingCache else { return }
+        clearingCache = true
+        cacheSizeText = "清理中…"
         Task {
+            defer { clearingCache = false }
             VideoCatalogScreen.clearThumbnailCache()
             await Task.detached(priority: .utility) {
                 let fm = FileManager.default
@@ -238,12 +249,6 @@ struct MyScreen: View {
                 if let entries = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) {
                     for url in entries {
                         try? fm.removeItem(at: url)
-                    }
-                }
-                if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
-                    let thumbs = caches.appendingPathComponent("PatrolCameraThumbs", isDirectory: true)
-                    if let entries = try? fm.contentsOfDirectory(at: thumbs, includingPropertiesForKeys: nil) {
-                        for url in entries { try? fm.removeItem(at: url) }
                     }
                 }
                 URLCache.shared.removeAllCachedResponses()
@@ -257,7 +262,7 @@ struct MyScreen: View {
                 }
             }.value
             Haptics.success()
-            cacheSizeText = "0 KB"
+            refreshCacheSize()
             app.show("缓存已清理")
         }
     }

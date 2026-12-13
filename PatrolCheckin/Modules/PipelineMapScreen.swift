@@ -180,6 +180,7 @@ struct PipelineMapScreen: View {
     @State private var submittingShift = false
     @State private var confirmShiftSubmit = false
     @State private var loading = true
+    @State private var loadingPlans = false
     @State private var loadingRecords = false
     @State private var editingNetwork = false
     @State private var editingSingleAsset: PipelineEditableAsset?
@@ -194,6 +195,7 @@ struct PipelineMapScreen: View {
         let drafts: [UploadPhotoDraft]
     }
     @State private var quickPhotoSource: QuickPhotoSource?
+    @State private var photoSheetDismissed = true
     @State private var pendingPhotoReview: [UploadPhotoDraft]?
     @State private var activePhotoReview: PhotoReviewBatch?
     @State private var uploadedPhotoHistory: [UploadPhotoDraft] = []
@@ -283,9 +285,15 @@ struct PipelineMapScreen: View {
                             mapType: mapStyle.mkMapType,
                             focusCommand: focusCommand,
                             onSelectFeature: { feature in
-                                Haptics.selection()
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                    selectedFeature = feature
+                                if let feature {
+                                    Haptics.selection()
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                        selectedFeature = feature
+                                    }
+                                } else if selectedFeature != nil {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        selectedFeature = nil
+                                    }
                                 }
                             }
                         )
@@ -385,6 +393,7 @@ struct PipelineMapScreen: View {
             FaultReportScreen(patrolRecordID: planID).environmentObject(app)
         }
         .sheet(item: $quickPhotoSource, onDismiss: {
+            photoSheetDismissed = true
             presentPendingPhotoReviewIfReady()
         }) { source in
             if source == .camera {
@@ -436,14 +445,6 @@ struct PipelineMapScreen: View {
             selectedFeature = nil
             map = nil
             mapError = nil
-            plans = []
-            planID = ""
-            records = []
-            uploadedPhotoCount = 0
-            uploadedPhotoHistory = []
-            failedUploadPhotos = []
-            lastLoadedPlanKey = ""
-            lastLoadedRecordPlanID = ""
             await loadMap()
         }
         .confirmationDialog(
@@ -474,6 +475,7 @@ struct PipelineMapScreen: View {
             plans = []
             planID = ""
             records = []
+            recordFilter = 0
             uploadedPhotoCount = 0
             uploadedPhotoHistory = []
             failedUploadPhotos = []
@@ -486,10 +488,11 @@ struct PipelineMapScreen: View {
             guard !planID.isEmpty else { return }
             if lastLoadedRecordPlanID == planID && !records.isEmpty { return }
             lastLoadedRecordPlanID = planID
+            recordFilter = 0
             uploadedPhotoCount = 0
             uploadedPhotoHistory = []
             failedUploadPhotos = []
-            await loadRecords(for: planID)
+            await loadRecords(for: planID, quiet: false)
         }
     }
 
@@ -586,6 +589,11 @@ struct PipelineMapScreen: View {
 
                 Button {
                     Haptics.selection()
+                    let status = locationTracker.authorizationStatus
+                    if status == .denied || status == .restricted {
+                        app.show("定位权限已关闭，请在系统设置中开启定位")
+                        return
+                    }
                     locationTracker.start()
                     let fallback = locationTracker.currentLocation.map {
                         PatrolLocationFix.wgs84ToGcj02($0.coordinate)
@@ -646,12 +654,15 @@ struct PipelineMapScreen: View {
                     Text(kind.rawValue)
                         .font(.caption2.weight(.medium))
                         .foregroundColor(C.bar)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(C.bar.opacity(0.12), in: Capsule())
                 }
                 if let rec = matchedRecord {
                     StatusPill(text: rec.done ? "已巡检" : "待巡检", color: rec.done ? C.okGreen : C.warnOrange)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 Spacer(minLength: 4)
                 Button {
@@ -659,8 +670,11 @@ struct PipelineMapScreen: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundColor(C.sub)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("关闭要素详情")
             }
 
             if let pairs = feature.editable?.highlightPairs, !pairs.isEmpty {
@@ -884,7 +898,7 @@ struct PipelineMapScreen: View {
                 Spacer(minLength: 4)
 
                 // 日期步进器（快速切换查昨日/今日管网任务）
-                HStack(spacing: 4) {
+                HStack(spacing: 2) {
                     Button {
                         if let prev = DateRangeBar.calendar.date(byAdding: .day, value: -1, to: selectedDate) {
                             Haptics.selection()
@@ -892,9 +906,11 @@ struct PipelineMapScreen: View {
                         }
                     } label: {
                         Image(systemName: "chevron.left").font(.caption2.weight(.semibold))
-                            .frame(width: 24, height: 26)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("前一天")
                     Text(String(activeDateString.dropFirst(5)))
                         .font(.caption.weight(.medium).monospacedDigit())
                     Button {
@@ -905,13 +921,15 @@ struct PipelineMapScreen: View {
                         }
                     } label: {
                         Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-                            .frame(width: 24, height: 26)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(DateRangeBar.calendar.isDateInToday(selectedDate))
+                    .accessibilityLabel("后一天")
                 }
                 .foregroundColor(C.bodyText)
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 2)
                 .background(C.cardBg, in: Capsule())
 
                 if let map, map.lines.contains(where: { $0.editable != nil }) || map.points.contains(where: { $0.editable != nil }) {
@@ -921,7 +939,7 @@ struct PipelineMapScreen: View {
                         Image(systemName: "slider.horizontal.3")
                             .font(.subheadline.weight(.medium))
                             .foregroundColor(C.bar)
-                            .frame(width: 30, height: 30)
+                            .frame(width: 36, height: 36)
                             .background(C.bar.opacity(0.12), in: Circle())
                     }
                     .buttonStyle(.plain)
@@ -938,7 +956,7 @@ struct PipelineMapScreen: View {
                     Image(systemName: panelExpanded ? "chevron.down" : "chevron.up")
                         .font(.caption.weight(.semibold))
                         .foregroundColor(C.sub)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 36, height: 36)
                         .background(C.cardBg, in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -961,10 +979,21 @@ struct PipelineMapScreen: View {
 
             if panelExpanded {
                 if plans.isEmpty {
-                    Text(taskError ?? (loading ? "正在读取管网任务…" : "\(activeDateString) 暂无管网巡检任务"))
-                        .font(.subheadline)
-                        .foregroundStyle(C.sub)
-                        .padding(.vertical, 4)
+                    HStack(spacing: 8) {
+                        if loadingPlans {
+                            ProgressView().scaleEffect(0.8)
+                        }
+                        Text(loadingPlans ? "正在读取管网任务…" : (taskError ?? "\(activeDateString) 暂无管网巡检任务"))
+                            .font(.subheadline)
+                            .foregroundStyle(taskError != nil ? C.errorText : C.sub)
+                        Spacer(minLength: 4)
+                        if taskError != nil && !loadingPlans {
+                            Button("重试") { Task { await loadPlans() } }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(.vertical, 4)
                 } else {
                     HStack(spacing: 8) {
                         Picker("巡检任务", selection: $planID) {
@@ -982,6 +1011,7 @@ struct PipelineMapScreen: View {
                                 text: phase.rawValue,
                                 color: phase == .done ? C.okGreen : (phase == .active ? C.bar : C.sub)
                             )
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                     }
 
@@ -996,15 +1026,23 @@ struct PipelineMapScreen: View {
                         .onChange(of: recordFilter) { _ in Haptics.selection() }
                     }
 
-                    if loadingRecords {
+                    if loadingRecords && records.isEmpty {
                         ProgressView("正在读取巡检点…")
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 12)
                     }
                     if let pointError {
-                        Text(pointError)
-                            .font(.footnote)
-                            .foregroundStyle(C.errorText)
+                        HStack(spacing: 8) {
+                            Text(pointError)
+                                .font(.footnote)
+                                .foregroundStyle(C.errorText)
+                            Spacer(minLength: 4)
+                            if records.isEmpty && !planID.isEmpty && !loadingRecords {
+                                Button("重试") { Task { await loadRecords(for: planID, quiet: false) } }
+                                    .font(.caption.weight(.semibold))
+                                    .buttonStyle(.bordered)
+                            }
+                        }
                     }
 
                     if !filteredRecords.isEmpty {
@@ -1038,12 +1076,14 @@ struct PipelineMapScreen: View {
                             Menu {
                                 if UIImagePickerController.isSourceTypeAvailable(.camera) {
                                     Button {
+                                        photoSheetDismissed = false
                                         quickPhotoSource = .camera
                                     } label: {
                                         Label("拍照并预览编辑", systemImage: "camera")
                                     }
                                 }
                                 Button {
+                                    photoSheetDismissed = false
                                     quickPhotoSource = .library
                                 } label: {
                                     Label("从相册选择并编辑", systemImage: "photo.on.rectangle.angled")
@@ -1089,7 +1129,7 @@ struct PipelineMapScreen: View {
                             Spacer(minLength: 4)
 
                             Button {
-                                confirmShiftSubmit = true
+                                prepareShiftSubmission(for: plan)
                             } label: {
                                 HStack(spacing: 5) {
                                     if submittingShift { ProgressView().tint(.white).scaleEffect(0.75) }
@@ -1101,10 +1141,10 @@ struct PipelineMapScreen: View {
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 12)
                                 .frame(height: 34)
-                                .background((plan.isSubmitted ? C.sub : C.bar), in: Capsule())
+                                .background((plan.isSubmitted || loadingRecords || records.isEmpty ? C.sub : C.bar), in: Capsule())
                             }
                             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-                            .disabled(submittingShift || submitting != nil || plan.isSubmitted)
+                            .disabled(submittingShift || submitting != nil || plan.isSubmitted || loadingRecords || records.isEmpty)
                         }
                     }
                 }
@@ -1170,7 +1210,8 @@ struct PipelineMapScreen: View {
                     Image(systemName: "arrow.triangle.turn.up.right.diamond")
                         .font(.footnote)
                         .foregroundColor(C.sub)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("导航至该巡检点")
@@ -1291,7 +1332,8 @@ struct PipelineMapScreen: View {
     // MARK: - 网络请求与巡检闭环
 
     private func loadMap() async {
-        if app.isAggregateUnit && activeUnit == app.unit {
+        let requestedUnit = activeUnit
+        if app.isAggregateUnit && requestedUnit == app.unit {
             loading = false
             map = nil
             mapError = locationOnly
@@ -1300,11 +1342,13 @@ struct PipelineMapScreen: View {
             return
         }
         loading = true
-        defer { loading = false }
+        defer { if requestedUnit == activeUnit { loading = false } }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/visual/datacenterVisual4Biz/getBizInfoAll.do",
-                ["unitId": activeUnit, "tags": "DACCJS,DACCCS", "ng": ""])
+                ["unitId": requestedUnit, "tags": "DACCJS,DACCCS", "ng": ""])
+            try Task.checkCancellation()
+            guard requestedUnit == activeUnit else { return }
             guard let config = Net.objectRows(Net.dict(raw)["result"])?.first else {
                 throw APIError.message(Net.message(raw, fallback: "后台未返回厂区地图配置"))
             }
@@ -1325,12 +1369,13 @@ struct PipelineMapScreen: View {
                 marker.coordinate = displayCoordinate
                 marker.title = activePlant
                 try Task.checkCancellation()
+                guard requestedUnit == activeUnit else { return }
                 map = PipelineMapData(
                     rawCenter: rawCoordinate,
                     displayCenter: displayCoordinate,
                     wgsCenter: wgsCoordinate,
                     lines: [],
-                    points: [.init(id: activeUnit, name: activePlant, kind: .point,
+                    points: [.init(id: requestedUnit, name: activePlant, kind: .point,
                                    shapes: [marker], wgsCenter: wgsCoordinate, displayCenter: displayCoordinate)]
                 )
                 mapError = nil
@@ -1353,6 +1398,7 @@ struct PipelineMapScreen: View {
             }()
             let (lRes, pRes) = await (lineResult, pointResult)
             try Task.checkCancellation()
+            guard requestedUnit == activeUnit else { return }
             var lineFeatures: [PipelineMapData.Feature] = []
             var pointFeatures: [PipelineMapData.Feature] = []
             var layerError: Error?
@@ -1375,20 +1421,27 @@ struct PipelineMapScreen: View {
             )
             mapError = nil
         } catch {
-            if !Task.isCancelled { mapError = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && requestedUnit == activeUnit {
+                mapError = error.localizedDescription
+            }
         }
     }
 
     private func loadPlans() async {
+        let requestedUnit = activeUnit
+        let requestedDate = activeDateString
+        loadingPlans = true
         taskError = nil
+        defer { if requestedUnit == activeUnit && requestedDate == activeDateString { loadingPlans = false } }
         do {
             let raw = try await Net.shared.postWithQueryItems(
                 "\(patrolRoot)/patrolRecord/getPatrolRecordByDay4Gis.do",
-                ["unitId": activeUnit, "type": "G", "patrolDate": activeDateString, "ng": ""], readOnly: true)
+                ["unitId": requestedUnit, "type": "G", "patrolDate": requestedDate, "ng": ""], readOnly: true)
+            try Task.checkCancellation()
+            guard requestedUnit == activeUnit, requestedDate == activeDateString else { return }
             guard let rows = Net.objectRows(Net.dict(raw)["result"]) else {
                 throw APIError.message(Net.message(raw, fallback: "后台未返回管网任务"))
             }
-            try Task.checkCancellation()
             plans = rows.compactMap { row in
                 let id = Net.str(row, "id")
                 guard !id.isEmpty else { return nil }
@@ -1400,7 +1453,7 @@ struct PipelineMapScreen: View {
             if planID == nextPlanID {
                 if !planID.isEmpty {
                     lastLoadedRecordPlanID = planID
-                    await loadRecords(for: planID)
+                    await loadRecords(for: planID, quiet: !records.isEmpty)
                 } else {
                     records = []
                 }
@@ -1409,13 +1462,17 @@ struct PipelineMapScreen: View {
                 if planID.isEmpty { records = [] }
             }
         } catch {
-            if !Task.isCancelled { taskError = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && requestedUnit == activeUnit && requestedDate == activeDateString {
+                taskError = error.localizedDescription
+            }
         }
     }
 
-    private func loadRecords(for id: String) async {
-        loadingRecords = true
-        records = []
+    private func loadRecords(for id: String, quiet: Bool = false) async {
+        if !quiet || records.isEmpty {
+            loadingRecords = true
+            records = []
+        }
         pointError = nil
         defer { if planID == id { loadingRecords = false } }
         do {
@@ -1435,7 +1492,9 @@ struct PipelineMapScreen: View {
                 return PipelineRecord(id: pid, done: st == "已巡检" || st == "3")
             }
         } catch {
-            if !Task.isCancelled, planID == id { pointError = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError), planID == id {
+                pointError = error.localizedDescription
+            }
         }
     }
 
@@ -1466,9 +1525,14 @@ struct PipelineMapScreen: View {
             }
             guard planID == plan.id else { return }
             if let restriction = plan.checkInRestriction(at: Date()) { throw APIError.message(restriction) }
-            let raw = try await Net.shared.postWithQueryItems(
-                "\(patrolRoot)/patrolRecord/updatePatrolPoint4GIS.do",
-                ["patrolRecordId": plan.id, "patrolPointId": item.id], readOnly: false)
+            let raw: Any
+            do {
+                raw = try await Net.shared.postWithQueryItems(
+                    "\(patrolRoot)/patrolRecord/updatePatrolPoint4GIS.do",
+                    ["patrolRecordId": plan.id, "patrolPointId": item.id], readOnly: false)
+            } catch where Net.isUnconfirmedNetworkError(error) {
+                throw APIError.message("打卡结果未确认，请点击右上角刷新查看状态")
+            }
             guard Net.str(Net.dict(raw), "code") == "1" else {
                 throw APIError.message(Net.message(raw, fallback: "后台未确认管网打卡"))
             }
@@ -1489,13 +1553,13 @@ struct PipelineMapScreen: View {
         }
         guard !deduped.accepted.isEmpty else { return }
         pendingPhotoReview = deduped.accepted
-        if quickPhotoSource == nil {
+        if quickPhotoSource == nil && photoSheetDismissed {
             presentPendingPhotoReviewIfReady()
         }
     }
 
     private func presentPendingPhotoReviewIfReady() {
-        guard quickPhotoSource == nil, activePhotoReview == nil,
+        guard quickPhotoSource == nil, photoSheetDismissed, activePhotoReview == nil,
               let batch = pendingPhotoReview, !batch.isEmpty else { return }
         pendingPhotoReview = nil
         activePhotoReview = PhotoReviewBatch(drafts: batch)
@@ -1515,18 +1579,43 @@ struct PipelineMapScreen: View {
             uploadedPhotoHistory.append(contentsOf: result.uploadedDrafts)
             uploadedPhotoCount += result.uploadedDrafts.count
         }
+        let uploadedIDs = Set(result.uploadedDrafts.map(\.id))
+        var mergedFailed = failedUploadPhotos.filter { !uploadedIDs.contains($0.id) }
+        var existingFailedIDs = Set(mergedFailed.map(\.id))
+        for item in result.remaining where existingFailedIDs.insert(item.id).inserted {
+            mergedFailed.append(item)
+        }
+        failedUploadPhotos = mergedFailed
+
         if let error = result.error {
-            failedUploadPhotos = result.remaining
             let msg = result.uploadedDrafts.isEmpty
                 ? "照片上传失败：\(error.localizedDescription)"
-                : "已上传 \(result.uploadedDrafts.count) 张，剩余 \(result.remaining.count) 张可点击拍照菜单续传"
+                : "已上传 \(result.uploadedDrafts.count) 张，剩余 \(mergedFailed.count) 张可点击拍照菜单续传"
             pointError = msg
             app.show(msg)
         } else {
-            failedUploadPhotos = []
             Haptics.success()
             app.show("已补充 \(result.uploadedDrafts.count) 张现场照片 ✓")
         }
+    }
+
+    private func prepareShiftSubmission(for plan: Shift) {
+        guard !submittingShift, !plan.isSubmitted else { return }
+        if let restriction = plan.checkInRestriction(at: Date()) {
+            pointError = restriction
+            app.show(restriction)
+            return
+        }
+        let remarks = TaskRemarksScreen.draft(userID: Net.shared.userid, unit: activeUnit, recordID: plan.id)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if pendingCount > 0 && remarks.isEmpty {
+            let msg = "还有未巡检点位，请先点击「备注」填写说明后再提交"
+            pointError = msg
+            app.show(msg)
+            showRemarks = true
+            return
+        }
+        confirmShiftSubmit = true
     }
 
     private func submitCurrentShift() async {
@@ -1551,15 +1640,22 @@ struct PipelineMapScreen: View {
         do {
             let workerID = Net.shared.userid
             let fix = try await PatrolSubmissionLocation().read()
+            guard planID == plan.id else { return }
             let posRes = try await Net.shared.postJSONArray(
                 "\(patrolRoot)/workerPosition/saveBatch.do",
                 [fix.payload(for: plan.id, workerID: workerID)])
             guard Net.str(Net.dict(posRes), "code") == "1" else {
                 throw APIError.message(Net.message(posRes, fallback: "现场位置上传失败"))
             }
-            let res = try await Net.shared.post(
-                "\(patrolRoot)/patrolRecord/updatePatrolRecordByAPP.do",
-                ["id": plan.id, "workResult": remarks, "workerId": workerID])
+            guard planID == plan.id else { return }
+            let res: Any
+            do {
+                res = try await Net.shared.post(
+                    "\(patrolRoot)/patrolRecord/updatePatrolRecordByAPP.do",
+                    ["id": plan.id, "workResult": remarks, "workerId": workerID])
+            } catch where Net.isUnconfirmedNetworkError(error) {
+                throw APIError.message("提交结果未确认，请点击右上角刷新查看任务状态")
+            }
             guard Net.str(Net.dict(res), "code") == "1" else {
                 throw APIError.message(Net.message(res, fallback: "后台未确认提交管网任务"))
             }
@@ -1682,6 +1778,11 @@ private struct PipelineMapData {
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw APIError.message("无法读取 ArcGIS 管网图层")
         }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let arcError = json["error"] as? [String: Any] {
+            let msg = Net.str(arcError, "message")
+            throw APIError.message(msg.isEmpty ? "ArcGIS 图层服务返回错误" : "图层服务异常：\(msg)")
+        }
         let decoder = MKGeoJSONDecoder()
         let decoded = try decoder.decode(data)
         let serviceName = servicePath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1724,7 +1825,7 @@ private struct PipelineMap: UIViewRepresentable {
     let selectedFeatureID: String?
     let mapType: MKMapType
     let focusCommand: PipelineFocusCommand?
-    let onSelectFeature: (PipelineMapData.Feature) -> Void
+    let onSelectFeature: (PipelineMapData.Feature?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onSelectFeature: onSelectFeature) }
 
@@ -1853,7 +1954,7 @@ private struct PipelineMap: UIViewRepresentable {
 
     final class Coordinator: NSObject, MKMapViewDelegate {
         weak var mapView: MKMapView?
-        var onSelectFeature: (PipelineMapData.Feature) -> Void
+        var onSelectFeature: (PipelineMapData.Feature?) -> Void
         var lastID: UUID?
         var lastFocusID: UUID?
         var completed: Set<String> = []
@@ -1864,14 +1965,22 @@ private struct PipelineMap: UIViewRepresentable {
         var overlayFeatures: [(MKOverlay, PipelineMapData.Feature)] = []
         var annotationToFeature: [ObjectIdentifier: PipelineMapData.Feature] = [:]
 
-        init(onSelectFeature: @escaping (PipelineMapData.Feature) -> Void) {
+        init(onSelectFeature: @escaping (PipelineMapData.Feature?) -> Void) {
             self.onSelectFeature = onSelectFeature
         }
 
         func fitAll(in map: MKMapView, data: PipelineMapData, animated: Bool) {
+            let nonUserAnnotations = map.annotations.filter { !($0 is MKUserLocation) }
+            if map.overlays.isEmpty, nonUserAnnotations.count == 1, let only = nonUserAnnotations.first {
+                map.setRegion(
+                    MKCoordinateRegion(center: only.coordinate, latitudinalMeters: 900, longitudinalMeters: 900),
+                    animated: animated
+                )
+                return
+            }
             var bounds = map.overlays.map(\.boundingMapRect).reduce(MKMapRect.null) { $0.union($1) }
             if bounds.isNull || bounds.isEmpty {
-                for ann in map.annotations where !(ann is MKUserLocation) {
+                for ann in nonUserAnnotations {
                     let pt = MKMapPoint(ann.coordinate)
                     let rect = MKMapRect(x: pt.x - 100, y: pt.y - 100, width: 200, height: 200)
                     bounds = bounds.isNull ? rect : bounds.union(rect)
@@ -1976,6 +2085,7 @@ private struct PipelineMap: UIViewRepresentable {
         func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
             guard let marker = view.annotation as? MKPointAnnotation,
                   let feature = annotationToFeature[ObjectIdentifier(marker)] else { return }
+            mapView.deselectAnnotation(marker, animated: false)
             onSelectFeature(feature)
         }
 
@@ -2003,9 +2113,7 @@ private struct PipelineMap: UIViewRepresentable {
                     bestFeature = feature
                 }
             }
-            if let bestFeature {
-                onSelectFeature(bestFeature)
-            }
+            onSelectFeature(bestFeature)
         }
 
         private func distanceToOverlay(_ overlay: MKOverlay, tapPoint: CGPoint, in mapView: MKMapView) -> CGFloat {

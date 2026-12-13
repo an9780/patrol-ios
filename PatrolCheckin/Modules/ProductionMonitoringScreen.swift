@@ -82,6 +82,7 @@ struct ProductionMonitoringScreen: View {
     @State private var groupCache: [String: [FormOption]] = [:]
     @State private var lastLoadedAllFilter: PointFilter?
     @State private var lastLoadedCentralKey = ""
+    @State private var loadedCentralGroupKey = ""
     @State private var lastLoadedUnit = ""
 
     private var filteredCentralPoints: [Reading] {
@@ -94,6 +95,12 @@ struct ProductionMonitoringScreen: View {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return points }
         return points.filter { $0.name.localizedCaseInsensitiveContains(q) }
+    }
+
+    private var filteredSections: [FormOption] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return sections }
+        return sections.filter { $0.name.localizedCaseInsensitiveContains(q) }
     }
 
     private func limitAlerts(for list: [Reading]) -> [SCADALimitAlarmBanner.AlertItem] {
@@ -211,13 +218,16 @@ struct ProductionMonitoringScreen: View {
                     .foregroundStyle(.secondary)
                 TextField("快速筛选测点名称（如 COD、氨氮、提升泵）", text: $searchText)
                     .font(.system(size: 14))
-                    .submitLabel(.done)
+                    .submitLabel(.search)
+                    .disableAutocorrection(true)
                 if !searchText.isEmpty {
                     Button {
                         searchText = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("清除筛选")
@@ -250,23 +260,24 @@ struct ProductionMonitoringScreen: View {
         }
         .task(id: app.unit) {
             let unitKey = app.unit
-            if lastLoadedUnit == unitKey && (!groups.isEmpty || !sections.isEmpty) { return }
+            if lastLoadedUnit == unitKey && (!groups.isEmpty || !sections.isEmpty || sectionsLoaded) { return }
             lastLoadedUnit = unitKey
             lastLoadedAllFilter = nil
             lastLoadedCentralKey = ""
+            loadedCentralGroupKey = ""
             if let cachedGroups = groupCache[unitKey], !cachedGroups.isEmpty {
                 groups = cachedGroups
                 let rememberedGroup = MonitoringSelectionStore.savedGroup(for: unitKey)
                 let nextGroup: String
-                if cachedGroups.contains(where: { $0.id == group }) {
-                    nextGroup = group
-                } else if !rememberedGroup.isEmpty, cachedGroups.contains(where: { $0.id == rememberedGroup }) {
+                if !rememberedGroup.isEmpty, cachedGroups.contains(where: { $0.id == rememberedGroup }) {
                     nextGroup = rememberedGroup
                 } else {
                     nextGroup = cachedGroups.first?.id ?? ""
                 }
                 group = nextGroup
-                centralPoints = centralCache["\(unitKey)|\(nextGroup)"] ?? []
+                let cacheKey = "\(unitKey)|\(nextGroup)"
+                centralPoints = centralCache[cacheKey] ?? []
+                loadedCentralGroupKey = centralPoints.isEmpty ? "" : cacheKey
             } else {
                 groups = []
                 group = MonitoringSelectionStore.savedGroup(for: unitKey)
@@ -351,42 +362,71 @@ struct ProductionMonitoringScreen: View {
             }
 
             List {
+                if !sectionsLoaded && sectionError == nil {
+                    HStack {
+                        Spacer()
+                        ProgressView("正在读取工艺段…")
+                            .font(.footnote)
+                        Spacer()
+                    }
+                    .padding(.vertical, 24)
+                    .listRowBackground(C.bg)
+                    .listRowSeparator(.hidden)
+                }
                 if let sectionError = sectionError {
-                    Text(sectionError).foregroundColor(.red)
-                        .listRowBackground(C.bg)
-                    Button("重试读取工艺段") { Task { await loadSections() } }
-                        .listRowBackground(C.bg)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(sectionError).foregroundColor(C.dangerRed).font(.footnote)
+                        Button("重试读取工艺段") { Task { await loadSections() } }
+                            .buttonStyle(.bordered)
+                    }
+                    .listRowBackground(C.bg)
+                    .listRowSeparator(.hidden)
                 }
                 if let error = error {
-                    Text(error).foregroundColor(.red)
-                        .listRowBackground(C.bg)
-                    Button("重试") { Task { await load(page: 1) } }
-                        .listRowBackground(C.bg)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(error).foregroundColor(C.dangerRed).font(.footnote)
+                        Button("重试") { Task { await load(page: 1) } }
+                            .buttonStyle(.bordered)
+                    }
+                    .listRowBackground(C.bg)
+                    .listRowSeparator(.hidden)
                 } else if sectionsLoaded && sectionCode.isEmpty && !sections.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("请选择工艺段查看测点")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 98), spacing: 8)], spacing: 8) {
-                            ForEach(sections) { sec in
-                                Button {
-                                    Haptics.selection()
-                                    sectionCode = sec.id
-                                } label: {
-                                    Text(sec.name)
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(C.text)
-                                        .lineLimit(1)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 9)
-                                        .background(C.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .strokeBorder(C.cardHairline, lineWidth: 0.7)
-                                        )
+                        if filteredSections.isEmpty {
+                            VStack(spacing: 8) {
+                                Text("未找到匹配「\(searchText)」的工艺段")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                Button("清除筛选") { searchText = "" }
+                                    .buttonStyle(.bordered)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 20)
+                        } else {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 98), spacing: 8)], spacing: 8) {
+                                ForEach(filteredSections) { sec in
+                                    Button {
+                                        Haptics.selection()
+                                        sectionCode = sec.id
+                                    } label: {
+                                        Text(sec.name)
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(C.text)
+                                            .lineLimit(1)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 9)
+                                            .background(C.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .strokeBorder(C.cardHairline, lineWidth: 0.7)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -406,22 +446,40 @@ struct ProductionMonitoringScreen: View {
                         }
                 }
                 if loading {
-                    ProgressView()
-                        .listRowBackground(C.bg)
+                    HStack {
+                        Spacer()
+                        ProgressView()
+                        Spacer()
+                    }
+                    .padding(.vertical, 12)
+                    .listRowBackground(C.bg)
+                    .listRowSeparator(.hidden)
                 }
                 if more && !loading {
-                    Button("加载更多") { Task { await load(page: page + 1) } }
-                        .listRowBackground(C.bg)
+                    HStack {
+                        Spacer()
+                        Button("加载更多") { Task { await load(page: page + 1) } }
+                            .buttonStyle(.bordered)
+                        Spacer()
+                    }
+                    .listRowBackground(C.bg)
+                    .listRowSeparator(.hidden)
                 }
             }
             .listStyle(.plain)
             .hideScrollBackground()
             .background(C.bg)
             .softScrollEdges(.vertical)
-            .refreshable { await load(page: 1) }
+            .refreshable {
+                if sectionCode.isEmpty || !sectionsLoaded {
+                    await loadSections()
+                } else {
+                    await load(page: 1, quiet: !points.isEmpty)
+                }
+            }
         }
         .task(id: filter) {
-            if !points.isEmpty && lastLoadedAllFilter == filter { return }
+            if lastLoadedAllFilter == filter && error == nil { return }
             lastLoadedAllFilter = filter
             await load(page: 1)
         }
@@ -438,6 +496,7 @@ struct ProductionMonitoringScreen: View {
             .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
+            .disabled(groups.isEmpty)
             .onChange(of: group) { newGroup in
                 guard !groups.isEmpty, !newGroup.isEmpty else { return }
                 MonitoringSelectionStore.saveGroup(newGroup, for: app.unit)
@@ -453,15 +512,29 @@ struct ProductionMonitoringScreen: View {
             }
 
             List {
-                if centralLoading {
-                    ProgressView()
-                        .listRowBackground(C.bg)
+                if centralLoading && centralPoints.isEmpty {
+                    HStack {
+                        Spacer()
+                        ProgressView()
+                        Spacer()
+                    }
+                    .padding(.vertical, 20)
+                    .listRowBackground(C.bg)
+                    .listRowSeparator(.hidden)
                 }
                 if let error = centralError {
-                    Text(error).foregroundColor(.secondary)
-                        .listRowBackground(C.bg)
-                    Button("重试") { Task { await loadGroups() } }
-                        .listRowBackground(C.bg)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(error).foregroundColor(C.dangerRed).font(.footnote)
+                        Button("重试") {
+                            Task {
+                                if groups.isEmpty { await loadGroups() }
+                                else { await loadGroupPoints() }
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .listRowBackground(C.bg)
+                    .listRowSeparator(.hidden)
                 } else if !centralLoading && filteredCentralPoints.isEmpty {
                     Text(searchText.isEmpty ? "暂无测点" : "未找到匹配「\(searchText)」的测点").foregroundColor(.secondary)
                         .listRowBackground(C.bg)
@@ -472,11 +545,17 @@ struct ProductionMonitoringScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .softScrollEdges(.vertical)
-            .refreshable { await loadGroupPoints() }
+            .refreshable {
+                if groups.isEmpty {
+                    await loadGroups()
+                } else {
+                    await loadGroupPoints(quiet: !centralPoints.isEmpty)
+                }
+            }
         }
-        .task(id: [group, String(app.foregroundRefresh)]) {
+        .task(id: [app.unit, group, String(app.foregroundRefresh)]) {
             let key = "\(app.unit)|\(group)|\(app.foregroundRefresh)"
-            if !centralPoints.isEmpty && lastLoadedCentralKey == key { return }
+            if lastLoadedCentralKey == key && centralError == nil { return }
             lastLoadedCentralKey = key
             await loadGroupPoints()
         }
@@ -502,6 +581,8 @@ struct ProductionMonitoringScreen: View {
                                 .font(.system(size: 10.5, weight: .semibold))
                         }
                         .foregroundColor(.white)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(C.dangerRed, in: Capsule())
@@ -511,7 +592,7 @@ struct ProductionMonitoringScreen: View {
                             .foregroundColor(C.sub)
                     }
                 }
-                Spacer()
+                Spacer(minLength: 6)
                 PlantReadingValue(
                     name: point.name,
                     value: point.value,
@@ -521,6 +602,7 @@ struct ProductionMonitoringScreen: View {
                     unitSize: 11.5,
                     numberWeight: violation != nil ? .bold : .medium
                 )
+                .fixedSize(horizontal: true, vertical: false)
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
@@ -533,12 +615,14 @@ struct ProductionMonitoringScreen: View {
     }
 
     private func loadGroups() async {
+        let requestedUnit = app.unit
         centralError = nil
         do {
             let response = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/scadaPic/getlist4Combo.do",
-                ["companyId": app.unit, "type": "1"])
+                ["companyId": requestedUnit, "type": "1"])
             try Task.checkCancellation()
+            guard requestedUnit == app.unit else { return }
             guard let rows = Net.objectRows(response) else {
                 throw APIError.message(Net.message(response, fallback: "监视范围加载失败"))
             }
@@ -548,43 +632,52 @@ struct ProductionMonitoringScreen: View {
                 guard !id.isEmpty, !name.isEmpty, FormOption.showsProcessItem(name) else { return nil }
                 return FormOption(id: id, name: name)
             }
-            groupCache[app.unit] = groups
-            let rememberedGroup = MonitoringSelectionStore.savedGroup(for: app.unit)
+            groupCache[requestedUnit] = groups
+            let rememberedGroup = MonitoringSelectionStore.savedGroup(for: requestedUnit)
             let newGroup: String
-            if groups.contains(where: { $0.id == group }) {
-                newGroup = group
-            } else if !rememberedGroup.isEmpty, groups.contains(where: { $0.id == rememberedGroup }) {
+            if !rememberedGroup.isEmpty, groups.contains(where: { $0.id == rememberedGroup }) {
                 newGroup = rememberedGroup
+            } else if groups.contains(where: { $0.id == group }) {
+                newGroup = group
             } else {
                 newGroup = groups.first?.id ?? ""
             }
             if group == newGroup { await loadGroupPoints(quiet: !centralPoints.isEmpty) }
             else { group = newGroup }
         } catch {
-            if !Task.isCancelled { centralError = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && requestedUnit == app.unit {
+                centralError = error.localizedDescription
+            }
         }
     }
 
     private func loadGroupPoints(quiet: Bool = false) async {
+        let requestedUnit = app.unit
         let requestedGroup = group
         guard !requestedGroup.isEmpty else {
             centralPoints = []
+            loadedCentralGroupKey = ""
             centralLoading = false
             return
         }
-        let cacheKey = "\(app.unit)|\(requestedGroup)"
-        if let cached = centralCache[cacheKey], !cached.isEmpty {
+        let cacheKey = "\(requestedUnit)|\(requestedGroup)"
+        let switchingGroup = loadedCentralGroupKey != cacheKey
+        if switchingGroup {
+            let cached = centralCache[cacheKey] ?? []
             centralPoints = cached
+            loadedCentralGroupKey = cached.isEmpty ? "" : cacheKey
+            centralError = nil
         }
-        let effectiveQuiet = quiet || !centralPoints.isEmpty
+        let hasCurrentData = !centralPoints.isEmpty && !switchingGroup
+        let effectiveQuiet = (quiet || !centralPoints.isEmpty) && (hasCurrentData || !centralPoints.isEmpty)
         if !effectiveQuiet { centralLoading = true; centralError = nil }
-        defer { if requestedGroup == group { centralLoading = false } }
+        defer { if requestedGroup == group && requestedUnit == app.unit { centralLoading = false } }
         do {
             let response = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/scadaPic/getMPointList.do",
-                ["companyId": app.unit, "pid": requestedGroup])
+                ["companyId": requestedUnit, "pid": requestedGroup])
             try Task.checkCancellation()
-            guard requestedGroup == group else { return }
+            guard requestedGroup == group, requestedUnit == app.unit else { return }
             guard let rows = Net.objectRows(response) else {
                 throw APIError.message(Net.message(response, fallback: "测点加载失败"))
             }
@@ -592,11 +685,18 @@ struct ProductionMonitoringScreen: View {
                 makeReading(Net.dict(item["mPoint"]))
             }
             centralPoints = decoded
+            loadedCentralGroupKey = cacheKey
             centralCache[cacheKey] = decoded
             centralError = nil
-            checkThresholdAlarms(decoded)
+            if tab == 0 {
+                checkThresholdAlarms(decoded)
+            }
         } catch {
-            if !Task.isCancelled && (!effectiveQuiet || centralPoints.isEmpty) { centralError = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && requestedGroup == group && requestedUnit == app.unit {
+                if !effectiveQuiet || centralPoints.isEmpty {
+                    centralError = error.localizedDescription
+                }
+            }
         }
     }
 
@@ -660,7 +760,7 @@ struct ProductionMonitoringScreen: View {
                 let updates = Dictionary(decoded.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 points = points.map { updates[$0.id] ?? $0 }
                 error = nil
-                checkThresholdAlarms(points)
+                if tab == 1 { checkThresholdAlarms(points) }
                 return
             }
             if quiet { points = [] }
@@ -672,9 +772,11 @@ struct ProductionMonitoringScreen: View {
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
             more = !rows.isEmpty && (total > 0 ? requestedPage * 20 < total : rows.count == 20)
             error = nil
-            checkThresholdAlarms(points)
+            if tab == 1 { checkThresholdAlarms(points) }
         } catch {
-            if !Task.isCancelled && requestNumber == request && (!quiet || points.isEmpty) { self.error = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && requestNumber == request && (!quiet || points.isEmpty) {
+                self.error = error.localizedDescription
+            }
         }
     }
 
@@ -717,7 +819,9 @@ struct ProductionMonitoringScreen: View {
             sectionsLoaded = true
             if sections.isEmpty { sectionError = "后台未返回可用工艺段。" }
         } catch {
-            if !Task.isCancelled { sectionError = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && app.unit == requestedUnit {
+                sectionError = error.localizedDescription
+            }
         }
     }
 }

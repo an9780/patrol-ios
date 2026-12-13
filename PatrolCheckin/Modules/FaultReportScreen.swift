@@ -3,6 +3,30 @@ import UIKit
 
 // MARK: - 故障上报
 
+@MainActor
+final class FaultReportSectionCache {
+    static let shared = FaultReportSectionCache()
+    private var sectionsByKey: [String: [FormOption]] = [:]
+
+    private func cacheKey(for unit: String) -> String {
+        "\(Net.server)|\(unit)"
+    }
+
+    func sections(for unit: String) -> [FormOption]? {
+        guard !unit.isEmpty else { return nil }
+        return sectionsByKey[cacheKey(for: unit)]
+    }
+
+    func store(_ sections: [FormOption], for unit: String) {
+        guard !unit.isEmpty, !sections.isEmpty else { return }
+        sectionsByKey[cacheKey(for: unit)] = sections
+    }
+
+    func clear() {
+        sectionsByKey.removeAll()
+    }
+}
+
 struct FaultReportScreen: View {
     let patrolRecordID: String
     let unitOverride: String
@@ -33,11 +57,12 @@ struct FaultReportScreen: View {
     @State private var reviewPresentation: PhotoReviewPresentation?
     @State private var pendingBatchReview: [UploadPhotoDraft]?
     @State private var photoSource: PhotoSource?
+    @State private var photoSheetDismissed = true
     @State private var importingPhotoCount = 0
     @State private var uploadedPhotoIDs: Set<UUID> = []
     @State private var uploadProgressText: String?
     @State private var sectionsError: String?
-    @State private var loadingSections = true
+    @State private var loadingSections = false
     @State private var loadedSectionsUnit = ""
     @State private var description: String
     @State private var photos: [UploadPhotoDraft]
@@ -120,6 +145,7 @@ struct FaultReportScreen: View {
             .environmentObject(app)
         }
         .sheet(item: $photoSource, onDismiss: {
+            photoSheetDismissed = true
             presentPendingReviewIfReady()
         }) { source in
             if source == .library {
@@ -148,7 +174,7 @@ struct FaultReportScreen: View {
                 mode: presentation.mode,
                 drafts: presentation.drafts,
                 initialIndex: presentation.initialIndex,
-                lockedIDs: saved ? Set(photos.map(\.id)) : uploadedPhotoIDs,
+                lockedIDs: uploadedPhotoIDs,
                 confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
                 onUpdate: { updated in
                     if presentation.mode == .browseExisting {
@@ -172,8 +198,23 @@ struct FaultReportScreen: View {
                 }
             )
         }
+        .onAppear {
+            if sections.isEmpty, let cached = FaultReportSectionCache.shared.sections(for: targetUnit), !cached.isEmpty {
+                sections = cached
+                loadedSectionsUnit = targetUnit
+                loadingSections = false
+                reconcileSelectedSection()
+            }
+        }
         .task(id: targetUnit) {
             if loadedSectionsUnit == targetUnit && !sections.isEmpty { return }
+            if let cached = FaultReportSectionCache.shared.sections(for: targetUnit), !cached.isEmpty {
+                sections = cached
+                loadedSectionsUnit = targetUnit
+                loadingSections = false
+                reconcileSelectedSection()
+                return
+            }
             loadedSectionsUnit = targetUnit
             await loadSections()
         }
@@ -189,20 +230,26 @@ struct FaultReportScreen: View {
                     HStack(spacing: 6) {
                         Text("工艺段").foregroundColor(C.text)
                         Spacer()
-                        Text(chosenName ?? (initialSectionName.isEmpty ? "请选择" : initialSectionName))
-                            .foregroundColor(chosenName != nil || !initialSectionName.isEmpty ? C.text : C.sub)
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
+                        if loadingSections && sections.isEmpty {
+                            ProgressView()
+                                .scaleEffect(0.75)
+                                .accessibilityLabel("正在读取工艺段")
+                        } else {
+                            Text(chosenName ?? (initialSectionName.isEmpty ? "请选择" : initialSectionName))
+                                .foregroundColor(chosenName != nil || !initialSectionName.isEmpty ? C.text : C.sub)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
                     }
                 }
                 .disabled(loadingSections || sections.isEmpty)
-                if loadingSections { ProgressView("正在读取工艺段") }
                 if let sectionsError {
                     Text(sectionsError).font(.footnote).foregroundStyle(.red)
                     Button("重新读取") { Task { await loadSections() } }
                 }
             }
+            .disabled(busy || saved)
             Section("异常描述") {
                 ZStack(alignment: .topLeading) {
                     TextEditor(text: $description)
@@ -215,6 +262,7 @@ struct FaultReportScreen: View {
                     }
                 }
             }
+            .disabled(busy || saved)
             Section("故障设备") {
                 Button { showEquPicker = true } label: {
                     Label(equipmentId.isEmpty ? "选择故障设备" : "更换故障设备",
@@ -225,6 +273,7 @@ struct FaultReportScreen: View {
                     workOrderValue("设备编号", equipmentCode)
                 }
             }
+            .disabled(busy || saved)
             Section(photos.isEmpty ? "附件" : "附件（已选 \(photos.count) 张，点图可编辑）") {
                 if importingPhotoCount > 0 {
                     HStack(spacing: 8) {
@@ -269,7 +318,7 @@ struct FaultReportScreen: View {
                                     .buttonStyle(.borderless)
                                     .accessibilityLabel("查看并编辑附件 \(index + 1)")
                                     .contextMenu {
-                                        if !saved && !isUploaded {
+                                        if !isUploaded {
                                             Button {
                                                 reviewPresentation = PhotoReviewPresentation(
                                                     mode: .browseExisting,
@@ -284,7 +333,7 @@ struct FaultReportScreen: View {
                                             }
                                         }
                                     }
-                                    if !saved && !isUploaded {
+                                    if !isUploaded {
                                         Button {
                                             Haptics.selection()
                                             photos.removeAll { $0.id == draft.id }
@@ -294,43 +343,60 @@ struct FaultReportScreen: View {
                                                 .symbolRenderingMode(.palette)
                                                 .foregroundStyle(.white, Color.black.opacity(0.68))
                                                 .background(Circle().fill(Color.black.opacity(0.25)).padding(2))
+                                                .frame(width: 28, height: 28)
+                                                .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.borderless)
-                                        .offset(x: 5, y: -5)
+                                        .offset(x: 6, y: -6)
                                         .accessibilityLabel("删除附件 \(index + 1)")
                                     }
                                 }
-                                .padding(.top, 5)
-                                .padding(.trailing, 5)
+                                .padding(.top, 8)
+                                .padding(.trailing, 8)
                             }
                         }
                     }
                 }
                 Menu {
-                    Button { photoSource = .library } label: {
+                    Button {
+                        photoSheetDismissed = false
+                        photoSource = .library
+                    } label: {
                         Label("从相册选择", systemImage: "photo.on.rectangle")
                     }
                     if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                        Button { photoSource = .camera } label: { Label("拍照", systemImage: "camera") }
+                        Button {
+                            photoSheetDismissed = false
+                            photoSource = .camera
+                        } label: { Label("拍照", systemImage: "camera") }
                     }
                 } label: {
                     Label("添加附件", systemImage: "plus.circle")
                         .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
                 }
-                .disabled(importingPhotoCount > 0)
+                .disabled(busy || importingPhotoCount > 0)
             }
-            if let message { Text(message).font(.footnote).foregroundStyle(.red) }
         }
         .hideScrollBackground()
         .background(C.bg)
         .softScrollEdges(.bottom)
-        .disabled(busy || saved)
+        .disabled(busy)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            workOrderSubmit(uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : (saved ? "重试上传附件" : "提交上报")), busy: busy) {
-                Task { await submit() }
+            VStack(spacing: 4) {
+                if let message {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(C.dangerRed)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 6)
+                }
+                workOrderSubmit(uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : (saved ? "重试上传附件" : "提交上报")), busy: busy) {
+                    Task { await submit() }
+                }
+                .disabled(busy || importingPhotoCount > 0 || (!saved && (description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                               || sectionId.isEmpty)))
             }
-            .disabled(busy || importingPhotoCount > 0 || (!saved && (description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                           || sectionId.isEmpty)))
         }
     }
 
@@ -342,13 +408,13 @@ struct FaultReportScreen: View {
         }
         guard !deduped.accepted.isEmpty else { return }
         pendingBatchReview = deduped.accepted
-        if photoSource == nil {
+        if photoSource == nil && photoSheetDismissed {
             presentPendingReviewIfReady()
         }
     }
 
     private func presentPendingReviewIfReady() {
-        guard photoSource == nil, reviewPresentation == nil,
+        guard photoSource == nil, photoSheetDismissed, reviewPresentation == nil,
               let batch = pendingBatchReview, !batch.isEmpty else { return }
         pendingBatchReview = nil
         reviewPresentation = PhotoReviewPresentation(mode: .confirmBatch, drafts: batch, initialIndex: 0)
@@ -374,18 +440,25 @@ struct FaultReportScreen: View {
                 guard !id.isEmpty, !name.isEmpty, FormOption.showsProcessItem(name) else { return nil }
                 return FormOption(id: id, name: name)
             }
-            if !sections.contains(where: { $0.id == sectionId }) {
-                if !initialSectionName.isEmpty,
-                   let byName = sections.first(where: { $0.name == initialSectionName }) {
-                    sectionId = byName.id
-                } else {
-                    sectionId = ""
-                    if equipmentId.isEmpty { clearEquipment() }
-                }
+            if !sections.isEmpty {
+                FaultReportSectionCache.shared.store(sections, for: targetUnit)
             }
+            reconcileSelectedSection()
             if sections.isEmpty { sectionsError = "当前厂区暂无可选工艺段" }
         } catch {
             if !Task.isCancelled { sectionsError = error.localizedDescription }
+        }
+    }
+
+    private func reconcileSelectedSection() {
+        if !sections.contains(where: { $0.id == sectionId }) {
+            if !initialSectionName.isEmpty,
+               let byName = sections.first(where: { $0.name == initialSectionName }) {
+                sectionId = byName.id
+            } else {
+                sectionId = ""
+                if equipmentId.isEmpty { clearEquipment() }
+            }
         }
     }
 
@@ -454,6 +527,7 @@ struct FaultReportScreen: View {
                 uploadedPhotoIDs.insert(draft.id)
             }
             uploadProgressText = nil
+            app.faultListRevision += 1
             Haptics.success()
             app.show("异常上报成功")
             dismiss()

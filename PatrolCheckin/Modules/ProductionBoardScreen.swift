@@ -210,11 +210,12 @@ struct ProductionBoardScreen: View {
     @State private var loadID = UUID()
     @State private var selectedHistory: HistoryTarget?
     @State private var lastLoadedKey = ""
+    @State private var lastForegroundRefresh = 0
 
     var body: some View {
         VStack(spacing: 0) {
             if embedded {
-                BlueHeader(title: "生产监视", trailing: AnyView(unitSwitchMenu))
+                BlueHeader(title: "生产监视", trailing: app.orgUnits.count > 1 ? AnyView(unitSwitchMenu) : nil)
             } else {
                 BlueHeader(title: "生产看板", back: { dismiss() })
             }
@@ -250,6 +251,8 @@ struct ProductionBoardScreen: View {
                                     Text(badge)
                                         .font(.caption2.weight(.semibold))
                                         .foregroundStyle(C.bar)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
                                         .background(C.bar.opacity(0.10), in: Capsule())
@@ -260,14 +263,26 @@ struct ProductionBoardScreen: View {
                     }
                     .padding(.vertical, 2)
                 }
-                if loading { ProgressView("正在读取看板数据") }
-                else if let message {
-                    Text(message).foregroundStyle(.secondary)
-                    Button("重试") { Task { await load() } }
-                } else if groups.isEmpty {
-                    Text(kind == .flow ? "当前厂区暂未返回水量数据" : "当前厂区暂未返回\(kind.rawValue)数据")
-                        .foregroundStyle(.secondary)
-                    Button("重试") { Task { await load() } }
+                if loading && groups.isEmpty {
+                    HStack {
+                        Spacer()
+                        ProgressView("正在读取看板数据")
+                        Spacer()
+                    }
+                    .padding(.vertical, 16)
+                } else if let message {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(message).foregroundStyle(.secondary)
+                        Button("重试") { Task { await load() } }
+                            .buttonStyle(.bordered)
+                    }
+                } else if !loading && groups.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(kind == .flow ? "当前厂区暂未返回水量数据" : "当前厂区暂未返回\(kind.rawValue)数据")
+                            .foregroundStyle(.secondary)
+                        Button("重试") { Task { await load() } }
+                            .buttonStyle(.bordered)
+                    }
                 }
                 if kind == .flow && !loading && !groups.isEmpty {
                     Text(snapshot
@@ -329,7 +344,7 @@ struct ProductionBoardScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .softScrollEdges(.vertical)
-            .refreshable { await load() }
+            .refreshable { await load(quiet: !groups.isEmpty) }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
@@ -343,9 +358,13 @@ struct ProductionBoardScreen: View {
         }
         .task(id: [app.unit, kind.rawValue, fromDay, throughDay, String(app.foregroundRefresh)]) {
             let key = "\(app.unit)|\(kind.rawValue)|\(fromDay)|\(throughDay)|\(app.foregroundRefresh)"
-            if !groups.isEmpty && lastLoadedKey == key { return }
+            if !groups.isEmpty && message == nil && lastLoadedKey == key { return }
+            let foregroundOnly = app.foregroundRefresh != lastForegroundRefresh
+                && lastLoadedKey.hasPrefix("\(app.unit)|\(kind.rawValue)|\(fromDay)|\(throughDay)|")
+                && !groups.isEmpty
+            lastForegroundRefresh = app.foregroundRefresh
             lastLoadedKey = key
-            await load()
+            await load(quiet: foregroundOnly)
         }
     }
 
@@ -386,22 +405,29 @@ struct ProductionBoardScreen: View {
         let first = calendar.startOfDay(for: start)
         let last = calendar.startOfDay(for: end)
         let nextDay = calendar.date(byAdding: .day, value: 1, to: last) ?? last.addingTimeInterval(86_400)
-        return DateInterval(start: first, end: max(first, nextDay.addingTimeInterval(-1)))
+        let rawEnd = nextDay.addingTimeInterval(-1)
+        let now = Date()
+        let clampedEnd = calendar.isDateInToday(end) ? min(now, rawEnd) : rawEnd
+        return DateInterval(start: first, end: max(first, clampedEnd))
     }
 
-    private func load() async {
+    private func load(quiet: Bool = false) async {
         let id = UUID()
         loadID = id
-        groups = []
+        if !quiet {
+            groups = []
+            snapshot = false
+        }
         message = nil
-        snapshot = false
         let unit = app.unit
         let selectedKind = kind
         let from = fromDay
         let through = throughDay
-        loading = !unit.isEmpty && (selectedKind != .flow || from <= through)
+        let validInput = !unit.isEmpty && (selectedKind != .flow || from <= through)
+        if !quiet { loading = validInput }
         defer { if loadID == id { loading = false } }
-        guard loading else {
+        guard validInput else {
+            groups = []
             message = unit.isEmpty ? "请选择厂区" : "结束日期需等于或晚于开始日期"
             return
         }
@@ -416,7 +442,8 @@ struct ProductionBoardScreen: View {
                     qualityReadError = error.localizedDescription
                 }
                 try Task.checkCancellation()
-                guard loadID == id, groups.isEmpty else { return }
+                guard loadID == id else { return }
+                if !groups.isEmpty && qualityReadError == nil { return }
             }
             if selectedKind == .flow {
                 async let plantReadingsTask: [HomePlantReadings.Category: [HomePlantReadings.Reading]]? = {
@@ -470,7 +497,11 @@ struct ProductionBoardScreen: View {
                 if result.isEmpty { message = qualityReadError }
             }
         } catch {
-            if !Task.isCancelled, loadID == id { message = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && loadID == id {
+                if !quiet || groups.isEmpty {
+                    message = error.localizedDescription
+                }
+            }
         }
     }
 

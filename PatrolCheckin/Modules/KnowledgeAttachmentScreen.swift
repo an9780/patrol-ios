@@ -7,6 +7,7 @@ struct KnowledgeAttachmentScreen: View {
     let title: String
     @State private var attachments: [Attachment] = []
     @State private var loading = true
+    @State private var hasLoaded = false
     @State private var downloadingPath: String?
     @State private var downloadedCache: [String: URL] = [:]
     @State private var error: String?
@@ -24,23 +25,24 @@ struct KnowledgeAttachmentScreen: View {
         VStack(spacing: 0) {
             BlueHeader(title: title, back: { dismiss() })
             List {
-                if loading { ProgressView("正在读取附件") }
+                if loading && !hasLoaded && attachments.isEmpty { ProgressView("正在读取附件") }
                 if let error = error {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(error).foregroundColor(.red)
+                        Text(error).foregroundColor(C.dangerRed)
                         Button("重试") { Task { await load() } }
+                            .buttonStyle(.bordered)
                     }
                 }
                 if let downloadError = downloadError {
                     HStack(spacing: 8) {
-                        Text(downloadError).font(.footnote).foregroundColor(.red)
+                        Text(downloadError).font(.footnote).foregroundColor(C.dangerRed)
                         Spacer()
                         Button("关闭") { self.downloadError = nil }
                             .font(.footnote)
                             .foregroundColor(C.sub)
                     }
                 }
-                if !loading && error == nil && attachments.isEmpty {
+                if !loading && hasLoaded && error == nil && attachments.isEmpty {
                     Text("暂无附件").foregroundColor(.secondary)
                 }
                 ForEach(attachments) { file in
@@ -76,12 +78,12 @@ struct KnowledgeAttachmentScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .softScrollEdges(.vertical)
-            .refreshable { await load() }
+            .refreshable { await load(quiet: hasLoaded) }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .task(id: documentID) {
-            if !attachments.isEmpty && loadedDocID == documentID { return }
+            if hasLoaded && loadedDocID == documentID && error == nil { return }
             loadedDocID = documentID
             await load()
         }
@@ -101,12 +103,13 @@ struct KnowledgeAttachmentScreen: View {
         }
     }
 
-    private func load() async {
-        loading = true
+    private func load(quiet: Bool = false) async {
+        if !quiet || !hasLoaded { loading = true }
         error = nil
         defer { loading = false }
         do {
             let raw = try await Net.shared.getQuery("SIPAIIS_LIBRARY/knowledge/browse", ["id": documentID])
+            try Task.checkCancellation()
             let root = Net.dict(raw)
             guard Net.isOK(raw), let result = root["result"] else {
                 throw APIError.message("读取文档附件失败")
@@ -136,8 +139,9 @@ struct KnowledgeAttachmentScreen: View {
                 }
                 return Attachment(id: index, name: displayName, path: path)
             }
+            hasLoaded = true
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) { self.error = error.localizedDescription }
         }
     }
 

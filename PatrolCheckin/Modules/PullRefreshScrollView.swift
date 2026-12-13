@@ -24,18 +24,14 @@ struct PullRefreshScrollView<Content: View>: View {
             .softScrollEdges(.vertical)
             .refreshable { await refresh() }
         } else if #available(iOS 16.0, *) {
-            if centerShortContent {
-                GeometryReader { viewport in
-                    ScrollView {
-                        VStack(spacing: 0, content: content)
-                            .frame(maxWidth: .infinity, minHeight: viewport.size.height, alignment: .center)
-                    }
-                    .refreshable { await refresh() }
-                }
-            } else {
+            GeometryReader { viewport in
                 ScrollView {
                     VStack(spacing: 0, content: content)
-                        .frame(maxWidth: .infinity, alignment: .top)
+                        .frame(
+                            maxWidth: .infinity,
+                            minHeight: centerShortContent ? viewport.size.height : nil,
+                            alignment: centerShortContent ? .center : .top
+                        )
                 }
                 .refreshable { await refresh() }
             }

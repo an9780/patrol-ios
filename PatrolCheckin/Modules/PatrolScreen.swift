@@ -145,6 +145,7 @@ final class PatrolStore: ObservableObject {
         loadRequestID = reqID
         if loadedUnit != unit || loadedDate != date {
             shifts = []
+            updatedAt = nil
             loadedUnit = unit
             loadedDate = date
         }
@@ -200,7 +201,9 @@ final class PatrolStore: ObservableObject {
             updatedAt = Date()
             Task { await UserDirectoryCache.shared.ensureLoaded() }
         } catch {
-            if !Task.isCancelled && loadRequestID == reqID { self.error = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && loadRequestID == reqID {
+                self.error = error.localizedDescription
+            }
         }
     }
 
@@ -427,10 +430,11 @@ struct PatrolScreen: View {
     }
     @State private var tabIndex = 0        // 0=日常 1=临时
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
-    @State private var tabDragOffset: CGFloat = 0
+    @GestureState private var tabDragOffset: CGFloat = 0
     @State private var listVisible = false
     @State private var didPullToRefresh = false
     @State private var selectedShiftID: String?
+    @State private var lastLoadedKey = ""
 
     var body: some View {
         Group {
@@ -440,13 +444,11 @@ struct PatrolScreen: View {
                 taskList
             }
         }
-        .task(id: app.unit) {
-            if store.shifts.isEmpty || store.error != nil {
-                await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit)
-            }
-        }
-        .onChange(of: app.unit) { newUnit in
-            Task { await store.load(unit: newUnit, date: app.date, isAggregate: app.isAggregateUnit) }
+        .task(id: "\(app.unit)|\(app.date)") {
+            let key = "\(app.unit)|\(app.date)"
+            if store.updatedAt != nil && store.error == nil && lastLoadedKey == key { return }
+            lastLoadedKey = key
+            await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit)
         }
         .onChange(of: app.foregroundRefresh) { _ in
             guard listVisible else { return }
@@ -526,14 +528,24 @@ struct PatrolScreen: View {
             // 列表
             TimelineView(.everyMinute) { clock in
                 List {
-                    if store.loading && store.shifts.isEmpty {
-                        ProgressView().frame(maxWidth: .infinity)
+                    if store.loading && store.updatedAt == nil && store.shifts.isEmpty {
+                        WorkOrderSkeletonList(horizontalPadding: 0, topPadding: 4)
+                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
                             .listRowSeparator(.hidden)
                             .listRowBackground(shiftListRowBackground)
                     } else if visibleShifts.isEmpty {
-                        EmptyHint(text: store.error ?? "暂无任务")
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(shiftListRowBackground)
+                        VStack(spacing: 10) {
+                            EmptyHint(text: store.error ?? "暂无任务")
+                            if store.error != nil {
+                                Button("重试") {
+                                    Task { await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit) }
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(shiftListRowBackground)
                     } else if let error = store.error {
                         Text(error).font(.footnote).foregroundColor(C.sub)
                             .listRowSeparator(.hidden)
@@ -585,14 +597,13 @@ struct PatrolScreen: View {
             let baseOffset: CGFloat = tabIndex == 0 ? 0 : halfWidth
             let clampedOffset = min(max(baseOffset + tabDragOffset, 0), halfWidth)
             let dragSwitch = DragGesture(minimumDistance: 6)
-                .onChanged { value in
-                    tabDragOffset = value.translation.width
+                .updating($tabDragOffset) { value, state, _ in
+                    state = value.translation.width
                 }
                 .onEnded { value in
                     let projected = baseOffset + value.predictedEndTranslation.width * 0.45
                     let next = projected >= halfWidth * 0.5 ? 1 : 0
                     withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
-                        tabDragOffset = 0
                         if tabIndex != next {
                             Haptics.selection()
                             tabIndex = next
@@ -688,6 +699,8 @@ struct PatrolScreen: View {
                     Text(phase.rawValue)
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundColor(accent)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .frame(height: 24)
                         .padding(.horizontal, 11)
                         .background(accent.opacity(0.13), in: Capsule())
@@ -765,6 +778,7 @@ struct PatrolDetailScreen: View {
 
     @State private var showRemarks = false
     @State private var quickPhotoSource: QuickPhotoSource?
+    @State private var photoSheetDismissed = true
     @State private var pendingPhotoReview: [UploadPhotoDraft]?
     @State private var activePhotoReview: PhotoReviewBatch?
     @State private var uploadedPhotoHistory: [UploadPhotoDraft] = []
@@ -867,7 +881,7 @@ struct PatrolDetailScreen: View {
             )
 
             // 点位区（顶部圆角 14，深色/浅色自适应）
-            ScrollView {
+            PullRefreshScrollView(refresh: { await loadDetails(quiet: !(s?.points.isEmpty ?? true)) }) {
                 if let s, !s.points.isEmpty {
                     let remaining = max(0, s.points.count - s.doneCount)
                     let ratio = Double(s.doneCount) / Double(max(1, s.points.count))
@@ -907,10 +921,18 @@ struct PatrolDetailScreen: View {
                     .padding(.top, 10)
                     .padding(.bottom, 2)
                 }
-                if loadingDetails {
-                    ProgressView().padding()
+                if loadingDetails && (s?.points.isEmpty != false) {
+                    ProgressView().padding(.vertical, 28)
                 } else if let error = detailsError {
-                    Button("点位加载失败：\(error) · 重试") { Task { await loadDetails() } }.padding()
+                    VStack(spacing: 8) {
+                        Text("点位加载失败：\(error)")
+                            .font(.footnote)
+                            .foregroundStyle(C.errorText)
+                            .multilineTextAlignment(.center)
+                        Button("重试") { Task { await loadDetails() } }
+                            .buttonStyle(.bordered)
+                    }
+                    .padding()
                 } else if s?.points.isEmpty != false {
                     EmptyHint(text: "暂无巡检点")
                 }
@@ -927,7 +949,6 @@ struct PatrolDetailScreen: View {
                 .padding(.horizontal, 5)
                 .padding(.top, 6)
             }
-            .refreshable { await loadDetails() }
             .softScrollEdges(.bottom)
             .background(
                 RoundCorners(corners: [.topLeft, .topRight], radius: 14)
@@ -968,6 +989,7 @@ struct PatrolDetailScreen: View {
             FaultReportScreen(patrolRecordID: shiftId).environmentObject(app)
         }
         .sheet(item: $quickPhotoSource, onDismiss: {
+            photoSheetDismissed = true
             presentPendingPhotoReviewIfReady()
         }) { source in
             if source == .camera {
@@ -1016,13 +1038,17 @@ struct PatrolDetailScreen: View {
         .animation(.easeInOut(duration: 0.18), value: showRemarks)
     }
 
-    private func loadDetails() async {
-        loadingDetails = true
+    private func loadDetails(quiet: Bool = false) async {
+        if !quiet || shift?.points.isEmpty != false {
+            loadingDetails = true
+        }
         detailsError = nil
         defer { loadingDetails = false }
         do { try await store.loadDetail(shiftId) }
         catch {
-            if !Task.isCancelled { detailsError = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) {
+                detailsError = error.localizedDescription
+            }
         }
     }
 
@@ -1116,6 +1142,7 @@ struct PatrolDetailScreen: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(C.text)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
                 .padding(.top, 6)
                 .padding(.horizontal, 6)
@@ -1136,8 +1163,10 @@ struct PatrolDetailScreen: View {
 
                 HStack(spacing: 5) {
                     if submitting { ProgressView().scaleEffect(0.65) }
-                    Text(submitting ? "正在打卡…" : (p.isDone || canCheckIn ? p.dateLine : pointStatus))
+                    let doneFooter = p.timeText.isEmpty ? "已巡检" : p.timeText
+                    Text(submitting ? "正在打卡…" : (p.isDone ? doneFooter : (canCheckIn ? "待巡检" : pointStatus)))
                         .font(.system(size: 12, weight: p.isDone ? .medium : .regular))
+                        .monospacedDigit()
                         .foregroundColor(p.isDone ? C.bar : C.pointArea)
                         .lineLimit(1)
                 }
@@ -1220,6 +1249,8 @@ struct PatrolDetailScreen: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundColor(C.sub)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清除待传照片")
@@ -1240,13 +1271,13 @@ struct PatrolDetailScreen: View {
         }
         guard !deduped.accepted.isEmpty else { return }
         pendingPhotoReview = deduped.accepted
-        if quickPhotoSource == nil {
+        if quickPhotoSource == nil && photoSheetDismissed {
             presentPendingPhotoReviewIfReady()
         }
     }
 
     private func presentPendingPhotoReviewIfReady() {
-        guard quickPhotoSource == nil, activePhotoReview == nil,
+        guard quickPhotoSource == nil, photoSheetDismissed, activePhotoReview == nil,
               let batch = pendingPhotoReview, !batch.isEmpty else { return }
         pendingPhotoReview = nil
         activePhotoReview = PhotoReviewBatch(drafts: batch)
@@ -1268,18 +1299,24 @@ struct PatrolDetailScreen: View {
             uploadedPhotoHistory.append(contentsOf: result.uploadedDrafts)
             uploadedPhotoCount += result.uploadedDrafts.count
         }
+        let uploadedIDs = Set(result.uploadedDrafts.map(\.id))
+        var mergedFailed = failedUploadPhotos.filter { !uploadedIDs.contains($0.id) }
+        var existingFailedIDs = Set(mergedFailed.map(\.id))
+        for item in result.remaining where existingFailedIDs.insert(item.id).inserted {
+            mergedFailed.append(item)
+        }
+        failedUploadPhotos = mergedFailed
+
         if let error = result.error {
-            failedUploadPhotos = result.remaining
             photoUploadError = error.localizedDescription
             let doneCount = result.uploadedDrafts.count
             if doneCount > 0 {
-                app.show("已上传 \(doneCount) 张，剩余 \(result.remaining.count) 张可一键续传")
+                app.show("已上传 \(doneCount) 张，剩余 \(mergedFailed.count) 张可一键续传")
             } else {
                 app.show("照片上传失败，可一键重试")
             }
         } else {
-            failedUploadPhotos = []
-            photoUploadError = nil
+            photoUploadError = mergedFailed.isEmpty ? nil : photoUploadError
             Haptics.success()
             app.show("已补充 \(result.uploadedDrafts.count) 张现场照片 ✓")
         }
@@ -1404,12 +1441,14 @@ struct PatrolDetailScreen: View {
         Menu {
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
                 Button {
+                    photoSheetDismissed = false
                     quickPhotoSource = .camera
                 } label: {
                     Label("拍照并预览编辑", systemImage: "camera")
                 }
             }
             Button {
+                photoSheetDismissed = false
                 quickPhotoSource = .library
             } label: {
                 Label("从相册选择并编辑", systemImage: "photo.on.rectangle.angled")

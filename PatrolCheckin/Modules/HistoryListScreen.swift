@@ -25,15 +25,19 @@ private enum AbnormalHistoryStatus: String, CaseIterable, Identifiable {
 final class HistoryStore: ObservableObject {
     @Published var rows: [[String: Any]] = []
     @Published var loading = false
+    @Published private(set) var loadingMore = false
     @Published var error: String?
     @Published private(set) var hasMore = false
     @Published private(set) var updatedAt: Date?
+    @Published private(set) var hasLoadedCurrent = false
     private var page = 0
     private var requestNumber = 0
     private let pageSize = 20
     private var filter: Filter?
+    private var cache: [Filter: [[String: Any]]] = [:]
+    private var cacheDates: [Filter: Date] = [:]
 
-    private struct Filter: Equatable {
+    private struct Filter: Equatable, Hashable {
         let unit: String
         let abnormal: Bool
         let status: String
@@ -46,13 +50,27 @@ final class HistoryStore: ObservableObject {
         let nextFilter = Filter(unit: unit, abnormal: abnormal, status: status)
         if filter != nextFilter {
             filter = nextFilter
-            rows = []
-            page = 0
+            if let cached = cache[nextFilter] {
+                rows = cached
+                hasLoadedCurrent = true
+                updatedAt = cacheDates[nextFilter]
+            } else {
+                rows = []
+                hasLoadedCurrent = false
+                updatedAt = nil
+            }
+            page = rows.isEmpty ? 0 : 1
             hasMore = false
         }
         loading = true
+        if nextPage { loadingMore = true }
         error = nil
-        defer { if request == requestNumber { loading = false } }
+        defer {
+            if request == requestNumber {
+                loading = false
+                loadingMore = false
+            }
+        }
         let requestedPage = nextPage ? page + 1 : 1
         var parameters = ["page": String(requestedPage), "rows": String(pageSize), "search_name": ""]
         let path: String
@@ -85,7 +103,11 @@ final class HistoryStore: ObservableObject {
                 })
             } else {
                 rows = received
-                updatedAt = Date()
+                cache[nextFilter] = received
+                let now = Date()
+                cacheDates[nextFilter] = now
+                updatedAt = now
+                hasLoadedCurrent = true
             }
             page = requestedPage
             let total = max(Net.int(root, "total"), Net.int(nested, "total"))
@@ -142,18 +164,19 @@ struct HistoryListScreen: View {
         .task(id: "\(app.unit)|\(status.rawValue)|\(app.foregroundRefresh)") {
             Task { await userDirectory.ensureLoaded() }
             let key = "\(app.unit)|\(status.rawValue)|\(app.foregroundRefresh)"
-            if !store.rows.isEmpty && lastLoadedKey == key { return }
+            if store.hasLoadedCurrent && store.error == nil && lastLoadedKey == key { return }
             lastLoadedKey = key
             await reload()
         }
     }
 
     private var records: some View {
-        PullRefreshScrollView(updatedAt: store.updatedAt,
-                              centerShortContent: store.rows.isEmpty,
-                              refresh: { await reload() }) {
-            if store.loading && store.rows.isEmpty {
-                ProgressView()
+        let showInitialLoading = store.loading && !store.hasLoadedCurrent && store.rows.isEmpty
+        return PullRefreshScrollView(updatedAt: store.updatedAt,
+                                     centerShortContent: !showInitialLoading && store.rows.isEmpty,
+                                     refresh: { await reload() }) {
+            if showInitialLoading {
+                WorkOrderSkeletonList(topPadding: 10)
             } else if store.rows.isEmpty {
                 VStack {
                     EmptyHint(text: store.error ?? "暂无历史记录")
@@ -185,7 +208,7 @@ struct HistoryListScreen: View {
                             }
                         }
                     }
-                    if store.loading { ProgressView().padding() }
+                    if store.loadingMore { ProgressView().padding() }
                     if let error = store.error {
                         Text(error).font(.footnote).foregroundColor(C.sub)
                     }
@@ -262,10 +285,12 @@ struct HistoryListScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
 
-            WorkOrderIssuerLine(label: "上报", info: issuer)
-                .padding(.horizontal, 12)
-                .frame(minHeight: 34)
-                .background(C.cardBg)
+            if !issuer.isEmpty {
+                WorkOrderIssuerLine(label: "上报", info: issuer)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 34)
+                    .background(C.cardBg)
+            }
         }
         .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         .elevatedCard(cornerRadius: 13)

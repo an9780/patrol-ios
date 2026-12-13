@@ -7,15 +7,20 @@ import SwiftUI
 final class AlarmStore: ObservableObject {
     @Published var rows: [[String: Any]] = []
     @Published var loading = false
+    @Published private(set) var loadingMore = false
     @Published var error: String?
     @Published private(set) var hasMore = false
     @Published private(set) var updatedAt: Date?
     private var page = 0
     private var requestNumber = 0
     private var filters: [String: String] = [:]
+    private var coreFilters: [String: String] = [:]
+    private var lastEndTime: String = ""
     private var knownAlarmKeys: Set<String> = []
     private var seeded = false
     private let pageSize = 50
+
+    var loadedPageCount: Int { page }
 
     nonisolated static func displayTime(_ row: [String: Any]) -> String {
         let primary = Net.str(row, "alarmTime")
@@ -46,17 +51,26 @@ final class AlarmStore: ObservableObject {
             return
         }
         let format = Self.dateTimeFormatter
-        let nextFilters = ["unitId": unit, "rows": String(pageSize), "sort": "insdt", "order": "desc",
-                           "stdt": format.string(from: start) + ":00", "eddt": format.string(from: end) + ":59",
-                           "alarmLevel": level, "alarmType": category, "subscription": "",
-                           "describe": query.trimmingCharacters(in: .whitespacesAndNewlines)]
+        let nextEddt = format.string(from: end) + ":59"
+        let nextCore = ["unitId": unit, "rows": String(pageSize), "sort": "insdt", "order": "desc",
+                        "stdt": format.string(from: start) + ":00",
+                        "alarmLevel": level, "alarmType": category, "subscription": "",
+                        "describe": query.trimmingCharacters(in: .whitespacesAndNewlines)]
+        var nextFilters = nextCore
+        nextFilters["eddt"] = nextEddt
+        let isForwardSlideOnly = (coreFilters == nextCore && !lastEndTime.isEmpty && nextEddt >= lastEndTime)
         if filters != nextFilters {
             filters = nextFilters
-            page = 0
-            rows = []
-            hasMore = false
-            knownAlarmKeys = []
-            seeded = false
+            coreFilters = nextCore
+            lastEndTime = nextEddt
+            if !isForwardSlideOnly {
+                page = 0
+                rows = []
+                hasMore = false
+                updatedAt = nil
+                knownAlarmKeys = []
+                seeded = false
+            }
         }
         requestNumber += 1
         await loadPage(1, request: requestNumber)
@@ -72,8 +86,14 @@ final class AlarmStore: ObservableObject {
         var parameters = filters
         parameters["page"] = String(nextPage)
         loading = true
+        if nextPage > 1 { loadingMore = true }
         error = nil
-        defer { if requestNumber == request { loading = false } }
+        defer {
+            if requestNumber == request {
+                loading = false
+                loadingMore = false
+            }
+        }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/scadaAlarm/getAlarmListByCache.do", parameters)
@@ -106,7 +126,9 @@ final class AlarmStore: ObservableObject {
             let count = total.flatMap { Int(String(describing: $0)) }
             hasMore = !received.isEmpty && (count.map { nextPage * pageSize < $0 } ?? (received.count == pageSize))
         } catch {
-            if !Task.isCancelled && requestNumber == request { self.error = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && requestNumber == request {
+                self.error = error.localizedDescription
+            }
         }
     }
 
@@ -156,6 +178,7 @@ struct AlarmScreen: View {
     @State private var showConfirmation = false
     @State private var confirmingID: String?
     @State private var confirmationError: String?
+    @State private var lastLoadedKey = ""
 
     private func categoryName(_ row: [String: Any]) -> String {
         let levelOne = Net.str(row, "alarmTypeLv1")
@@ -172,8 +195,26 @@ struct AlarmScreen: View {
         return store.rows.filter { Net.str($0, "status") == statusFilter }
     }
 
+    private struct AlarmRowItem: Identifiable {
+        let id: String
+        let index: Int
+        let row: [String: Any]
+    }
+
+    private var filteredRowItems: [AlarmRowItem] {
+        var seen = Set<String>()
+        return filteredRows.enumerated().map { idx, row in
+            let rawID = Net.str(row, "id")
+            let base = rawID.isEmpty ? "alarm-\(AlarmStore.displayTime(row))-\(idx)" : rawID
+            let uniqueID = seen.insert(base).inserted ? base : "\(base)-\(idx)"
+            return AlarmRowItem(id: uniqueID, index: idx, row: row)
+        }
+    }
+
     private func reload() async {
-        await store.load(unit: app.unit, start: start, end: end, query: query, level: level,
+        confirmationError = nil
+        let effectiveEnd = DateRangeBar.calendar.isDateInToday(end) ? max(end, Date()) : end
+        await store.load(unit: app.unit, start: start, end: effectiveEnd, query: query, level: level,
                          category: category.rawValue)
     }
 
@@ -201,16 +242,19 @@ struct AlarmScreen: View {
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.white.opacity(0.75))
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("清除搜索")
                         }
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
+                    .padding(.vertical, 5)
                     .liquidGlassVividHeader(in: Capsule(), interactive: true, fillOpacity: 0.16)
                     .environment(\.colorScheme, .dark)
                     Button {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                         Task { await reload() }
                     } label: {
                         HeaderGlassPill {
@@ -237,7 +281,7 @@ struct AlarmScreen: View {
                 }
             }
             DateRangeBar(start: $start, end: $end, includesTime: true)
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 if app.orgUnits.count > 1 {
                     Menu {
                         ForEach(app.orgUnits) { node in
@@ -263,8 +307,8 @@ struct AlarmScreen: View {
                                 .font(.system(size: 9, weight: .semibold))
                         }
                         .foregroundStyle(C.bar)
-                        .padding(.horizontal, 10)
-                        .frame(maxWidth: 118, minHeight: 36)
+                        .padding(.horizontal, 9)
+                        .frame(maxWidth: 100, minHeight: 36)
                         .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
                     }
                 }
@@ -292,7 +336,7 @@ struct AlarmScreen: View {
             .padding(.bottom, 6)
             Picker("报警状态", selection: $statusFilter) {
                 Text("全部").tag("")
-                Text(unconfirmedCount > 0 ? "报警中 \(unconfirmedCount)" : "报警中").tag("0")
+                Text(unconfirmedCount > 99 ? "报警中 99+" : (unconfirmedCount > 0 ? "报警中 \(unconfirmedCount)" : "报警中")).tag("0")
                 Text("已确认").tag("1")
                 Text("已恢复").tag("2")
             }
@@ -302,17 +346,19 @@ struct AlarmScreen: View {
             .padding(.bottom, 6)
             .onChange(of: statusFilter) { _ in Haptics.selection() }
             if let error = store.error, !store.rows.isEmpty {
-                Text(error).font(.footnote).foregroundColor(.red)
+                Text(error).font(.footnote).foregroundColor(C.dangerRed).padding(.horizontal, 12)
             }
             if let confirmationError {
-                Text(confirmationError).font(.footnote).foregroundStyle(.red).padding(.horizontal)
+                Text(confirmationError).font(.footnote).foregroundStyle(C.dangerRed).padding(.horizontal, 12)
             }
+            let showInitialLoading = store.loading && store.updatedAt == nil && store.rows.isEmpty
+            let items = filteredRowItems
             PullRefreshScrollView(updatedAt: store.updatedAt,
-                                  centerShortContent: filteredRows.isEmpty,
+                                  centerShortContent: !showInitialLoading && items.isEmpty,
                                   refresh: { await reload() }) {
-                if store.loading && store.rows.isEmpty {
-                    ProgressView()
-                } else if filteredRows.isEmpty {
+                if showInitialLoading {
+                    WorkOrderSkeletonList()
+                } else if items.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "bell.slash").font(.largeTitle)
                             .foregroundColor(C.grayText.opacity(0.6))
@@ -325,26 +371,26 @@ struct AlarmScreen: View {
                             .padding(.horizontal, 16)
                         if store.error != nil {
                             Button("重试") { Task { await reload() } }
+                                .buttonStyle(.bordered)
                         } else if store.hasMore && !statusFilter.isEmpty {
                             Button(store.loading ? "加载中…" : "继续加载更多") {
                                 Task { await store.loadMore() }
                             }
+                            .buttonStyle(.bordered)
                             .disabled(store.loading)
                         }
                     }
                 } else {
                     LazyVStack(spacing: 0) {
-                        ForEach(filteredRows.indices, id: \.self) { idx in
-                            let d = filteredRows[idx]
-                            alarmRow(d)
-                                .id(Net.str(d, "id").isEmpty ? "alarm-\(idx)-\(Net.str(d, "alarmTime"))" : Net.str(d, "id"))
+                        ForEach(items) { item in
+                            alarmRow(item.row)
                                 .onAppear {
-                                    if statusFilter.isEmpty && store.hasMore && !store.loading && idx >= filteredRows.count - 3 {
+                                    if statusFilter.isEmpty && store.hasMore && !store.loading && item.index >= items.count - 3 {
                                         Task { await store.loadMore() }
                                     }
                                 }
                         }
-                        if store.loading {
+                        if store.loadingMore {
                             ProgressView().padding()
                         } else if store.hasMore {
                             Button("加载更多") { Task { await store.loadMore() } }.padding()
@@ -357,12 +403,10 @@ struct AlarmScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
-        .onChange(of: app.foregroundRefresh) { _ in
-            if DateRangeBar.calendar.isDateInToday(end) {
-                end = Date()
-            }
-        }
         .task(id: "\(app.unit)|\(Int(start.timeIntervalSince1970))|\(Int(end.timeIntervalSince1970))|\(level)|\(category.rawValue)|\(app.foregroundRefresh)") {
+            let key = "\(app.unit)|\(Int(start.timeIntervalSince1970))|\(Int(end.timeIntervalSince1970))|\(level)|\(category.rawValue)|\(app.foregroundRefresh)"
+            if store.updatedAt != nil && store.error == nil && lastLoadedKey == key { return }
+            lastLoadedKey = key
             await reload()
         }
         .alert("确认报警", isPresented: $showConfirmation) {
@@ -390,7 +434,9 @@ struct AlarmScreen: View {
             }
             Haptics.success()
             app.show("报警已确认")
-            await reload()
+            if store.loadedPageCount <= 1 {
+                await reload()
+            }
         } catch {
             confirmationError = error.localizedDescription
         }
@@ -411,9 +457,12 @@ struct AlarmScreen: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
-                    Text(levelName(Net.str(d, "alarmLevel")))
-                        .font(.system(size: 15.5, weight: .semibold))
-                        .foregroundColor(state == "0" ? C.dangerRed : C.text)
+                    let levelText = levelName(Net.str(d, "alarmLevel"))
+                    if !levelText.isEmpty {
+                        Text(levelText)
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundColor(state == "0" ? C.dangerRed : C.text)
+                    }
                     let cat = categoryName(d)
                     if !cat.isEmpty {
                         Text(cat)
@@ -452,6 +501,7 @@ struct AlarmScreen: View {
                         }
                         .adaptiveGlassButton(prominent: false, tint: C.bar)
                         .controlSize(.small)
+                        .disabled(confirmingID != nil)
                     }
                 }
             }

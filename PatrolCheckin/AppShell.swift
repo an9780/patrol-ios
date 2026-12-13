@@ -143,7 +143,7 @@ struct TabScopedPoller<Key: Equatable>: View {
     }
 
     var body: some View {
-        let token = PollToken(active: enabled && tabRouter.selected == activeTab, key: key)
+        let token = PollToken(active: enabled && tabRouter.selected == activeTab && tabRouter.rootDestination == nil, key: key)
         Color.clear
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
@@ -165,10 +165,15 @@ struct TabScopedPoller<Key: Equatable>: View {
 @MainActor
 final class ToastCenter: ObservableObject {
     @Published var message: String?
+    private var dismissTask: Task<Void, Never>?
 
     func show(_ text: String) {
+        dismissTask?.cancel()
         message = text
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+        let seconds: Double = text.count > 16 ? 2.6 : 1.8
+        dismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
             if self?.message == text { self?.message = nil }
         }
     }
@@ -233,6 +238,7 @@ final class AppState: ObservableObject {
     @Published private(set) var rememberPassword: Bool
     @Published private(set) var autoLogin: Bool
     @Published private(set) var foregroundRefresh = 0
+    @Published var faultListRevision = 0
     private var attemptedAutoLogin = false
 
     init() {
@@ -272,10 +278,23 @@ final class AppState: ObservableObject {
 
     private func handleExpiredSession() {
         attemptedAutoLogin = true
+        FloatingCameraPIPManager.shared.dismiss()
+        FloatingCameraPIPManager.shared.returnTarget = nil
+        AppOrientationDelegate.returnToPortrait()
+        UserDirectoryCache.shared.resetForNewSession()
+        FaultReportSectionCache.shared.clear()
+        ScheduleOptionsCache.shared.clear()
         PersistedSession.clear()
         Net.shared.clear()
         tabRouter.rootDestination = nil
         tab = 0
+        unit = ""
+        caption = ""
+        orgUnits = []
+        plants = []
+        plantError = nil
+        totalLoginHours = ""
+        lastLogin = ""
         loggedIn = false
         show("登录会话已过期，请重新登录")
     }
@@ -369,10 +388,15 @@ final class AppState: ObservableObject {
     }
 
     func login(password: String) async {
-        guard !busy, !user.isEmpty, !password.isEmpty else { return }
+        let account = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !busy, !account.isEmpty, !password.isEmpty else { return }
+        if user != account { user = account }
         busy = true
         defer { busy = false }
-        let account = user
+        orgUnits = []
+        plants = []
+        unit = ""
+        plantError = nil
         do {
             let r = try await Net.shared.login(user: account, password: password)
             await loadPlants()
@@ -412,6 +436,7 @@ final class AppState: ObservableObject {
                 totalLoginHours: r.totalLoginHours,
                 lastLogin: r.lastLogin
             ))
+            Haptics.success()
             loggedIn = true
         } catch {
             show("登录失败：\(error.localizedDescription)")
@@ -446,14 +471,22 @@ final class AppState: ObservableObject {
         attemptedAutoLogin = true
         setAutoLogin(false)
         FloatingCameraPIPManager.shared.dismiss()
+        FloatingCameraPIPManager.shared.returnTarget = nil
+        AppOrientationDelegate.returnToPortrait()
+        UserDirectoryCache.shared.resetForNewSession()
+        FaultReportSectionCache.shared.clear()
+        ScheduleOptionsCache.shared.clear()
         if !Net.shared.userid.isEmpty {
             UserDefaults.standard.removeObject(forKey: Self.orgUnitsCacheKey(userid: Net.shared.userid))
         }
         PersistedSession.clear()
         tabRouter.rootDestination = nil
         tab = 0
+        unit = ""
+        caption = ""
         orgUnits = []
         plants = []
+        plantError = nil
         totalLoginHours = ""
         lastLogin = ""
         Net.shared.endSession()
@@ -908,7 +941,6 @@ struct LoginView: View {
             password = app.savedPassword()
             await app.loginOnLaunch(password: password)
         }
-        .onChange(of: app.user) { _ in password = app.savedPassword() }
         .sheet(isPresented: $showSettings, onDismiss: {
             preview = requestedPreview
             requestedPreview = nil
@@ -983,6 +1015,7 @@ struct LoginView: View {
                     ForEach(app.recentAccounts, id: \.self) { account in
                         Button {
                             app.chooseAccount(account)
+                            password = app.savedPassword()
                             showPassword = false
                         } label: {
                             if account == app.user { Label(account, systemImage: "checkmark") }
@@ -1016,7 +1049,11 @@ struct LoginView: View {
                 }
 
                 Button {
+                    let wasFocused = focusedField == .password
                     showPassword.toggle()
+                    if wasFocused {
+                        DispatchQueue.main.async { focusedField = .password }
+                    }
                 } label: {
                     Image(systemName: showPassword ? "eye.slash" : "eye")
                         .foregroundStyle(.white.opacity(0.85))
@@ -1042,19 +1079,21 @@ struct LoginView: View {
             }
 
             Button {
+                focusedField = nil
                 Task { await app.login(password: password) }
             } label: {
+                let activeFill = canLogin || app.busy
                 HStack(spacing: 8) {
                     if app.busy { ProgressView().tint(Color(hex: 0x155FBF)) }
-                    Text("登录").font(.body.weight(.semibold))
+                    Text(app.busy ? "登录中…" : "登录").font(.body.weight(.semibold))
                 }
                 .frame(maxWidth: .infinity, minHeight: 50)
                 .background {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(canLogin ? Color(hex: 0xFFFFFF) : .white.opacity(0.24))
-                        .shadow(color: canLogin ? .black.opacity(0.12) : .clear, radius: 10, y: 4)
+                        .fill(activeFill ? Color(hex: 0xFFFFFF) : .white.opacity(0.24))
+                        .shadow(color: activeFill ? .black.opacity(0.12) : .clear, radius: 10, y: 4)
                 }
-                .foregroundColor(canLogin ? Color(hex: 0x155FBF) : .white)
+                .foregroundColor(activeFill ? Color(hex: 0x155FBF) : .white)
             }
             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
             .disabled(!canLogin)
@@ -1130,6 +1169,8 @@ struct MainTabView: View {
             .task {
                 if app.orgUnits.isEmpty || app.plants.isEmpty {
                     await app.loadPlants()
+                } else {
+                    Task { await app.loadPlants() }
                 }
                 Task { await UserDirectoryCache.shared.ensureLoaded() }
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -1277,24 +1318,39 @@ struct MainTabView: View {
 
 private struct NavigationTransitionBackground: UIViewRepresentable {
     func makeUIView(context: Context) -> Probe { Probe() }
-    func updateUIView(_ view: Probe, context: Context) {}
+    func updateUIView(_ view: Probe, context: Context) {
+        view.attachIfNeeded()
+    }
 
     final class Probe: UIView, UIGestureRecognizerDelegate {
         private weak var attachedNavigation: UINavigationController?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
+            attachIfNeeded()
+        }
+
+        func attachIfNeeded() {
             guard window != nil else { return }
-            var responder: UIResponder? = self
-            while let current = responder {
-                if let navigation = (current as? UINavigationController) ?? (current as? UIViewController)?.navigationController {
-                    navigation.view.backgroundColor = C.bgUIColor
-                    attachedNavigation = navigation
-                    navigation.interactivePopGestureRecognizer?.isEnabled = true
-                    navigation.interactivePopGestureRecognizer?.delegate = self
-                    return
+            var navigation = attachedNavigation
+            if navigation == nil {
+                var responder: UIResponder? = self
+                while let current = responder {
+                    if let found = (current as? UINavigationController) ?? (current as? UIViewController)?.navigationController {
+                        navigation = found
+                        break
+                    }
+                    responder = current.next
                 }
-                responder = current.next
+            }
+            guard let navigation else { return }
+            attachedNavigation = navigation
+            if navigation.view.backgroundColor != C.bgUIColor {
+                navigation.view.backgroundColor = C.bgUIColor
+            }
+            if let edgePop = navigation.interactivePopGestureRecognizer {
+                if !edgePop.isEnabled { edgePop.isEnabled = true }
+                if edgePop.delegate !== self { edgePop.delegate = self }
             }
         }
 
@@ -1313,6 +1369,14 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
                                shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let nav = attachedNavigation,
                   gestureRecognizer === nav.interactivePopGestureRecognizer else { return false }
+            // Preserve iOS 26+ native full-content swipe-back (`interactiveContentPopGestureRecognizer`)
+            // without forcing it to stall waiting for the edge recognizer to fail first.
+            if #available(iOS 26.0, *) {
+                let contentPop: UIGestureRecognizer? = nav.interactiveContentPopGestureRecognizer
+                if let contentPop, otherGestureRecognizer === contentPop {
+                    return false
+                }
+            }
             return otherGestureRecognizer is UIPanGestureRecognizer
         }
     }
@@ -1362,7 +1426,11 @@ extension View {
             }
         } else {
             background {
-                NavigationLink(isActive: isPresented) { destination() } label: { EmptyView() }
+                NavigationLink(isActive: isPresented) {
+                    destination()
+                        .hideTabBar()
+                        .hideSystemNavBar()
+                } label: { EmptyView() }
                     .accessibilityHidden(true)
             }
         }
@@ -1458,11 +1526,21 @@ private struct RetainedNavigationLink<Item, Destination: View>: View {
         NavigationLink(isActive: Binding(get: { isActive }, set: { active in
             if !active, let selected = item { lastItem = selected; item = nil }
         })) {
-            if let selected = item ?? lastItem { destination(selected) }
+            if let selected = item ?? lastItem {
+                destination(selected)
+                    .hideTabBar()
+                    .hideSystemNavBar()
+            }
         } label: { EmptyView() }
         .accessibilityHidden(true)
         .onChange(of: isActive) { active in
-            if active { lastItem = item }
+            if active {
+                lastItem = item
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    if item == nil { lastItem = nil }
+                }
+            }
         }
     }
 }

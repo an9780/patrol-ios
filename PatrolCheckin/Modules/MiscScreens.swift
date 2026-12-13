@@ -7,12 +7,15 @@ struct ChangePasswordScreen: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
 
+    private enum Field { case old, new, confirm }
+
     @State private var oldPwd = ""
     @State private var newPwd = ""
     @State private var confirmPwd = ""
     @State private var busy = false
     @State private var message: String?
     @State private var ok = false
+    @FocusState private var focused: Field?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -20,10 +23,19 @@ struct ChangePasswordScreen: View {
             Form {
                 Section(header: Text("原密码")) {
                     SecureField("请输入原密码", text: $oldPwd)
+                        .focused($focused, equals: .old)
+                        .submitLabel(.next)
+                        .onSubmit { focused = .new }
                 }
                 Section(header: Text("新密码"), footer: Text("8-20 位，须同时包含大写字母、小写字母、数字和特殊符号。")) {
                     SecureField("新密码（8-20位，含大小写/数字/符号）", text: $newPwd)
+                        .focused($focused, equals: .new)
+                        .submitLabel(.next)
+                        .onSubmit { focused = .confirm }
                     SecureField("确认新密码", text: $confirmPwd)
+                        .focused($focused, equals: .confirm)
+                        .submitLabel(.done)
+                        .onSubmit { focused = nil }
                     if !confirmPwd.isEmpty && newPwd != confirmPwd {
                         Text("两次输入的新密码不一致")
                             .font(.caption)
@@ -38,6 +50,7 @@ struct ChangePasswordScreen: View {
                     }
                 }
             }
+            .disabled(busy)
             .hideScrollBackground()
             .background(C.bg)
             .softScrollEdges(.bottom)
@@ -87,6 +100,8 @@ struct ChangePasswordScreen: View {
     }
 
     private func submit() async {
+        guard !busy else { return }
+        focused = nil
         guard newPwd == confirmPwd else { message = "两次密码不一致"; return }
         guard Self.isValidPassword(newPwd) else {
             message = "新密码须为 8-20 位，且同时包含大写字母、小写字母、数字和符号"
@@ -326,22 +341,33 @@ struct KnowledgeTreeScreen: View {
     @State private var types: [CategoryNode] = []
     @State private var selectedType: CategoryNode?
     @State private var loading = false
+    @State private var hasLoaded = false
     @State private var error: String?
 
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: "知识库", back: { dismiss() })
             Group {
-                if loading {
+                if loading && !hasLoaded && types.isEmpty {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if types.isEmpty {
                     VStack(spacing: 12) {
                         EmptyHint(text: error ?? "暂无知识分类")
                         Button("重试") { Task { await load() } }
+                            .buttonStyle(.bordered)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List {
+                        if let error {
+                            HStack(spacing: 8) {
+                                Text(error).font(.footnote).foregroundColor(C.dangerRed)
+                                Spacer()
+                                Button("重试") { Task { await load(quiet: true) } }
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundColor(C.bar)
+                            }
+                        }
                         Button {
                             selectedType = CategoryNode(id: "", name: "全部文档", depth: 0)
                         } label: {
@@ -379,7 +405,7 @@ struct KnowledgeTreeScreen: View {
                     .hideScrollBackground()
                     .background(C.bg)
                     .softScrollEdges(.vertical)
-                    .refreshable { await load() }
+                    .refreshable { await load(quiet: true) }
                 }
             }
         }
@@ -389,17 +415,18 @@ struct KnowledgeTreeScreen: View {
             KnowledgeDocScreen(typeId: t.id, typeName: t.name)
         }
         .task {
-            if types.isEmpty { await load() }
+            if !hasLoaded { await load() }
         }
     }
 
-    private func load() async {
-        loading = true
+    private func load(quiet: Bool = false) async {
+        if !quiet || !hasLoaded { loading = true }
         error = nil
         defer { loading = false }
         do {
             let raw = try await Net.shared.getQuery(
                 "SIPAIIS_LIBRARY/knowledgeType/tree", ["type": "active"])
+            try Task.checkCancellation()
             let roots = Self.extractNodes(raw)
             var flattened: [CategoryNode] = []
             var seen = Set<String>()
@@ -419,9 +446,13 @@ struct KnowledgeTreeScreen: View {
                 }
             }
             walk(roots, depth: 0)
+            if flattened.isEmpty && !Net.isOK(raw) {
+                throw APIError.message(Net.message(raw, fallback: "读取知识分类失败"))
+            }
             types = flattened
+            hasLoaded = true
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) { self.error = error.localizedDescription }
         }
     }
 
@@ -457,6 +488,8 @@ struct KnowledgeDocScreen: View {
     @State private var selectedDoc: GenericRow?
     @State private var query = ""
     @State private var loading = false
+    @State private var hasLoaded = false
+    @State private var loadRequestID = UUID()
     @State private var error: String?
 
     var body: some View {
@@ -473,18 +506,22 @@ struct KnowledgeDocScreen: View {
                         query = ""
                         Task { await load() }
                     } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 9)
+            .padding(.vertical, 6)
             .adaptiveSearchField()
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             Group {
-                if loading {
+                if loading && rows.isEmpty {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if rows.isEmpty {
                     VStack(spacing: 10) {
@@ -534,7 +571,7 @@ struct KnowledgeDocScreen: View {
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         .disabled(Net.str(r.raw, "id").isEmpty)
                     }
-                    .refreshable { await load() }
+                    .refreshable { await load(quiet: true) }
                     .dismissKeyboardOnDrag()
                 }
             }
@@ -546,28 +583,38 @@ struct KnowledgeDocScreen: View {
             KnowledgeAttachmentScreen(documentID: Net.str(doc.raw, "id"), title: doc.title)
         }
         .task {
-            if rows.isEmpty { await load() }
+            if !hasLoaded { await load() }
         }
     }
 
-    private func load() async {
-        loading = true
+    private func load(quiet: Bool = false) async {
+        let reqID = UUID()
+        loadRequestID = reqID
+        if !quiet || !hasLoaded { loading = true }
         error = nil
-        rows = []
+        if !quiet { rows = [] }
+        defer {
+            if loadRequestID == reqID { loading = false }
+        }
         do {
             let raw = try await Net.shared.getQuery(
                 "SIPAIIS_LIBRARY/knowledge/searchDocument",
                 ["typeId": typeId, "page": "1", "rows": "100", "status": "1",
                  "roleIds": Net.shared.roleIDs.joined(separator: ","),
                  "versiontag": "latest", "comment": query, "sort": "insdt", "isAsc": "false"])
+            try Task.checkCancellation()
+            guard loadRequestID == reqID else { return }
             let arr = Self.extractRows(raw)
+            if arr.isEmpty && !Net.isOK(raw) {
+                throw APIError.message(Net.message(raw, fallback: "读取文档列表失败"))
+            }
             rows = arr.enumerated().map { GenericRow.from($0.element, index: $0.offset) }
+            hasLoaded = true
         } catch {
-            if !Task.isCancelled && !(error is CancellationError) {
+            if !Task.isCancelled && !(error is CancellationError) && loadRequestID == reqID {
                 self.error = error.localizedDescription
             }
         }
-        loading = false
     }
 
     private static func extractRows(_ value: Any) -> [[String: Any]] {
@@ -605,7 +652,10 @@ struct EquipmentSearchScreen: View {
     @State private var page = 0
     @State private var hasMore = false
     @State private var activeKeyword = ""
+    @State private var activeClass = ""
+    @State private var activeUnit = ""
     @State private var loading = false
+    @State private var loadingMore = false
     @State private var error: String?
     @State private var updatedAt: Date?
     @State private var lastLoadedKey = ""
@@ -635,16 +685,19 @@ struct EquipmentSearchScreen: View {
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.white.opacity(0.75))
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("清除搜索")
                         }
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
+                    .padding(.vertical, 5)
                     .liquidGlassVividHeader(in: Capsule(), interactive: true, fillOpacity: 0.16)
                     .environment(\.colorScheme, .dark)
                     Button {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                         Task { await search() }
                     } label: {
                         HeaderGlassPill {
@@ -734,57 +787,72 @@ struct EquipmentSearchScreen: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
 
-            PullRefreshScrollView(updatedAt: updatedAt, refresh: { await search() }) {
-                LazyVStack(spacing: 10) {
-                    ForEach(rows.indices, id: \.self) { idx in
-                        let row = rows[idx]
-                        let name = Net.str(row, "equipmentname")
-                        let rowID = Net.str(row, "id").isEmpty ? "eq-\(idx)" : Net.str(row, "id")
-                        if let onSelect = onSelect {
-                            Button {
-                                onSelect(row)
-                                dismiss()
-                            } label: {
-                                equipmentRow(row, name: name)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
-                            .id(rowID)
-                            .onAppear {
-                                if hasMore && !loading && idx >= rows.count - 3 {
-                                    Task { await search(nextPage: true) }
-                                }
-                            }
+            let showInitialLoading = loading && updatedAt == nil && rows.isEmpty
+            PullRefreshScrollView(updatedAt: updatedAt,
+                                  centerShortContent: !showInitialLoading && rows.isEmpty,
+                                  refresh: { await search(quiet: true) }) {
+                if showInitialLoading {
+                    WorkOrderSkeletonList()
+                } else if rows.isEmpty {
+                    VStack(spacing: 10) {
+                        if let error = error {
+                            EmptyHint(text: error)
+                            Button("重试") { Task { await search() } }
                         } else {
-                            NavigationLink {
-                                EquipmentCardScreen(equipment: row).hideTabBar()
-                            } label: {
-                                equipmentRow(row, name: name)
-                            }
-                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
-                            .id(rowID)
-                            .onAppear {
-                                if hasMore && !loading && idx >= rows.count - 3 {
-                                    Task { await search(nextPage: true) }
+                            EmptyHint(text: onSelect != nil && !sectionId.isEmpty && activeKeyword.isEmpty
+                                      ? "该工艺段暂无可选设备" : "未找到设备")
+                        }
+                    }
+                } else {
+                    LazyVStack(spacing: 10) {
+                        ForEach(rows.indices, id: \.self) { idx in
+                            let row = rows[idx]
+                            let name = Net.str(row, "equipmentname")
+                            let rowID = Net.str(row, "id").isEmpty ? "eq-\(idx)" : Net.str(row, "id")
+                            if let onSelect = onSelect {
+                                Button {
+                                    onSelect(row)
+                                    dismiss()
+                                } label: {
+                                    equipmentRow(row, name: name)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+                                .id(rowID)
+                                .onAppear {
+                                    if hasMore && !loading && idx >= rows.count - 3 {
+                                        Task { await search(nextPage: true) }
+                                    }
+                                }
+                            } else {
+                                NavigationLink {
+                                    EquipmentCardScreen(equipment: row).hideTabBar()
+                                } label: {
+                                    equipmentRow(row, name: name)
+                                }
+                                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+                                .id(rowID)
+                                .onAppear {
+                                    if hasMore && !loading && idx >= rows.count - 3 {
+                                        Task { await search(nextPage: true) }
+                                    }
                                 }
                             }
                         }
+                        if loadingMore { ProgressView().padding() }
+                        if let error = error {
+                            Text(error).font(.footnote).foregroundColor(C.sub).padding(.top, 8)
+                            Button("重试") { Task { await search(nextPage: hasMore, quiet: !hasMore) } }
+                                .buttonStyle(.bordered)
+                        }
+                        if hasMore && !loading {
+                            Button("加载更多") { Task { await search(nextPage: true) } }
+                                .padding(8)
+                        }
                     }
-                    if loading { ProgressView().padding() }
-                    if let error = error {
-                        Text(error).foregroundColor(C.sub).padding(8)
-                        Button("重试") { Task { await search() } }
-                    } else if rows.isEmpty && !loading {
-                        EmptyHint(text: onSelect != nil && !sectionId.isEmpty && activeKeyword.isEmpty
-                                  ? "该工艺段暂无可选设备" : "未找到设备")
-                    }
-                    if hasMore && !loading {
-                        Button("加载更多") { Task { await search(nextPage: true) } }
-                            .padding(8)
-                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 16)
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 16)
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
@@ -793,9 +861,9 @@ struct EquipmentSearchScreen: View {
         .dismissKeyboardOnDrag()
         .task(id: [app.unit, String(app.foregroundRefresh)]) {
             let key = "\(app.unit)|\(app.foregroundRefresh)"
-            if !rows.isEmpty && lastLoadedKey == key { return }
+            if updatedAt != nil && error == nil && lastLoadedKey == key { return }
             lastLoadedKey = key
-            async let list: Void = search()
+            async let list: Void = search(quiet: updatedAt != nil && activeUnit == app.unit)
             async let filters: Void = loadClasses()
             _ = await (list, filters)
         }
@@ -817,8 +885,8 @@ struct EquipmentSearchScreen: View {
             HStack {
                 Text(name).font(.system(size: 15, weight: .semibold)).foregroundStyle(.primary)
                 Spacer(minLength: 6)
-                if !level.isEmpty { badge(level, color: .red) }
-                badge(status, color: status == "在用" ? .green : .gray)
+                if !level.isEmpty { badge(level, color: C.dangerRed) }
+                badge(status, color: status == "在用" ? C.okGreen : .secondary)
             }
             .padding(12)
             Divider()
@@ -845,6 +913,8 @@ struct EquipmentSearchScreen: View {
         Text(name)
             .font(.system(size: 12.5, weight: .medium))
             .foregroundColor(color)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 9).padding(.vertical, 4)
             .background(color.opacity(0.14), in: Capsule())
     }
@@ -861,27 +931,36 @@ struct EquipmentSearchScreen: View {
         do {
             let data = try await Net.shared.getQuery(
                 "SIPAIIS_Equipment/equipment/equipmentClass/getEquipmentClassTree.do", [:])
+            try Task.checkCancellation()
             classes = FormOption.treeOptions(from: data, users: false).filter { FormOption.showsProcessItem($0.name) }
         } catch {
-            classes = []
+            // 保留已加载的设备分类，避免瞬时网络抖动清空筛选项
         }
     }
 
-    private func search(nextPage: Bool = false) async {
+    private func search(nextPage: Bool = false, quiet: Bool = false) async {
         if nextPage && loading { return }
         let reqID = UUID()
         searchRequestID = reqID
         let requestedPage = nextPage ? page + 1 : 1
         let query = nextPage ? activeKeyword : keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetClass = equipmentClass
-        if !nextPage {
+        let filterChanged = query != activeKeyword || targetClass != activeClass || app.unit != activeUnit
+        if !nextPage && (!quiet || filterChanged) {
             rows = []
             page = 0
             hasMore = false
+            updatedAt = nil
         }
         loading = true
+        if nextPage { loadingMore = true }
         error = nil
-        defer { if searchRequestID == reqID { loading = false } }
+        defer {
+            if searchRequestID == reqID {
+                loading = false
+                loadingMore = false
+            }
+        }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Equipment/equipment/getList.do",
@@ -908,11 +987,15 @@ struct EquipmentSearchScreen: View {
             rows = current
             page = requestedPage
             activeKeyword = query
+            activeClass = targetClass
+            activeUnit = app.unit
             if !nextPage { updatedAt = Date() }
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
             hasMore = !received.isEmpty && (total > 0 ? page * pageSize < total : received.count == pageSize)
         } catch {
-            if !Task.isCancelled && searchRequestID == reqID { self.error = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && searchRequestID == reqID {
+                self.error = error.localizedDescription
+            }
         }
     }
 }

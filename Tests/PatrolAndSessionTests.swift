@@ -622,6 +622,87 @@ final class PatrolAndSessionTests: XCTestCase {
         MonitoringSelectionStore.saveGroup("grp-1", for: "plant-A", server: "https://test.local", defaults: defaults)
         XCTAssertEqual(MonitoringSelectionStore.savedGroup(for: "plant-A", server: "https://test.local", defaults: defaults), "grp-1")
     }
+
+    @MainActor
+    func testFormOptionCachesStoreIsolateAndClearCleanly() {
+        FaultReportSectionCache.shared.clear()
+        ScheduleOptionsCache.shared.clear()
+        defer {
+            FaultReportSectionCache.shared.clear()
+            ScheduleOptionsCache.shared.clear()
+        }
+
+        let secA = [FormOption(id: "s1", name: "生化池"), FormOption(id: "s2", name: "二沉池")]
+        FaultReportSectionCache.shared.store(secA, for: "unit-A")
+        XCTAssertEqual(FaultReportSectionCache.shared.sections(for: "unit-A")?.map(\.id), ["s1", "s2"])
+        XCTAssertNil(FaultReportSectionCache.shared.sections(for: "unit-B"))
+
+        let schedEntry = ScheduleOptionsCache.Entry(
+            plants: [FormOption(id: "p1", name: "那霍镇")],
+            reviewers: [FormOption(id: "u1", name: "黄彬威")],
+            types: [FormOption(id: "t1", name: "药剂调整")]
+        )
+        ScheduleOptionsCache.shared.store(schedEntry, for: "unit-A")
+        XCTAssertEqual(ScheduleOptionsCache.shared.entry(for: "unit-A")?.types.first?.name, "药剂调整")
+        XCTAssertNil(ScheduleOptionsCache.shared.entry(for: "unit-B"))
+
+        FaultReportSectionCache.shared.clear()
+        ScheduleOptionsCache.shared.clear()
+        XCTAssertNil(FaultReportSectionCache.shared.sections(for: "unit-A"))
+        XCTAssertNil(ScheduleOptionsCache.shared.entry(for: "unit-A"))
+    }
+
+    func testWorkOrderIssuerResolvesSumitManAndSuppressesPlaceholderDates() {
+        let row: [String: Any] = [
+            "sumitMan": "u-99",
+            "insdt": "1900-01-01 00:00:00",
+            "submitTime": "2026-12-13T18:30:45"
+        ]
+        let info = WorkOrderIssuerInfo.resolve(dicts: [row], userDirectory: ["u-99": "陈工"])
+        XCTAssertEqual(info.person, "陈工")
+        XCTAssertEqual(info.time, "2026-12-13 18:30")
+        XCTAssertEqual(WorkOrderIssuerInfo.cleanTimestamp("1900-01-01 00:00:00"), "")
+        XCTAssertEqual(WorkOrderIssuerInfo.cleanTimestamp("0000-00-00 00:00:00"), "")
+    }
+
+    @MainActor
+    func testSCADALimitCooldownAndPresetFalsePositiveExclusion() {
+        let suiteName = "com.patrol.checkin.test.cooldown.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var clock = Date(timeIntervalSince1970: 1_700_000_000)
+        let store = SCADALimitStore(
+            defaults: defaults,
+            storageKey: "limits",
+            namespaceProvider: { "https://test.local" },
+            cooldownInterval: 300,
+            nowProvider: { clock }
+        )
+        store.setLimit(SCADALimitRange(lower: nil, upper: 50, label: "一级A"), forPointID: "p-cod", name: "出水COD")
+
+        XCTAssertTrue(store.notifyIfNewlyExceeded([(pointID: "p-cod", name: "出水COD", valueText: "52.4 mg/L", digital: false)], playFeedback: false))
+        // Repeated exceedance while still violated -> no spam
+        clock = clock.addingTimeInterval(15)
+        XCTAssertFalse(store.notifyIfNewlyExceeded([(pointID: "p-cod", name: "出水COD", valueText: "53.1 mg/L", digital: false)], playFeedback: false))
+        // Recovers to normal, then oscillates back over limit 30s later -> suppressed by 5-min cooldown
+        clock = clock.addingTimeInterval(15)
+        XCTAssertFalse(store.notifyIfNewlyExceeded([(pointID: "p-cod", name: "出水COD", valueText: "49.5 mg/L", digital: false)], playFeedback: false))
+        clock = clock.addingTimeInterval(30)
+        XCTAssertFalse(store.notifyIfNewlyExceeded([(pointID: "p-cod", name: "出水COD", valueText: "50.8 mg/L", digital: false)], playFeedback: false))
+        // After 5-min cooldown elapses & recovers & exceeds again -> alerts once
+        clock = clock.addingTimeInterval(260)
+        XCTAssertFalse(store.notifyIfNewlyExceeded([(pointID: "p-cod", name: "出水COD", valueText: "48.0 mg/L", digital: false)], playFeedback: false))
+        clock = clock.addingTimeInterval(60)
+        XCTAssertTrue(store.notifyIfNewlyExceeded([(pointID: "p-cod", name: "出水COD", valueText: "55.0 mg/L", digital: false)], playFeedback: false))
+
+        // Preset false-positive exclusions
+        XCTAssertTrue(SCADALimitPresets.presets(for: "好氧池MLSS").isEmpty)
+        XCTAssertTrue(SCADALimitPresets.presets(for: "进水Phase电流").isEmpty)
+        XCTAssertFalse(SCADALimitPresets.isPHName("ThreePhase电压"))
+        XCTAssertTrue(SCADALimitPresets.isPHName("出水pH"))
+        XCTAssertEqual(SCADALimitPresets.presets(for: "出水SS").first?.upper, 10)
+    }
 }
 
 private final class SessionFixture {
