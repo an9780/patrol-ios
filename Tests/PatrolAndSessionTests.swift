@@ -512,6 +512,92 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertEqual(manager.returnTarget?.startInFullscreen, true)
         manager.returnTarget = nil
     }
+
+    @MainActor
+    func testCode10002TriggersSilentSessionRecoveryAndRetriesRead() async throws {
+        let (net, session) = makeNetwork()
+        defer { session.invalidateAndCancel() }
+        _ = try await net.login(user: "test-user", password: "test-password")
+        let result = try await net.query("reads/code10002")
+        XCTAssertTrue(Net.isOK(result))
+        XCTAssertEqual(net.token, "new-session")
+        XCTAssertEqual(SessionStub.fixture.counts, [2, 2, 0])
+    }
+
+    @MainActor
+    func testSCADALimitStorePersistsAcrossRestartAndEvaluatesViolations() {
+        let suiteName = "com.patrol.checkin.tests.scada.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store1 = SCADALimitStore(defaults: defaults, storageKey: "limits", namespaceProvider: { "https://test.local" })
+        let limit = SCADALimitRange(lower: 1.0, upper: 4.0, label: "自定义")
+        store1.setLimit(limit, forPointID: "pt-level-1", name: "当前液位")
+        XCTAssertEqual(store1.limit(forPointID: "pt-level-1", name: "当前液位"), limit)
+
+        // Simulate full app restart with fresh SCADALimitStore instance
+        let store2 = SCADALimitStore(defaults: defaults, storageKey: "limits", namespaceProvider: { "https://test.local" })
+        XCTAssertEqual(store2.limit(forPointID: "pt-level-1", name: "当前液位"), limit)
+
+        XCTAssertEqual(SCADALimitStore.parseNumericValue("4.85 m"), 4.85)
+        XCTAssertEqual(SCADALimitStore.parseNumericValue("0.88mg/L"), 0.88)
+        XCTAssertEqual(SCADALimitStore.parseNumericValue("-1.5"), -1.5)
+        XCTAssertNil(SCADALimitStore.parseNumericValue("2026-12-13"))
+        XCTAssertNil(SCADALimitStore.parseNumericValue("--"))
+
+        if case let .aboveUpper(val, bound, _)? = store2.evaluate(valueText: "4.85 m", pointID: "pt-level-1", name: "当前液位") {
+            XCTAssertEqual(val, 4.85, accuracy: 0.001)
+            XCTAssertEqual(bound, 4.0, accuracy: 0.001)
+        } else {
+            XCTFail("应触发超上限报警")
+        }
+
+        if case let .belowLower(val, bound, _)? = store2.evaluate(valueText: "0.75 m", pointID: "pt-level-1", name: "当前液位") {
+            XCTAssertEqual(val, 0.75, accuracy: 0.001)
+            XCTAssertEqual(bound, 1.0, accuracy: 0.001)
+        } else {
+            XCTFail("应触发低于下限报警")
+        }
+
+        XCTAssertNil(store2.evaluate(valueText: "2.79 m", pointID: "pt-level-1", name: "当前液位"))
+        XCTAssertNil(store2.evaluate(valueText: "5.0", digital: true, pointID: "pt-level-1", name: "当前液位"))
+
+        store2.setLimit(nil, forPointID: "pt-level-1", name: "当前液位")
+        let store3 = SCADALimitStore(defaults: defaults, storageKey: "limits", namespaceProvider: { "https://test.local" })
+        XCTAssertNil(store3.limit(forPointID: "pt-level-1", name: "当前液位"))
+    }
+
+    func testWorkOrderIssuerInfoResolvesDirectoryAndFlowInitiator() {
+        let directory = ["402881e889ab1234567890abcdef1234": "黄彬威"]
+
+        // 1. Opaque insuser ID resolved via user directory + ISO timestamp formatted to yyyy-MM-dd HH:mm
+        let dispatchRow: [String: Any] = [
+            "id": "ord-1",
+            "insuser": "402881e889ab1234567890abcdef1234",
+            "insdt": "2026-12-11T16:58:23",
+            "contents": "下班前请测量药剂投加量"
+        ]
+        let resolvedFromDir = WorkOrderIssuerInfo.resolve(dicts: [dispatchRow], userDirectory: directory)
+        XCTAssertEqual(resolvedFromDir.person, "黄彬威")
+        XCTAssertEqual(resolvedFromDir.time, "2026-12-11 16:58")
+
+        // 2. Opaque insuser ID without directory falls back to initiating flow record (never displays raw UUID)
+        let resolvedFromFlow = WorkOrderIssuerInfo.resolve(
+            dicts: [["insuser": "402881e889ab1234567890abcdef9999", "insdt": "1900-01-01 00:00:00"]],
+            flowEntries: [
+                (node: "审核", user: "李工", time: "2026-12-12 09:30:00"),
+                (node: "调度发起", user: "张班长", time: "2026-12-11 17:10:00")
+            ],
+            userDirectory: [:]
+        )
+        XCTAssertEqual(resolvedFromFlow.person, "张班长")
+        XCTAssertEqual(resolvedFromFlow.time, "2026-12-11 17:10")
+
+        // 3. DispatchStore.fields surfaces both 下发人 and 下发时间
+        let fields = DispatchStore.fields(for: dispatchRow, userDirectory: directory)
+        XCTAssertEqual(fields.first { $0.0 == "下发人" }?.1, "黄彬威")
+        XCTAssertEqual(fields.first { $0.0 == "下发时间" }?.1, "2026-12-11 16:58")
+    }
 }
 
 private final class SessionFixture {
@@ -539,6 +625,11 @@ private final class SessionFixture {
         }
         requests[1] += 1
         if path.hasSuffix("/persistent") { return (200, "{\"code\":10001}") }
+        if path.hasSuffix("/code10002") {
+            return request.value(forHTTPHeaderField: "token") == "new-session"
+                ? (200, "{\"code\":1,\"rows\":[]}")
+                : (200, "{\"code\":10002,\"msg\":null}")
+        }
         return request.value(forHTTPHeaderField: "token") == "new-session"
             ? (200, "{\"code\":1,\"rows\":[]}")
             : (401, "{}")

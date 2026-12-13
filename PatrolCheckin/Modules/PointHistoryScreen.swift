@@ -1,8 +1,10 @@
+import AudioToolbox
 import SwiftUI
+import UIKit
 
-// MARK: - 国标 GB 18918-2002 达标警戒线预设
+// MARK: - 国标 GB 18918-2002 达标警戒线预设与本地持久化引擎
 
-struct SCADALimitRange: Equatable {
+struct SCADALimitRange: Equatable, Codable {
     let lower: Double?
     let upper: Double?
     let label: String
@@ -11,6 +13,16 @@ struct SCADALimitRange: Equatable {
         if let upper, value > upper { return true }
         if let lower, value < lower { return true }
         return false
+    }
+
+    func violation(for value: Double) -> SCADALimitViolation? {
+        if let upper, value > upper {
+            return .aboveUpper(value: value, limit: upper, range: self)
+        }
+        if let lower, value < lower {
+            return .belowLower(value: value, limit: lower, range: self)
+        }
+        return nil
     }
 
     var badgeText: String {
@@ -26,8 +38,261 @@ struct SCADALimitRange: Equatable {
         }
     }
 
-    private static func fmt(_ v: Double) -> String {
+    var compactRangeText: String {
+        switch (lower, upper) {
+        case let (l?, u?):
+            return "\(Self.fmt(l))~\(Self.fmt(u))"
+        case let (nil, u?):
+            return "≤\(Self.fmt(u))"
+        case let (l?, nil):
+            return "≥\(Self.fmt(l))"
+        case (nil, nil):
+            return label
+        }
+    }
+
+    static func fmt(_ v: Double) -> String {
         PlantReadingValue.displayValue(String(v))
+    }
+}
+
+enum SCADALimitViolation: Equatable {
+    case aboveUpper(value: Double, limit: Double, range: SCADALimitRange)
+    case belowLower(value: Double, limit: Double, range: SCADALimitRange)
+
+    var range: SCADALimitRange {
+        switch self {
+        case let .aboveUpper(_, _, range), let .belowLower(_, _, range):
+            return range
+        }
+    }
+
+    var shortTag: String {
+        switch self {
+        case .aboveUpper: return "超上限"
+        case .belowLower: return "低于下限"
+        }
+    }
+
+    var detailText: String {
+        switch self {
+        case let .aboveUpper(_, limit, _):
+            return "超上限 \(SCADALimitRange.fmt(limit))"
+        case let .belowLower(_, limit, _):
+            return "低于下限 \(SCADALimitRange.fmt(limit))"
+        }
+    }
+
+    var signature: String {
+        switch self {
+        case let .aboveUpper(_, limit, _):
+            return "above:\(limit)"
+        case let .belowLower(_, limit, _):
+            return "below:\(limit)"
+        }
+    }
+}
+
+/// 持久化 SCADA 警戒线仓库：永久保存每个测点的自定义/国标警戒线，实时判定超限并去重鸣警提醒。
+@MainActor
+final class SCADALimitStore: ObservableObject {
+    static let shared = SCADALimitStore()
+
+    @Published private(set) var limits: [String: SCADALimitRange] = [:]
+
+    private let defaults: UserDefaults
+    private let storageKey: String
+    private let namespaceProvider: () -> String
+    private var notifiedSignatures: [String: String] = [:]
+    private var lastAlertSoundDate: Date = .distantPast
+
+    private static let leadingNumberRegex = try? NSRegularExpression(
+        pattern: #"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"#
+    )
+
+    init(
+        defaults: UserDefaults = .standard,
+        storageKey: String = "com.patrol.checkin.scada.limits.v1",
+        namespaceProvider: @escaping () -> String = { Net.server }
+    ) {
+        self.defaults = defaults
+        self.storageKey = storageKey
+        self.namespaceProvider = namespaceProvider
+        loadFromDisk()
+    }
+
+    private func normalizedKeys(pointID: String, name: String) -> (primary: String?, fallback: String?) {
+        let ns = namespaceProvider().trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanID = PlantReadingValue.clean(pointID)
+        let cleanName = PlantReadingValue.clean(name)
+        let primary = cleanID.isEmpty ? nil : "\(ns)|id:\(cleanID)"
+        let fallback = cleanName.isEmpty ? nil : "\(ns)|name:\(cleanName)"
+        return (primary, fallback)
+    }
+
+    func limit(forPointID pointID: String, name: String) -> SCADALimitRange? {
+        let keys = normalizedKeys(pointID: pointID, name: name)
+        if let p = keys.primary, let found = limits[p] { return found }
+        if keys.primary == nil, let f = keys.fallback, let found = limits[f] { return found }
+        return nil
+    }
+
+    func setLimit(_ range: SCADALimitRange?, forPointID pointID: String, name: String) {
+        let keys = normalizedKeys(pointID: pointID, name: name)
+        guard let targetKey = keys.primary ?? keys.fallback else { return }
+        if let range {
+            limits[targetKey] = range
+            // Clean legacy name-only key if saving under canonical ID
+            if keys.primary != nil, let fallback = keys.fallback {
+                limits.removeValue(forKey: fallback)
+            }
+        } else {
+            limits.removeValue(forKey: targetKey)
+            if let fallback = keys.fallback {
+                limits.removeValue(forKey: fallback)
+            }
+            notifiedSignatures.removeValue(forKey: targetKey)
+        }
+        saveToDisk()
+    }
+
+    nonisolated static func parseNumericValue(_ raw: String) -> Double? {
+        let cleaned = PlantReadingValue.clean(raw)
+        guard !cleaned.isEmpty, let regex = leadingNumberRegex else { return nil }
+        let fullRange = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+        guard let match = regex.firstMatch(in: cleaned, range: fullRange),
+              let range = Range(match.range, in: cleaned) else { return nil }
+        let suffix = String(cleaned[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+        if let first = suffix.first, first.isNumber || ["-", "+", ":", "."].contains(first) {
+            return nil
+        }
+        guard let val = Double(cleaned[range]), val.isFinite else { return nil }
+        return val
+    }
+
+    func evaluate(valueText: String, digital: Bool = false, pointID: String, name: String) -> SCADALimitViolation? {
+        guard !digital,
+              let range = limit(forPointID: pointID, name: name),
+              let numeric = Self.parseNumericValue(valueText) else {
+            return nil
+        }
+        return range.violation(for: numeric)
+    }
+
+    /// 检测新触发的超限测点并给出单次震动与警示音提醒（同一超限方向不重复骚扰，恢复正常后自动复位）。
+    func notifyIfNewlyExceeded(_ readings: [(pointID: String, name: String, valueText: String, digital: Bool)]) {
+        var hasNewViolation = false
+        for item in readings {
+            let keys = normalizedKeys(pointID: item.pointID, name: item.name)
+            guard let key = keys.primary ?? keys.fallback else { continue }
+            if let violation = evaluate(valueText: item.valueText, digital: item.digital, pointID: item.pointID, name: item.name) {
+                if notifiedSignatures[key] != violation.signature {
+                    notifiedSignatures[key] = violation.signature
+                    hasNewViolation = true
+                }
+            } else {
+                notifiedSignatures.removeValue(forKey: key)
+            }
+        }
+        guard hasNewViolation else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastAlertSoundDate) >= 3.0 else { return }
+        lastAlertSoundDate = now
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        let soundEnabled = UserDefaults.standard.object(forKey: "alarmSoundEnabled") as? Bool ?? true
+        if soundEnabled {
+            AudioServicesPlaySystemSound(1007)
+        }
+    }
+
+    private func loadFromDisk() {
+        guard let data = defaults.data(forKey: storageKey),
+              let decoded = try? JSONDecoder().decode([String: SCADALimitRange].self, from: data) else {
+            limits = [:]
+            return
+        }
+        limits = decoded
+    }
+
+    private func saveToDisk() {
+        if limits.isEmpty {
+            defaults.removeObject(forKey: storageKey)
+        } else if let data = try? JSONEncoder().encode(limits) {
+            defaults.set(data, forKey: storageKey)
+        }
+    }
+}
+
+/// 可复用的实时警戒线超限报警横幅（用于主页指标卡片与生产监视页顶部）
+struct SCADALimitAlarmBanner: View {
+    struct AlertItem: Identifiable {
+        let id: String
+        let pointID: String
+        let name: String
+        let valueText: String
+        let violation: SCADALimitViolation
+    }
+
+    let alerts: [AlertItem]
+    let onTap: (AlertItem) -> Void
+
+    var body: some View {
+        if !alerts.isEmpty {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Image(systemName: "bell.badge.fill")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(C.dangerRed)
+                    Text("警戒线超限报警（\(alerts.count)项）")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(C.dangerRed)
+                    Spacer(minLength: 4)
+                    Text("点击查看曲线")
+                        .font(.caption2)
+                        .foregroundColor(C.dangerRed.opacity(0.78))
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(alerts) { item in
+                            Button {
+                                Haptics.selection()
+                                onTap(item)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text(item.name)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(C.text)
+                                        .lineLimit(1)
+                                    Text(PlantReadingValue.displayValue(item.valueText))
+                                        .font(.caption.weight(.bold).monospacedDigit())
+                                        .foregroundColor(C.dangerRed)
+                                    Text(item.violation.detailText)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(C.dangerRed, in: Capsule())
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(C.surface, in: Capsule())
+                                .overlay(Capsule().strokeBorder(C.dangerRed.opacity(0.32), lineWidth: 0.9))
+                            }
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .background(C.dangerRed.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(C.dangerRed.opacity(0.26), lineWidth: 0.9)
+            )
+        }
     }
 }
 
@@ -102,7 +367,8 @@ struct PointHistoryScreen: View {
     @State private var showComparePicker = false
     @State private var independentAxes = true
 
-    // GB 18918 / Custom threshold state
+    // GB 18918 / Custom threshold state (persisted via SCADALimitStore)
+    @ObservedObject private var limitStore = SCADALimitStore.shared
     @State private var activeLimit: SCADALimitRange? = nil
     @State private var showCustomLimitSheet = false
     @State private var customLowerText = ""
@@ -132,6 +398,20 @@ struct PointHistoryScreen: View {
         let window = initialInterval ?? DateInterval(start: now.addingTimeInterval(-86_400), end: now)
         _interval = State(initialValue: window)
         _query = State(initialValue: window)
+        _activeLimit = State(initialValue: SCADALimitStore.shared.limit(forPointID: pointId, name: pointName))
+    }
+
+    private func applyLimit(_ next: SCADALimitRange?) {
+        activeLimit = next
+        limitStore.setLimit(next, forPointID: pointId, name: pointName)
+        if let latest = samples.last, next != nil {
+            limitStore.notifyIfNewlyExceeded([(pointID: pointId, name: pointName, valueText: String(latest.value), digital: false)])
+        }
+    }
+
+    private var latestViolation: SCADALimitViolation? {
+        guard let latest = samples.last, let limit = activeLimit else { return nil }
+        return limit.violation(for: latest.value)
     }
 
     private var availablePresets: [SCADALimitRange] {
@@ -242,6 +522,27 @@ struct PointHistoryScreen: View {
                     .padding(.horizontal, 12)
             }
 
+            if !loading && error == nil, let latest = samples.last, let violation = latestViolation {
+                HStack(spacing: 8) {
+                    Image(systemName: "bell.badge.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(C.dangerRed)
+                    Text("实时超限报警：最新值 \(SCADALimitRange.fmt(latest.value)) 已\(violation.detailText)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(C.dangerRed)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(C.dangerRed.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(C.dangerRed.opacity(0.28), lineWidth: 0.9)
+                )
+                .padding(.horizontal, 12)
+            }
+
             if !loading && error == nil && !samples.isEmpty {
                 HistorySummaryBar(
                     samples: samples,
@@ -307,7 +608,7 @@ struct PointHistoryScreen: View {
         Menu {
             Button {
                 Haptics.selection()
-                activeLimit = nil
+                applyLimit(nil)
             } label: {
                 if activeLimit == nil {
                     Label("关闭警戒线", systemImage: "checkmark")
@@ -320,7 +621,7 @@ struct PointHistoryScreen: View {
                 ForEach(availablePresets, id: \.label) { preset in
                     Button {
                         Haptics.selection()
-                        activeLimit = preset
+                        applyLimit(preset)
                     } label: {
                         if activeLimit == preset {
                             Label(preset.badgeText, systemImage: "checkmark")
@@ -360,7 +661,7 @@ struct PointHistoryScreen: View {
         StackNavigation {
             Form {
                 Section(header: Text("为「\(pointName)」设置警戒阈值"),
-                        footer: Text("可只填上限、只填下限或同时填写；超限波段将在曲线上自动标红提醒。")) {
+                        footer: Text("警戒线将自动永久保存，重启应用不丢失；首页及生产监视页测点超限时会自动标红报警提醒。")) {
                     HStack {
                         Text("上限值")
                         Spacer()
@@ -379,7 +680,7 @@ struct PointHistoryScreen: View {
                 if activeLimit != nil {
                     Section {
                         Button("清除警戒线", role: .destructive) {
-                            activeLimit = nil
+                            applyLimit(nil)
                             showCustomLimitSheet = false
                         }
                     }
@@ -394,15 +695,15 @@ struct PointHistoryScreen: View {
                     Button("取消") { showCustomLimitSheet = false }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("应用") {
+                    Button("保存并启用") {
                         let lowerVal = Double(customLowerText.trimmingCharacters(in: .whitespaces))
                         let upperVal = Double(customUpperText.trimmingCharacters(in: .whitespaces))
                         if lowerVal == nil && upperVal == nil {
-                            activeLimit = nil
+                            applyLimit(nil)
                         } else if let l = lowerVal, let u = upperVal, l >= u {
-                            activeLimit = SCADALimitRange(lower: u, upper: l, label: "自定义")
+                            applyLimit(SCADALimitRange(lower: u, upper: l, label: "自定义"))
                         } else {
-                            activeLimit = SCADALimitRange(lower: lowerVal, upper: upperVal, label: "自定义")
+                            applyLimit(SCADALimitRange(lower: lowerVal, upper: upperVal, label: "自定义"))
                         }
                         Haptics.selection()
                         showCustomLimitSheet = false
@@ -594,6 +895,9 @@ struct PointHistoryScreen: View {
             let fetched = try await fetchSeries(pointID: id, bizIDs: bizIDs, window: window)
             try Task.checkCancellation()
             samples = fetched
+            if let latest = fetched.last {
+                limitStore.notifyIfNewlyExceeded([(pointID: pointId, name: pointName, valueText: String(latest.value), digital: false)])
+            }
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
         }

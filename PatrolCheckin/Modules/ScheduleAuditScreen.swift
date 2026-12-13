@@ -4,6 +4,7 @@ import UIKit
 struct ScheduleAuditScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var userDirectory = UserDirectoryCache.shared
     let taskId: String
     let businessId: String
     var previewContents = ""
@@ -14,6 +15,7 @@ struct ScheduleAuditScreen: View {
     @State private var order: [String: Any] = [:]
     @State private var task: [String: Any] = [:]
     @State private var workTasks: [[String: Any]] = []
+    @State private var flow: [WorkOrderFlowEntry] = []
     @State private var users: [FormOption] = []
     @State private var typeNames: [String: String] = [:]
     @State private var organization: [OrganizationNode] = []
@@ -160,6 +162,9 @@ struct ScheduleAuditScreen: View {
                 } else {
                     approval.disabled(busy)
                     attachments.disabled(busy)
+                    if !flow.isEmpty {
+                        WorkOrderFlowSection(flow: flow)
+                    }
                     if let error = submitError {
                         Text(error).font(.footnote).foregroundColor(.red)
                     }
@@ -180,8 +185,11 @@ struct ScheduleAuditScreen: View {
         .task {
             if previewOnly {
                 loading = false
-            } else if task.isEmpty {
-                await load()
+            } else {
+                Task { await userDirectory.ensureLoaded() }
+                if task.isEmpty {
+                    await load()
+                }
             }
         }
         .task(id: app.unit) {
@@ -312,8 +320,15 @@ struct ScheduleAuditScreen: View {
         let start = String(Net.str(data, "stdt").prefix(10))
         let end = String(Net.str(data, "eddt").prefix(10))
         let content = Net.str(data, "contents")
+        let issuerInfo = WorkOrderIssuerInfo.resolve(
+            dicts: [data, task],
+            flowEntries: flow.map { ($0.node, $0.user, $0.time) },
+            userDirectory: userDirectory.namesByID
+        )
         return Section("调度详情") {
             detailRow("调度厂区", companyName.isEmpty ? Net.str(company, "sname") : companyName)
+            detailRow("下发人", issuerInfo.person)
+            detailRow("下发时间", issuerInfo.time)
             let typeName = Net.str(data, "typeName")
             detailRow("调度类型", typeName.isEmpty ? typeNames[Net.str(data, "type")] ?? "" : typeName)
             let rawLevel = Net.str(data, "adjustmentLevel")
@@ -597,13 +612,23 @@ struct ScheduleAuditScreen: View {
         .accessibilityAddTraits(selected.wrappedValue.contains(user.id) ? .isSelected : [])
     }
 
+    private func loadViewRecordsQuietly() async -> Any? {
+        guard !businessId.isEmpty else { return nil }
+        return try? await Net.shared.getQuery(
+            "SIPAIIS_DataCenter/work/processAdjustment/showView.do", ["id": businessId]
+        )
+    }
+
     private func load() async {
         loading = true
         loadError = nil
         defer { loading = false }
         do {
-            let raw = try await Net.shared.getQuery(
+            async let auditRawTask = Net.shared.getQuery(
                 "SIPAIIS_DataCenter/work/processAdjustment/showActCommDetail.do", ["taskId": taskId])
+            async let viewRawTask = loadViewRecordsQuietly()
+            let raw = try await auditRawTask
+            let viewRaw = await viewRawTask
             let envelope = Net.dict(raw)
             var result = Net.dict(envelope["result"])
             if result.isEmpty, let json = envelope["result"] as? String {
@@ -622,6 +647,14 @@ struct ScheduleAuditScreen: View {
             order = entity
             workTasks = Net.array(result, key: "workTasks")
             route = routes.first?.id ?? ""
+            if let viewRaw {
+                let viewResult = Net.dict(Net.dict(viewRaw)["result"])
+                flow = WorkOrderFlowEntry.decode(viewResult)
+                let viewRecords = Net.array(viewResult, key: "businessUnitRecords")
+                userDirectory.learn(from: [entity, metadata, Net.dict(viewResult["businessEntity"])] + viewRecords)
+            } else {
+                userDirectory.learn(from: [entity, metadata])
+            }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) {
                 loadError = error.localizedDescription
@@ -638,6 +671,9 @@ struct ScheduleAuditScreen: View {
             let raw = try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do")
             try Task.checkCancellation()
             users = FormOption.treeOptions(from: raw, users: true)
+            for opt in users {
+                userDirectory.learn(id: opt.id, name: opt.name)
+            }
             organization = OrganizationNode.decode(Net.objectRows(Net.dict(raw)["result"]) ?? Net.array(raw))
         } catch {
             if !Task.isCancelled { usersError = error.localizedDescription }

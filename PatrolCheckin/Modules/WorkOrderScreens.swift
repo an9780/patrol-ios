@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct FaultDetailScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var userDirectory = UserDirectoryCache.shared
     let report: GenericRow
     let onChanged: () -> Void
 
@@ -59,26 +60,22 @@ struct FaultDetailScreen: View {
             Net.str(sectionDict, "name"),
             Net.str(report.raw, "processSectionName")
         )
-        let reporterText = firstValue(
-            Net.str(Net.dict(report.raw["insertUser"]), "caption"),
-            Net.str(Net.dict(report.raw["submitUser"]), "caption"),
-            Net.str(report.raw, "insuserName"),
-            Net.str(report.raw, "submitUserName")
+        let issuerInfo = WorkOrderIssuerInfo.resolve(
+            dicts: [report.raw],
+            userDirectory: userDirectory.namesByID
         )
         let deviceText = firstValue(
             Net.str(report.raw, "equipmentNames"),
             Net.str(report.raw, "equipmentName")
         )
-        let timeRaw = Net.str(report.raw, "insdt").replacingOccurrences(of: "T", with: " ")
-        let timeText = timeRaw.count >= 16 ? String(timeRaw.prefix(16)) : timeRaw
         VStack(spacing: 0) {
             BlueHeader(title: "异常详情", back: { if !busy { dismiss() } })
             Form {
                 Section("上报信息") {
                     workOrderValue("所属厂区", unitText)
                     workOrderValue("工艺段", sectionText)
-                    workOrderValue("上报人", reporterText)
-                    workOrderValue("上报时间", timeText)
+                    workOrderValue("上报人", issuerInfo.person)
+                    workOrderValue("上报时间", issuerInfo.time)
                     workOrderValue("故障设备", deviceText)
                     Text(report.title).textSelection(.enabled)
                     let remark = PlantReadingValue.clean(Net.str(report.raw, "remark"))
@@ -118,6 +115,10 @@ struct FaultDetailScreen: View {
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .keyboardDoneToolbar()
+        .task {
+            userDirectory.learn(from: [report.raw])
+            await userDirectory.ensureLoaded()
+        }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .solver:
@@ -220,6 +221,7 @@ enum WorkOrderNode: String {
 struct FaultAuditScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var userDirectory = UserDirectoryCache.shared
     let order: GenericRow
     let title: String
     let onChanged: () -> Void
@@ -363,13 +365,14 @@ struct FaultAuditScreen: View {
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
         .task(id: order.id) {
+            Task { await userDirectory.ensureLoaded() }
             if loadedOrderID == order.id && !detail.isEmpty { return }
             loadedOrderID = order.id
             await load()
         }
         .task(id: routeRequest) { if routeRequest != nil { await readRoutes() } }
         .task(id: recordID) {
-            if node == .audit, flow.isEmpty { await loadFlow() }
+            if !recordID.isEmpty, flow.isEmpty { await loadFlow() }
         }
         .sheet(item: $activeSheet, onDismiss: {
             presentPendingReviewIfReady()
@@ -625,8 +628,16 @@ struct FaultAuditScreen: View {
     private var summary: some View {
         let record = Net.dict(detail["maintenanceDetail"])
         let contents = Net.str(record, "problemcontent")
+        let entity = Net.dict(order.raw["businessEntity"])
+        let issuerInfo = WorkOrderIssuerInfo.resolve(
+            dicts: [record, detail, entity, order.raw, task],
+            flowEntries: flow.map { ($0.node, $0.user, $0.time) },
+            userDirectory: userDirectory.namesByID
+        )
         return Section("工单详情") {
             workOrderValue("当前节点", Net.str(detail, "taskName").isEmpty ? order.status : Net.str(detail, "taskName"))
+            workOrderValue("下发 / 发起人", issuerInfo.person)
+            workOrderValue("下发 / 发起时间", issuerInfo.time)
             workOrderValue("所属工艺段", Net.str(Net.dict(record["processSection"]), "name"))
             workOrderValue("设备名称", Net.str(record, "equipmentNames"))
             workOrderValue("计划完成时间", Net.str(record, "plannedenddt"))
@@ -654,6 +665,7 @@ struct FaultAuditScreen: View {
             try Task.checkCancellation()
             detail = loaded
             flow = WorkOrderFlowEntry.decode(loaded)
+            userDirectory.learn(from: [loaded, Net.dict(loaded["maintenanceDetail"]), order.raw] + Net.array(loaded, key: "businessUnitRecords"))
             flowError = nil
         } catch {
             if !Task.isCancelled { loadError = error.localizedDescription }
@@ -668,9 +680,11 @@ struct FaultAuditScreen: View {
             let raw = try await Net.shared.query("SIPAIIS_Equipment/maintenance/showMaintenanceDetailView.do", ["id": id])
             try Task.checkCancellation()
             guard recordID == id else { return }
-            flow = WorkOrderFlowEntry.decode(HistoryDetailScreen.detailResponse(raw))
+            let resolved = HistoryDetailScreen.detailResponse(raw)
+            flow = WorkOrderFlowEntry.decode(resolved)
+            userDirectory.learn(from: [resolved, Net.dict(resolved["maintenanceDetail"])] + Net.array(resolved, key: "businessUnitRecords"))
         } catch {
-            if !Task.isCancelled { flowError = error.localizedDescription }
+            if !Task.isCancelled && node == .audit { flowError = error.localizedDescription }
         }
     }
 
@@ -1023,7 +1037,7 @@ struct MaintainOrderMeta {
     let finishedAt: String
     let remark: String
 
-    init(order: GenericRow, fallbackPlant: String = "", entries: [GenericRow] = []) {
+    init(order: GenericRow, fallbackPlant: String = "", entries: [GenericRow] = [], userDirectory: [String: String] = [:]) {
         let raw = order.raw
         let company = Net.dict(raw["company"])
         self.orderNo = order.id
@@ -1088,28 +1102,12 @@ struct MaintainOrderMeta {
             self.monthText = ""
         }
 
-        let rawIssuer = Self.firstClean([
-            Net.str(Net.dict(raw["user"]), "caption"),
-            Net.str(Net.dict(raw["user"]), "name"),
-            Net.str(Net.dict(raw["insuser"]), "caption"),
-            Net.str(Net.dict(raw["insuser"]), "name"),
-            Net.str(Net.dict(raw["createUser"]), "caption"),
-            Net.str(raw, "insuserName"),
-            Net.str(raw, "createUserName"),
-            Net.str(raw, "createByName"),
-            Net.str(raw, "sendUserName"),
-            Net.str(raw, "issuerName"),
-            Net.str(raw, "creator"),
-            Net.str(raw, "createBy"),
-            Self.readablePerson(Net.str(raw, "insuser"))
-        ])
-        if !rawIssuer.isEmpty {
-            self.issuer = rawIssuer
-        } else if order.id.uppercased().hasPrefix("MM_") {
-            self.issuer = "系统维保计划下发"
-        } else {
-            self.issuer = ""
-        }
+        let resolvedIssuer = WorkOrderIssuerInfo.resolve(
+            dicts: [raw] + entries.map(\.raw),
+            userDirectory: userDirectory,
+            fallbackPerson: order.id.uppercased().hasPrefix("MM_") ? "系统维保计划下发" : ""
+        )
+        self.issuer = resolvedIssuer.person
 
         self.assignee = Self.firstClean([
             Net.str(raw, "maintenanceManName"),
@@ -1156,15 +1154,6 @@ struct MaintainOrderMeta {
         let t = PlantReadingValue.clean(raw).replacingOccurrences(of: "T", with: " ")
         guard !t.isEmpty else { return nil }
         return t.count >= 16 ? String(t.prefix(16)) : t
-    }
-
-    private static func readablePerson(_ raw: String) -> String {
-        let t = PlantReadingValue.clean(raw)
-        guard !t.isEmpty else { return "" }
-        // Ignore opaque hex/UUID/numeric database IDs when no human name was returned.
-        let isOpaqueID = t.count >= 16 && t.allSatisfy { $0.isHexDigit || $0 == "-" || $0 == "_" }
-        let isPureDigits = t.allSatisfy(\.isNumber)
-        return (isOpaqueID || isPureDigits) ? "" : t
     }
 
     private static let orderDateRegex = try? NSRegularExpression(
@@ -1230,6 +1219,7 @@ struct MaintainOrderMeta {
 struct MaintainDetailScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var userDirectory = UserDirectoryCache.shared
     let order: GenericRow
     @State private var entries: [GenericRow] = []
     @State private var loading = true
@@ -1241,7 +1231,7 @@ struct MaintainDetailScreen: View {
     @State private var loadedOrderID = ""
 
     private var meta: MaintainOrderMeta {
-        MaintainOrderMeta(order: order, fallbackPlant: app.unitName, entries: entries)
+        MaintainOrderMeta(order: order, fallbackPlant: app.unitName, entries: entries, userDirectory: userDirectory.namesByID)
     }
 
     private var doneCount: Int {
@@ -1353,7 +1343,7 @@ struct MaintainDetailScreen: View {
                             if !m.orderTitle.isEmpty && m.orderTitle != m.plantName {
                                 infoRow("工单名称", m.orderTitle)
                             }
-                            infoRow("下发来源", m.issuer.isEmpty ? "系统下发" : m.issuer)
+                            infoRow("下发人", m.issuer.isEmpty ? "系统下发" : m.issuer)
                             infoRow("下发时间", m.issuedAt.isEmpty ? "—" : m.issuedAt)
                             if !m.monthText.isEmpty {
                                 infoRow("保养月份", m.monthText)
@@ -1454,6 +1444,7 @@ struct MaintainDetailScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .task(id: order.id) {
+            Task { await userDirectory.ensureLoaded() }
             if loadedOrderID == order.id && !entries.isEmpty { return }
             loadedOrderID = order.id
             await load()
@@ -1660,6 +1651,7 @@ struct MaintainDetailScreen: View {
             }
             try Task.checkCancellation()
             entries = rows.enumerated().map { GenericRow.from($0.element, index: $0.offset) }
+            userDirectory.learn(from: [order.raw] + rows)
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
         }

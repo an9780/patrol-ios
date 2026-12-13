@@ -150,70 +150,137 @@ struct FaultScreen: View {
     @EnvironmentObject var app: AppState
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var store = FaultStore()
+    @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @State private var tab: FaultTab = .abnormity
     @State private var visitedDispatch = false
     @State private var search = ""
     @State private var lastLoadedKey = ""
 
+    private func openFaultReport() {
+        Haptics.selection()
+        if app.isAggregateUnit {
+            app.show("非厂级单位，请先在顶部切换至具体厂区后再上报异常")
+        } else {
+            app.pushRoot(.faultReport)
+        }
+    }
+
+    @ViewBuilder
+    private var headerComposeAction: some View {
+        if tab == .dispatch {
+            Menu {
+                Button {
+                    openFaultReport()
+                } label: {
+                    Label("异常上报", systemImage: "exclamationmark.triangle")
+                }
+                Button {
+                    Haptics.selection()
+                    app.pushRootView {
+                        ScheduleCreateScreen().environmentObject(app)
+                    }
+                } label: {
+                    Label("新增调度单", systemImage: "doc.badge.plus")
+                }
+            } label: {
+                if #available(iOS 26.0, *) {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .liquidGlassVividHeader(in: Circle(), interactive: true, fillOpacity: 0.16)
+                        .frame(width: 38, height: 44)
+                        .contentShape(Rectangle())
+                } else {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 44)
+                        .contentShape(Rectangle())
+                }
+            }
+            .accessibilityLabel("新增或上报")
+        } else {
+            HeaderGlassCircleButton(
+                systemName: "square.and.pencil",
+                accessibilityLabel: "上报异常",
+                fontSize: 15.5,
+                hitWidth: 38
+            ) {
+                openFaultReport()
+            }
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            // ── 标题栏：顶部渐变 + 液态玻璃交互胶囊 ──
-            AdaptiveGlassContainer(spacing: 8) {
+            // ── 标题栏：顶部渐变 + 液态玻璃交互胶囊（历史 + 精简撰写上报入口）──
+            ZStack {
+                Text("异常处理")
+                    .font(.system(size: 17.5, weight: .semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .padding(.horizontal, 108)
+
                 HStack(spacing: 0) {
-                    Group {
-                        if app.orgUnits.count > 1 {
-                            Menu {
-                                ForEach(app.orgUnits) { node in
-                                    Button {
-                                        if app.unit != node.id {
-                                            Haptics.selection()
-                                            app.unit = node.id
-                                        }
-                                    } label: {
-                                        let indent = String(repeating: "　", count: min(node.depth, 3))
-                                        let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                                        let label = "\(indent)\(prefix)\(node.name)"
-                                        if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                                        else { Text(label) }
+                    if app.orgUnits.count > 1 {
+                        Menu {
+                            ForEach(app.orgUnits) { node in
+                                Button {
+                                    if app.unit != node.id {
+                                        Haptics.selection()
+                                        app.unit = node.id
                                     }
+                                } label: {
+                                    let indent = String(repeating: "　", count: min(node.depth, 3))
+                                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                    let label = "\(indent)\(prefix)\(node.name)"
+                                    if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                                    else { Text(label) }
                                 }
-                            } label: {
-                                HeaderGlassPill(subtlePillOnLegacy: true) {
-                                    HStack(spacing: 3) {
-                                        Text(app.unitName)
-                                            .font(.caption.weight(.medium))
-                                            .lineLimit(1)
-                                        Image(systemName: "chevron.down")
-                                            .font(.system(size: 9, weight: .semibold))
-                                    }
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                }
-                                .padding(.leading, 10)
-                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             }
-                        } else {
-                            Color.clear.frame(maxWidth: .infinity)
-                        }
-                    }
-                    Text("异常处理")
-                        .font(.system(size: 17.5, weight: .semibold)).foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                    Button {
-                        app.pushRoot(.historyList(abnormal: tab == .abnormity))
-                    } label: {
-                        HeaderGlassPill {
-                            Text("历史记录")
-                                .font(.caption.weight(.medium))
+                        } label: {
+                            HeaderGlassPill(subtlePillOnLegacy: true) {
+                                HStack(spacing: 3) {
+                                    Text(app.unitName)
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9, weight: .semibold))
+                                }
                                 .foregroundColor(.white)
-                                .padding(.horizontal, 10)
+                                .padding(.horizontal, 9)
                                 .padding(.vertical, 6)
+                            }
+                            .frame(maxWidth: 100, minHeight: 44, alignment: .leading)
                         }
-                        .padding(.trailing, 10)
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
+                        .padding(.leading, 10)
                     }
-                    .buttonStyle(.plain)
+
+                    Spacer(minLength: 8)
+
+                    AdaptiveGlassContainer(spacing: 4) {
+                        HStack(spacing: 4) {
+                            Button {
+                                Haptics.selection()
+                                app.pushRoot(.historyList(abnormal: tab == .abnormity))
+                            } label: {
+                                HeaderGlassPill {
+                                    Text("历史")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                }
+                                .frame(minHeight: 44)
+                            }
+                            .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                            .accessibilityLabel("历史记录")
+
+                            headerComposeAction
+                        }
+                    }
+                    .padding(.trailing, 8)
                 }
             }
             .frame(height: BlueHeader.standardHeight)
@@ -227,44 +294,30 @@ struct FaultScreen: View {
                 }
             }
 
-            // ── 搜索行：轻量胶囊搜索栏 + 上报入口 ──
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    TextField("搜索\(tab.rawValue)", text: $search)
-                        .font(.system(size: 15))
-                        .submitLabel(.search)
-                        .onSubmit { Task { await reload() } }
-                    if !search.isEmpty {
-                        Button {
-                            search = ""
-                            Task { await reload() }
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
+            // ── 搜索行：全宽纯净液态玻璃搜索胶囊 ──
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                TextField("搜索\(tab.rawValue)", text: $search)
+                    .font(.system(size: 15))
+                    .submitLabel(.search)
+                    .onSubmit { Task { await reload() } }
+                if !search.isEmpty {
+                    Button {
+                        search = ""
+                        Task { await reload() }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 36)
-                .adaptiveSearchField()
-
-                Button {
-                    if app.isAggregateUnit {
-                        app.show("非厂级单位，请先在顶部切换至具体厂区后再上报异常")
-                    } else {
-                        app.pushRoot(.faultReport)
-                    }
-                } label: {
-                    Label("上报", systemImage: "plus")
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 22)
-                }
-                .adaptiveGlassButton(prominent: true, tint: C.bar)
             }
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .adaptiveSearchField()
             .padding(.horizontal, 12)
             .padding(.top, 8)
             .padding(.bottom, 4)
@@ -312,6 +365,7 @@ struct FaultScreen: View {
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
         .task(id: [app.unit, String(app.foregroundRefresh)]) {
+            Task { await userDirectory.ensureLoaded() }
             let key = "\(app.unit)|\(app.foregroundRefresh)"
             if !store.rows.isEmpty && lastLoadedKey == key { return }
             lastLoadedKey = key
@@ -364,26 +418,32 @@ struct FaultScreen: View {
     }
 
     private func faultRow(_ r: GenericRow) -> some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 5) {
+        let entity = Net.dict(r.raw["businessEntity"])
+        let task = Net.dict(r.raw["task"])
+        let issuerInfo = WorkOrderIssuerInfo.resolve(
+            dicts: tab == .abnormity ? [r.raw] : [entity, r.raw, task],
+            userDirectory: userDirectory.namesByID
+        )
+        let displayTime = issuerInfo.time.isEmpty ? WorkOrderIssuerInfo.cleanTimestamp(r.subtitle) : issuerInfo.time
+        let effectiveInfo = WorkOrderIssuerInfo(person: issuerInfo.person, time: displayTime)
+        let issuerLabel = tab == .abnormity ? "上报" : "下发"
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 10) {
                 Text(r.title)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(C.text)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
-                if !r.subtitle.isEmpty {
-                    Text(r.subtitle)
-                        .font(.system(size: 12.5))
-                        .foregroundColor(C.sub)
-                        .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if !r.status.isEmpty {
+                    Text(statusText(r.status))
+                        .font(.system(size: 12, weight: .medium)).foregroundColor(C.bar)
+                        .padding(.horizontal, 10).frame(height: 22)
+                        .background(C.doingBg, in: Capsule())
                 }
             }
-            Spacer()
-            if !r.status.isEmpty {
-                Text(statusText(r.status))
-                    .font(.system(size: 12, weight: .medium)).foregroundColor(C.bar)
-                    .padding(.horizontal, 10).frame(height: 22)
-                    .background(C.doingBg, in: Capsule())
+            if !effectiveInfo.isEmpty {
+                WorkOrderIssuerLine(label: issuerLabel, info: effectiveInfo)
             }
         }
         .padding(12)
@@ -414,5 +474,8 @@ struct FaultScreen: View {
     private func reload(nextPage: Bool = false) async {
         guard tab != .dispatch else { return }
         await store.load(tab: tab, unit: app.unit, search: search, nextPage: nextPage)
+        userDirectory.learn(from: store.rows.flatMap { row -> [[String: Any]] in
+            [row.raw, Net.dict(row.raw["businessEntity"]), Net.dict(row.raw["task"])]
+        })
     }
 }

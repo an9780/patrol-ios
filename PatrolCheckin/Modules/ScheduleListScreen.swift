@@ -74,6 +74,7 @@ final class ScheduleListStore: ObservableObject {
 struct ScheduleListScreen: View {
     @EnvironmentObject var app: AppState
     @StateObject private var store = ScheduleListStore()
+    @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @State private var keyword = ""
     @Environment(\.dismiss) private var dismiss
     @State private var creating = false
@@ -275,10 +276,12 @@ struct ScheduleListScreen: View {
             if !showing { Task { await store.load(unit: app.unit, keyword: keyword) } }
         }
         .task(id: [app.unit, String(app.foregroundRefresh)]) {
+            Task { await userDirectory.ensureLoaded() }
             let key = "\(app.unit)|\(app.foregroundRefresh)"
             if !store.rows.isEmpty && lastLoadedKey == key { return }
             lastLoadedKey = key
             await store.load(unit: app.unit, keyword: keyword)
+            userDirectory.learn(from: store.rows)
         }
     }
 
@@ -291,6 +294,10 @@ struct ScheduleListScreen: View {
         let companyName = Net.str(company, "name")
         let contents = Net.str(d, "contents")
         let isDeleting = !rowID.isEmpty && deletingID == rowID
+        let issuerInfo = WorkOrderIssuerInfo.resolve(
+            dicts: [d, task],
+            userDirectory: userDirectory.namesByID
+        )
         return VStack(alignment: .leading, spacing: 7) {
             Button {
                 guard !rowID.isEmpty else { return }
@@ -316,6 +323,10 @@ struct ScheduleListScreen: View {
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
+
+                    if !issuerInfo.isEmpty {
+                        WorkOrderIssuerLine(label: "下发", info: issuerInfo)
+                    }
                 }
                 .contentShape(Rectangle())
             }
@@ -329,16 +340,19 @@ struct ScheduleListScreen: View {
                     .foregroundStyle(C.bar)
                     .lineLimit(1)
                 if !candidates.isEmpty {
-                    Text(candidates)
+                    Text("待办：" + candidates)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                Text(String(Net.str(d, "stdt").prefix(10)))
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                let startDate = String(Net.str(d, "stdt").prefix(10))
+                if !startDate.isEmpty {
+                    Text(startDate)
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
                 if !rowID.isEmpty {
                     Button {
                         Haptics.selection()

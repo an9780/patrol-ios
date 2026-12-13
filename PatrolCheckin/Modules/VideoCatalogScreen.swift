@@ -1667,10 +1667,12 @@ struct CameraDetail: View {
             let fullH = max(1, screenGeo.size.height + insets.top + insets.bottom)
             let fullCenterX = (screenGeo.size.width + insets.trailing - insets.leading) * 0.5
             let fullCenterY = (screenGeo.size.height + insets.bottom - insets.top) * 0.5
-            // When rotated +90° clockwise, physical top (Dynamic Island) becomes landscape leading edge,
-            // and physical bottom (Home Indicator) becomes landscape trailing edge.
-            let landLeading = max(14, insets.top - 4)
-            let landTrailing = max(14, insets.bottom - 4)
+            let isWindowLandscape = fullW > fullH
+            let useFullscreenStage = fullscreenMounted || isWindowLandscape
+            // True system landscape: Dynamic Island sits on leading/trailing edge, Home Indicator sits natively at the bottom!
+            let landLeading = max(16, insets.leading)
+            let landTrailing = max(16, insets.trailing)
+            let landBottom = max(16, insets.bottom + 4)
 
             let fallbackW = min(max(1, screenGeo.size.width), 640)
             let fallbackH = fallbackW * 9 / 16
@@ -1678,24 +1680,15 @@ struct CameraDetail: View {
                 ? portraitSlotRect
                 : CGRect(x: (screenGeo.size.width - fallbackW) * 0.5, y: 102, width: fallbackW, height: fallbackH)
 
-            let p = fullscreenAnimProgress
-            let stageW = fullscreenMounted ? fullH : slotRect.width
-            let stageH = fullscreenMounted ? fullW : slotRect.height
-            let fittedW = min(fullH, fullW * (16.0 / 9.0))
-            let startSX: CGFloat = fillFullscreen
-                ? (slotRect.width / max(1, fullH))
-                : (slotRect.width / max(1, fittedW))
-            let startSY: CGFloat = slotRect.height / max(1, fullW)
-            let curScaleX: CGFloat = fullscreenMounted ? (startSX + (1.0 - startSX) * p) : 1.0
-            let curScaleY: CGFloat = fullscreenMounted ? (startSY + (1.0 - startSY) * p) : 1.0
-            let curAngle: Double = fullscreenMounted ? Double(90.0 * p) : 0.0
-            let curPosX: CGFloat = fullscreenMounted ? (slotRect.midX + (fullCenterX - slotRect.midX) * p) : slotRect.midX
-            let curPosY: CGFloat = fullscreenMounted ? (slotRect.midY + (fullCenterY - slotRect.midY) * p) : slotRect.midY
+            let stageW = useFullscreenStage ? fullW : slotRect.width
+            let stageH = useFullscreenStage ? fullH : slotRect.height
+            let curPosX: CGFloat = useFullscreenStage ? fullCenterX : slotRect.midX
+            let curPosY: CGFloat = useFullscreenStage ? fullCenterY : slotRect.midY
 
             ZStack(alignment: .topLeading) {
                 C.bg.ignoresSafeArea()
 
-                // Layer 1: Portrait page stays stably mounted underneath -> ZERO pop-in or black void on exit!
+                // Layer 1: Portrait page stays stably mounted underneath -> ZERO pop-in or sideways flash!
                 VStack(spacing: 0) {
                     BlueHeader(
                         title: activeRow.title,
@@ -1748,18 +1741,18 @@ struct CameraDetail: View {
                     .softScrollEdges(.bottom)
                 }
                 .frame(width: screenGeo.size.width, height: screenGeo.size.height)
-                .allowsHitTesting(!fullscreenMounted)
-                .accessibilityHidden(isFullscreen)
+                .opacity(useFullscreenStage ? 0 : 1)
+                .allowsHitTesting(!useFullscreenStage)
+                .accessibilityHidden(useFullscreenStage)
 
-                // Layer 2: Smooth GPU-faded black cinema backdrop behind the rotating fullscreen player.
+                // Layer 2: Solid black cinema backdrop during fullscreen / landscape rotation.
                 Color.black
                     .frame(width: fullW, height: fullH)
                     .position(x: fullCenterX, y: fullCenterY)
-                    .opacity(fullscreenMounted ? Double(p) : 0)
-                    .allowsHitTesting(fullscreenMounted)
+                    .opacity(useFullscreenStage ? 1 : 0)
+                    .allowsHitTesting(useFullscreenStage)
 
-                // Layer 3: Single stably-mounted player & fullscreen HUD rotating 0° <-> 90° on pure 120Hz GPU!
-                // ZERO structural branch = ZERO stream reconnect, ZERO black-border ghost, ZERO window spin!
+                // Layer 3: Single stably-mounted player & native-landscape fullscreen HUD (mounts=1, zero stream reconnect!).
                 ZStack {
                     videoStage
                         .frame(width: stageW, height: stageH)
@@ -1771,15 +1764,14 @@ struct CameraDetail: View {
                                     .padding(.leading, landLeading)
                                     .padding(.trailing, landTrailing)
                             } else if (playing || isSeekingReplay) && showHUD {
-                                fullscreenHUD(leadingInset: landLeading, trailingInset: landTrailing)
+                                fullscreenHUD(leadingInset: landLeading, trailingInset: landTrailing, bottomInset: landBottom)
                             } else {
                                 fullscreenMinimalOverlay
                                     .padding(.leading, landLeading)
                                     .padding(.trailing, landTrailing)
+                                    .padding(.bottom, landBottom - 8)
                             }
                         }
-                        .opacity(p > 0.72 ? 1 : 0)
-                        .animation(p > 0.72 ? .easeOut(duration: 0.18).delay(0.14) : .easeOut(duration: 0.10), value: p > 0.72)
                         .environment(\.colorScheme, .dark)
 
                         if showCameraDrawer {
@@ -1835,12 +1827,10 @@ struct CameraDetail: View {
                     }
                 }
                 .frame(width: stageW, height: stageH)
-                .scaleEffect(x: curScaleX, y: curScaleY)
-                .rotationEffect(.degrees(curAngle))
                 .position(x: curPosX, y: curPosY)
 
                 // Portrait-mode floating overlays (cards / brightness / banner)
-                if !fullscreenMounted {
+                if !useFullscreenStage {
                     if let snapshot = recentSnapshot {
                         snapshotPreviewCard(snapshot)
                             .frame(width: screenGeo.size.width, height: screenGeo.size.height)
@@ -1864,6 +1854,7 @@ struct CameraDetail: View {
             }
             .coordinateSpace(name: "cameraDetailRoot")
             .onPreferenceChange(CameraSlotFrameKey.self) { rect in
+                guard !fullscreenMounted, !isFullscreen, screenGeo.size.height >= screenGeo.size.width else { return }
                 guard rect.width > 1, rect.height > 1 else { return }
                 if abs(portraitSlotRect.minY - rect.minY) > 0.5
                     || abs(portraitSlotRect.width - rect.width) > 0.5
@@ -1878,7 +1869,6 @@ struct CameraDetail: View {
         .hideTabBar()
         .hideSystemNavBar()
         .statusBar(hidden: isFullscreen)
-        .hideSystemIndicatorsIfNeeded(isFullscreen)
         .onChange(of: playing) { isPlaying in
             UIApplication.shared.isIdleTimerDisabled = isPlaying
         }
@@ -1969,6 +1959,7 @@ struct CameraDetail: View {
                         fullscreenAnimProgress = 1.0
                         showHUD = true
                     }
+                    AppOrientationDelegate.enterLandscape()
                 }
             }
             isCurrentFavorite = CameraUserPreferences.isFavorite(activeRow)
@@ -2075,20 +2066,30 @@ struct CameraDetail: View {
         let plant = plantName.isEmpty ? "厂区监控" : plantName
         let uid = unitId
         let useSoft = (preferredProfile == .rtspTCPSoftware)
+        let wasFullscreen = isFullscreen || fullscreenMounted
         exitFullscreenIfNeeded()
         // 先停止当前播放器释放海康 NVR 并发通道，再开启悬浮小窗避免双路冲突卡顿
         reset()
-        onClose?()
-        dismiss()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            FloatingCameraPIPManager.shared.present(
-                camera: camRow,
-                cameras: camList,
-                plantName: plant,
-                unitId: uid,
-                url: url,
-                preferSoftwareDecode: useSoft
-            )
+        let finishDismiss = {
+            onClose?()
+            dismiss()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                FloatingCameraPIPManager.shared.present(
+                    camera: camRow,
+                    cameras: camList,
+                    plantName: plant,
+                    unitId: uid,
+                    url: url,
+                    preferSoftwareDecode: useSoft
+                )
+            }
+        }
+        if wasFullscreen {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                finishDismiss()
+            }
+        } else {
+            finishDismiss()
         }
     }
 
@@ -2778,20 +2779,20 @@ struct CameraDetail: View {
         }
     }
 
-    private func fullscreenHUD(leadingInset: CGFloat, trailingInset: CGFloat) -> some View {
+    private func fullscreenHUD(leadingInset: CGFloat, trailingInset: CGFloat, bottomInset: CGFloat) -> some View {
         VStack(spacing: 0) {
             AdaptiveGlassContainer(spacing: 10) {
                 HStack(spacing: 10) {
                     Button { exitFullscreen() } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 5) {
                             Image(systemName: "chevron.left")
-                                .font(.subheadline.weight(.semibold))
+                                .font(.system(size: 15.5, weight: .semibold))
                             Text("退出")
-                                .font(.subheadline.weight(.semibold))
+                                .font(.system(size: 15, weight: .semibold))
                         }
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 8)
+                        .padding(.horizontal, 14)
+                        .frame(height: 40)
                         .liquidGlassMedia(
                             in: Capsule(),
                             tint: Color.black.opacity(0.24),
@@ -2813,11 +2814,11 @@ struct CameraDetail: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     Text(activeRow.title)
-                                        .font(.subheadline.weight(.semibold))
+                                        .font(.system(size: 15, weight: .semibold))
                                         .foregroundStyle(.white)
                                         .lineLimit(1)
                                     Image(systemName: "chevron.down")
-                                        .font(.caption2.weight(.semibold))
+                                        .font(.system(size: 12, weight: .semibold))
                                         .foregroundStyle(.white.opacity(0.85))
                                 }
                                 .contentShape(Rectangle())
@@ -2826,7 +2827,7 @@ struct CameraDetail: View {
                             .accessibilityLabel("切换摄像头")
                         } else {
                             Text(activeRow.title)
-                                .font(.subheadline.weight(.semibold))
+                                .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
                         }
@@ -2840,8 +2841,8 @@ struct CameraDetail: View {
 
                         CameraMetricsBadge(telemetry: controller.telemetry, style: .fullscreenInline)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
+                    .padding(.horizontal, 14)
+                    .frame(height: 40)
                     .liquidGlassMedia(
                         in: Capsule(),
                         tint: Color.black.opacity(0.24),
@@ -2854,10 +2855,10 @@ struct CameraDetail: View {
                             resetZoom()
                         } label: {
                             Text(String(format: "%.1f× 还原", controller.zoomScale))
-                                .font(.caption.weight(.semibold))
+                                .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 11)
-                                .frame(height: 34)
+                                .padding(.horizontal, 12)
+                                .frame(height: 40)
                                 .liquidGlassMedia(
                                     in: Capsule(),
                                     tint: Color.black.opacity(0.24),
@@ -2872,8 +2873,8 @@ struct CameraDetail: View {
                     Spacer()
                 }
             }
-            .padding(.leading, max(14, leadingInset))
-            .padding(.trailing, max(14, trailingInset))
+            .padding(.leading, max(16, leadingInset))
+            .padding(.trailing, max(16, trailingInset))
             .padding(.top, 12)
             .padding(.bottom, 12)
             .background(
@@ -2889,9 +2890,9 @@ struct CameraDetail: View {
                     toggleFullscreenLock()
                 } label: {
                     Image(systemName: "lock.open.fill")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 17.5, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 38, height: 38)
+                        .frame(width: 44, height: 44)
                         .liquidGlassMedia(
                             in: Circle(),
                             tint: Color.black.opacity(0.26),
@@ -2902,8 +2903,8 @@ struct CameraDetail: View {
                 .buttonStyle(AdaptivePressButtonStyle())
                 .accessibilityLabel("锁定全屏防误触")
             }
-            .padding(.leading, max(14, leadingInset))
-            .padding(.trailing, max(14, trailingInset))
+            .padding(.leading, max(16, leadingInset))
+            .padding(.trailing, max(16, trailingInset))
 
             Spacer()
 
@@ -2913,30 +2914,30 @@ struct CameraDetail: View {
                         .padding(.horizontal, 6)
                 }
 
-                // Compact split Apple AVPlayer-style glass capsules — zero empty stretched glass void!
-                AdaptiveGlassContainer(spacing: 8) {
-                    HStack(spacing: 8) {
-                        HStack(spacing: mode == .replay ? 2 : 4) {
-                            hudButton(controller.isPaused ? "play.fill" : "pause.fill", label: controller.isPaused ? "继续播放" : "暂停") {
+                // Compact split Apple AVPlayer-style glass capsules — comfortably sized icons for landscape thumb control!
+                AdaptiveGlassContainer(spacing: 9) {
+                    HStack(spacing: 9) {
+                        HStack(spacing: mode == .replay ? 3 : 5) {
+                            hudButton(controller.isPaused ? "play.fill" : "pause.fill", label: controller.isPaused ? "继续播放" : "暂停", iconSize: 18, frameSize: 38) {
                                 togglePlayPause()
                                 scheduleHUDHide()
                             }
                             if mode == .replay {
-                                hudButton("gobackward.15", label: "快退15秒") {
+                                hudButton("gobackward.15", label: "快退15秒", iconSize: 18, frameSize: 38) {
                                     jumpReplay(by: -15)
                                     scheduleHUDHide()
                                 }
-                                hudButton("goforward.15", label: "快进15秒") {
+                                hudButton("goforward.15", label: "快进15秒", iconSize: 18, frameSize: 38) {
                                     jumpReplay(by: 15)
                                     scheduleHUDHide()
                                 }
                                 fullscreenSpeedCycleButton
                             }
-                            hudButton(controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", label: controller.isMuted ? "取消静音" : "静音") {
+                            hudButton(controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", label: controller.isMuted ? "取消静音" : "静音", iconSize: 18, frameSize: 38) {
                                 toggleMute()
                                 scheduleHUDHide()
                             }
-                            hudButton("camera.fill", label: "截图") {
+                            hudButton("camera.fill", label: "截图", iconSize: 18, frameSize: 38) {
                                 takeSnapshot()
                                 scheduleHUDHide()
                             }
@@ -2945,34 +2946,34 @@ struct CameraDetail: View {
                                     toggleVideoRecording()
                                     scheduleHUDHide()
                                 } label: {
-                                    HStack(spacing: 3) {
+                                    HStack(spacing: 4) {
                                         Image(systemName: isRecordingVideo ? "stop.circle.fill" : "record.circle")
-                                            .font(.system(size: 15, weight: .semibold))
+                                            .font(.system(size: 18, weight: .semibold))
                                         if isRecordingVideo {
                                             Text(CameraMP4Recorder.formatDuration(recordingSeconds))
-                                                .font(.caption2.weight(.bold).monospacedDigit())
+                                                .font(.caption.weight(.bold).monospacedDigit())
                                         }
                                     }
                                     .foregroundStyle(isRecordingVideo ? Color(hex: 0xEF4444) : .white)
-                                    .padding(.horizontal, isRecordingVideo ? 6 : 0)
-                                    .frame(minWidth: 34, minHeight: 34)
+                                    .padding(.horizontal, isRecordingVideo ? 7 : 0)
+                                    .frame(minWidth: 38, minHeight: 38)
                                     .contentShape(Capsule())
                                 }
                                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
                                 .accessibilityLabel(isRecordingVideo ? "停止录屏" : "开始录屏")
                             }
                             if !Self.isCameraUITest && isLiveMode && lastStreamURL != nil {
-                                hudButton("pip.enter", label: "悬浮小窗") {
+                                hudButton("pip.enter", label: "悬浮小窗", iconSize: 18, frameSize: 38) {
                                     minimizeToFloatingPIP()
                                 }
                             }
-                            hudButton(controller.zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放") {
+                            hudButton(controller.zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放", iconSize: 18, frameSize: 38) {
                                 cycleZoom()
                                 scheduleHUDHide()
                             }
                         }
-                        .padding(.horizontal, 8)
-                        .frame(height: 40)
+                        .padding(.horizontal, 10)
+                        .frame(height: 46)
                         .liquidGlassMedia(
                             in: Capsule(),
                             tint: Color.black.opacity(0.24),
@@ -2983,12 +2984,12 @@ struct CameraDetail: View {
                         Spacer(minLength: 6)
 
                         if canSwitchCameras {
-                            HStack(spacing: 2) {
+                            HStack(spacing: 3) {
                                 Button { stepCamera(by: -1) } label: {
                                     Image(systemName: "backward.end.fill")
-                                        .font(.caption.weight(.semibold))
+                                        .font(.system(size: 16, weight: .semibold))
                                         .foregroundStyle(.white)
-                                        .frame(width: 32, height: 34)
+                                        .frame(width: 36, height: 38)
                                         .contentShape(Circle())
                                 }
                                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
@@ -2996,9 +2997,9 @@ struct CameraDetail: View {
 
                                 Button { stepCamera(by: 1) } label: {
                                     Image(systemName: "forward.end.fill")
-                                        .font(.caption.weight(.semibold))
+                                        .font(.system(size: 16, weight: .semibold))
                                         .foregroundStyle(.white)
-                                        .frame(width: 32, height: 34)
+                                        .frame(width: 36, height: 38)
                                         .contentShape(Circle())
                                 }
                                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
@@ -3008,8 +3009,8 @@ struct CameraDetail: View {
                                     fullscreenTourCycleButton
                                 }
                             }
-                            .padding(.horizontal, 5)
-                            .frame(height: 40)
+                            .padding(.horizontal, 7)
+                            .frame(height: 46)
                             .liquidGlassMedia(
                                 in: Capsule(),
                                 tint: Color.black.opacity(0.24),
@@ -3022,12 +3023,12 @@ struct CameraDetail: View {
                             toggleFullscreenStretch()
                         } label: {
                             Text(fillFullscreen ? "铺满" : "原比例")
-                                .font(.caption.weight(.semibold))
+                                .font(.system(size: 14, weight: .semibold))
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .frame(height: 40)
+                                .padding(.horizontal, 14)
+                                .frame(height: 46)
                                 .liquidGlassMedia(
                                     in: Capsule(),
                                     tint: fillFullscreen ? C.bar.opacity(0.55) : Color.black.opacity(0.24),
@@ -3042,9 +3043,9 @@ struct CameraDetail: View {
                             exitFullscreen()
                         } label: {
                             Image(systemName: "arrow.down.right.and.arrow.up.left")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.system(size: 18, weight: .semibold))
                                 .foregroundStyle(.white)
-                                .frame(width: 40, height: 40)
+                                .frame(width: 46, height: 46)
                                 .liquidGlassMedia(
                                     in: Circle(),
                                     tint: Color.black.opacity(0.24),
@@ -3057,10 +3058,10 @@ struct CameraDetail: View {
                     }
                 }
             }
-            .padding(.leading, max(14, leadingInset))
-            .padding(.trailing, max(14, trailingInset))
-            .padding(.top, 18)
-            .padding(.bottom, 14)
+            .padding(.leading, max(16, leadingInset))
+            .padding(.trailing, max(16, trailingInset))
+            .padding(.top, 16)
+            .padding(.bottom, max(18, bottomInset))
             .background(
                 LinearGradient(
                     colors: [.clear, .black.opacity(0.24), .black.opacity(0.56)],
@@ -3070,12 +3071,12 @@ struct CameraDetail: View {
         }
     }
 
-    private func hudButton(_ systemName: String, label: String, action: @escaping () -> Void) -> some View {
+    private func hudButton(_ systemName: String, label: String, iconSize: CGFloat = 15.5, frameSize: CGFloat = 34, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: iconSize, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(minWidth: 34, minHeight: 34)
+                .frame(minWidth: frameSize, minHeight: frameSize)
                 .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
@@ -3146,17 +3147,17 @@ struct CameraDetail: View {
                 scheduleHUDHide()
             }
         } label: {
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 Image(systemName: tourIntervalSeconds != nil ? "play.rectangle.on.rectangle.fill" : "play.rectangle.on.rectangle")
-                    .font(.caption.weight(.semibold))
+                    .font(.system(size: 16.5, weight: .semibold))
                 if tourIntervalSeconds != nil {
                     CameraTourCountdownLabel(telemetry: controller.telemetry, prefix: "", suffix: "s")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .font(.caption.weight(.semibold).monospacedDigit())
                 }
             }
             .foregroundStyle(tourIntervalSeconds != nil ? Color.cyan : .white)
-            .padding(.horizontal, tourIntervalSeconds != nil ? 7 : 0)
-            .frame(minWidth: 34, minHeight: 34)
+            .padding(.horizontal, tourIntervalSeconds != nil ? 8 : 0)
+            .frame(minWidth: 38, minHeight: 38)
             .contentShape(Capsule())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.90))
@@ -4296,29 +4297,15 @@ struct CameraDetail: View {
         showLockHint = false
         showHUD = true
         onCameraContextChanged?(activeRow.id, true)
-        if !fullscreenMounted {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                isFullscreen = true
-                fullscreenMounted = true
-                fullscreenAnimProgress = 0
-            }
-            fullscreenTransitionTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 16_000_000)
-                guard !Task.isCancelled, isFullscreen else { return }
-                withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.34)) {
-                    fullscreenAnimProgress = 1
-                }
-                scheduleHUDHide()
-            }
-        } else {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
             isFullscreen = true
-            withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.30)) {
-                fullscreenAnimProgress = 1
-            }
-            scheduleHUDHide()
+            fullscreenMounted = true
+            fullscreenAnimProgress = 1
         }
+        AppOrientationDelegate.enterLandscape()
+        scheduleHUDHide()
     }
 
     private func exitFullscreen() {
@@ -4330,24 +4317,18 @@ struct CameraDetail: View {
         isFullscreenLocked = false
         showLockHint = false
         showCameraDrawer = false
-        showHUD = false
         controller.setZoomScale(1.0, animated: false)
         onCameraContextChanged?(activeRow.id, false)
-        isFullscreen = false
-        withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.28)) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            isFullscreen = false
+            fullscreenMounted = false
             fullscreenAnimProgress = 0
+            showHUD = true
         }
-        fullscreenTransitionTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled, !isFullscreen else { return }
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                fullscreenMounted = false
-                showHUD = true
-            }
-            scheduleHUDHide()
-        }
+        AppOrientationDelegate.returnToPortrait()
+        scheduleHUDHide()
     }
 
     private func exitFullscreenIfNeeded() {
@@ -4357,24 +4338,36 @@ struct CameraDetail: View {
         isFullscreenLocked = false
         showLockHint = false
         showCameraDrawer = false
-        guard isFullscreen || fullscreenMounted else { return }
-        controller.setZoomScale(1.0, animated: false)
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            isFullscreen = false
-            fullscreenMounted = false
-            fullscreenAnimProgress = 0
+        if isFullscreen || fullscreenMounted {
+            controller.setZoomScale(1.0, animated: false)
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                isFullscreen = false
+                fullscreenMounted = false
+                fullscreenAnimProgress = 0
+            }
         }
+        AppOrientationDelegate.returnToPortrait()
     }
 
     private func exitAndDismiss() {
+        let wasLandscape = isFullscreen || fullscreenMounted || AppOrientationDelegate.orientationMask != .portrait
         exitFullscreenIfNeeded()
         reset()
-        if let onClose {
-            onClose()
+        let finish = {
+            if let onClose {
+                onClose()
+            } else {
+                dismiss()
+            }
+        }
+        if wasLandscape {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                finish()
+            }
         } else {
-            dismiss()
+            finish()
         }
     }
 
@@ -6113,20 +6106,20 @@ private struct QuadCameraWallScreen: View {
                 let fullH = max(1, safeGeo.size.height + insets.top + insets.bottom)
                 let fullCenterX = (safeGeo.size.width + insets.trailing - insets.leading) * 0.5
                 let fullCenterY = (safeGeo.size.height + insets.bottom - insets.top) * 0.5
-                // Under +90° GPU rotation, physical top (Dynamic Island) becomes leading safe inset,
-                // and physical bottom (Home Indicator) becomes trailing safe inset.
+                let isWindowLandscape = fullW > fullH
+                // True system landscape: Home Indicator lives natively at the bottom edge so 1 upward swipe exits cleanly.
                 let landSafeInsets = EdgeInsets(
-                    top: 0,
-                    leading: max(12, insets.top - 4),
-                    bottom: 0,
-                    trailing: max(12, insets.bottom - 4)
+                    top: max(6, insets.top),
+                    leading: max(12, insets.leading),
+                    bottom: max(14, insets.bottom),
+                    trailing: max(12, insets.trailing)
                 )
                 let portraitHeaderH: CGFloat = 46
                 let portraitGridW = max(1, safeGeo.size.width)
                 let portraitGridH = max(180, min(floor(safeGeo.size.height * 0.44), floor(portraitGridW * 0.66)))
-                let wideLayout = isLandscape
-                let stageW = wideLayout ? fullH : portraitGridW
-                let stageH = wideLayout ? fullW : portraitGridH
+                let wideLayout = isLandscape || isWindowLandscape
+                let stageW = wideLayout ? fullW : portraitGridW
+                let stageH = wideLayout ? fullH : portraitGridH
                 let stageCenterX = wideLayout ? fullCenterX : (portraitGridW * 0.5)
                 let stageCenterY = wideLayout ? fullCenterY : (portraitHeaderH + portraitGridH * 0.5)
 
@@ -6144,8 +6137,7 @@ private struct QuadCameraWallScreen: View {
                             .offset(y: portraitHeaderH + portraitGridH)
                     }
 
-                    // Single stably-mounted 4-tile canvas rotating 0° <-> 90° on pure 120Hz GPU!
-                    // ZERO window spin, ZERO portrait flash on entry, ZERO crooked list on exit, ZERO stream reconnect!
+                    // Single stably-mounted 4-tile canvas in native system landscape/portrait (zero stream reconnect!).
                     ZStack {
                         quadGridCanvas(
                             width: stageW,
@@ -6159,6 +6151,7 @@ private struct QuadCameraWallScreen: View {
                             landscapeFloatingHUD
                                 .padding(.leading, landSafeInsets.leading)
                                 .padding(.trailing, landSafeInsets.trailing)
+                                .padding(.bottom, max(8, landSafeInsets.bottom - 2))
                                 .frame(width: stageW, height: stageH, alignment: .bottom)
                                 .transition(.opacity)
                         }
@@ -6171,7 +6164,6 @@ private struct QuadCameraWallScreen: View {
                         }
                     }
                     .frame(width: stageW, height: stageH)
-                    .rotationEffect(.degrees(wideLayout ? 90 : 0))
                     .position(x: stageCenterX, y: stageCenterY)
                 }
                 .frame(width: safeGeo.size.width, height: safeGeo.size.height, alignment: .topLeading)
@@ -6179,10 +6171,12 @@ private struct QuadCameraWallScreen: View {
         }
         .environment(\.colorScheme, .dark)
         .statusBar(hidden: isLandscape)
-        .hideSystemIndicatorsIfNeeded(isLandscape)
         .onAppear {
             FloatingCameraPIPManager.shared.dismiss()
             CameraVLCLogStore.shared.setCapturing(false)
+            if isLandscape {
+                AppOrientationDelegate.enterLandscape()
+            }
             initializeSlots()
             scheduleHUDHideIfNeeded()
         }
@@ -6190,6 +6184,7 @@ private struct QuadCameraWallScreen: View {
             hudHideTask?.cancel()
             rotateGuardTask?.cancel()
             wallDismissing = true
+            AppOrientationDelegate.returnToPortrait()
             CameraVLCLogStore.shared.setCapturing(true)
         }
         .onChange(of: pickingSlot != nil) { isPicking in
@@ -6292,21 +6287,21 @@ private struct QuadCameraWallScreen: View {
     private var landscapeFloatingHUD: some View {
         VStack(spacing: 0) {
             Spacer(minLength: 0)
-            AdaptiveGlassContainer(spacing: 6) {
-                HStack(spacing: 6) {
+            AdaptiveGlassContainer(spacing: 8) {
+                HStack(spacing: 8) {
                     Button {
                         closeWall()
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 5) {
                             Image(systemName: "xmark")
-                                .font(.caption.weight(.bold))
+                                .font(.system(size: 13.5, weight: .bold))
                             Text("退出")
-                                .font(.caption.weight(.semibold))
+                                .font(.system(size: 13.5, weight: .semibold))
                                 .fixedSize(horizontal: true, vertical: false)
                         }
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, 13)
+                        .frame(height: 38)
                         .liquidGlassMedia(in: Capsule(), tint: Color.black.opacity(0.36), interactive: true)
                     }
                     .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
@@ -6316,29 +6311,29 @@ private struct QuadCameraWallScreen: View {
                             .fill(onlineCount > 0 ? Color.green : Color.orange)
                             .frame(width: 7, height: 7)
                         Text("\(onlineCount)/\(max(1, activeSlotCount)) 在线")
-                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .font(.system(size: 13, weight: .semibold).monospacedDigit())
                             .foregroundStyle(.white)
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 12)
+                    .frame(height: 38)
                     .liquidGlassMedia(in: Capsule(), tint: Color.black.opacity(0.34), interactive: false)
 
                     if pageCount > 1 {
-                        HStack(spacing: 2) {
+                        HStack(spacing: 3) {
                             Button {
                                 stepPage(by: -1)
                             } label: {
                                 Image(systemName: "chevron.left")
-                                    .font(.caption2.weight(.bold))
+                                    .font(.system(size: 13, weight: .bold))
                                     .foregroundStyle(.white)
-                                    .frame(width: 24, height: 24)
+                                    .frame(width: 28, height: 28)
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("上一组四路")
 
                             Text(pageRangeLabel)
-                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(.white.opacity(0.92))
                                 .fixedSize(horizontal: true, vertical: false)
 
@@ -6346,15 +6341,15 @@ private struct QuadCameraWallScreen: View {
                                 stepPage(by: 1)
                             } label: {
                                 Image(systemName: "chevron.right")
-                                    .font(.caption2.weight(.bold))
+                                    .font(.system(size: 13, weight: .bold))
                                     .foregroundStyle(.white)
-                                    .frame(width: 24, height: 24)
+                                    .frame(width: 28, height: 28)
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("下一组四路")
                         }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, 8)
+                        .frame(height: 38)
                         .liquidGlassMedia(in: Capsule(), tint: Color.black.opacity(0.36), interactive: true)
                     }
 
@@ -6363,10 +6358,10 @@ private struct QuadCameraWallScreen: View {
                             openCameraDetail(cam)
                         } label: {
                             Label("回放/详情", systemImage: "clock.arrow.circlepath")
-                                .font(.caption.weight(.semibold))
+                                .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
+                                .padding(.horizontal, 12)
+                                .frame(height: 38)
                                 .liquidGlassMedia(in: Capsule(), tint: C.bar.opacity(0.55), interactive: true)
                         }
                         .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
@@ -6378,11 +6373,11 @@ private struct QuadCameraWallScreen: View {
                         scheduleHUDHideIfNeeded()
                     } label: {
                         Text(fillStretch ? "铺满" : "原比例")
-                            .font(.caption.weight(.semibold))
+                            .font(.system(size: 13.5, weight: .semibold))
                             .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 12)
+                            .frame(height: 38)
                             .liquidGlassMedia(in: Capsule(), tint: fillStretch ? C.bar.opacity(0.52) : Color.black.opacity(0.36), interactive: true)
                     }
                     .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
@@ -6391,16 +6386,16 @@ private struct QuadCameraWallScreen: View {
                         Haptics.selection()
                         pickingSlot = expandedSlot ?? selectedSlot
                     } label: {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 4) {
                             Image(systemName: "arrow.triangle.2.circlepath")
-                                .font(.caption2.weight(.semibold))
+                                .font(.system(size: 13, weight: .semibold))
                             Text("换镜头")
-                                .font(.caption.weight(.semibold))
+                                .font(.system(size: 13.5, weight: .semibold))
                                 .fixedSize(horizontal: true, vertical: false)
                         }
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, 12)
+                        .frame(height: 38)
                         .liquidGlassMedia(in: Capsule(), tint: Color.black.opacity(0.36), interactive: true)
                     }
                     .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
@@ -6411,9 +6406,9 @@ private struct QuadCameraWallScreen: View {
                         scheduleHUDHideIfNeeded()
                     } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.caption.weight(.semibold))
+                            .font(.system(size: 14.5, weight: .semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 30, height: 30)
+                            .frame(width: 38, height: 38)
                             .liquidGlassMedia(in: Circle(), tint: Color.black.opacity(0.36), interactive: true)
                     }
                     .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
@@ -6423,22 +6418,22 @@ private struct QuadCameraWallScreen: View {
                         Haptics.selection()
                         toggleOrientation()
                     } label: {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 4) {
                             Image(systemName: "rectangle.portrait")
-                                .font(.caption.weight(.semibold))
+                                .font(.system(size: 13.5, weight: .semibold))
                             Text("竖屏")
-                                .font(.caption.weight(.semibold))
+                                .font(.system(size: 13.5, weight: .semibold))
                                 .fixedSize(horizontal: true, vertical: false)
                         }
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, 12)
+                        .frame(height: 38)
                         .liquidGlassMedia(in: Capsule(), tint: Color.black.opacity(0.36), interactive: true)
                     }
                     .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .padding(.bottom, 6)
         }
     }
@@ -6987,11 +6982,22 @@ private struct QuadCameraWallScreen: View {
         rotateGuardTask?.cancel()
         pickingSlot = nil
         pickerQuery = ""
-        withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.32)) {
-            isLandscape.toggle()
-            showHUD = true
+        isRotating = true
+        isLandscape.toggle()
+        showHUD = true
+        if isLandscape {
+            AppOrientationDelegate.enterLandscape()
+        } else {
+            AppOrientationDelegate.returnToPortrait()
         }
-        scheduleHUDHideIfNeeded()
+        rotateGuardTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.16)) {
+                isRotating = false
+            }
+            scheduleHUDHideIfNeeded()
+        }
     }
 
     private func openCameraDetail(_ camera: GenericRow) {
@@ -6999,7 +7005,15 @@ private struct QuadCameraWallScreen: View {
         hudHideTask?.cancel()
         rotateGuardTask?.cancel()
         wallDismissing = true
-        onOpenDetail(camera)
+        let needsPortrait = isLandscape || AppOrientationDelegate.orientationMask != .portrait
+        AppOrientationDelegate.returnToPortrait()
+        if needsPortrait {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                onOpenDetail(camera)
+            }
+        } else {
+            onOpenDetail(camera)
+        }
     }
 
     private func closeWall() {
@@ -7007,7 +7021,15 @@ private struct QuadCameraWallScreen: View {
         hudHideTask?.cancel()
         rotateGuardTask?.cancel()
         wallDismissing = true
-        onClose()
+        let needsPortrait = isLandscape || AppOrientationDelegate.orientationMask != .portrait
+        AppOrientationDelegate.returnToPortrait()
+        if needsPortrait {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                onClose()
+            }
+        } else {
+            onClose()
+        }
     }
 }
 
@@ -7268,9 +7290,9 @@ private struct QuadSlotTileView: View {
     private func tileIconButton(systemName: String, active: Bool, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 24, height: 24)
+                .frame(width: 28, height: 28)
                 .background(active ? C.bar.opacity(0.88) : Color.black.opacity(0.55), in: Circle())
         }
         .buttonStyle(.plain)

@@ -2,6 +2,341 @@ import QuickLook
 import SwiftUI
 import UIKit
 
+// MARK: - 全局人员通讯录缓存与统一工单下发人/时间解析
+
+/// 全局人员通讯录缓存（userid -> 真实姓名）：首次进入工单模块时静默拉取并本地缓存，
+/// 结合流程记录持续补充，确保任意工单在后台仅返回 userID 时也能精确展示到具体下发人。
+@MainActor
+final class UserDirectoryCache: ObservableObject {
+    static let shared = UserDirectoryCache()
+
+    @Published private(set) var namesByID: [String: String] = [:]
+
+    private var loadedServer = ""
+    private var loading = false
+    private let defaults: UserDefaults
+    private let storagePrefix: String
+
+    init(defaults: UserDefaults = .standard, storagePrefix: String = "com.patrol.checkin.userDirectory.v1.") {
+        self.defaults = defaults
+        self.storagePrefix = storagePrefix
+        loadCachedIfAvailable()
+    }
+
+    func ensureLoaded() async {
+        seedCurrentUser()
+        let server = Net.server
+        guard !Net.shared.token.isEmpty else { return }
+        if loadedServer == server && !namesByID.isEmpty { return }
+        guard !loading else { return }
+        loading = true
+        defer { loading = false }
+        loadCachedIfAvailable()
+        do {
+            let raw = try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do")
+            try Task.checkCancellation()
+            let options = FormOption.treeOptions(from: raw, users: true)
+            var merged = namesByID
+            for opt in options {
+                let id = PlantReadingValue.clean(opt.id)
+                let name = PlantReadingValue.clean(opt.name)
+                if !id.isEmpty && WorkOrderIssuerInfo.isReadableHumanName(name) {
+                    merged[id] = name
+                }
+            }
+            let uid = PlantReadingValue.clean(Net.shared.userid)
+            let cap = PlantReadingValue.clean(Net.shared.caption)
+            if !uid.isEmpty && WorkOrderIssuerInfo.isReadableHumanName(cap) {
+                merged[uid] = cap
+            }
+            if merged != namesByID {
+                namesByID = merged
+                saveToDisk(merged, server: server)
+            }
+            loadedServer = server
+        } catch {
+            // Silently ignore network errors; cached names and payload fields remain usable.
+        }
+    }
+
+    func learn(id: String, name: String) {
+        let cleanID = PlantReadingValue.clean(id)
+        let cleanName = PlantReadingValue.clean(name)
+        guard !cleanID.isEmpty, WorkOrderIssuerInfo.isReadableHumanName(cleanName) else { return }
+        if namesByID[cleanID] != cleanName {
+            namesByID[cleanID] = cleanName
+            saveToDisk(namesByID, server: Net.server)
+        }
+    }
+
+    func learn(from dicts: [[String: Any]]) {
+        var updated = namesByID
+        var changed = false
+        let nestedKeys = [
+            "user", "insertUser", "createUser", "submitUser", "startUser",
+            "applyUser", "sendUser", "issueUser", "initiator", "creatorUser"
+        ]
+        for dict in dicts {
+            for key in nestedKeys {
+                let sub = Net.dict(dict[key])
+                guard !sub.isEmpty else { continue }
+                let id = PlantReadingValue.clean(Net.str(sub, "id"))
+                let name = WorkOrderIssuerInfo.firstReadableName(in: sub)
+                if !id.isEmpty, !name.isEmpty, updated[id] != name {
+                    updated[id] = name
+                    changed = true
+                }
+            }
+            for cand in Net.array(dict, key: "candidates") {
+                let id = PlantReadingValue.clean(Net.str(cand, "id"))
+                let name = WorkOrderIssuerInfo.firstReadableName(in: cand)
+                if !id.isEmpty, !name.isEmpty, updated[id] != name {
+                    updated[id] = name
+                    changed = true
+                }
+            }
+        }
+        if changed {
+            namesByID = updated
+            saveToDisk(updated, server: Net.server)
+        }
+    }
+
+    private func seedCurrentUser() {
+        let uid = PlantReadingValue.clean(Net.shared.userid)
+        let cap = PlantReadingValue.clean(Net.shared.caption)
+        if !uid.isEmpty && WorkOrderIssuerInfo.isReadableHumanName(cap) && namesByID[uid] != cap {
+            namesByID[uid] = cap
+        }
+    }
+
+    private func cacheKey(for server: String) -> String {
+        storagePrefix + server
+    }
+
+    private func loadCachedIfAvailable() {
+        let key = cacheKey(for: Net.server)
+        if let saved = defaults.dictionary(forKey: key) as? [String: String], !saved.isEmpty {
+            var merged = saved
+            let uid = PlantReadingValue.clean(Net.shared.userid)
+            let cap = PlantReadingValue.clean(Net.shared.caption)
+            if !uid.isEmpty && WorkOrderIssuerInfo.isReadableHumanName(cap) {
+                merged[uid] = cap
+            }
+            namesByID = merged
+        } else {
+            seedCurrentUser()
+        }
+    }
+
+    private func saveToDisk(_ map: [String: String], server: String) {
+        guard !map.isEmpty else { return }
+        defaults.set(map, forKey: cacheKey(for: server))
+    }
+}
+
+/// 统一工单「下发人/发起人/上报人」与「精确时间」解析器
+struct WorkOrderIssuerInfo: Equatable {
+    let person: String
+    let time: String
+
+    var isEmpty: Bool { person.isEmpty && time.isEmpty }
+
+    nonisolated static func isReadableHumanName(_ raw: String) -> Bool {
+        let t = PlantReadingValue.clean(raw)
+        guard !t.isEmpty else { return false }
+        let low = t.lowercased()
+        if ["null", "<null>", "undefined", "none", "n/a", "-", "--"].contains(low) { return false }
+        if t.allSatisfy(\.isNumber) { return false }
+        if t.count >= 16 && t.allSatisfy({ $0.isHexDigit || $0 == "-" || $0 == "_" }) { return false }
+        if t.count >= 20 && t.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }) {
+            return false
+        }
+        return true
+    }
+
+    nonisolated static func firstReadableName(in userDict: [String: Any], userDirectory: [String: String] = [:]) -> String {
+        for key in ["caption", "realName", "trueName", "userName", "username", "name", "nickName", "label", "text"] {
+            let v = PlantReadingValue.clean(Net.str(userDict, key))
+            if !v.isEmpty {
+                if let mapped = userDirectory[v], isReadableHumanName(mapped) { return mapped }
+                if isReadableHumanName(v) { return v }
+            }
+        }
+        let id = PlantReadingValue.clean(Net.str(userDict, "id"))
+        if !id.isEmpty, let mapped = userDirectory[id], isReadableHumanName(mapped) {
+            return mapped
+        }
+        return ""
+    }
+
+    nonisolated static func cleanTimestamp(_ raw: String) -> String {
+        let t = PlantReadingValue.clean(raw)
+            .replacingOccurrences(of: "T", with: " ")
+            .replacingOccurrences(of: "/", with: "-")
+        guard !t.isEmpty, !t.hasPrefix("1900-01-01"), !t.hasPrefix("0000-") else { return "" }
+        if t.count >= 16 { return String(t.prefix(16)) }
+        return t
+    }
+
+    nonisolated static func resolve(
+        dicts: [[String: Any]],
+        flowEntries: [(node: String, user: String, time: String)] = [],
+        userDirectory: [String: String] = [:],
+        fallbackPerson: String = ""
+    ) -> WorkOrderIssuerInfo {
+        var resolvedPerson = ""
+
+        // 1. Nested user objects across priority-ordered dictionaries
+        let nestedUserKeys = [
+            "insertUser", "createUser", "submitUser", "startUser", "applyUser",
+            "sendUser", "issueUser", "initiator", "creatorUser", "ownerUser", "user"
+        ]
+        for dict in dicts where !dict.isEmpty {
+            for key in nestedUserKeys {
+                let sub = Net.dict(dict[key])
+                guard !sub.isEmpty else { continue }
+                let candidate = firstReadableName(in: sub, userDirectory: userDirectory)
+                if !candidate.isEmpty {
+                    resolvedPerson = candidate
+                    break
+                }
+            }
+            if !resolvedPerson.isEmpty { break }
+        }
+
+        // 2. Direct string name or userID fields across priority-ordered dictionaries
+        if resolvedPerson.isEmpty {
+            let directKeys = [
+                "insuserName", "insUserName", "insertUserName", "createUserName", "createByName",
+                "creatorName", "submitUserName", "startUserName", "applyUserName", "sendUserName",
+                "issuerName", "issueUserName", "assignerName", "dispatchUserName", "reportUserName",
+                "reporterName", "initiatorName", "operatorName", "userName", "creator", "createBy",
+                "applyUser", "insuser", "insUser", "insuserid", "insUserId", "insertUserId",
+                "createUserId", "creatorId", "submitUserId", "startUserId", "applyUserId",
+                "sendUserId", "issuerId", "submitUser", "startUser", "sendUser", "issuer", "owner"
+            ]
+            for dict in dicts where !dict.isEmpty {
+                for key in directKeys {
+                    if dict[key] is [String: Any] { continue }
+                    let rawVal = PlantReadingValue.clean(Net.str(dict, key))
+                    guard !rawVal.isEmpty else { continue }
+                    if let mapped = userDirectory[rawVal], isReadableHumanName(mapped) {
+                        resolvedPerson = mapped
+                        break
+                    }
+                    if isReadableHumanName(rawVal) {
+                        resolvedPerson = rawVal
+                        break
+                    }
+                }
+                if !resolvedPerson.isEmpty { break }
+            }
+        }
+
+        // 3. Initiating workflow record (from `businessUnitRecords` / `steps`)
+        var flowTime = ""
+        if !flowEntries.isEmpty {
+            let initKeywords = ["发起", "新增", "申请", "上报", "创建", "起草", "下发", "派发", "提交", "开始"]
+            let normalized = flowEntries.map { entry -> (node: String, person: String, time: String) in
+                let rawUser = PlantReadingValue.clean(entry.user)
+                let person: String
+                if let mapped = userDirectory[rawUser], isReadableHumanName(mapped) {
+                    person = mapped
+                } else if isReadableHumanName(rawUser) {
+                    person = rawUser
+                } else {
+                    person = ""
+                }
+                return (entry.node, person, cleanTimestamp(entry.time))
+            }
+            let preferred = normalized.first { entry in
+                !entry.person.isEmpty && initKeywords.contains { entry.node.contains($0) }
+            }
+            let earliestWithPerson: (node: String, person: String, time: String)? = {
+                let withPerson = normalized.filter { !$0.person.isEmpty }
+                let timed = withPerson.filter { !$0.time.isEmpty }.sorted { $0.time < $1.time }
+                return timed.first ?? withPerson.first
+            }()
+            if let chosen = preferred ?? earliestWithPerson {
+                if resolvedPerson.isEmpty { resolvedPerson = chosen.person }
+                flowTime = chosen.time
+            } else if let firstTimed = normalized.filter({ !$0.time.isEmpty }).sorted(by: { $0.time < $1.time }).first {
+                flowTime = firstTimed.time
+            }
+        }
+
+        if resolvedPerson.isEmpty {
+            resolvedPerson = fallbackPerson
+        }
+
+        // 4. Timestamp resolution
+        var resolvedTime = ""
+        let timeKeys = [
+            "insdt", "createTime", "createDate", "submitTime", "startTime",
+            "sendTime", "issueTime", "reportTime", "applyTime", "createdAt", "startDate"
+        ]
+        for dict in dicts where !dict.isEmpty {
+            for key in timeKeys {
+                let stamp = cleanTimestamp(Net.str(dict, key))
+                if !stamp.isEmpty {
+                    resolvedTime = stamp
+                    break
+                }
+            }
+            if !resolvedTime.isEmpty { break }
+        }
+        if resolvedTime.isEmpty {
+            resolvedTime = flowTime
+        }
+
+        return WorkOrderIssuerInfo(person: resolvedPerson, time: resolvedTime)
+    }
+}
+
+/// 统一的工单卡片「下发人 / 精确时间」元信息行
+struct WorkOrderIssuerLine: View {
+    let label: String
+    let info: WorkOrderIssuerInfo
+    var trailingText: String = ""
+    var trailingColor: Color = C.bar
+
+    var body: some View {
+        if !info.isEmpty || !trailingText.isEmpty {
+            HStack(spacing: 8) {
+                if !info.person.isEmpty {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "person.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(C.bar)
+                        Text("\(label)：\(info.person)")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(C.bodyText)
+                            .lineLimit(1)
+                    }
+                }
+                if !info.time.isEmpty {
+                    HStack(spacing: 3) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 10))
+                        Text(info.time)
+                            .font(.caption.monospacedDigit())
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(C.sub)
+                }
+                Spacer(minLength: 4)
+                if !trailingText.isEmpty {
+                    Text(trailingText)
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(trailingColor)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - 工单流程与历史详情
 
 struct WorkOrderFlowEntry: Identifiable {
@@ -89,6 +424,7 @@ struct WorkOrderFlowSection: View {
 struct HistoryDetailScreen: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var app: AppState
+    @ObservedObject private var userDirectory = UserDirectoryCache.shared
     let record: [String: Any]
     let abnormal: Bool
     @State private var detail: [String: Any] = [:]
@@ -103,16 +439,18 @@ struct HistoryDetailScreen: View {
     }
 
     private func stamp(_ value: String) -> String {
-        guard !value.hasPrefix("1900-01-01"), !value.hasPrefix("0000-") else { return "" }
-        return String(value.replacingOccurrences(of: "T", with: " ").prefix(16))
+        WorkOrderIssuerInfo.cleanTimestamp(value)
     }
 
     var body: some View {
         let unit = first(Net.str(Net.dict(record["unit"]), "name"),
                          Net.str(Net.dict(record["company"]), "name"), app.unitName)
         let section = Net.dict(record["processSection"])
-        let reporter = first(Net.str(Net.dict(record["insertUser"]), "caption"),
-                             Net.str(Net.dict(record["submitUser"]), "caption"), Net.str(record, "insuserName"))
+        let issuerInfo = WorkOrderIssuerInfo.resolve(
+            dicts: [record, detail],
+            flowEntries: flow.map { ($0.node, $0.user, $0.time) },
+            userDirectory: userDirectory.namesByID
+        )
         let description = first(Net.str(record, "abnormityDescription"), Net.str(record, "problemcontent"),
                                 Net.str(detail, "problemcontent"))
         let result = first(Net.str(detail, "problemresult"), Net.str(record, "problemresult"))
@@ -133,8 +471,8 @@ struct HistoryDetailScreen: View {
                                                   Net.str(record, "processSectionName")))
                     workOrderValue("涉及设备", first(Net.str(record, "equipmentNames"),
                                                     Net.str(record, "equipmentName"), Net.str(detail, "equipmentNames")))
-                    workOrderValue("上报人", reporter)
-                    workOrderValue("上报时间", stamp(Net.str(record, "insdt")))
+                    workOrderValue(abnormal ? "上报人" : "下发 / 发起人", issuerInfo.person)
+                    workOrderValue(abnormal ? "上报时间" : "下发 / 发起时间", issuerInfo.time)
                     let number = first(Net.str(detail, "detailNumber"), Net.str(record, "detailNumber"))
                     if !number.isEmpty { workOrderValue("工单编号", number) }
                 }
@@ -190,6 +528,8 @@ struct HistoryDetailScreen: View {
             let maintenance = Net.dict(resolved["maintenanceDetail"])
             detail = maintenance.isEmpty ? resolved : maintenance
             flow = WorkOrderFlowEntry.decode(resolved)
+            userDirectory.learn(from: [record, detail] + Net.array(resolved, key: "businessUnitRecords"))
+            Task { await userDirectory.ensureLoaded() }
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
         }

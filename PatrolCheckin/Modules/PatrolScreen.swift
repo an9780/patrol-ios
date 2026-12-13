@@ -14,6 +14,9 @@ struct Shift: Identifiable, Codable {
     var content = ""
     var patrolType = "P"
     var workResult = ""
+    var issuer: String? = nil
+    var issuerID: String? = nil
+    var issuedAt: String? = nil
     var points: [Point] = []
 
     var rangeText: String {
@@ -164,6 +167,8 @@ final class PatrolStore: ObservableObject {
             } else {
                 throw APIError.message("服务未返回任务列表")
             }
+            UserDirectoryCache.shared.learn(from: taskRows)
+            let userMap = UserDirectoryCache.shared.namesByID
             var out: [Shift] = []
             for t in taskRows {
                 let rid = Net.str(t, "id")
@@ -180,11 +185,20 @@ final class PatrolStore: ObservableObject {
                 if !type.isEmpty { s.patrolType = type }
                 let result = Net.str(t, "workResult").trimmingCharacters(in: .whitespacesAndNewlines)
                 s.workResult = result.lowercased() == "null" ? "" : result
+                let resolvedIssuer = WorkOrderIssuerInfo.resolve(dicts: [t], userDirectory: userMap)
+                if !resolvedIssuer.person.isEmpty { s.issuer = resolvedIssuer.person }
+                let rawIssuerID = ["insuser", "insUser", "createUserId", "createBy", "submitUser", "startUserId"]
+                    .lazy
+                    .map { PlantReadingValue.clean(Net.str(t, $0)) }
+                    .first { !$0.isEmpty }
+                if let rawIssuerID { s.issuerID = rawIssuerID }
+                if !resolvedIssuer.time.isEmpty { s.issuedAt = resolvedIssuer.time }
                 s.points = shifts.first { $0.id == rid }?.points ?? []
                 out.append(s)
             }
             shifts = out
             updatedAt = Date()
+            Task { await UserDirectoryCache.shared.ensureLoaded() }
         } catch {
             if !Task.isCancelled && loadRequestID == reqID { self.error = error.localizedDescription }
         }
@@ -412,6 +426,7 @@ struct PatrolScreen: View {
         store.shifts.filter { $0.isTemporary == (tabIndex == 1) }
     }
     @State private var tabIndex = 0        // 0=日常 1=临时
+    @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @State private var tabDragOffset: CGFloat = 0
     @State private var listVisible = false
     @State private var didPullToRefresh = false
@@ -688,6 +703,15 @@ struct PatrolScreen: View {
                     .foregroundColor(C.bodyText)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
+
+                let resolvedPerson = (s.issuer?.isEmpty == false ? s.issuer : nil)
+                    ?? s.issuerID.flatMap { userDirectory.namesByID[$0] }
+                    ?? ""
+                let shiftIssuer = WorkOrderIssuerInfo(person: resolvedPerson, time: s.issuedAt ?? "")
+                if !shiftIssuer.isEmpty {
+                    WorkOrderIssuerLine(label: "下发", info: shiftIssuer)
+                        .padding(.top, 2)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.top, 12)

@@ -3,6 +3,7 @@ import SwiftUI
 struct HomePlantReadings: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var limitStore = SCADALimitStore.shared
     let unit: String
     var refreshTrigger: Int = 0
     var onSelectReading: ((Reading) -> Void)? = nil
@@ -45,15 +46,54 @@ struct HomePlantReadings: View {
         return f
     }()
 
+    private var allReadingsList: [Reading] {
+        var seen = Set<String>()
+        var out: [Reading] = []
+        for cat in Category.allCases {
+            for row in readings[cat] ?? [] where seen.insert(row.id).inserted {
+                out.append(row)
+            }
+        }
+        return out
+    }
+
+    private var activeThresholdAlerts: [SCADALimitAlarmBanner.AlertItem] {
+        allReadingsList.compactMap { row in
+            guard let violation = limitStore.evaluate(valueText: row.value, digital: row.digital, pointID: row.pointId, name: row.name) else {
+                return nil
+            }
+            return SCADALimitAlarmBanner.AlertItem(
+                id: row.id,
+                pointID: row.pointId,
+                name: row.name,
+                valueText: row.value,
+                violation: violation
+            )
+        }
+    }
+
     private var flowRefreshEnabled: Bool {
         scenePhase == .active && Category.allCases[selection] == .flow && !unit.isEmpty
     }
 
     var body: some View {
+        let alerts = activeThresholdAlerts
         VStack(alignment: .leading, spacing: 0) {
             MonitoringTabs(titles: Category.allCases.map(\.title), selection: $selection, horizontalPadding: 0)
                 .padding(.horizontal, 12)
                 .padding(.top, 3)
+            if !alerts.isEmpty {
+                SCADALimitAlarmBanner(alerts: alerts) { alert in
+                    if let matched = allReadingsList.first(where: { $0.id == alert.id }) {
+                        onSelectReading?(matched)
+                    } else if !alert.pointID.isEmpty {
+                        app.pushRoot(.pointHistory(id: alert.pointID, name: alert.name))
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
+            }
             if loading {
                 ProgressView("读取厂区指标")
                     .frame(maxWidth: .infinity)
@@ -68,23 +108,55 @@ struct HomePlantReadings: View {
             } else if let rows = readings[Category.allCases[selection]], !rows.isEmpty {
                 LazyVStack(spacing: 0) {
                     ForEach(rows) { row in
+                        let violation = limitStore.evaluate(valueText: row.value, digital: row.digital, pointID: row.pointId, name: row.name)
+                        let configuredLimit = row.digital ? nil : limitStore.limit(forPointID: row.pointId, name: row.name)
                         Button {
                             onSelectReading?(row)
                         } label: {
                             HStack(spacing: 10) {
                                 PlantReadingIcon(name: row.name, isWaterVolume: Category.allCases[selection] == .flow, size: 30)
-                                Text(row.name)
-                                    .font(.system(size: 15, weight: .regular))
-                                    .foregroundColor(C.bodyText)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                VStack(alignment: .leading, spacing: 2.5) {
+                                    Text(row.name)
+                                        .font(.system(size: 15, weight: violation != nil ? .semibold : .regular))
+                                        .foregroundColor(violation != nil ? C.dangerRed : C.bodyText)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    if let violation {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "exclamationmark.triangle.fill")
+                                                .font(.system(size: 9.5, weight: .bold))
+                                            Text(violation.detailText)
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                        }
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(C.dangerRed, in: Capsule())
+                                    } else if let configuredLimit {
+                                        Text("警戒 \(configuredLimit.compactRangeText)")
+                                            .font(.caption2)
+                                            .foregroundColor(C.sub)
+                                    }
+                                }
                                 Spacer(minLength: 10)
-                                PlantReadingValue(name: row.name, value: row.value, digital: row.digital,
-                                                  valueColor: C.bodyText, numberSize: 15.5, unitSize: 11.5)
-                                    .multilineTextAlignment(.trailing)
-                                    .frame(minWidth: 72, alignment: .trailing)
+                                PlantReadingValue(
+                                    name: row.name,
+                                    value: row.value,
+                                    digital: row.digital,
+                                    valueColor: violation != nil ? C.dangerRed : C.bodyText,
+                                    numberSize: 15.5,
+                                    unitSize: 11.5,
+                                    numberWeight: violation != nil ? .bold : .medium
+                                )
+                                .multilineTextAlignment(.trailing)
+                                .frame(minWidth: 72, alignment: .trailing)
                             }
-                            .frame(minHeight: 45)
-                            .padding(.vertical, 1)
+                            .frame(minHeight: 46)
+                            .padding(.vertical, 2)
+                            .padding(.horizontal, violation != nil ? 8 : 0)
+                            .background(
+                                violation != nil ? C.dangerRed.opacity(0.08) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
@@ -186,6 +258,8 @@ struct HomePlantReadings: View {
             updatedAt = Date()
             error = nil
             Self.saveCachedReadings(next, unit: unit)
+            let flat = next.values.flatMap { $0 }.map { (pointID: $0.pointId, name: $0.name, valueText: $0.value, digital: $0.digital) }
+            limitStore.notifyIfNewlyExceeded(flat)
         } catch {
             if !Task.isCancelled, loadID == id, !effectiveQuiet || displayedUnit != unit { self.error = error.localizedDescription }
         }

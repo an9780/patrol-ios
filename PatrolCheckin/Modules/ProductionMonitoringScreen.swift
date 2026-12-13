@@ -3,6 +3,7 @@ import SwiftUI
 struct ProductionMonitoringScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var limitStore = SCADALimitStore.shared
     @State private var tab = 0
     @State private var visitedAllPoints = false
     @State private var groups: [FormOption] = []
@@ -38,6 +39,25 @@ struct ProductionMonitoringScreen: View {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return points }
         return points.filter { $0.name.localizedCaseInsensitiveContains(q) }
+    }
+
+    private func limitAlerts(for list: [Reading]) -> [SCADALimitAlarmBanner.AlertItem] {
+        list.compactMap { point in
+            guard let violation = limitStore.evaluate(valueText: point.value, digital: point.digital, pointID: point.id, name: point.name) else {
+                return nil
+            }
+            return SCADALimitAlarmBanner.AlertItem(
+                id: point.id,
+                pointID: point.id,
+                name: point.name,
+                valueText: point.value,
+                violation: violation
+            )
+        }
+    }
+
+    private func checkThresholdAlarms(_ list: [Reading]) {
+        limitStore.notifyIfNewlyExceeded(list.map { (pointID: $0.id, name: $0.name, valueText: $0.value, digital: $0.digital) })
     }
 
     private struct PointFilter: Equatable {
@@ -252,6 +272,15 @@ struct ProductionMonitoringScreen: View {
             .padding(.bottom, 8)
             .disabled(!sectionsLoaded)
 
+            let allAlerts = limitAlerts(for: points)
+            if !allAlerts.isEmpty {
+                SCADALimitAlarmBanner(alerts: allAlerts) { alert in
+                    app.pushRoot(.pointHistory(id: alert.pointID, name: alert.name))
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+            }
+
             List {
                 if let sectionError = sectionError {
                     Text(sectionError).foregroundColor(.red)
@@ -340,6 +369,16 @@ struct ProductionMonitoringScreen: View {
             .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
+
+            let centralAlerts = limitAlerts(for: centralPoints)
+            if !centralAlerts.isEmpty {
+                SCADALimitAlarmBanner(alerts: centralAlerts) { alert in
+                    app.pushRoot(.pointHistory(id: alert.pointID, name: alert.name))
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+            }
+
             List {
                 if centralLoading {
                     ProgressView()
@@ -371,33 +410,53 @@ struct ProductionMonitoringScreen: View {
     }
 
     private func readingLink(_ point: Reading) -> some View {
-        Button {
+        let violation = limitStore.evaluate(valueText: point.value, digital: point.digital, pointID: point.id, name: point.name)
+        let configuredLimit = point.digital ? nil : limitStore.limit(forPointID: point.id, name: point.name)
+        return Button {
             app.pushRoot(.pointHistory(id: point.id, name: point.name))
         } label: {
             HStack(spacing: 9) {
                 PlantReadingIcon(name: point.name, size: 28)
-                Text(point.name)
-                    .font(.system(size: 14.5, weight: .regular))
-                    .foregroundColor(C.bodyText)
+                VStack(alignment: .leading, spacing: 2.5) {
+                    Text(point.name)
+                        .font(.system(size: 14.5, weight: violation != nil ? .semibold : .regular))
+                        .foregroundColor(violation != nil ? C.dangerRed : C.bodyText)
+                    if let violation {
+                        HStack(spacing: 4) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text(violation.detailText)
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(C.dangerRed, in: Capsule())
+                    } else if let configuredLimit {
+                        Text("警戒 \(configuredLimit.compactRangeText)")
+                            .font(.caption2)
+                            .foregroundColor(C.sub)
+                    }
+                }
                 Spacer()
                 PlantReadingValue(
                     name: point.name,
                     value: point.value,
                     digital: point.digital,
-                    valueColor: C.bodyText,
+                    valueColor: violation != nil ? C.dangerRed : C.bodyText,
                     numberSize: 14.5,
                     unitSize: 11.5,
-                    numberWeight: .medium
+                    numberWeight: violation != nil ? .bold : .medium
                 )
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
-            .frame(minHeight: 42)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowBackground(C.surface)
+        .listRowBackground(violation != nil ? C.dangerRed.opacity(0.08) : C.surface)
     }
 
     private func loadGroups() async {
@@ -454,6 +513,7 @@ struct ProductionMonitoringScreen: View {
             centralPoints = decoded
             centralCache[cacheKey] = decoded
             centralError = nil
+            checkThresholdAlarms(decoded)
         } catch {
             if !Task.isCancelled && (!effectiveQuiet || centralPoints.isEmpty) { centralError = error.localizedDescription }
         }
@@ -517,6 +577,7 @@ struct ProductionMonitoringScreen: View {
                 let updates = Dictionary(decoded.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 points = points.map { updates[$0.id] ?? $0 }
                 error = nil
+                checkThresholdAlarms(points)
                 return
             }
             if quiet { points = [] }
@@ -528,6 +589,7 @@ struct ProductionMonitoringScreen: View {
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
             more = !rows.isEmpty && (total > 0 ? requestedPage * 20 < total : rows.count == 20)
             error = nil
+            checkThresholdAlarms(points)
         } catch {
             if !Task.isCancelled && requestNumber == request && (!quiet || points.isEmpty) { self.error = error.localizedDescription }
         }

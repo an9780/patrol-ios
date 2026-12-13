@@ -82,6 +82,7 @@ final class MaintainStore: ObservableObject {
 struct MaintainScreen: View {
     @EnvironmentObject var app: AppState
     @StateObject private var store = MaintainStore()
+    @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @Environment(\.dismiss) private var dismiss
     @State private var status = ""
     @State private var start = DateRangeBar.calendar.dateInterval(of: .month, for: Date())?.start ?? Date()
@@ -191,16 +192,19 @@ struct MaintainScreen: View {
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .task(id: "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)") {
+            Task { await userDirectory.ensureLoaded() }
             let key = "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)"
             if !store.rows.isEmpty && lastLoadedTaskKey == key { return }
             lastLoadedTaskKey = key
             await reload()
+            userDirectory.learn(from: store.rows.map(\.raw))
         }
     }
 
     private func maintainCard(_ row: GenericRow) -> some View {
-        let meta = MaintainOrderMeta(order: row, fallbackPlant: app.unitName)
+        let meta = MaintainOrderMeta(order: row, fallbackPlant: app.unitName, userDirectory: userDirectory.namesByID)
         let badgeColor = statusColor(meta.statusCode)
+        let issuerInfo = WorkOrderIssuerInfo(person: meta.issuer, time: meta.issuedAt)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text(meta.plantName)
@@ -229,20 +233,8 @@ struct MaintainScreen: View {
                     .foregroundStyle(C.bodyText)
                     .lineLimit(1)
             }
-            HStack(spacing: 12) {
-                if !meta.issuedAt.isEmpty {
-                    Label(meta.issuedAt, systemImage: "clock")
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(C.sub)
-                }
-                if !meta.issuer.isEmpty {
-                    Label(meta.issuer, systemImage: "person")
-                        .font(.caption)
-                        .foregroundStyle(C.sub)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
+            if !issuerInfo.isEmpty {
+                WorkOrderIssuerLine(label: "下发", info: issuerInfo)
             }
             HStack(spacing: 6) {
                 if !row.id.isEmpty {

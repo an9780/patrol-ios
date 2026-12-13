@@ -68,7 +68,7 @@ final class Net {
         bizid = persisted.bizid
         roleIDs = persisted.roleIDs
         account = persisted.user
-        sessionPassword = persisted.password.isEmpty ? nil : persisted.password
+        sessionPassword = persisted.password.isEmpty ? RememberedLogin.password(for: persisted.user) : persisted.password
         tokenRevision += 1
     }
 
@@ -467,9 +467,14 @@ final class Net {
             }
             throw APIError.message(Self.friendlyHTTPStatus(http.statusCode))
         }
-        return try await Task.detached(priority: .userInitiated) {
+        let decoded = try await Task.detached(priority: .userInitiated) {
             try Self.decodeResponse(data, acceptsPlainSuccess: acceptsPlainSuccess)
         }.value
+        if notifyOnAuthFailure && Self.explicitlyExpired(decoded) {
+            notifySessionExpiredIfNeeded(identity: identity)
+            throw APIError.authenticationRequired
+        }
+        return decoded
     }
 
     nonisolated private static func decodeResponse(_ data: Data, acceptsPlainSuccess: Bool) throws -> Any {
@@ -511,26 +516,41 @@ final class Net {
         let identity = sessionID
         let revision = tokenRevision
         var originalResponse: Any?
+        var definitelyExpired = false
         do {
             let response = try await sendQueryWithTransientRetry(request)
             try Task.checkCancellation()
             guard identity == sessionID else { throw CancellationError() }
-            if !Self.explicitlyExpired(response) {
+            if Self.explicitlyExpired(response) {
+                definitelyExpired = true
+            } else {
                 let body = Self.dict(response)
-                // 仅有 10001 的回包未说明原因，允许一次会话恢复尝试。
-                guard body.count == 1, Self.int(body, "code") == 10001 else { return response }
+                // 未说明原因的 10001 回包，允许一次会话恢复尝试。
+                guard Self.isUnexplained10001(body) else { return response }
                 originalResponse = response
             }
         } catch APIError.authenticationRequired {
             // HTTP 401 同样进入会话恢复。
+            definitelyExpired = true
         }
 
         try Task.checkCancellation()
-        let recovered = (try? await restoreSession(identity: identity, revision: revision)) ?? false
+        let recovered: Bool
+        do {
+            recovered = try await restoreSession(identity: identity, revision: revision)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // 若静默重登期间只是手机短暂切网/超时，绝不踢退登录，直接提示网络重试
+            if Self.isUnconfirmedNetworkError(error) {
+                throw error
+            }
+            recovered = false
+        }
         try Task.checkCancellation()
         guard identity == sessionID else { throw CancellationError() }
         guard recovered else {
-            if let originalResponse {
+            if let originalResponse, !definitelyExpired {
                 throw APIError.message(Self.message(originalResponse, fallback: "数据加载失败"))
             }
             notifySessionExpiredIfNeeded(identity: identity)
@@ -542,22 +562,37 @@ final class Net {
         let response = try await send(retry, notifyOnAuthFailure: true)
         try Task.checkCancellation()
         guard identity == sessionID else { throw CancellationError() }
-        if Self.explicitlyExpired(response) {
-            notifySessionExpiredIfNeeded(identity: identity)
-            throw APIError.authenticationRequired
-        }
         let body = Self.dict(response)
-        if body.count == 1, Self.int(body, "code") == 10001 {
+        if Self.isUnexplained10001(body) {
             throw APIError.message(Self.message(response, fallback: "数据加载失败"))
         }
         return response
     }
 
+    private static func isUnexplained10001(_ body: [String: Any]) -> Bool {
+        guard int(body, "code") == 10001 else { return false }
+        guard message(body, fallback: "").isEmpty else { return false }
+        for dataKey in ["result", "data", "rows"] {
+            if let val = body[dataKey], !(val is NSNull) {
+                if let str = val as? String, str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+                return false
+            }
+        }
+        return true
+    }
+
     private static func explicitlyExpired(_ response: Any) -> Bool {
         let body = dict(response)
         guard !isOK(response) else { return false }
-        let expires = ["登录过期", "登录已过期", "登录失效", "会话已过期", "请重新登录",
-                       "token过期", "token已过期", "token失效", "token expired", "invalid token"]
+        let code = int(body, "code")
+        // SIPAIIS 服务端 10002 / 401 / 40301 均为 Token 过期或会话失效状态码
+        if code == 10002 || code == 401 || code == 40301 {
+            return true
+        }
+        let expires = ["登录过期", "登录已过期", "登录失效", "未登录", "会话已过期", "会话失效",
+                       "请重新登录", "重新登录", "token过期", "token已过期", "token失效", "token无效",
+                       "token不存在", "token expired", "invalid token", "unauthorized",
+                       "认证失败", "身份验证失败", "在其他设备登录", "异地登录"]
         return ["msg", "message", "error"].contains { key in
             let description = str(body, key).lowercased()
             return expires.contains { description.contains($0) }
@@ -566,7 +601,13 @@ final class Net {
 
     private func restoreSession(identity: UUID, revision: Int) async throws -> Bool {
         guard sessionID == identity else { throw CancellationError() }
-        guard let account, let sessionPassword else { return false }
+        guard let account else { return false }
+        let password = (sessionPassword?.isEmpty == false ? sessionPassword : nil)
+            ?? RememberedLogin.password(for: account)
+        guard let password, !password.isEmpty else { return false }
+        if sessionPassword != password {
+            sessionPassword = password
+        }
         if tokenRevision != revision { return true }
         if let refreshTask {
             try await refreshTask.value
@@ -578,10 +619,18 @@ final class Net {
         lastRefreshAttempt = now
         let task = Task {
             defer { if sessionID == identity { refreshTask = nil } }
-            let session = try await authenticate(user: account, password: sessionPassword)
-            try Task.checkCancellation()
-            guard sessionID == identity, session.userid == userid else { throw CancellationError() }
-            apply(session)
+            do {
+                let session = try await authenticate(user: account, password: password)
+                try Task.checkCancellation()
+                guard sessionID == identity, session.userid == userid else { throw CancellationError() }
+                apply(session)
+            } catch {
+                // 若因弱网/超时导致刷新失败，立即解除 30 秒冷却，让用户点重试时立刻重登恢复
+                if Self.isUnconfirmedNetworkError(error) || error is CancellationError {
+                    if sessionID == identity { lastRefreshAttempt = nil }
+                }
+                throw error
+            }
         }
         refreshTask = task
         try await task.value

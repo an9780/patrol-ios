@@ -99,6 +99,7 @@ final class HistoryStore: ObservableObject {
 struct HistoryListScreen: View {
     @EnvironmentObject var app: AppState
     @StateObject private var store = HistoryStore()
+    @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @Environment(\.dismiss) private var dismiss
     let abnormal: Bool
     @State private var status: AbnormalHistoryStatus = .all
@@ -139,6 +140,7 @@ struct HistoryListScreen: View {
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .task(id: "\(app.unit)|\(status.rawValue)|\(app.foregroundRefresh)") {
+            Task { await userDirectory.ensureLoaded() }
             let key = "\(app.unit)|\(status.rawValue)|\(app.foregroundRefresh)"
             if !store.rows.isEmpty && lastLoadedKey == key { return }
             lastLoadedKey = key
@@ -200,6 +202,7 @@ struct HistoryListScreen: View {
 
     private func reload(nextPage: Bool = false) async {
         await store.load(unit: app.unit, abnormal: abnormal, status: status.rawValue, nextPage: nextPage)
+        userDirectory.learn(from: store.rows)
     }
 
     private func displayNumber(_ row: [String: Any]) -> String {
@@ -209,12 +212,13 @@ struct HistoryListScreen: View {
 
     private func fields(_ row: [String: Any]) -> [(String, String)] {
         let content = Net.str(row, abnormal ? "abnormityDescription" : "problemcontent")
-        let time = Net.str(row, "insdt").replacingOccurrences(of: "T", with: " ")
         let company = Net.str(Net.dict(row["company"]), "name")
         let result = Net.str(row, abnormal ? "remark" : "problemresult")
+        let issuer = WorkOrderIssuerInfo.resolve(dicts: [row], userDirectory: userDirectory.namesByID)
         return [
             ("所属单位", company.isEmpty ? app.unitName : company),
-            ("发起时间", String(time.prefix(16))),
+            (abnormal ? "上报人" : "下发人", issuer.person),
+            (abnormal ? "上报时间" : "下发时间", issuer.time),
             ("问题描述", content),
             ("处理内容", result)
         ].filter { !$0.1.isEmpty }
@@ -225,10 +229,7 @@ struct HistoryListScreen: View {
         let section = Net.dict(row["processSection"])
         let shortSection = Net.str(section, "sname")
         let location = shortSection.isEmpty ? Net.str(section, "name") : shortSection
-        let reporter = Net.str(Net.dict(row["insertUser"]), "caption")
-        let name = reporter.isEmpty ? Net.str(Net.dict(row["submitUser"]), "caption") : reporter
-        let time = Net.str(row, "insdt").replacingOccurrences(of: "T", with: " ")
-        let displayTime = time.count >= 16 ? String(time.dropFirst(5).prefix(11)) : time
+        let issuer = WorkOrderIssuerInfo.resolve(dicts: [row], userDirectory: userDirectory.namesByID)
         let description = Net.str(row, "abnormityDescription")
         let remark = Net.str(row, "remark")
         let rawStatus = Net.str(row, "status")
@@ -261,19 +262,10 @@ struct HistoryListScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
 
-            HStack {
-                Text(displayTime)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(name)
-                    .fontWeight(.medium)
-                    .foregroundColor(C.bar)
-            }
-            .font(.caption)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 34)
-            .background(C.cardBg)
+            WorkOrderIssuerLine(label: "上报", info: issuer)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 34)
+                .background(C.cardBg)
         }
         .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         .elevatedCard(cornerRadius: 13)

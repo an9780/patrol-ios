@@ -465,6 +465,7 @@ final class AppState: ObservableObject {
 
 final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
     static var orientationMask: UIInterfaceOrientationMask = .portrait
+    private static var landscapeWidenWork: DispatchWorkItem?
 
     func application(_ application: UIApplication,
                      supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
@@ -472,8 +473,30 @@ final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
     }
 
     @MainActor
-    static func setOrientation(_ mask: UIInterfaceOrientationMask, rotateTo target: UIInterfaceOrientation) {
-        orientationMask = mask
+    static func enterLandscape() {
+        landscapeWidenWork?.cancel()
+        setOrientation(.landscapeRight, rotateTo: .landscapeRight)
+        // Rotate deterministically to landscapeRight first, then allow either landscape side so the
+        // Home Indicator (小白条) always sits naturally at the bottom edge of the landscape screen.
+        let work = DispatchWorkItem {
+            guard orientationMask == .landscapeRight else { return }
+            orientationMask = [.landscapeLeft, .landscapeRight]
+            refreshSupportedOrientations()
+        }
+        landscapeWidenWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: work)
+    }
+
+    @MainActor
+    static func returnToPortrait() {
+        landscapeWidenWork?.cancel()
+        landscapeWidenWork = nil
+        guard orientationMask != .portrait else { return }
+        setOrientation(.portrait, rotateTo: .portrait)
+    }
+
+    @MainActor
+    private static func refreshSupportedOrientations() {
         if #available(iOS 16.0, *) {
             for scene in UIApplication.shared.connectedScenes {
                 if let windowScene = scene as? UIWindowScene {
@@ -484,6 +507,18 @@ final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
                             vc = current.presentedViewController
                         }
                     }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    static func setOrientation(_ mask: UIInterfaceOrientationMask, rotateTo target: UIInterfaceOrientation) {
+        orientationMask = mask
+        if #available(iOS 16.0, *) {
+            refreshSupportedOrientations()
+            for scene in UIApplication.shared.connectedScenes {
+                if let windowScene = scene as? UIWindowScene {
                     windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
                 }
             }
@@ -1096,6 +1131,7 @@ struct MainTabView: View {
                 if app.orgUnits.isEmpty || app.plants.isEmpty {
                     await app.loadPlants()
                 }
+                Task { await UserDirectoryCache.shared.ensureLoaded() }
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 guard !Task.isCancelled else { return }
                 VideoCatalogScreen.prewarmPlayer()

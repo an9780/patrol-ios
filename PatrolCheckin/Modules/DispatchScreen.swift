@@ -25,12 +25,14 @@ struct DispatchOrder: Identifiable {
     let company: String
     let insdt: String
     let previewOrder: [String: Any]
+    let rawRow: [String: Any]
 
     init?(_ row: [String: Any]) {
         let task = Net.dict(row["task"])
         let business = Net.dict(row["businessEntity"])
         let company = Net.dict(business["targetCompany"])
         previewOrder = business
+        rawRow = row
         let businessId = Net.str(row, "businessId")
         let entityId = Net.str(business, "id")
         self.businessId = businessId.isEmpty ? entityId : businessId
@@ -42,7 +44,21 @@ struct DispatchOrder: Identifiable {
         statusText = taskName.isEmpty ? Net.str(row, "name") : taskName
         let companyName = Net.str(company, "name")
         self.company = companyName.isEmpty ? Net.str(company, "sname") : companyName
-        insdt = Net.str(task, "createTime")
+        let entityTime = Net.str(business, "insdt")
+        insdt = entityTime.isEmpty ? Net.str(task, "createTime") : entityTime
+    }
+
+    func issuerInfo(userDirectory: [String: String]) -> WorkOrderIssuerInfo {
+        let task = Net.dict(rawRow["task"])
+        let resolved = WorkOrderIssuerInfo.resolve(
+            dicts: [previewOrder, rawRow, task],
+            userDirectory: userDirectory
+        )
+        let fallbackTime = WorkOrderIssuerInfo.cleanTimestamp(insdt)
+        return WorkOrderIssuerInfo(
+            person: resolved.person,
+            time: resolved.time.isEmpty ? fallbackTime : resolved.time
+        )
     }
 }
 
@@ -81,6 +97,7 @@ final class DispatchStore: ObservableObject {
 
     @Published var contents = ""
     @Published var status = ""
+    @Published var loadedEntity: [String: Any] = [:]
     @Published var detailRows: [(String, String)] = []
     @Published var steps: [FlowStep] = []
     @Published var detailError: String?
@@ -109,6 +126,7 @@ final class DispatchStore: ObservableObject {
             guard records.isEmpty || !pageOrders.isEmpty else {
                 throw APIError.message("后台返回的调度单数据无法读取")
             }
+            UserDirectoryCache.shared.learn(from: records.flatMap { [$0, Net.dict($0["businessEntity"]), Net.dict($0["task"])] })
             var identifiers = Set(nextPage ? orders.map(\.id) : [])
             let newOrders = pageOrders.filter { identifiers.insert($0.id).inserted }
             orders = nextPage ? orders + newOrders : newOrders
@@ -121,15 +139,26 @@ final class DispatchStore: ObservableObject {
         }
     }
 
-    nonisolated static func fields(for order: [String: Any]) -> [(String, String)] {
+    nonisolated static func fields(
+        for order: [String: Any],
+        steps: [FlowStep] = [],
+        userDirectory: [String: String] = [:]
+    ) -> [(String, String)] {
         let company = Net.dict(order["targetCompany"])
         let companyName = Net.str(company, "name")
         let dates = [Net.str(order, "stdt"), Net.str(order, "eddt")]
             .map { String($0.prefix(10)) }.filter { !$0.isEmpty }
         let range = dates.first == dates.last ? dates.first ?? "" : dates.joined(separator: " 至 ")
         let level = Net.str(order, "adjustmentLevel")
+        let issuer = WorkOrderIssuerInfo.resolve(
+            dicts: [order],
+            flowEntries: steps.map { ($0.taskName, $0.userName, $0.time) },
+            userDirectory: userDirectory
+        )
         return [
             ("调度厂区", companyName.isEmpty ? Net.str(company, "sname") : companyName),
+            ("下发人", issuer.person),
+            ("下发时间", issuer.time),
             ("调度类型", Net.str(order, "typeName")),
             ("调度等级", ["1": "一级", "2": "二级", "3": "三级"][level] ?? level),
             ("调度日期", range)
@@ -149,13 +178,14 @@ final class DispatchStore: ObservableObject {
             let res = Net.dict(Net.dict(raw)["result"])
             let be = Net.dict(res["businessEntity"])
             guard !be.isEmpty else { throw APIError.message(Net.message(raw)) }
+            loadedEntity = be
             contents = Net.str(be, "contents")
             status = Net.str(be, "status")
 
-            detailRows = Self.fields(for: be)
-
+            let recordRows = Net.array(res["businessUnitRecords"])
+            UserDirectoryCache.shared.learn(from: [be] + recordRows)
             var out: [FlowStep] = []
-            for r in Net.array(res["businessUnitRecords"]) {
+            for r in recordRows {
                 let u = Net.dict(r["user"])
                 var s = FlowStep(
                     id: Net.str(r, "id"),
@@ -175,6 +205,7 @@ final class DispatchStore: ObservableObject {
                 out.append(s)
             }
             steps = out
+            detailRows = Self.fields(for: be, steps: out, userDirectory: UserDirectoryCache.shared.namesByID)
         } catch {
             if !Task.isCancelled { detailError = error.localizedDescription }
         }
@@ -205,6 +236,7 @@ final class DispatchStore: ObservableObject {
 struct DispatchScreen: View {
     @EnvironmentObject var app: AppState
     @StateObject private var store = DispatchStore()
+    @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @State private var lastLoadedUnit = ""
     @State private var pendingDeleteOrder: DispatchOrder?
     @State private var deletingOrderID: String?
@@ -214,7 +246,8 @@ struct DispatchScreen: View {
     private var visibleOrders: [DispatchOrder] {
         let query = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         return store.orders.filter { order in
-            query.isEmpty || [order.statusText, order.contents, order.company].contains {
+            let issuer = order.issuerInfo(userDirectory: userDirectory.namesByID).person
+            return query.isEmpty || [order.statusText, order.contents, order.company, issuer].contains {
                 $0.localizedCaseInsensitiveContains(query)
             }
         }
@@ -288,6 +321,7 @@ struct DispatchScreen: View {
         }
         .background(C.bg)
         .task(id: app.unit) {
+            Task { await userDirectory.ensureLoaded() }
             if !store.orders.isEmpty && lastLoadedUnit == app.unit { return }
             lastLoadedUnit = app.unit
             await store.loadList()
@@ -345,7 +379,8 @@ struct DispatchScreen: View {
     }
 
     private func card(_ order: DispatchOrder) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        let issuer = order.issuerInfo(userDirectory: userDirectory.namesByID)
+        return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
                 Image("moudle_flow").resizable().scaledToFit().frame(width: 17, height: 17)
                 Text(order.statusText)
@@ -362,16 +397,12 @@ struct DispatchScreen: View {
                 .lineLimit(3)
                 .multilineTextAlignment(.leading)
             Divider()
-            HStack {
-                Text(order.insdt)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(order.company)
-                    .fontWeight(.medium)
-                    .foregroundColor(C.bar)
-            }
-            .font(.caption)
+            WorkOrderIssuerLine(
+                label: "下发",
+                info: issuer,
+                trailingText: order.company,
+                trailingColor: C.bar
+            )
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -382,6 +413,7 @@ struct DispatchScreen: View {
 struct DispatchDetailScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var userDirectory = UserDirectoryCache.shared
     let orderId: String
     var previewContents = ""
     var previewOrder: [String: Any] = [:]
@@ -460,6 +492,7 @@ struct DispatchDetailScreen: View {
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .task(id: orderId) {
+            Task { await userDirectory.ensureLoaded() }
             if store.steps.isEmpty && store.detailRows.isEmpty {
                 await store.loadDetail(orderId)
             }
@@ -511,11 +544,15 @@ struct DispatchDetailScreen: View {
     }
 
     private var orderCard: some View {
-        let fallback = DispatchStore.fields(for: previewOrder)
-        let fields = fallback.map { label, value in
-            let loaded = store.detailRows.first { $0.0 == label }?.1 ?? ""
-            return (label, loaded.isEmpty ? value : loaded)
+        let mergedEntity = previewOrder.merging(store.loadedEntity) { preview, loaded in
+            if loaded is NSNull || (loaded as? String)?.isEmpty == true { return preview }
+            return loaded
         }
+        let fields = DispatchStore.fields(
+            for: mergedEntity,
+            steps: store.steps,
+            userDirectory: userDirectory.namesByID
+        )
         let details = store.contents.isEmpty ? previewContents : store.contents
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
