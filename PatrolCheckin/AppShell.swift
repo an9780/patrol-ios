@@ -1084,8 +1084,9 @@ struct MainTabView: View {
         ZStack {
             tabScaffold
                 .tint(C.bar)
-            FloatingCameraPIPOverlay()
+            FloatingCameraPIPReturnHost()
                 .environmentObject(app)
+            FloatingCameraPIPOverlay()
         }
         .onChange(of: tabRouter.selected) { _ in
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),

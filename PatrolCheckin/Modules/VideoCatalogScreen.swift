@@ -1467,7 +1467,7 @@ private struct CapturedSnapshot: Identifiable {
     }()
 }
 
-private struct CameraDetail: View {
+struct CameraDetail: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
@@ -1475,6 +1475,8 @@ private struct CameraDetail: View {
     var cameras: [GenericRow] = []
     var plantName: String = ""
     var unitId: String = ""
+    var initialStreamURL: URL? = nil
+    var startInFullscreen: Bool = false
     var onClose: (() -> Void)? = nil
     var onStateChanged: (() -> Void)? = nil
     var onCameraContextChanged: ((String, Bool) -> Void)? = nil
@@ -1954,6 +1956,20 @@ private struct CameraDetail: View {
                     preferredProfile = CameraUserPreferences.preferHardwareDecode ? .rtspTCPHardware : .rtspTCPSoftware
                     fillFullscreen = CameraUserPreferences.fillFullscreen
                 }
+                if let initialStreamURL, CameraStreamAddress.isRTSP(initialStreamURL) {
+                    prefetchedLiveURL = initialStreamURL
+                    prefetchedLiveAt = Date()
+                }
+                if startInFullscreen && !isFullscreen {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        isFullscreen = true
+                        fullscreenMounted = true
+                        fullscreenAnimProgress = 1.0
+                        showHUD = true
+                    }
+                }
             }
             isCurrentFavorite = CameraUserPreferences.isFavorite(activeRow)
             if !Self.isCameraUITest {
@@ -2054,17 +2070,26 @@ private struct CameraDetail: View {
         stopVideoRecording(silent: true)
         stopMotionGuard()
         Haptics.light()
-        let camID = Net.str(activeRow.raw, "cameraIndexCode")
-        FloatingCameraPIPManager.shared.present(
-            cameraID: camID.isEmpty ? activeRow.id : camID,
-            cameraName: activeRow.title,
-            plantName: plantName.isEmpty ? "厂区监控" : plantName,
-            unitId: unitId,
-            url: url
-        )
+        let camRow = activeRow
+        let camList = cameras
+        let plant = plantName.isEmpty ? "厂区监控" : plantName
+        let uid = unitId
+        let useSoft = (preferredProfile == .rtspTCPSoftware)
+        exitFullscreenIfNeeded()
+        // 先停止当前播放器释放海康 NVR 并发通道，再开启悬浮小窗避免双路冲突卡顿
         reset()
         onClose?()
         dismiss()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            FloatingCameraPIPManager.shared.present(
+                camera: camRow,
+                cameras: camList,
+                plantName: plant,
+                unitId: uid,
+                url: url,
+                preferSoftwareDecode: useSoft
+            )
+        }
     }
 
     private var feedbackHUDView: some View {
@@ -2149,7 +2174,7 @@ private struct CameraDetail: View {
             CameraStreamPlayer(
                 session: session,
                 controller: controller,
-                fillScreen: fullscreenMounted && fillFullscreen,
+                fillScreen: fillFullscreen,
                 isFullscreen: isFullscreen,
                 isLocked: isFullscreen && isFullscreenLocked,
                 canSwipeCamera: canSwitchCameras && !Self.isCameraUITest,
@@ -2936,6 +2961,11 @@ private struct CameraDetail: View {
                                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
                                 .accessibilityLabel(isRecordingVideo ? "停止录屏" : "开始录屏")
                             }
+                            if !Self.isCameraUITest && isLiveMode && lastStreamURL != nil {
+                                hudButton("pip.enter", label: "悬浮小窗") {
+                                    minimizeToFloatingPIP()
+                                }
+                            }
                             hudButton(controller.zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放") {
                                 cycleZoom()
                                 scheduleHUDHide()
@@ -3000,9 +3030,9 @@ private struct CameraDetail: View {
                                 .frame(height: 40)
                                 .liquidGlassMedia(
                                     in: Capsule(),
-                                    tint: Color.black.opacity(0.24),
+                                    tint: fillFullscreen ? C.bar.opacity(0.55) : Color.black.opacity(0.24),
                                     interactive: true,
-                                    fallbackFill: Color.black.opacity(0.46)
+                                    fallbackFill: fillFullscreen ? C.bar.opacity(0.75) : Color.black.opacity(0.46)
                                 )
                         }
                         .buttonStyle(AdaptivePressButtonStyle())
@@ -4858,6 +4888,9 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         surface.onReady = { [weak coordinator = context.coordinator] view in
             coordinator?.attachSurface(view)
         }
+        surface.onContainerSizeChanged = { [weak coordinator = context.coordinator] size in
+            coordinator?.updateContainerSize(size)
+        }
         surface.onSingleTap = onSingleTap
         surface.onDoubleTap = onDoubleTap
         surface.onSwipeCamera = onSwipeCamera
@@ -4894,6 +4927,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: PlaybackSurface, coordinator: Coordinator) {
         uiView.onReady = nil
+        uiView.onContainerSizeChanged = nil
         uiView.onSingleTap = nil
         uiView.onDoubleTap = nil
         uiView.onSwipeCamera = nil
@@ -4905,6 +4939,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
 
     final class PlaybackSurface: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
         var onReady: ((PlaybackSurface) -> Void)?
+        var onContainerSizeChanged: ((CGSize) -> Void)?
         var onSingleTap: (() -> Void)?
         var onDoubleTap: (() -> Void)?
         var onSwipeCamera: ((Int) -> Void)?
@@ -5133,6 +5168,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                         CATransaction.commit()
                     }
                 }
+                onContainerSizeChanged?(bounds.size)
             }
             guard window != nil, !bounds.isEmpty, let onReady else { return }
             self.onReady = nil
@@ -5148,54 +5184,26 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             if sizeChanged { naturalVideoSize = videoSize }
             let fillChanged = fillScreenEnabled != enabled
             fillScreenEnabled = enabled
-            if fillChanged {
-                UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseInOut, .beginFromCurrentState]) {
-                    self.updateVideoStretchTransform(respectInheritedAnimation: true)
-                }
-            } else if sizeChanged {
+            if fillChanged || sizeChanged {
                 updateVideoStretchTransform(respectInheritedAnimation: false)
             }
         }
 
-        private static func aspectFitRect(aspectRatio: CGSize, inside container: CGRect) -> CGRect {
-            guard container.width > 1, container.height > 1 else { return container }
-            let vw = aspectRatio.width > 1 ? aspectRatio.width : 16
-            let vh = aspectRatio.height > 1 ? aspectRatio.height : 9
-            let videoAspect = vw / vh
-            let containerAspect = container.width / container.height
-            let fittedSize: CGSize
-            if containerAspect > videoAspect {
-                fittedSize = CGSize(width: container.height * videoAspect, height: container.height)
-            } else {
-                fittedSize = CGSize(width: container.width, height: container.width / videoAspect)
-            }
-            return CGRect(
-                x: container.midX - fittedSize.width * 0.5,
-                y: container.midY - fittedSize.height * 0.5,
-                width: fittedSize.width,
-                height: fittedSize.height
-            )
-        }
-
-        /// Direct frame-based framing (transform ALWAYS `.identity` -> ZERO OpenGL shear, ZERO double-stretch cropping,
-        /// 100% exact 16:9 in 原比例, and clean edge-to-edge full screen in 铺满).
+        /// Keep VLC renderView & OpenGL view pinned edge-to-edge to containerBounds (transform ALWAYS `.identity`),
+        /// while `VLCVideoAspectHelper` switches `player.videoAspectRatio` between `"W:H"` (true stretch-to-fill
+        /// with zero black bars and zero OSD clipping) and `nil` (native SAR/DAR original aspect ratio).
         func updateVideoStretchTransform(respectInheritedAnimation: Bool = false) {
             let containerBounds = zoomContainer.bounds
             guard containerBounds.width > 1, containerBounds.height > 1 else { return }
-            let targetFrame: CGRect
-            if fillScreenEnabled && containerBounds.width > containerBounds.height {
-                targetFrame = containerBounds
-            } else {
-                targetFrame = Self.aspectFitRect(aspectRatio: naturalVideoSize, inside: containerBounds)
-            }
             let apply = {
                 for subview in self.zoomContainer.subviews {
                     subview.transform = .identity
                     subview.clipsToBounds = true
-                    subview.frame = targetFrame
+                    subview.frame = containerBounds
                     for glView in subview.subviews {
                         glView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                         glView.frame = subview.bounds
+                        glView.setNeedsLayout()
                     }
                     subview.layoutIfNeeded()
                 }
@@ -5309,6 +5317,9 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         private var trackCount = 0
         private var lastState: VLCMediaPlayerState?
         private var fillScreen = false
+        private var containerSize: CGSize = .zero
+        private var lastAppliedAspectKey: String?
+        private var aspectSettleWork: DispatchWorkItem?
         private var naturalVideoSize: CGSize = .zero
         private var lastMetricBytes = 0
         private var lastMetricDate: Date?
@@ -5332,9 +5343,43 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         func attachSurface(_ view: PlaybackSurface) {
             containerSurface = view
             surfaceReady = true
+            if view.bounds.width > 2 && view.bounds.height > 2 {
+                containerSize = view.bounds.size
+            }
             view.setFillScreen(fillScreen, videoSize: naturalVideoSize)
+            applyAspectRatioIfNeeded(force: true)
             if let session = currentSession, activeRevision != session.revision {
                 start(session)
+            }
+        }
+
+        func updateContainerSize(_ size: CGSize) {
+            guard size.width > 2, size.height > 2 else { return }
+            containerSize = size
+            applyAspectRatioIfNeeded(force: false)
+            aspectSettleWork?.cancel()
+            let revision = activeRevision
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let rev = revision, self.activeRevision == rev else { return }
+                self.containerSurface?.updateVideoStretchTransform()
+                self.applyAspectRatioIfNeeded(force: true)
+            }
+            aspectSettleWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
+        }
+
+        private func applyAspectRatioIfNeeded(force: Bool) {
+            guard let player = activePlayer, let queue = activeQueue, let stopFlag = activeStopFlag else { return }
+            let effectiveSize = (containerSize.width > 2 && containerSize.height > 2)
+                ? containerSize
+                : (containerSurface?.bounds.size ?? .zero)
+            let key = VLCVideoAspectHelper.ratioString(fillScreen: fillScreen, containerSize: effectiveSize) ?? "native"
+            if !force && key == lastAppliedAspectKey { return }
+            lastAppliedAspectKey = key
+            let fill = fillScreen
+            queue.async {
+                guard !stopFlag.isStopped else { return }
+                VLCVideoAspectHelper.apply(on: player, fillScreen: fill, containerSize: effectiveSize)
             }
         }
 
@@ -5342,9 +5387,18 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             containerSurface = surface
             if surface.window != nil && !surface.bounds.isEmpty {
                 surfaceReady = true
+                if surface.bounds.width > 2 && surface.bounds.height > 2 {
+                    containerSize = surface.bounds.size
+                }
             }
+            let fillChanged = self.fillScreen != fillScreen
             self.fillScreen = fillScreen
             surface.setFillScreen(fillScreen, videoSize: naturalVideoSize)
+            if fillChanged {
+                applyAspectRatioIfNeeded(force: true)
+            } else {
+                applyAspectRatioIfNeeded(force: false)
+            }
             if session != currentSession {
                 currentSession = session
                 stopActivePlayback()
@@ -5533,6 +5587,10 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             replayStallTicks = 0
             surface.resetNaturalVideoSize()
             surface.updateVideoStretchTransform()
+            lastAppliedAspectKey = nil
+            if surface.bounds.width > 2 && surface.bounds.height > 2 {
+                containerSize = surface.bounds.size
+            }
 
             let stopFlag = StopFlag()
             activeStopFlag = stopFlag
@@ -5567,9 +5625,13 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                     player.drawable = renderView
                     player.media = media
                     player.delegate = self
+                    let initFill = self.fillScreen
+                    let initSize = self.containerSize
+                    self.lastAppliedAspectKey = VLCVideoAspectHelper.ratioString(fillScreen: initFill, containerSize: initSize) ?? "native"
                     playerQueue.async {
                         guard !stopFlag.isStopped else { return }
                         player.play()
+                        VLCVideoAspectHelper.apply(on: player, fillScreen: initFill, containerSize: initSize)
                     }
                     self.scheduleStatsPoll(player: player, media: media, queue: playerQueue, stopFlag: stopFlag, revision: revision)
                 }
@@ -5662,6 +5724,12 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                         self.replayStallTicks = 0
                         CameraVLCLogStore.shared.setCapturing(false)
                         self.containerSurface?.setFillScreen(self.fillScreen, videoSize: self.naturalVideoSize)
+                        self.applyAspectRatioIfNeeded(force: true)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                            guard let self, self.activeRevision == revision, !stopFlag.isStopped else { return }
+                            self.containerSurface?.updateVideoStretchTransform()
+                            self.applyAspectRatioIfNeeded(force: true)
+                        }
                         self.onPlayback(revision, nil, nil, "")
                     }
                     if self.pictureConfirmed, let ctrl = self.controller {
@@ -5758,6 +5826,8 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         func stopActivePlayback() {
             timeoutTask?.cancel()
             timeoutTask = nil
+            aspectSettleWork?.cancel()
+            aspectSettleWork = nil
             activeRevision = nil
             pictureConfirmed = false
             replayLastTimeMs = nil
@@ -5846,6 +5916,8 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                       ObjectIdentifier(player) == playerID else { return }
                 self.lastState = state
                 switch state {
+                case .playing:
+                    self.applyAspectRatioIfNeeded(force: true)
                 case .error:
                     self.failPlayback(revision: revision, message: self.playbackFailure)
                 case .ended:
@@ -7375,6 +7447,7 @@ private struct QuadSlotVLCView: UIViewRepresentable {
         let scrollView = UIScrollView()
         let zoomContainer = UIView()
         weak var renderView: UIView?
+        var onContainerSizeChanged: ((CGSize) -> Void)?
         var onSingleTap: (() -> Void)?
         var onDoubleTap: (() -> Void)?
         var onZoomChanged: ((CGFloat) -> Void)?
@@ -7502,43 +7575,22 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                     CATransaction.commit()
                 }
             }
+            onContainerSizeChanged?(bounds.size)
         }
 
-        private static func aspectFitRect(aspectRatio: CGSize, inside container: CGRect) -> CGRect {
-            guard container.width > 1, container.height > 1 else { return container }
-            let vw = aspectRatio.width > 1 ? aspectRatio.width : 16
-            let vh = aspectRatio.height > 1 ? aspectRatio.height : 9
-            let vidAspect = vw / vh
-            let boxAspect = container.width / container.height
-            let fitted: CGSize
-            if boxAspect > vidAspect {
-                fitted = CGSize(width: container.height * vidAspect, height: container.height)
-            } else {
-                fitted = CGSize(width: container.width, height: container.width / vidAspect)
-            }
-            return CGRect(
-                x: container.midX - fitted.width * 0.5,
-                y: container.midY - fitted.height * 0.5,
-                width: fitted.width,
-                height: fitted.height
-            )
-        }
-
-        /// Direct frame-based framing (transform ALWAYS `.identity` -> ZERO double-stretch timestamp clipping,
-        /// exact 16:9 in 原比例, edge-to-edge full tile in 铺满).
+        /// Keep VLC renderView & OpenGL subview pinned edge-to-edge to containerBounds while
+        /// `VLCVideoAspectHelper` controls true stretch-to-fill (`"W:H"`) vs native original ratio (`nil`).
         func applyStretchTransform(respectInheritedAnimation: Bool = false) {
             let containerBounds = zoomContainer.bounds
             guard let rv = renderView, containerBounds.width > 1, containerBounds.height > 1 else { return }
-            let targetFrame = fillStretch
-                ? containerBounds
-                : Self.aspectFitRect(aspectRatio: videoSize, inside: containerBounds)
             let apply = {
                 rv.transform = .identity
                 rv.clipsToBounds = true
-                rv.frame = targetFrame
+                rv.frame = containerBounds
                 for glView in rv.subviews {
                     glView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                     glView.frame = rv.bounds
+                    glView.setNeedsLayout()
                 }
                 rv.layoutIfNeeded()
             }
@@ -7560,6 +7612,9 @@ private struct QuadSlotVLCView: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
         let host = QuadVideoHostView()
         host.fillStretch = fillStretch
+        host.onContainerSizeChanged = { [weak coordinator = context.coordinator] size in
+            coordinator?.updateContainerSize(size)
+        }
         host.onSingleTap = onSingleTap
         host.onDoubleTap = onDoubleTap
         host.onZoomChanged = onZoomChanged
@@ -7575,6 +7630,9 @@ private struct QuadSlotVLCView: UIViewRepresentable {
         let c = context.coordinator
         if let host = uiView as? QuadVideoHostView {
             host.fillStretch = fillStretch
+            host.onContainerSizeChanged = { [weak coordinator = context.coordinator] size in
+                coordinator?.updateContainerSize(size)
+            }
             host.onSingleTap = onSingleTap
             host.onDoubleTap = onDoubleTap
             host.onZoomChanged = onZoomChanged
@@ -7584,10 +7642,13 @@ private struct QuadSlotVLCView: UIViewRepresentable {
         c.onPictureConfirmed = onPictureConfirmed
         c.onMetricsUpdated = onMetricsUpdated
         c.onFailure = onFailure
-        c.update(url: url, revision: revision, softwareDecode: softwareDecode, muted: muted)
+        c.update(url: url, revision: revision, softwareDecode: softwareDecode, muted: muted, fillStretch: fillStretch)
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        if let host = uiView as? QuadVideoHostView {
+            host.onContainerSizeChanged = nil
+        }
         coordinator.stopActive()
         coordinator.detachHost()
     }
@@ -7623,10 +7684,49 @@ private struct QuadSlotVLCView: UIViewRepresentable {
         private var timeoutTask: Task<Void, Never>?
         private var pictureConfirmed = false
         private var currentMuted = true
+        private var currentFillStretch = true
+        private var containerSize: CGSize = .zero
+        private var lastAppliedAspectKey: String?
+        private var aspectSettleWork: DispatchWorkItem?
         private var lastBytes = 0
         private var lastDate: Date?
 
-        func update(url: URL?, revision: UUID, softwareDecode: Bool, muted: Bool) {
+        func updateContainerSize(_ size: CGSize) {
+            guard size.width > 2, size.height > 2 else { return }
+            containerSize = size
+            applyAspectRatioIfNeeded(force: false)
+            aspectSettleWork?.cancel()
+            let rev = activeRevision
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let rev, self.activeRevision == rev else { return }
+                self.hostView?.applyStretchTransform()
+                self.applyAspectRatioIfNeeded(force: true)
+            }
+            aspectSettleWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
+        }
+
+        private func applyAspectRatioIfNeeded(force: Bool) {
+            guard let player = activePlayer, let queue = activeQueue, let flag = activeStopFlag else { return }
+            let effectiveSize = (containerSize.width > 2 && containerSize.height > 2)
+                ? containerSize
+                : (hostView?.bounds.size ?? .zero)
+            let key = VLCVideoAspectHelper.ratioString(fillScreen: currentFillStretch, containerSize: effectiveSize) ?? "native"
+            if !force && key == lastAppliedAspectKey { return }
+            lastAppliedAspectKey = key
+            let fill = currentFillStretch
+            queue.async {
+                guard !flag.isStopped else { return }
+                VLCVideoAspectHelper.apply(on: player, fillScreen: fill, containerSize: effectiveSize)
+            }
+        }
+
+        func update(url: URL?, revision: UUID, softwareDecode: Bool, muted: Bool, fillStretch: Bool) {
+            let fillChanged = currentFillStretch != fillStretch
+            currentFillStretch = fillStretch
+            if let host = hostView, host.bounds.width > 2, host.bounds.height > 2 {
+                containerSize = host.bounds.size
+            }
             if url != activeURL || revision != activeRevision || softwareDecode != activeSoftware {
                 activeURL = url
                 activeRevision = revision
@@ -7636,9 +7736,16 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                 if let url {
                     start(url: url, revision: revision, softwareDecode: softwareDecode, muted: muted)
                 }
-            } else if currentMuted != muted {
-                currentMuted = muted
-                setMuted(muted)
+            } else {
+                if currentMuted != muted {
+                    currentMuted = muted
+                    setMuted(muted)
+                }
+                if fillChanged {
+                    applyAspectRatioIfNeeded(force: true)
+                } else {
+                    applyAspectRatioIfNeeded(force: false)
+                }
             }
         }
 
@@ -7663,6 +7770,10 @@ private struct QuadSlotVLCView: UIViewRepresentable {
             host.renderView = renderView
             host.applyStretchTransform()
             activeRenderView = renderView
+            lastAppliedAspectKey = nil
+            if host.bounds.width > 2 && host.bounds.height > 2 {
+                containerSize = host.bounds.size
+            }
 
             let flag = StopFlag()
             activeStopFlag = flag
@@ -7696,10 +7807,14 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                     player.drawable = renderView
                     player.media = media
                     player.delegate = self
+                    let initFill = self.currentFillStretch
+                    let initSize = self.containerSize
+                    self.lastAppliedAspectKey = VLCVideoAspectHelper.ratioString(fillScreen: initFill, containerSize: initSize) ?? "native"
                     queue.async {
                         guard !flag.isStopped else { return }
                         player.play()
                         player.audio?.isMuted = muted
+                        VLCVideoAspectHelper.apply(on: player, fillScreen: initFill, containerSize: initSize)
                     }
                     self.schedulePoll(player: player, media: media, queue: queue, flag: flag, revision: revision)
                 }
@@ -7749,6 +7864,12 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                         self.timeoutTask?.cancel()
                         self.timeoutTask = nil
                         self.setMuted(self.currentMuted)
+                        self.applyAspectRatioIfNeeded(force: true)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                            guard let self, self.activeRevision == revision, !flag.isStopped else { return }
+                            self.hostView?.applyStretchTransform()
+                            self.applyAspectRatioIfNeeded(force: true)
+                        }
                         self.onPictureConfirmed?(res, rate, nil)
                         if self.captureThumbIfMissing {
                             self.captureThumb(player: player, queue: queue, flag: flag, res: res, rate: rate)
@@ -7803,6 +7924,8 @@ private struct QuadSlotVLCView: UIViewRepresentable {
         func stopActive() {
             timeoutTask?.cancel()
             timeoutTask = nil
+            aspectSettleWork?.cancel()
+            aspectSettleWork = nil
             pictureConfirmed = false
             activeStopFlag?.markStopped()
             activeStopFlag = nil
@@ -7840,7 +7963,9 @@ private struct QuadSlotVLCView: UIViewRepresentable {
             let pid = ObjectIdentifier(changed)
             DispatchQueue.main.async { [weak self] in
                 guard let self, let player = self.activePlayer, ObjectIdentifier(player) == pid else { return }
-                if state == .error || state == .ended {
+                if state == .playing {
+                    self.applyAspectRatioIfNeeded(force: true)
+                } else if state == .error || state == .ended {
                     self.stopActive()
                     self.onFailure?(state == .ended ? "流已断开" : "连接失败")
                 }

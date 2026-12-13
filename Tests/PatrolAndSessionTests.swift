@@ -472,6 +472,45 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertEqual(Int(pixelated.size.width), 400)
         let blurred = redImage.blurredForMosaic()
         XCTAssertEqual(Int(blurred.size.height), 200)
+
+        let autoEnhanced = redImage.applyingEnhancement(.auto)
+        XCTAssertEqual(Int(autoEnhanced.size.width), 400)
+        XCTAssertEqual(Int(autoEnhanced.size.height), 200)
+        let nightEnhanced = redImage.applyingEnhancement(.nightBoost)
+        XCTAssertEqual(Int(nightEnhanced.size.width), 400)
+        XCTAssertEqual(Int(nightEnhanced.size.height), 200)
+
+        XCTAssertEqual(WeChatPhotoEditorView.TextStyle.plain.next, .outlined)
+        XCTAssertEqual(WeChatPhotoEditorView.TextStyle.outlined.next, .solidPill)
+        XCTAssertEqual(WeChatPhotoEditorView.TextStyle.softPill.next, .plain)
+        XCTAssertEqual(WeChatPhotoEditorView.currentTimestampText().count, 19)
+    }
+
+    @MainActor
+    func testVLCAspectHelperAndFloatingPIPReturnFlow() async {
+        XCTAssertEqual(
+            VLCVideoAspectHelper.ratioString(fillScreen: true, containerSize: CGSize(width: 852, height: 393)),
+            "852:393"
+        )
+        XCTAssertNil(VLCVideoAspectHelper.ratioString(fillScreen: false, containerSize: CGSize(width: 852, height: 393)))
+        XCTAssertNil(VLCVideoAspectHelper.ratioString(fillScreen: true, containerSize: .zero))
+
+        let manager = FloatingCameraPIPManager.shared
+        manager.dismiss()
+        manager.returnTarget = nil
+        let cam = GenericRow(id: "cam-1", title: "1号生化池", subtitle: "", status: "", raw: ["cameraIndexCode": "cam-1"])
+        let url = URL(string: "rtsp://127.0.0.1:18554/live")!
+        manager.present(camera: cam, cameras: [cam], plantName: "测试厂区", unitId: "u1", url: url, preferSoftwareDecode: true)
+        XCTAssertEqual(manager.activeStream?.cameraID, "cam-1")
+        XCTAssertEqual(manager.softwareDecode, true)
+
+        manager.openPlayer(fullscreen: true)
+        XCTAssertNil(manager.activeStream)
+        try? await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertEqual(manager.returnTarget?.camera.id, "cam-1")
+        XCTAssertEqual(manager.returnTarget?.initialStreamURL, url)
+        XCTAssertEqual(manager.returnTarget?.startInFullscreen, true)
+        manager.returnTarget = nil
     }
 }
 
