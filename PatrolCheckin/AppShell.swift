@@ -1745,7 +1745,7 @@ struct MainTabView: View {
         case .productionBoard:
             ProductionBoardScreen().environmentObject(app)
         case let .pointHistory(id, name, interval, unit):
-            PointHistoryScreen(pointId: id, pointName: name, initialInterval: interval, unit: unit).environmentObject(app)
+            PointHistoryScreen(pointId: id, pointName: name, unit: unit, initialInterval: interval).environmentObject(app)
         case .about:
             AboutScreen()
         case .knowledge:

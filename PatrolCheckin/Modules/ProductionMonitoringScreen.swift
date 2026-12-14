@@ -334,7 +334,7 @@ struct ProductionMonitoringScreen: View {
             _ = await (allPointOptions, centralOptions)
         }
         .onChange(of: app.foregroundRefresh) { _ in
-            guard app.tabRouter.tab == 2, !app.isAggregateUnit else { return }
+            guard app.tabRouter.selected == 2, !app.isAggregateUnit else { return }
             if tab == 0 && groups.isEmpty {
                 Task { await loadGroups() }
             } else if tab == 1 && !sectionsLoaded {

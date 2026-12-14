@@ -14,14 +14,22 @@ struct DateRangeBar: View {
         var id: Self { self }
     }
 
-    static let zone = TimeZone(identifier: "Asia/Shanghai") ?? .current
-    static let calendar: Calendar = {
+    nonisolated static let zone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+    nonisolated static let calendar: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
         return calendar
     }()
-    private static let date = formatter("yyyy-MM-dd")
-    private static let dateTime = formatter("yyyy-MM-dd HH:mm")
+    nonisolated private static let date = LockedDateFormatter { f in
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = zone
+        f.dateFormat = "yyyy-MM-dd"
+    }
+    nonisolated private static let dateTime = LockedDateFormatter { f in
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = zone
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+    }
 
     var body: some View {
         Group {
@@ -99,16 +107,8 @@ struct DateRangeBar: View {
             }
     }
 
-    static func display(_ value: Date, includesTime: Bool) -> String {
+    nonisolated static func display(_ value: Date, includesTime: Bool) -> String {
         (includesTime ? dateTime : date).string(from: value)
-    }
-
-    private static func formatter(_ pattern: String) -> DateFormatter {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = zone
-        formatter.dateFormat = pattern
-        return formatter
     }
 }
 

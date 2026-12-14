@@ -325,7 +325,7 @@ final class PatrolStore: ObservableObject {
         UserDirectoryCache.shared.learn(from: records)
         let userMap = UserDirectoryCache.shared.namesByID
         var seenPointIDs = Set<String>()
-        return records.compactMap { d in
+        return records.compactMap { d -> Point? in
             let pid = Net.str(d, "id")
             guard !pid.isEmpty, seenPointIDs.insert(pid).inserted else { return nil }
             let section = Net.str(d, "processSectionName")
@@ -973,10 +973,154 @@ struct PatrolDetailScreen: View {
     private let cols = [GridItem(.adaptive(minimum: 158), spacing: 0)]
 
     var body: some View {
+        patrolDetailWithPresentations
+    }
+
+    private var patrolDetailWithPresentations: some View {
+        patrolDetailWithAlerts
+            .push(isPresented: $showReport) {
+                FaultReportScreen(patrolRecordID: shiftId).environmentObject(app)
+            }
+            .background {
+                Color.clear.fullScreenCover(isPresented: $showCamera, onDismiss: {
+                    photoSheetDismissed = true
+                    presentPendingPhotoReviewIfReady()
+                }) {
+                    SingleCameraDraftPicker(
+                        quality: 0.72,
+                        onStartImport: { importingPhotoCount = 1 },
+                        onComplete: { draft in
+                            importingPhotoCount = 0
+                            if let draft { handlePickedSupplementPhotos([draft]) }
+                        }
+                    )
+                    .ignoresSafeArea()
+                }
+            }
+            .background {
+                Color.clear.sheet(isPresented: $showLibrary, onDismiss: {
+                    photoSheetDismissed = true
+                    presentPendingPhotoReviewIfReady()
+                }) {
+                    OrderedPhotoLibraryPicker(
+                        selectionLimit: 18,
+                        quality: 0.72,
+                        onStartImport: { count in importingPhotoCount = count },
+                        onComplete: { picked in
+                            importingPhotoCount = 0
+                            handlePickedSupplementPhotos(picked)
+                        }
+                    )
+                }
+            }
+            .background {
+                Color.clear.fullScreenCover(item: $activePhotoReview) { batch in
+                    WeChatPhotoReviewSheet(
+                        mode: .confirmBatch,
+                        drafts: batch.drafts,
+                        initialIndex: 0,
+                        confirmTitle: "上传",
+                        onConfirm: { confirmed in
+                            activePhotoReview = nil
+                            guard !confirmed.isEmpty else { return }
+                            Task { await uploadSupplementPhotos(confirmed) }
+                        },
+                        onCancel: {
+                            activePhotoReview = nil
+                        }
+                    )
+                }
+            }
+            .push(item: $equipmentSelection) { selection in
+                PatrolEquDetailScreen(point: selection.point, shift: selection.shift, unit: app.unit) {
+                    await store.refreshEquipmentPoint(selection.point, shiftID: shiftId)
+                    app.patrolRevision += 1
+                    if isVisible || equipmentSelection?.id == selection.point.id {
+                        await submitWhenComplete()
+                    }
+                }
+            }
+            .overlay {
+                if showRemarks {
+                    TaskRemarksDialog(recordId: shiftId, isPresented: $showRemarks) {
+                        draftRemarksPreview = currentRemarks
+                        submissionMessage = nil
+                    }
+                    .environmentObject(app)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                }
+            }
+    }
+
+    private var patrolDetailWithAlerts: some View {
+        patrolDetailLifecycle
+            .background {
+                Color.clear.alert("仍有未上传的现场照片", isPresented: $confirmLeaveWithFailedPhotos) {
+                    Button("留在此页", role: .cancel) { }
+                    Button("仍要返回", role: .destructive) {
+                        failedUploadPhotos = []
+                        photoUploadError = nil
+                        dismiss()
+                    }
+                } message: {
+                    Text("当前还有 \(failedUploadPhotos.count) 张照片等待续传，现在返回将丢弃这些待传照片。")
+                }
+            }
+            .background {
+                Color.clear.alert("确认提交巡检任务", isPresented: $confirmSubmission) {
+                    Button("取消", role: .cancel) { }
+                    Button("提交") { Task { await submit(remarks: pendingRemarks) } }
+                } message: {
+                    Text(shift?.allPointsDone == true
+                         ? "提交时将上传本次现场定位。"
+                         : "还有点位未检查。提交时会一并上传备注和本次现场定位。")
+                }
+            }
+            .background {
+                Color.clear.alert("丢弃待续传照片？", isPresented: $confirmClearFailedPhotos) {
+                    Button("取消", role: .cancel) { }
+                    Button("丢弃", role: .destructive) {
+                        failedUploadPhotos = []
+                        photoUploadError = nil
+                    }
+                } message: {
+                    Text("当前还有 \(failedUploadPhotos.count) 张现场照片未上传成功，丢弃后将无法直接续传。")
+                }
+            }
+    }
+
+    private var patrolDetailLifecycle: some View {
+        patrolDetailScaffold
+            .background(C.bg, ignoresSafeAreaEdges: .bottom)
+            .hideSystemNavBar()
+            .navigationPopGuard(disableEdgePop: submittingShift || uploadingPhotos || importingPhotoCount > 0 || showRemarks || !failedUploadPhotos.isEmpty)
+            .onAppear {
+                isVisible = true
+                draftRemarksPreview = currentRemarks
+            }
+            .onDisappear { isVisible = false }
+            .onChange(of: app.foregroundRefresh) { _ in
+                guard isVisible, !store.demonstration else { return }
+                Task { await loadDetails(quiet: !(shift?.points.isEmpty ?? true)) }
+            }
+            .task(id: shiftId) {
+                draftRemarksPreview = currentRemarks
+                if shift?.points.isEmpty != false {
+                    await loadDetails()
+                } else {
+                    loadingDetails = false
+                }
+            }
+            .onChange(of: shift?.allPointsDone ?? false) { allDone in
+                if allDone && showUncheckedOnly { showUncheckedOnly = false }
+            }
+    }
+
+    private var patrolDetailScaffold: some View {
         let s = shift
         let displayedRemarks = (s?.workResult.isEmpty == false ? s?.workResult : nil) ?? draftRemarksPreview
         let isLandscapeCompact = verticalSizeClass == .compact
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             // 蓝色渐变头部（横屏时将任务详情摘要移入滚动区，保证点位网格拥有充足可视高度）
             VStack(alignment: .leading, spacing: 0) {
                 AdaptiveGlassContainer(spacing: 8) {
@@ -1125,133 +1269,6 @@ struct PatrolDetailScreen: View {
             .padding(.top, -15)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 patrolBottomBar(shift: s)
-            }
-        }
-        .background(C.bg, ignoresSafeAreaEdges: .bottom)
-        .hideSystemNavBar()
-        .navigationPopGuard(disableEdgePop: submittingShift || uploadingPhotos || importingPhotoCount > 0 || showRemarks || !failedUploadPhotos.isEmpty)
-        .onAppear {
-            isVisible = true
-            draftRemarksPreview = currentRemarks
-        }
-        .onDisappear { isVisible = false }
-        .onChange(of: app.foregroundRefresh) { _ in
-            guard isVisible, !store.demonstration else { return }
-            Task { await loadDetails(quiet: !(shift?.points.isEmpty ?? true)) }
-        }
-        .task(id: shiftId) {
-            draftRemarksPreview = currentRemarks
-            if shift?.points.isEmpty != false {
-                await loadDetails()
-            } else {
-                loadingDetails = false
-            }
-        }
-        .onChange(of: shift?.allPointsDone ?? false) { allDone in
-            if allDone && showUncheckedOnly { showUncheckedOnly = false }
-        }
-        .background {
-            Color.clear.alert("仍有未上传的现场照片", isPresented: $confirmLeaveWithFailedPhotos) {
-                Button("留在此页", role: .cancel) { }
-                Button("仍要返回", role: .destructive) {
-                    failedUploadPhotos = []
-                    photoUploadError = nil
-                    dismiss()
-                }
-            } message: {
-                Text("当前还有 \(failedUploadPhotos.count) 张照片等待续传，现在返回将丢弃这些待传照片。")
-            }
-        }
-        .background {
-            Color.clear.alert("确认提交巡检任务", isPresented: $confirmSubmission) {
-                Button("取消", role: .cancel) { }
-                Button("提交") { Task { await submit(remarks: pendingRemarks) } }
-            } message: {
-                Text(shift?.allPointsDone == true
-                     ? "提交时将上传本次现场定位。"
-                     : "还有点位未检查。提交时会一并上传备注和本次现场定位。")
-            }
-        }
-        .background {
-            Color.clear.alert("丢弃待续传照片？", isPresented: $confirmClearFailedPhotos) {
-                Button("取消", role: .cancel) { }
-                Button("丢弃", role: .destructive) {
-                    failedUploadPhotos = []
-                    photoUploadError = nil
-                }
-            } message: {
-                Text("当前还有 \(failedUploadPhotos.count) 张现场照片未上传成功，丢弃后将无法直接续传。")
-            }
-        }
-        .push(isPresented: $showReport) {
-            FaultReportScreen(patrolRecordID: shiftId).environmentObject(app)
-        }
-        .background {
-            Color.clear.fullScreenCover(isPresented: $showCamera, onDismiss: {
-                photoSheetDismissed = true
-                presentPendingPhotoReviewIfReady()
-            }) {
-                SingleCameraDraftPicker(
-                    quality: 0.72,
-                    onStartImport: { importingPhotoCount = 1 },
-                    onComplete: { draft in
-                        importingPhotoCount = 0
-                        if let draft { handlePickedSupplementPhotos([draft]) }
-                    }
-                )
-            }
-        }
-        .background {
-            Color.clear.sheet(isPresented: $showLibrary, onDismiss: {
-                photoSheetDismissed = true
-                presentPendingPhotoReviewIfReady()
-            }) {
-                OrderedPhotoLibraryPicker(
-                    selectionLimit: 18,
-                    quality: 0.72,
-                    onStartImport: { count in importingPhotoCount = count },
-                    onComplete: { picked in
-                        importingPhotoCount = 0
-                        handlePickedSupplementPhotos(picked)
-                    }
-                )
-            }
-        }
-        .background {
-            Color.clear.fullScreenCover(item: $activePhotoReview) { batch in
-                WeChatPhotoReviewSheet(
-                    mode: .confirmBatch,
-                    drafts: batch.drafts,
-                    initialIndex: 0,
-                    confirmTitle: "上传",
-                    onConfirm: { confirmed in
-                        activePhotoReview = nil
-                        guard !confirmed.isEmpty else { return }
-                        Task { await uploadSupplementPhotos(confirmed) }
-                    },
-                    onCancel: {
-                        activePhotoReview = nil
-                    }
-                )
-            }
-        }
-        .push(item: $equipmentSelection) { selection in
-            PatrolEquDetailScreen(point: selection.point, shift: selection.shift, unit: app.unit) {
-                await store.refreshEquipmentPoint(selection.point, shiftID: shiftId)
-                app.patrolRevision += 1
-                if isVisible || equipmentSelection?.id == selection.point.id {
-                    await submitWhenComplete()
-                }
-            }
-        }
-        .overlay {
-            if showRemarks {
-                TaskRemarksDialog(recordId: shiftId, isPresented: $showRemarks) {
-                    draftRemarksPreview = currentRemarks
-                    submissionMessage = nil
-                }
-                .environmentObject(app)
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
             }
         }
     }

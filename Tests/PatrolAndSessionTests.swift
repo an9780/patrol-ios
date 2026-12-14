@@ -1217,7 +1217,8 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertEqual(midnight24.timeIntervalSince1970, nextDay00.timeIntervalSince1970, accuracy: 1.0)
         XCTAssertNotNil(Shift.parseTime("2026-12-14T08:30:00.123Z"))
         XCTAssertNil(Shift.parseTime("1900-01-01 00:00:00"))
-        XCTAssertEqual(Net.objectRows([["id": "1"], "skip", ["id": "2"]])?.count, 2)
+        let mixedRows: [Any] = [["id": "1"], "skip", ["id": "2"]]
+        XCTAssertEqual(Net.objectRows(mixedRows)?.count, 2)
         XCTAssertEqual(PlantReadingValue.clean("Infinity"), "")
         XCTAssertEqual(PlantReadingValue.clean("NaN"), "")
 

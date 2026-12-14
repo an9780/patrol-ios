@@ -765,7 +765,7 @@ struct PlantReadingValue: View {
         return normalizedValue + " " + normalizedUnit
     }
 
-    nonisolated(unsafe) private static let numberRegex = try? NSRegularExpression(
+    nonisolated private static let numberRegex = try? NSRegularExpression(
         pattern: #"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"#
     )
     nonisolated private static let posixLocale = Locale(identifier: "en_US_POSIX")

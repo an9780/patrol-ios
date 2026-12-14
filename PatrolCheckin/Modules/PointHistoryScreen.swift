@@ -119,7 +119,7 @@ final class SCADALimitStore: ObservableObject {
     private var lastNotifiedAt: [String: Date] = [:]
     private var lastAlertSoundDate: Date = .distantPast
 
-    nonisolated(unsafe) private static let leadingNumberRegex = try? NSRegularExpression(
+    nonisolated private static let leadingNumberRegex = try? NSRegularExpression(
         pattern: #"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"#
     )
 
@@ -540,8 +540,8 @@ struct SCADALimitManagerSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("完成") { dismiss() }
                 }
-                if !entries.isEmpty {
-                    ToolbarItem(placement: .confirmationAction) {
+                ToolbarItem(placement: .confirmationAction) {
+                    if !entries.isEmpty {
                         Button("全部清除", role: .destructive) {
                             showClearConfirm = true
                         }
@@ -637,7 +637,7 @@ struct SCADALimitManagerSheet: View {
 
 /// 可复用的实时警戒线超限报警横幅（用于主页指标卡片与生产监视页顶部）
 struct SCADALimitAlarmBanner: View {
-    struct AlertItem: Identifiable {
+    struct AlertItem: Identifiable, Equatable {
         let id: String
         let pointID: String
         let name: String
@@ -1153,7 +1153,7 @@ struct PointHistoryScreen: View {
                     unit: unit,
                     activeLimit: activeLimit,
                     metrics: complianceMetrics,
-                    onConfigureLimit: { showLimitEditor = true }
+                    onConfigureLimit: { activeSheet = .customLimit }
                 )
                 .padding(.horizontal, 12)
             }
@@ -2868,7 +2868,9 @@ private struct HistoryChart: View {
             let lastV = s.samples.last?.value ?? 0
             return "\(s.id):\(s.samples.count):\(firstT):\(lastT):\(lastV)"
         }.joined(separator: "|")
-        let limSig = "\(limit?.lower.map(String.init) ?? "n"):\(limit?.upper.map(String.init) ?? "n")"
+        let loStr = limit?.lower.map { "\($0)" } ?? "n"
+        let hiStr = limit?.upper.map { "\($0)" } ?? "n"
+        let limSig = "\(loStr):\(hiStr)"
         return "\(seriesSig)#\(independentAxes)#\(limSig)"
     }
 

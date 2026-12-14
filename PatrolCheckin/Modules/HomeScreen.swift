@@ -550,7 +550,7 @@ struct HomeScreen: View {
                         .lineLimit(1)
                     if !rates.isEmpty {
                         Spacer(minLength: 4)
-                        Text(rates.prefix(2).map { "\($0.label) \($0.formattedRate)" }.joined(separator: " · "))
+                        Text(rates.prefix(2).map { "\($0.label) \($0.percentText)" }.joined(separator: " · "))
                             .font(.caption2.weight(.medium).monospacedDigit())
                             .foregroundStyle(C.sub)
                             .lineLimit(1)

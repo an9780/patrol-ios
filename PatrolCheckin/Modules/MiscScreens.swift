@@ -1428,7 +1428,8 @@ struct EquipmentSearchScreen: View {
         .task(id: [effectiveUnit, String(app.foregroundRefresh)]) {
             let key = "\(effectiveUnit)|\(app.foregroundRefresh)"
             if updatedAt != nil && error == nil && lastLoadedKey == key { return }
-            async let list: Void = search(quiet: updatedAt != nil && activeUnit == effectiveUnit)
+            let isQuiet = updatedAt != nil && activeUnit == effectiveUnit
+            async let list: Void = search(quiet: isQuiet)
             if classes.isEmpty {
                 async let filters: Void = loadClasses()
                 _ = await (list, filters)
