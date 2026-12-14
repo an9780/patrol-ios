@@ -6,75 +6,88 @@ import UIKit
 struct ZoomableImageViewer: View {
     let image: UIImage
     let onClose: () -> Void
+    @State private var showChrome = true
     @State private var saveHint: String?
+    @State private var hintTask: Task<Void, Never>?
     @State private var saving = false
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            ZoomableImageScrollView(image: image)
-                .ignoresSafeArea()
+            ZoomableImageScrollView(
+                image: image,
+                onToggleChrome: {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showChrome.toggle()
+                    }
+                },
+                onDismiss: onClose
+            )
+            .ignoresSafeArea()
 
             VStack {
-                AdaptiveGlassContainer(spacing: 10) {
-                    HStack {
-                        Button(action: onClose) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "xmark")
-                                    .font(.subheadline.weight(.semibold))
-                                Text("关闭")
-                                    .font(.subheadline.weight(.medium))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 8)
-                            .liquidGlassMedia(
-                                in: Capsule(),
-                                tint: Color.black.opacity(0.24),
-                                interactive: true,
-                                fallbackFill: Color.black.opacity(0.46)
-                            )
-                        }
-                        .buttonStyle(AdaptivePressButtonStyle())
-                        .accessibilityLabel("返回")
-
-                        Spacer()
-
-                        Button {
-                            saveToPhotos()
-                        } label: {
-                            HStack(spacing: 5) {
-                                if saving {
-                                    ProgressView().tint(.white).scaleEffect(0.75)
-                                } else {
-                                    Image(systemName: "square.and.arrow.down")
+                if showChrome {
+                    AdaptiveGlassContainer(spacing: 10) {
+                        HStack {
+                            Button(action: onClose) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "xmark")
                                         .font(.subheadline.weight(.semibold))
+                                    Text("关闭")
+                                        .font(.subheadline.weight(.medium))
                                 }
-                                Text(saving ? "保存中…" : "保存")
-                                    .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 42)
+                                .liquidGlassMedia(
+                                    in: Capsule(),
+                                    tint: Color.black.opacity(0.24),
+                                    interactive: true,
+                                    fallbackFill: Color.black.opacity(0.46)
+                                )
                             }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 8)
-                            .liquidGlassMedia(
-                                in: Capsule(),
-                                tint: Color.black.opacity(0.24),
-                                interactive: true,
-                                fallbackFill: Color.black.opacity(0.46)
-                            )
+                            .buttonStyle(AdaptivePressButtonStyle())
+                            .accessibilityLabel("关闭")
+
+                            Spacer()
+
+                            Button {
+                                saveToPhotos()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if saving {
+                                        ProgressView().tint(.white).scaleEffect(0.75)
+                                    } else {
+                                        Image(systemName: "square.and.arrow.down")
+                                            .font(.subheadline.weight(.semibold))
+                                    }
+                                    Text(saving ? "保存中…" : "保存")
+                                        .font(.subheadline.weight(.medium))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 42)
+                                .liquidGlassMedia(
+                                    in: Capsule(),
+                                    tint: Color.black.opacity(0.24),
+                                    interactive: true,
+                                    fallbackFill: Color.black.opacity(0.46)
+                                )
+                            }
+                            .buttonStyle(AdaptivePressButtonStyle())
+                            .disabled(saving)
+                            .accessibilityLabel("保存到相册")
                         }
-                        .buttonStyle(AdaptivePressButtonStyle())
-                        .disabled(saving)
-                        .accessibilityLabel("保存到相册")
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+                    .background(
+                        LinearGradient(colors: [.black.opacity(0.45), .clear], startPoint: .top, endPoint: .bottom)
+                            .ignoresSafeArea(edges: [.top, .horizontal])
+                    )
+                    .transition(.opacity)
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 10)
-                .background(
-                    LinearGradient(colors: [.black.opacity(0.45), .clear], startPoint: .top, endPoint: .bottom)
-                        .ignoresSafeArea(edges: [.top, .horizontal])
-                )
 
                 Spacer()
 
@@ -94,9 +107,14 @@ struct ZoomableImageViewer: View {
                         .transition(.opacity)
                 }
             }
-            .environment(\.colorScheme, .dark)
         }
+        .preferredColorScheme(.dark)
+        .statusBarHidden(!showChrome)
         .animation(.easeInOut(duration: 0.18), value: saveHint)
+        .onDisappear {
+            hintTask?.cancel()
+            hintTask = nil
+        }
     }
 
     private func saveToPhotos() {
@@ -130,75 +148,180 @@ struct ZoomableImageViewer: View {
 
     private func showHint(_ text: String) {
         saveHint = text
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+        hintTask?.cancel()
+        hintTask = Task {
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
             if saveHint == text { saveHint = nil }
         }
     }
 }
 
+private final class FittedZoomScrollView: UIScrollView {
+    let imageView = UIImageView()
+    private var lastBoundsSize: CGSize = .zero
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        minimumZoomScale = 1.0
+        maximumZoomScale = 5.0
+        showsHorizontalScrollIndicator = false
+        showsVerticalScrollIndicator = false
+        bouncesZoom = true
+        contentInsetAdjustmentBehavior = .never
+        imageView.contentMode = .scaleAspectFit
+        imageView.clipsToBounds = true
+        addSubview(imageView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard transform == .identity else { return }
+        if bounds.size != lastBoundsSize {
+            lastBoundsSize = bounds.size
+            zoomScale = 1.0
+            layoutImageToFit()
+        }
+    }
+
+    func layoutImageToFit() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        guard let imgSize = imageView.image?.size, imgSize.width > 0, imgSize.height > 0 else {
+            imageView.frame = CGRect(origin: .zero, size: bounds.size)
+            contentSize = bounds.size
+            return
+        }
+        let scale = min(bounds.width / imgSize.width, bounds.height / imgSize.height)
+        let fitted = CGSize(width: max(1, imgSize.width * scale), height: max(1, imgSize.height * scale))
+        imageView.frame = CGRect(origin: .zero, size: fitted)
+        contentSize = fitted
+        centerImageView()
+    }
+
+    func centerImageView() {
+        var frame = imageView.frame
+        frame.origin.x = frame.size.width < bounds.width ? (bounds.width - frame.size.width) * 0.5 : 0
+        frame.origin.y = frame.size.height < bounds.height ? (bounds.height - frame.size.height) * 0.5 : 0
+        imageView.frame = frame
+    }
+}
+
 private struct ZoomableImageScrollView: UIViewRepresentable {
     let image: UIImage
+    let onToggleChrome: () -> Void
+    let onDismiss: () -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
-    func makeUIView(context: Context) -> UIScrollView {
-        let scroll = UIScrollView()
-        scroll.backgroundColor = .clear
+    func makeUIView(context: Context) -> FittedZoomScrollView {
+        let scroll = FittedZoomScrollView()
         scroll.delegate = context.coordinator
-        scroll.minimumZoomScale = 1.0
-        scroll.maximumZoomScale = 4.0
-        scroll.showsHorizontalScrollIndicator = false
-        scroll.showsVerticalScrollIndicator = false
-        scroll.bouncesZoom = true
-        scroll.contentInsetAdjustmentBehavior = .never
-
-        let imageView = UIImageView(image: image)
-        imageView.contentMode = .scaleAspectFit
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(imageView)
-        NSLayoutConstraint.activate([
-            imageView.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
-            imageView.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
-            imageView.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
-            imageView.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
-            imageView.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-            imageView.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor)
-        ])
-        context.coordinator.imageView = imageView
+        scroll.imageView.image = image
         context.coordinator.scrollView = scroll
 
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         scroll.addGestureRecognizer(doubleTap)
+
+        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
+        scroll.addGestureRecognizer(singleTap)
+
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDismissPan(_:)))
+        pan.delegate = context.coordinator
+        scroll.addGestureRecognizer(pan)
+
         return scroll
     }
 
-    func updateUIView(_ scroll: UIScrollView, context: Context) {
-        if context.coordinator.imageView?.image !== image {
-            context.coordinator.imageView?.image = image
+    static func dismantleUIView(_ scroll: FittedZoomScrollView, coordinator: Coordinator) {
+        scroll.delegate = nil
+        coordinator.scrollView = nil
+    }
+
+    func updateUIView(_ scroll: FittedZoomScrollView, context: Context) {
+        context.coordinator.parent = self
+        if scroll.imageView.image !== image {
+            scroll.imageView.image = image
             scroll.setZoomScale(1.0, animated: false)
+            scroll.layoutImageToFit()
         }
     }
 
-    final class Coordinator: NSObject, UIScrollViewDelegate {
-        weak var imageView: UIImageView?
-        weak var scrollView: UIScrollView?
+    final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+        var parent: ZoomableImageScrollView
+        weak var scrollView: FittedZoomScrollView?
+
+        init(parent: ZoomableImageScrollView) {
+            self.parent = parent
+        }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-            imageView
+            self.scrollView?.imageView
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            self.scrollView?.centerImageView()
+        }
+
+        @objc func handleSingleTap() {
+            parent.onToggleChrome()
         }
 
         @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-            guard let scroll = scrollView, let imageView else { return }
+            guard let scroll = scrollView else { return }
             if scroll.zoomScale > 1.05 {
                 scroll.setZoomScale(1.0, animated: true)
             } else {
+                let imageView = scroll.imageView
                 let point = gesture.location(in: imageView)
                 let scale: CGFloat = 2.5
                 let width = scroll.bounds.width / scale
                 let height = scroll.bounds.height / scale
-                let rect = CGRect(x: point.x - width / 2, y: point.y - height / 2, width: width, height: height)
+                let x = max(0, min(point.x - width / 2, max(0, imageView.bounds.width - width)))
+                let y = max(0, min(point.y - height / 2, max(0, imageView.bounds.height - height)))
+                let rect = CGRect(x: x, y: y, width: width, height: height)
                 scroll.zoom(to: rect, animated: true)
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let scroll = scrollView else { return true }
+            guard scroll.zoomScale <= 1.02 else { return false }
+            let v = pan.velocity(in: scroll)
+            return v.y > 40 && abs(v.y) > abs(v.x) * 1.5
+        }
+
+        @objc func handleDismissPan(_ pan: UIPanGestureRecognizer) {
+            guard let scroll = scrollView else { return }
+            let t = pan.translation(in: scroll.superview ?? scroll)
+            let v = pan.velocity(in: scroll.superview ?? scroll)
+            switch pan.state {
+            case .changed:
+                let progress = max(0, min(1, t.y / max(220, scroll.bounds.height * 0.42)))
+                let scale = max(0.58, 1.0 - progress * 0.34)
+                scroll.transform = CGAffineTransform(translationX: t.x * 0.5, y: max(0, t.y))
+                    .scaledBy(x: scale, y: scale)
+            case .ended:
+                if t.y > 95 || v.y > 680 {
+                    parent.onDismiss()
+                } else {
+                    UIView.animate(withDuration: 0.24, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.4, options: [.allowUserInteraction]) {
+                        scroll.transform = .identity
+                    }
+                }
+            case .cancelled, .failed:
+                UIView.animate(withDuration: 0.22, delay: 0, usingSpringWithDamping: 0.88, initialSpringVelocity: 0.3, options: [.allowUserInteraction]) {
+                    scroll.transform = .identity
+                }
+            default:
+                break
             }
         }
     }

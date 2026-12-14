@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+mkdir -p dist
 udid="$(xcrun simctl list devices available -j | python3 -c '
 import json,sys
 sets=json.load(sys.stdin)["devices"]

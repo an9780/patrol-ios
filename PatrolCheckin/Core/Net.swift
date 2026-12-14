@@ -21,6 +21,15 @@ final class Net {
     nonisolated static let server = "https://omp.gdgyep.com"
     let base: String
     private let session: URLSession
+    private let usesCustomSession: Bool
+    private var _attachmentEngine: AttachmentDownloadEngine?
+    private var attachmentEngine: AttachmentDownloadEngine {
+        if let existing = _attachmentEngine { return existing }
+        let created = AttachmentDownloadEngine()
+        _attachmentEngine = created
+        return created
+    }
+    private var refreshID = UUID()
 
     private(set) var token = ""
     private(set) var userid = ""
@@ -39,12 +48,18 @@ final class Net {
         self.base = base
         if let session {
             self.session = session
+            self.usesCustomSession = true
             return
         }
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 25
         cfg.timeoutIntervalForResource = 40
         self.session = URLSession(configuration: cfg)
+        self.usesCustomSession = false
+    }
+
+    deinit {
+        _attachmentEngine?.invalidate()
     }
 
     private func apply(_ session: LoginResp) {
@@ -81,6 +96,8 @@ final class Net {
         sessionPassword = nil
         roleIDs = []
         token = ""; userid = ""; caption = ""; bizid = ""
+        AttachmentMediaCache.shared.clearMemoryCache()
+        MaintainStore.clearCache()
     }
 
     func endSession() {
@@ -94,7 +111,9 @@ final class Net {
 
     func updateSessionPassword(_ password: String, for user: String) {
         guard account == user else { return }
+        refreshID = UUID()
         refreshTask?.cancel()
+        refreshTask = nil
         sessionPassword = password
         lastRefreshAttempt = nil
     }
@@ -127,10 +146,8 @@ final class Net {
             "fileName": file.lastPathComponent, "chunkSize": chunkSize, "totalSize": size])
         let record = Self.dict(Self.dict(Self.dict(initialized)["result"])["taskRecord"])
         guard Self.int(record, "chunkNum") == partCount else {
-            throw APIError.message(Self.message(initialized, fallback: "后台未建立附件分片任务"))
+            throw APIError.message(Self.message(initialized, fallback: "无法初始化附件上传，请重试"))
         }
-        let handle = try FileHandle(forReadingFrom: file)
-        defer { try? handle.close() }
         for part in 1...partCount {
             try Task.checkCancellation()
             guard sessionID == identity else { throw APIError.authenticationRequired }
@@ -140,15 +157,22 @@ final class Net {
                   let address = URLComponents(string: Self.str(result, "result")),
                   let filePath = address.percentEncodedPath.range(of: "/SIPAIIS_File/"),
                   var origin = URLComponents(string: base), origin.scheme == "https" else {
-                throw APIError.message(Self.message(raw, fallback: "后台未提供 iOS 可用的分片地址"))
+                throw APIError.message(Self.message(raw, fallback: "无法获取附件上传地址，请重试"))
             }
             origin.percentEncodedPath = String(address.percentEncodedPath[filePath.lowerBound...])
             origin.percentEncodedQuery = address.percentEncodedQuery
             guard let target = origin.url, sessionID == identity else { throw APIError.authenticationRequired }
+            let offset = UInt64((part - 1) * chunkSize)
             let expectedBytes = min(chunkSize, size - (part - 1) * chunkSize)
-            guard let bytes = try handle.read(upToCount: expectedBytes), bytes.count == expectedBytes else {
-                throw APIError.message("读取附件分片失败")
-            }
+            let bytes = try await Task.detached(priority: .userInitiated) { () throws -> Data in
+                let chunkHandle = try FileHandle(forReadingFrom: file)
+                defer { try? chunkHandle.close() }
+                try chunkHandle.seek(toOffset: offset)
+                guard let data = try chunkHandle.read(upToCount: expectedBytes), data.count == expectedBytes else {
+                    throw APIError.message("读取附件分片失败")
+                }
+                return data
+            }.value
             var request = URLRequest(url: target)
             request.httpMethod = "PUT"
             request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
@@ -170,7 +194,7 @@ final class Net {
         let payload = Self.dict(merged)
         guard Self.str(payload, "code") == "1", let result = payload["result"], !(result is NSNull),
               !String(describing: result).isEmpty else {
-            throw APIError.message(Self.message(merged, fallback: "后台未确认附件合并"))
+            throw APIError.message(Self.message(merged, fallback: "附件上传未完成，请重试"))
         }
     }
 
@@ -281,7 +305,9 @@ final class Net {
         guard var components = URLComponents(string: base + "/" + path) else {
             throw APIError.message("服务地址无效")
         }
-        components.queryItems = fields.map { URLQueryItem(name: $0.key, value: $0.value) }
+        if !fields.isEmpty {
+            components.queryItems = fields.map { URLQueryItem(name: $0.key, value: $0.value) }
+        }
         guard let url = components.url else { throw APIError.message("请求参数无效") }
         var request = URLRequest(url: url)
         if !token.isEmpty { request.setValue(token, forHTTPHeaderField: "token") }
@@ -318,20 +344,158 @@ final class Net {
     }
 
     func downloadTaskAttachment(path: String, displayName: String) async throws -> URL {
+        let request = try attachmentRequest(for: .taskMaterial(path: path))
         let decoded = path.removingPercentEncoding ?? path
-        let segments = decoded.split(separator: "/")
-        guard !segments.isEmpty, !decoded.contains("\\"), !decoded.contains(":"),
-              !decoded.contains("%"), !segments.contains("."), !segments.contains(".."),
-              var address = URLComponents(string: base) else {
-            throw APIError.message("附件地址无效")
-        }
-        address.path = "/SIPAIIS_Base/base/taskmaterial/" + segments.joined(separator: "/")
-        address.queryItems = [URLQueryItem(name: "ng", value: nil)]
-        guard let url = address.url else { throw APIError.message("附件地址无效") }
-        var request = URLRequest(url: url)
-        if !token.isEmpty { request.setValue(token, forHTTPHeaderField: "token") }
-        let filename = displayName.isEmpty ? String(segments.last ?? "附件") : displayName
+        let fallbackName = decoded.split(separator: "/").last.map(String.init) ?? "附件"
+        let filename = displayName.isEmpty ? fallbackName : displayName
         return try await downloadAttachment(request, displayName: filename)
+    }
+
+    func attachmentRequest(for source: RemoteAttachmentSource) throws -> URLRequest {
+        switch source {
+        case .knowledge(let path):
+            return try getRequest("SIPAIIS_Base/base/download.do",
+                                  ["fileName": path, "nameSpace": "knowledgefile"])
+        case .workOrder(let path, let namespace):
+            return try getRequest("SIPAIIS_Base/base/download.do",
+                                  ["fileName": path, "nameSpace": namespace, "ng": ""])
+        case .taskMaterial(let path):
+            let decoded = path.removingPercentEncoding ?? path
+            let segments = decoded.split(separator: "/")
+            guard !segments.isEmpty, !decoded.contains("\\"), !decoded.contains(":"),
+                  !decoded.contains("%"), !segments.contains("."), !segments.contains(".."),
+                  var address = URLComponents(string: base) else {
+                throw APIError.message("附件地址无效")
+            }
+            address.path = "/SIPAIIS_Base/base/taskmaterial/" + segments.joined(separator: "/")
+            address.queryItems = [URLQueryItem(name: "ng", value: nil)]
+            guard let url = address.url else { throw APIError.message("附件地址无效") }
+            var request = URLRequest(url: url)
+            if !token.isEmpty { request.setValue(token, forHTTPHeaderField: "token") }
+            return request
+        }
+    }
+
+    /// 并发高速附件下载通道（支持优先级插队、实时下载进度、401/HTML 静默续签与确定性磁盘落盘）
+    func downloadAttachmentToFile(
+        source: RemoteAttachmentSource,
+        destinationURL: URL,
+        priority: Float = URLSessionTask.defaultPriority,
+        onTaskCreated: (@MainActor (URLSessionDownloadTask) -> Void)? = nil,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> URL {
+        let request = try attachmentRequest(for: source)
+        let identity = sessionID
+        let revision = tokenRevision
+
+        func performDownload(_ req: URLRequest) async throws -> (URL, URLResponse) {
+            if usesCustomSession {
+                do {
+                    return try await session.download(for: req, delegate: AttachmentDownloadDelegate())
+                } catch {
+                    throw Self.friendlyNetworkError(error)
+                }
+            }
+            do {
+                return try await attachmentEngine.download(
+                    req,
+                    priority: priority,
+                    onTaskCreated: onTaskCreated,
+                    onProgress: onProgress
+                )
+            } catch {
+                throw Self.friendlyNetworkError(error)
+            }
+        }
+
+        func commitStagedFile(_ stagedURL: URL) async throws -> URL {
+            let dest = destinationURL
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    let fm = FileManager.default
+                    let parent = dest.deletingLastPathComponent()
+                    try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                    if fm.fileExists(atPath: dest.path) {
+                        try? fm.removeItem(at: dest)
+                    }
+                    try fm.moveItem(at: stagedURL, to: dest)
+                }.value
+                onProgress?(1.0)
+                return dest
+            } catch {
+                try? FileManager.default.removeItem(at: stagedURL)
+                throw error
+            }
+        }
+
+        func inspectJSONError(at fileURL: URL) async -> (isAuthExpired: Bool, message: String?) {
+            await Task.detached(priority: .utility) {
+                guard let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                      size > 0, size <= 64 * 1024,
+                      let data = try? Data(contentsOf: fileURL),
+                      let obj = try? JSONSerialization.jsonObject(with: data) else {
+                    return (true, nil)
+                }
+                if Self.explicitlyExpired(obj) || Self.isUnexplained10001(Self.dict(obj)) {
+                    return (true, nil)
+                }
+                let msg = Self.message(obj, fallback: "")
+                return (false, msg.isEmpty ? nil : msg)
+            }.value
+        }
+
+        let (staged, response) = try await performDownload(request)
+        if let http = response as? HTTPURLResponse, http.statusCode == 200,
+           http.mimeType != "application/json", http.mimeType != "text/html" {
+            return try await commitStagedFile(staged)
+        }
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let mimeType = (response as? HTTPURLResponse)?.mimeType ?? ""
+        var maybeExpired = statusCode == 401 || statusCode == 302 || statusCode == 303
+            || (statusCode == 200 && mimeType == "text/html")
+        var businessErrorMessage: String? = nil
+        if statusCode == 200 && mimeType == "application/json" {
+            let inspected = await inspectJSONError(at: staged)
+            maybeExpired = inspected.isAuthExpired
+            businessErrorMessage = inspected.message
+        }
+        try? FileManager.default.removeItem(at: staged)
+        if let businessErrorMessage, !maybeExpired {
+            throw APIError.message(businessErrorMessage)
+        }
+        if maybeExpired {
+            try Task.checkCancellation()
+            let recovered: Bool
+            do {
+                recovered = try await restoreSession(identity: identity, revision: revision)
+            } catch where error is CancellationError {
+                throw error
+            } catch where Self.isUnconfirmedNetworkError(error) {
+                throw Self.friendlyNetworkError(error)
+            } catch {
+                recovered = false
+            }
+            try Task.checkCancellation()
+            guard identity == sessionID else { throw CancellationError() }
+            if recovered {
+                var retry = request
+                retry.setValue(token, forHTTPHeaderField: "token")
+                let (retryStaged, retryResp) = try await performDownload(retry)
+                if let retryHTTP = retryResp as? HTTPURLResponse, retryHTTP.statusCode == 200,
+                   retryHTTP.mimeType != "application/json", retryHTTP.mimeType != "text/html" {
+                    return try await commitStagedFile(retryStaged)
+                }
+                try? FileManager.default.removeItem(at: retryStaged)
+                if (retryResp as? HTTPURLResponse)?.statusCode == 401 {
+                    notifySessionExpiredIfNeeded(identity: identity)
+                    throw APIError.authenticationRequired
+                }
+            } else if statusCode == 401 {
+                notifySessionExpiredIfNeeded(identity: identity)
+                throw APIError.authenticationRequired
+            }
+        }
+        throw APIError.message("服务器未返回可下载的附件")
     }
 
     private func downloadAttachment(_ request: URLRequest, displayName: String) async throws -> URL {
@@ -351,7 +515,7 @@ final class Net {
         try? FileManager.default.removeItem(at: temporary)
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
         let mimeType = (response as? HTTPURLResponse)?.mimeType ?? ""
-        let maybeExpired = statusCode == 401
+        let maybeExpired = statusCode == 401 || statusCode == 302 || statusCode == 303
             || (statusCode == 200 && (mimeType == "application/json" || mimeType == "text/html"))
         if maybeExpired {
             try Task.checkCancellation()
@@ -414,11 +578,13 @@ final class Net {
         if case let APIError.message(msg) = error {
             return msg.contains("超时") || msg.contains("网络连接中断") || msg.contains("无法连接服务器")
                 || msg.contains("无网络连接") || msg.contains("网络请求失败")
+                || msg.contains("服务器暂时繁忙") || msg.contains("服务器内部异常")
+                || msg.contains("服务器无响应") || msg.contains("服务器响应异常")
         }
         return false
     }
 
-    private static func friendlyNetworkError(_ error: Error) -> Error {
+    nonisolated static func friendlyNetworkError(_ error: Error) -> Error {
         if error is CancellationError { return error }
         guard let urlError = error as? URLError else { return error }
         switch urlError.code {
@@ -507,7 +673,7 @@ final class Net {
         throw APIError.message(String(trimmed.prefix(100)))
     }
 
-    private func sendQueryWithTransientRetry(_ request: URLRequest) async throws -> Any {
+    private func sendQueryWithTransientRetry(_ request: URLRequest, identity: UUID) async throws -> Any {
         do {
             return try await send(request, notifyOnAuthFailure: false)
         } catch let error as APIError {
@@ -515,19 +681,32 @@ final class Net {
                msg == "网络连接中断，请下拉或点击重试" || msg == "服务器响应超时，请稍后重试" {
                 try? await Task.sleep(nanoseconds: 400_000_000)
                 try Task.checkCancellation()
-                return try await send(request, notifyOnAuthFailure: false)
+                guard identity == sessionID else { throw CancellationError() }
+                var freshReq = request
+                if !token.isEmpty {
+                    freshReq.setValue(token, forHTTPHeaderField: "token")
+                }
+                return try await send(freshReq, notifyOnAuthFailure: false)
             }
             throw error
         }
+    }
+
+    /// Quietly validates/refreshes the session token when returning after a long background idle (>= 10m),
+    /// preventing write-first screens (check-in/submit) from failing on stale tokens.
+    func ensureSessionFreshAfterIdle() async {
+        guard !token.isEmpty, account != nil else { return }
+        _ = try? await getQuery("SIPAIIS_Base/user/getUnitForTree_Workshop.do", [:])
     }
 
     private func sendQuery(_ request: URLRequest) async throws -> Any {
         let identity = sessionID
         let revision = tokenRevision
         var originalResponse: Any?
+        var originalError: Error?
         var definitelyExpired = false
         do {
-            let response = try await sendQueryWithTransientRetry(request)
+            let response = try await sendQueryWithTransientRetry(request, identity: identity)
             try Task.checkCancellation()
             guard identity == sessionID else { throw CancellationError() }
             if Self.explicitlyExpired(response) {
@@ -541,6 +720,13 @@ final class Net {
         } catch APIError.authenticationRequired {
             // HTTP 401 同样进入会话恢复。
             definitelyExpired = true
+        } catch let err as APIError {
+            // Spring Security 302 跳转登录页 HTML 或空 200 回包：尝试静默恢复一次会话，避免一直报「服务器响应异常」直到手工重登
+            if case .message(let msg) = err, msg == "服务器响应异常，请稍后重试" {
+                originalError = err
+            } else {
+                throw err
+            }
         }
 
         try Task.checkCancellation()
@@ -550,15 +736,18 @@ final class Net {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            // 若静默重登期间只是手机短暂切网/超时，绝不踢退登录，直接提示网络重试
+            // 若静默重登期间只是手机短暂切网/超时/502，绝不踢退登录，直接提示网络重试
             if Self.isUnconfirmedNetworkError(error) {
-                throw error
+                throw originalError ?? error
             }
             recovered = false
         }
         try Task.checkCancellation()
         guard identity == sessionID else { throw CancellationError() }
         guard recovered else {
+            if let originalError, !definitelyExpired {
+                throw originalError
+            }
             if let originalResponse, !definitelyExpired {
                 throw APIError.message(Self.message(originalResponse, fallback: "数据加载失败"))
             }
@@ -584,6 +773,8 @@ final class Net {
         for dataKey in ["result", "data", "rows"] {
             if let val = body[dataKey], !(val is NSNull) {
                 if let str = val as? String, str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+                if let arr = val as? [Any], arr.isEmpty { continue }
+                if let dict = val as? [String: Any], dict.isEmpty { continue }
                 return false
             }
         }
@@ -598,10 +789,11 @@ final class Net {
         if code == 10002 || code == 401 || code == 40301 {
             return true
         }
-        let expires = ["登录过期", "登录已过期", "登录失效", "未登录", "会话已过期", "会话失效",
+        let expires = ["登录过期", "登录已过期", "登录超时", "登录失效", "登录状态已失效", "未登录", "请先登录",
+                       "会话已过期", "会话失效", "session过期", "session expired",
                        "请重新登录", "重新登录", "token过期", "token已过期", "token失效", "token无效",
-                       "token不存在", "token expired", "invalid token", "unauthorized",
-                       "认证失败", "身份验证失败", "在其他设备登录", "异地登录"]
+                       "token为空", "token不存在", "token expired", "invalid token", "unauthorized",
+                       "认证失败", "身份验证失败", "鉴权失败", "在其他设备登录", "异地登录"]
         return ["msg", "message", "error"].contains { key in
             let description = str(body, key).lowercased()
             return expires.contains { description.contains($0) }
@@ -626,8 +818,10 @@ final class Net {
         let now = ProcessInfo.processInfo.systemUptime
         if let lastRefreshAttempt, now - lastRefreshAttempt < 30 { return false }
         lastRefreshAttempt = now
+        let currentRefreshID = UUID()
+        refreshID = currentRefreshID
         let task = Task {
-            defer { if sessionID == identity { refreshTask = nil } }
+            defer { if sessionID == identity && refreshID == currentRefreshID { refreshTask = nil } }
             do {
                 let session = try await authenticate(user: account, password: password)
                 try Task.checkCancellation()
@@ -636,7 +830,7 @@ final class Net {
             } catch {
                 // 若因弱网/超时导致刷新失败，立即解除 30 秒冷却，让用户点重试时立刻重登恢复
                 if Self.isUnconfirmedNetworkError(error) || error is CancellationError {
-                    if sessionID == identity { lastRefreshAttempt = nil }
+                    if sessionID == identity && refreshID == currentRefreshID { lastRefreshAttempt = nil }
                 }
                 throw error
             }
@@ -742,7 +936,7 @@ extension Net {
         let d = Net.dict(any)
         guard let t = d["Access_Token"] as? String, !t.isEmpty else {
             let reason = Net.message(d, fallback: "")
-            throw APIError.message(reason.isEmpty ? "账号或密码不对" : reason)
+            throw APIError.message(reason.isEmpty ? "账号或密码错误" : reason)
         }
         let res = Net.dict(d["res"])
         let rolesArr = Net.array(res["roles"])
@@ -767,5 +961,161 @@ private final class AttachmentDownloadDelegate: NSObject, URLSessionTaskDelegate
         let target = request.url
         completionHandler(target?.scheme == "https" && target?.host == original?.host
                           && target?.port == original?.port ? request : nil)
+    }
+}
+
+/// 独立高并发附件下载引擎（6 路同源连接池 + 串行代理队列 + 节流下载进度 + 任务优先级动态调整 + 同源 HTTPS 重定向校验）
+private final class AttachmentDownloadEngine: NSObject, URLSessionDownloadDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+    private final class Entry {
+        let onProgress: (@Sendable (Double) -> Void)?
+        var continuation: CheckedContinuation<(URL, URLResponse), Error>?
+        var cancelledBeforeStart = false
+        var lastReportedRatio: Double = -1.0
+        var stagedURL: URL?
+        var stageError: Error?
+
+        init(onProgress: (@Sendable (Double) -> Void)?) {
+            self.onProgress = onProgress
+        }
+    }
+
+    private let lock = NSLock()
+    private var entries: [Int: Entry] = [:]
+    private let delegateQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.patrol.checkin.attachmentDownload"
+        // URLSession 严格要求串行代理队列，确保 didFinishDownloadingTo 始终先于 didCompleteWithError 执行
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+    private lazy var session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 25
+        cfg.timeoutIntervalForResource = 60
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg, delegate: self, delegateQueue: delegateQueue)
+    }()
+
+    func invalidate() {
+        session.invalidateAndCancel()
+    }
+
+    func download(
+        _ request: URLRequest,
+        priority: Float,
+        onTaskCreated: (@MainActor (URLSessionDownloadTask) -> Void)?,
+        onProgress: (@Sendable (Double) -> Void)?
+    ) async throws -> (URL, URLResponse) {
+        try Task.checkCancellation()
+        let task = session.downloadTask(with: request)
+        task.priority = priority
+        let taskID = task.taskIdentifier
+        let entry = Entry(onProgress: onProgress)
+        lock.lock()
+        entries[taskID] = entry
+        lock.unlock()
+
+        if let onTaskCreated {
+            await onTaskCreated(task)
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                if entry.cancelledBeforeStart || Task.isCancelled {
+                    entries.removeValue(forKey: taskID)
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                entry.continuation = continuation
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            lock.lock()
+            entry.cancelledBeforeStart = true
+            let shouldCancelTask = entry.continuation != nil
+            lock.unlock()
+            if shouldCancelTask {
+                task.cancel()
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        let original = task.originalRequest?.url
+        let target = request.url
+        completionHandler(target?.scheme == "https" && target?.host == original?.host
+                          && target?.port == original?.port ? request : nil)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let ratio = min(0.99, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+        lock.lock()
+        guard let entry = entries[downloadTask.taskIdentifier] else {
+            lock.unlock()
+            return
+        }
+        let shouldEmit = entry.lastReportedRatio < 0 || (ratio - entry.lastReportedRatio) >= 0.04
+        if shouldEmit { entry.lastReportedRatio = ratio }
+        let cb = shouldEmit ? entry.onProgress : nil
+        lock.unlock()
+        cb?(ratio)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        let staged = FileManager.default.temporaryDirectory
+            .appendingPathComponent("att-stage-\(UUID().uuidString)")
+        var movedURL: URL?
+        var moveErr: Error?
+        do {
+            try FileManager.default.moveItem(at: location, to: staged)
+            movedURL = staged
+        } catch {
+            moveErr = error
+        }
+        lock.lock()
+        if let entry = entries[downloadTask.taskIdentifier] {
+            entry.stagedURL = movedURL
+            entry.stageError = moveErr
+        } else if let movedURL {
+            try? FileManager.default.removeItem(at: movedURL)
+        }
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let entry = entries.removeValue(forKey: task.taskIdentifier)
+        let continuation = entry?.continuation
+        entry?.continuation = nil
+        lock.unlock()
+        guard let entry, let continuation else {
+            if let staged = entry?.stagedURL { try? FileManager.default.removeItem(at: staged) }
+            return
+        }
+        if let error {
+            if let staged = entry.stagedURL { try? FileManager.default.removeItem(at: staged) }
+            continuation.resume(throwing: error)
+            return
+        }
+        if let stageError = entry.stageError {
+            continuation.resume(throwing: stageError)
+            return
+        }
+        if let staged = entry.stagedURL, let response = task.response {
+            continuation.resume(returning: (staged, response))
+        } else {
+            continuation.resume(throwing: APIError.message("附件下载未完成"))
+        }
     }
 }

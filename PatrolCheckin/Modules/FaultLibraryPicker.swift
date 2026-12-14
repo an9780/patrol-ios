@@ -9,6 +9,7 @@ struct FaultLibraryPicker: View {
     @State private var entries: [Entry] = []
     @State private var keyword = ""
     @State private var searchedKeyword = ""
+    @State private var searchNonce = 0
     @State private var page = 1
     @State private var hasMore = false
     @State private var loading = false
@@ -25,19 +26,22 @@ struct FaultLibraryPicker: View {
 
     var body: some View {
         StackNavigation {
-            List {
+            VStack(spacing: 0) {
                 if !categories.isEmpty {
-                    Picker("设备分类", selection: $categoryID) {
-                        ForEach(categories) { Text($0.name).tag($0.id) }
-                    }
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                         TextField("搜索故障名称", text: $keyword)
+                            .font(.subheadline)
+                            .disableAutocorrection(true)
                             .submitLabel(.search)
-                            .onSubmit { searchedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .onSubmit { triggerSearch() }
                         if !keyword.isEmpty {
                             Button {
                                 keyword = ""
                                 searchedKeyword = ""
+                                searchNonce &+= 1
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
@@ -47,59 +51,134 @@ struct FaultLibraryPicker: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("清除搜索")
                         }
+                        Button("搜索") { triggerSearch() }
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(C.bar)
+                            .buttonStyle(.plain)
                     }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 38)
+                    .adaptiveSearchField()
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
                 }
-                if loading && entries.isEmpty {
-                    ProgressView("正在读取故障库")
-                } else if let error, entries.isEmpty {
-                    Text(error).foregroundStyle(.secondary)
-                    Button("重试") {
-                        Task {
-                            if categories.isEmpty { await readCategories() }
-                            else { await readEntries(category: categoryID, search: searchedKeyword, page: retryPage) }
+
+                List {
+                    if !categories.isEmpty {
+                        Section("设备分类") {
+                            Picker("设备分类", selection: $categoryID) {
+                                ForEach(categories) { Text($0.name).tag($0.id) }
+                            }
+                            .onChange(of: categoryID) { _ in Haptics.selection() }
                         }
+                        .listRowBackground(C.surface)
                     }
-                } else if entries.isEmpty {
-                    Text("暂无故障条目").foregroundStyle(.secondary)
-                }
-                ForEach(entries) { entry in
-                    Button {
-                        onPick(entry.option)
-                        dismiss()
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
+
+                    Section(entries.isEmpty ? "" : "故障条目") {
+                        if loading && entries.isEmpty {
                             HStack {
-                                Text(entry.option.name).foregroundStyle(.primary)
                                 Spacer()
-                                if entry.id == selectedID { Image(systemName: "checkmark") }
+                                ProgressView("正在读取故障库…")
+                                    .font(.footnote)
+                                Spacer()
                             }
-                            if !entry.number.isEmpty { Text(entry.number).font(.caption).foregroundStyle(.secondary) }
-                            if !entry.description.isEmpty {
-                                Text(entry.description).font(.footnote).foregroundStyle(.secondary)
+                            .padding(.vertical, 16)
+                        } else if let error, entries.isEmpty {
+                            EmptyHint(
+                                text: error,
+                                systemImage: "exclamationmark.triangle",
+                                isError: true,
+                                actionTitle: "重试",
+                                action: {
+                                    Task {
+                                        if categories.isEmpty { await readCategories() }
+                                        else { await readEntries(category: categoryID, search: searchedKeyword, page: retryPage) }
+                                    }
+                                }
+                            )
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                        } else if entries.isEmpty {
+                            EmptyHint(
+                                text: searchedKeyword.isEmpty ? "暂无故障条目" : "未找到包含「\(searchedKeyword)」的故障条目",
+                                systemImage: "wrench.and.screwdriver",
+                                actionTitle: searchedKeyword.isEmpty ? nil : "清除搜索",
+                                action: searchedKeyword.isEmpty ? nil : {
+                                    keyword = ""
+                                    searchedKeyword = ""
+                                    searchNonce &+= 1
+                                }
+                            )
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                        }
+                        ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                            let isSelected = entry.id == selectedID
+                            Button {
+                                Haptics.selection()
+                                onPick(entry.option)
+                                dismiss()
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 8) {
+                                        Text(entry.option.name)
+                                            .font(.body)
+                                            .foregroundStyle(.primary)
+                                            .multilineTextAlignment(.leading)
+                                        Spacer()
+                                        if isSelected {
+                                            Image(systemName: "checkmark")
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(C.bar)
+                                        }
+                                    }
+                                    if !entry.number.isEmpty {
+                                        Text(entry.number)
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if !entry.description.isEmpty {
+                                        Text(entry.description)
+                                            .font(.footnote)
+                                            .foregroundStyle(.secondary)
+                                            .multilineTextAlignment(.leading)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
+                            }
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                            .onAppear {
+                                if hasMore && !loading && index >= entries.count - 3 {
+                                    Task { await readEntries(category: categoryID, search: searchedKeyword, page: page + 1) }
+                                }
                             }
                         }
                     }
-                }
-                if hasMore {
-                    if loading && !entries.isEmpty {
-                        ProgressView().frame(maxWidth: .infinity)
-                    } else if let error, !entries.isEmpty {
-                        Text(error).font(.footnote).foregroundStyle(.secondary)
-                        Button("重试加载") {
-                            Task { await readEntries(category: categoryID, search: searchedKeyword, page: retryPage) }
-                        }
-                    } else {
-                        Button("加载更多") {
-                            Task { await readEntries(category: categoryID, search: searchedKeyword, page: page + 1) }
-                        }
-                        .disabled(loading)
+                    .listRowBackground(C.surface)
+
+                    if !entries.isEmpty {
+                        ListPaginationFooter(
+                            loadingMore: loading && !entries.isEmpty,
+                            hasMore: hasMore,
+                            error: error,
+                            count: entries.count,
+                            itemUnit: "条故障",
+                            onLoadMore: {
+                                Task { await readEntries(category: categoryID, search: searchedKeyword, page: error == nil ? page + 1 : retryPage) }
+                            }
+                        )
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                     }
                 }
+                .listStyle(.insetGrouped)
+                .hideScrollBackground()
+                .background(C.bg)
+                .softScrollEdges(.vertical)
+                .dismissKeyboardOnDrag()
             }
-            .hideScrollBackground()
             .background(C.bg)
-            .softScrollEdges(.vertical)
-            .dismissKeyboardOnDrag()
             .navigationTitle("故障库")
             .navigationBarTitleDisplayMode(.inline)
             .keyboardDoneToolbar()
@@ -107,7 +186,7 @@ struct FaultLibraryPicker: View {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
             }
             .task { await readCategories() }
-            .task(id: [categoryID, searchedKeyword]) {
+            .task(id: "\(categoryID)|\(searchedKeyword)|\(searchNonce)") {
                 guard !categoryID.isEmpty else { return }
                 entries = []
                 page = 1
@@ -115,6 +194,12 @@ struct FaultLibraryPicker: View {
                 await readEntries(category: categoryID, search: searchedKeyword, page: 1)
             }
         }
+    }
+
+    private func triggerSearch() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        searchedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        searchNonce &+= 1
     }
 
     private func readCategories() async {
@@ -126,7 +211,7 @@ struct FaultLibraryPicker: View {
             try Task.checkCancellation()
             let root = Net.dict(raw)
             guard let rows = Net.objectRows(root["result"] ?? raw) else {
-                throw APIError.message(Net.message(raw, fallback: "后台未返回设备分类"))
+                throw APIError.message(Net.message(raw, fallback: "未获取到设备分类"))
             }
             categories = rows.compactMap {
                 let id = Net.str($0, "id")
@@ -141,7 +226,7 @@ struct FaultLibraryPicker: View {
             }
         } catch {
             loading = false
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) { self.error = error.localizedDescription }
         }
     }
 
@@ -161,7 +246,7 @@ struct FaultLibraryPicker: View {
             let root = Net.dict(raw)
             let payload = Net.dict(root["result"] ?? raw)
             guard let rows = Net.objectRows(payload["rows"]) else {
-                throw APIError.message(Net.message(raw, fallback: "后台未返回故障条目"))
+                throw APIError.message(Net.message(raw, fallback: "未获取到故障条目"))
             }
             var ids = Set(requestedPage == 1 ? [] : entries.map(\.id))
             let received: [Entry] = rows.compactMap {
@@ -174,10 +259,10 @@ struct FaultLibraryPicker: View {
             if requestedPage == 1 { entries = received }
             else { entries.append(contentsOf: received) }
             page = requestedPage
-            let total = Int(Net.str(payload, "total"))
-            hasMore = !received.isEmpty && (total.map { requestedPage * 100 < $0 } ?? (rows.count == 100))
+            let total = Net.int(payload, "total")
+            hasMore = !received.isEmpty && (total > 0 ? requestedPage * 100 < total : rows.count == 100)
         } catch {
-            if !Task.isCancelled, requestID == id { self.error = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError), requestID == id { self.error = error.localizedDescription }
         }
     }
 }

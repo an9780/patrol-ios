@@ -8,6 +8,7 @@ final class ScheduleListStore: ObservableObject {
     @Published var loading = false
     @Published private(set) var loadingMore = false
     @Published var error: String?
+    @Published private(set) var lastFailedWasNextPage = false
     @Published private(set) var hasMore = false
     @Published private(set) var updatedAt: Date?
     private var page = 0
@@ -41,8 +42,9 @@ final class ScheduleListStore: ObservableObject {
         requestNumber += 1
         let request = requestNumber
         loading = true
-        if requestedPage > 1 { loadingMore = true }
+        loadingMore = requestedPage > 1
         error = nil
+        lastFailedWasNextPage = false
         defer {
             if requestNumber == request {
                 loading = false
@@ -60,7 +62,7 @@ final class ScheduleListStore: ObservableObject {
             let result = Net.dict(root["result"])
             let payload: Any = root["rows"] ?? result["rows"] ?? result["list"] ?? raw
             guard let incoming = Net.objectRows(payload) else {
-                throw APIError.message("后台未返回调度单列表")
+                throw APIError.message("无法读取调度单列表，请重试")
             }
             var existing = requestedPage == 1 ? [] : rows
             var seen = Set(existing.map { Net.str($0, "id") })
@@ -75,7 +77,10 @@ final class ScheduleListStore: ObservableObject {
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
             hasMore = !incoming.isEmpty && (total > 0 ? page * pageSize < total : incoming.count == pageSize)
         } catch {
-            if !Task.isCancelled && requestNumber == request { self.error = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && requestNumber == request {
+                self.error = error.localizedDescription
+                self.lastFailedWasNextPage = requestedPage > 1
+            }
         }
     }
 }
@@ -89,9 +94,19 @@ struct ScheduleListScreen: View {
     @State private var creating = false
     @State private var lastLoadedKey = ""
     @State private var selectedRow: SelectedScheduleRow?
-    @State private var pendingDelete: PendingDeleteRow?
     @State private var deletingID: String?
-    @State private var deleteError: String?
+    @State private var activeAlert: ActiveAlert?
+
+    private enum ActiveAlert: Identifiable {
+        case confirmDelete(PendingDeleteRow)
+        case deleteError(String)
+        var id: String {
+            switch self {
+            case .confirmDelete(let row): return "del-\(row.id)"
+            case .deleteError(let msg): return "err-\(msg)"
+            }
+        }
+    }
 
     private struct IndexedScheduleRow: Identifiable {
         let id: String
@@ -147,6 +162,7 @@ struct ScheduleListScreen: View {
                         }
                     }
                     Button {
+                        Haptics.selection()
                         creating = true
                     } label: {
                         HeaderGlassPill {
@@ -158,7 +174,7 @@ struct ScheduleListScreen: View {
                         }
                         .frame(minHeight: 44)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
                 }
             ), back: { dismiss() })
 
@@ -205,12 +221,15 @@ struct ScheduleListScreen: View {
                 if showInitialLoading {
                     WorkOrderSkeletonList()
                 } else if store.rows.isEmpty {
-                    VStack {
-                        EmptyHint(text: store.error ?? "暂无调度单")
-                        if store.error != nil {
-                            Button("重试") { Task { await store.load(unit: app.unit, keyword: keyword) } }
-                        }
-                    }
+                    EmptyHint(
+                        text: store.error ?? (keyword.isEmpty ? "暂无调度单" : "未找到匹配「\(keyword)」的调度单"),
+                        systemImage: store.error == nil && !keyword.isEmpty ? "magnifyingglass" : nil,
+                        isError: store.error != nil,
+                        actionTitle: store.error != nil ? "重新加载" : (keyword.isEmpty ? nil : "清除搜索"),
+                        action: store.error != nil
+                            ? { Task { await store.load(unit: app.unit, keyword: keyword) } }
+                            : (keyword.isEmpty ? nil : { keyword = ""; Task { await store.load(unit: app.unit, keyword: "") } })
+                    )
                 } else {
                     LazyVStack(spacing: 0) {
                         let indexedRows = store.rows.enumerated().map { idx, raw -> IndexedScheduleRow in
@@ -228,14 +247,21 @@ struct ScheduleListScreen: View {
                                     }
                                 }
                         }
-                        if store.loadingMore {
-                            ProgressView().padding()
-                        } else if let error = store.error {
-                            Text(error).font(.footnote).foregroundColor(.red).padding(6)
-                            Button("重试") { Task { await store.load(unit: app.unit, keyword: keyword) } }.padding(8)
-                        } else if store.hasMore {
-                            Button("加载更多") { Task { await store.loadMore() } }.padding()
-                        }
+                        ListPaginationFooter(
+                            loadingMore: store.loadingMore,
+                            hasMore: store.hasMore,
+                            error: store.error,
+                            count: indexedRows.count,
+                            onLoadMore: {
+                                Task {
+                                    if store.error != nil && !store.lastFailedWasNextPage {
+                                        await store.load(unit: app.unit, keyword: keyword)
+                                    } else {
+                                        await store.loadMore()
+                                    }
+                                }
+                            }
+                        )
                     }
                 }
             }
@@ -265,37 +291,35 @@ struct ScheduleListScreen: View {
             .environmentObject(app)
             .hideTabBar()
         }
-        .alert("确认删除调度单", isPresented: Binding(
-            get: { pendingDelete != nil },
-            set: { if !$0 { pendingDelete = nil } }
-        )) {
-            Button("取消", role: .cancel) { pendingDelete = nil }
-            Button("确认删除", role: .destructive) {
-                if let target = pendingDelete {
-                    pendingDelete = nil
-                    Task { await performDelete(target) }
-                }
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .confirmDelete(let target):
+                let snippet = target.contents.isEmpty ? "该条调度单" : "「\(target.contents.prefix(40))」"
+                return Alert(
+                    title: Text("确认删除调度单"),
+                    message: Text("确定要删除\(snippet)吗？删除后网页端与手机端将同步删除，不可恢复。"),
+                    primaryButton: .destructive(Text("确认删除")) {
+                        Task { await performDelete(target) }
+                    },
+                    secondaryButton: .cancel(Text("取消"))
+                )
+            case .deleteError(let msg):
+                return Alert(
+                    title: Text("删除失败"),
+                    message: Text(msg),
+                    dismissButton: .cancel(Text("知道了"))
+                )
             }
-        } message: {
-            let text = pendingDelete?.contents ?? ""
-            let snippet = text.isEmpty ? "该条调度单" : "「\(text.prefix(40))」"
-            Text("确定要删除\(snippet)吗？删除后网页端与手机端将同步删除，不可恢复。")
         }
-        .alert("删除失败", isPresented: Binding(
-            get: { deleteError != nil },
-            set: { if !$0 { deleteError = nil } }
-        )) {
-            Button("知道了", role: .cancel) { deleteError = nil }
-        } message: {
-            Text(deleteError ?? "")
-        }
-        .task(id: [app.unit, String(app.foregroundRefresh)]) {
+        .task(id: [app.unit, String(app.foregroundRefresh), String(app.dispatchRevision)]) {
             Task { await userDirectory.ensureLoaded() }
-            let key = "\(app.unit)|\(app.foregroundRefresh)"
+            let key = "\(app.unit)|\(app.foregroundRefresh)|\(app.dispatchRevision)"
             if store.updatedAt != nil && store.error == nil && lastLoadedKey == key { return }
-            lastLoadedKey = key
             await store.load(unit: app.unit, keyword: keyword)
             userDirectory.learn(from: store.rows)
+            if !Task.isCancelled && store.error == nil {
+                lastLoadedKey = key
+            }
         }
     }
 
@@ -303,37 +327,46 @@ struct ScheduleListScreen: View {
     private func card(_ d: [String: Any], rowID: String, rowStatus: String) -> some View {
         let task = Net.array(d, key: "tasks").first ?? [:]
         let candidates = Net.array(task, key: "candidates").map { Net.str($0, "caption") }
-            .filter { !$0.isEmpty }.joined(separator: "|")
+            .filter { !$0.isEmpty }.joined(separator: "、")
         let company = Net.dict(d["targetCompany"])
         let companyName = Net.str(company, "name")
+        let resolvedCompany = companyName.isEmpty ? Net.str(company, "sname") : companyName
         let contents = Net.str(d, "contents")
         let isDeleting = !rowID.isEmpty && deletingID == rowID
         let issuerInfo = WorkOrderIssuerInfo.resolve(
             dicts: [d, task],
             userDirectory: userDirectory.namesByID
         )
-        return VStack(alignment: .leading, spacing: 7) {
+        let startDate = String(Net.str(d, "stdt").prefix(10))
+        let showStartDate = !startDate.isEmpty && !issuerInfo.time.hasPrefix(startDate)
+        return VStack(alignment: .leading, spacing: 8) {
             Button {
                 guard !rowID.isEmpty else { return }
                 selectedRow = SelectedScheduleRow(id: rowID, raw: d, status: rowStatus)
             } label: {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 8) {
-                        Image("moudle_flow")
-                            .resizable().scaledToFit()
-                            .frame(width: 18, height: 18)
-                        Text([Net.str(d, "typeName"), Net.str(d, "adjustmentLevel").isEmpty ? "" : Net.str(d, "adjustmentLevel") + "级"].filter { !$0.isEmpty }.joined(separator: " · "))
+                        AdaptiveIconBadge(content: .symbol("arrow.triangle.branch"), accent: C.bar, size: 24)
+                        let rawLevel = Net.str(d, "adjustmentLevel")
+                        let levelLabel = ["1": "一级", "2": "二级", "3": "三级"][rawLevel]
+                            ?? (rawLevel.isEmpty ? "" : rawLevel + "级")
+                        let cardTitle = [Net.str(d, "typeName"), levelLabel].filter { !$0.isEmpty }.joined(separator: " · ")
+                        Text(cardTitle.isEmpty ? "工艺调度" : cardTitle)
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(C.text)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if !rowStatus.isEmpty {
                             StatusPill(text: rowStatus, color: rowStatus == "已完成" ? C.okGreen : C.bar)
                         }
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
                     }
                     Text(contents)
                         .font(.subheadline)
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(C.bodyText)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -344,35 +377,47 @@ struct ScheduleListScreen: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+            .disabled(isDeleting)
 
             Divider()
 
             HStack(spacing: 8) {
-                Text(companyName.isEmpty ? Net.str(company, "sname") : companyName)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(C.bar)
-                    .lineLimit(1)
-                if !candidates.isEmpty {
-                    Text("待办：" + candidates)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                VStack(alignment: .leading, spacing: 3) {
+                    if !resolvedCompany.isEmpty || showStartDate {
+                        HStack(spacing: 6) {
+                            if !resolvedCompany.isEmpty {
+                                Text(resolvedCompany)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(C.barAccent)
+                                    .lineLimit(1)
+                            }
+                            if showStartDate {
+                                Text("执行 \(startDate)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(C.sub)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    if !candidates.isEmpty {
+                        Text("待办：" + candidates)
+                            .font(.caption)
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
                 }
-                Spacer(minLength: 4)
-                let startDate = String(Net.str(d, "stdt").prefix(10))
-                if !startDate.isEmpty {
-                    Text(startDate)
-                        .font(.caption)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard !rowID.isEmpty, !isDeleting else { return }
+                    selectedRow = SelectedScheduleRow(id: rowID, raw: d, status: rowStatus)
                 }
+
                 if !rowID.isEmpty {
                     Button {
                         Haptics.selection()
-                        pendingDelete = PendingDeleteRow(id: rowID, contents: contents)
+                        activeAlert = .confirmDelete(PendingDeleteRow(id: rowID, contents: contents))
                     } label: {
                         HStack(spacing: 3) {
                             if isDeleting {
@@ -387,27 +432,27 @@ struct ScheduleListScreen: View {
                         }
                         .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(C.dangerRed)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
                         .background(C.dangerRed.opacity(0.11), in: Capsule())
-                        .frame(minHeight: 30)
+                        .frame(minHeight: 34)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
                     .disabled(deletingID != nil)
                     .accessibilityLabel("删除调度单")
                 }
             }
         }
-        .padding(12)
-        .elevatedCard(cornerRadius: 12)
+        .padding(14)
+        .elevatedCard(cornerRadius: 14)
         .padding(.horizontal, 12)
-        .padding(.vertical, 4)
+        .padding(.vertical, 5)
         .contextMenu {
-            if !rowID.isEmpty {
+            if !rowID.isEmpty && deletingID == nil {
                 Button(role: .destructive) {
                     Haptics.selection()
-                    pendingDelete = PendingDeleteRow(id: rowID, contents: contents)
+                    activeAlert = .confirmDelete(PendingDeleteRow(id: rowID, contents: contents))
                 } label: {
                     Label("删除调度单", systemImage: "trash")
                 }
@@ -425,9 +470,11 @@ struct ScheduleListScreen: View {
             withAnimation(.easeOut(duration: 0.2)) {
                 store.removeRow(id: target.id)
             }
-            app.show("调度单已同步删除")
+            app.dispatchRevision += 1
+            app.show("调度单已同步删除", style: .success)
         } catch {
-            deleteError = error.localizedDescription
+            Haptics.error()
+            activeAlert = .deleteError(error.localizedDescription)
         }
     }
 

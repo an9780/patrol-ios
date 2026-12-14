@@ -423,6 +423,7 @@ final class PatrolAndSessionTests: XCTestCase {
         return (Net(session: session, base: "https://patrol-test.invalid"), session)
     }
 
+    @MainActor
     func testPhotoDraftDeduplicationAndEditGeometry() async {
         func makeSolidImage(size: CGSize, color: UIColor) -> UIImage {
             let format = UIGraphicsImageRendererFormat()
@@ -495,21 +496,62 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertNil(VLCVideoAspectHelper.ratioString(fillScreen: false, containerSize: CGSize(width: 852, height: 393)))
         XCTAssertNil(VLCVideoAspectHelper.ratioString(fillScreen: true, containerSize: .zero))
 
+        let landFit = VLCVideoAspectHelper.fitSize(videoSize: CGSize(width: 1920, height: 1080), inside: CGSize(width: 852, height: 393))
+        XCTAssertEqual(landFit.height, 393, accuracy: 0.5)
+        XCTAssertEqual(landFit.width, 393 * 16.0 / 9.0, accuracy: 0.5)
+        let landStretch = VLCVideoAspectHelper.stretchTransform(fitSize: landFit, containerSize: CGSize(width: 852, height: 393), fillScreen: true)
+        XCTAssertEqual(landStretch.a, 852.0 / landFit.width, accuracy: 0.005)
+        XCTAssertEqual(landStretch.d, 1.0, accuracy: 0.005)
+        XCTAssertEqual(
+            VLCVideoAspectHelper.stretchTransform(fitSize: landFit, containerSize: CGSize(width: 852, height: 393), fillScreen: false),
+            .identity
+        )
+        let portFit = VLCVideoAspectHelper.fitSize(videoSize: CGSize(width: 1920, height: 1080), inside: CGSize(width: 393, height: 393 * 9.0 / 16.0))
+        XCTAssertEqual(
+            VLCVideoAspectHelper.stretchTransform(fitSize: portFit, containerSize: CGSize(width: 393, height: 393 * 9.0 / 16.0), fillScreen: true),
+            .identity
+        )
+
         let manager = FloatingCameraPIPManager.shared
-        manager.dismiss()
-        manager.returnTarget = nil
-        let cam = GenericRow(id: "cam-1", title: "1号生化池", subtitle: "", status: "", raw: ["cameraIndexCode": "cam-1"])
+        manager.clearAll()
+        CameraLiveURLPrefetcher.shared.clear()
+        defer {
+            manager.clearAll()
+            CameraLiveURLPrefetcher.shared.clear()
+        }
+
+        // 1. Hikvision ISC camera: single-use token must NEVER be handed back; starts nil & returns nil so CameraDetail fetches fresh token.
+        let hikCam = GenericRow(id: "cam-1", title: "1号生化池", subtitle: "", status: "", raw: ["cameraIndexCode": "cam-1"])
         let url = URL(string: "rtsp://127.0.0.1:18554/live")!
-        manager.present(camera: cam, cameras: [cam], plantName: "测试厂区", unitId: "u1", url: url, preferSoftwareDecode: true)
+        manager.present(camera: hikCam, cameras: [hikCam], plantName: "测试厂区", unitId: "u1", url: url, preferSoftwareDecode: true)
         XCTAssertEqual(manager.activeStream?.cameraID, "cam-1")
+        XCTAssertNil(manager.activeStream?.url)
         XCTAssertEqual(manager.softwareDecode, true)
 
         manager.openPlayer(fullscreen: true)
         XCTAssertNil(manager.activeStream)
-        try? await Task.sleep(nanoseconds: 140_000_000)
+        for _ in 0..<25 where manager.returnTarget == nil {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
         XCTAssertEqual(manager.returnTarget?.camera.id, "cam-1")
-        XCTAssertEqual(manager.returnTarget?.initialStreamURL, url)
+        XCTAssertNil(manager.returnTarget?.initialStreamURL)
         XCTAssertEqual(manager.returnTarget?.startInFullscreen, true)
+        manager.returnTarget = nil
+
+        // 2. Direct RTSP camera (no cameraIndexCode): preserves reusable RTSP URL across PiP <-> player.
+        let directCam = GenericRow(id: "cam-direct", title: "直连监控", subtitle: "", status: "", raw: ["url": url.absoluteString])
+        manager.present(camera: directCam, cameras: [directCam], plantName: "测试厂区", unitId: "u1", url: url, preferSoftwareDecode: false)
+        XCTAssertEqual(manager.activeStream?.cameraID, "cam-direct")
+        XCTAssertEqual(manager.activeStream?.url, url)
+
+        manager.openPlayer(fullscreen: false)
+        XCTAssertNil(manager.activeStream)
+        for _ in 0..<25 where manager.returnTarget == nil {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(manager.returnTarget?.camera.id, "cam-direct")
+        XCTAssertEqual(manager.returnTarget?.initialStreamURL, url)
+        XCTAssertEqual(manager.returnTarget?.startInFullscreen, false)
         manager.returnTarget = nil
     }
 
@@ -702,6 +744,411 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertFalse(SCADALimitPresets.isPHName("ThreePhase电压"))
         XCTAssertTrue(SCADALimitPresets.isPHName("出水pH"))
         XCTAssertEqual(SCADALimitPresets.presets(for: "出水SS").first?.upper, 10)
+    }
+
+    @MainActor
+    func testCameraSystemSafetyGuardsAndMedianMotionDetection() async {
+        // 1. VLCVideoAspectHelper finite / single-axis-zero / clamp safety
+        XCTAssertNil(VLCVideoAspectHelper.ratioString(fillScreen: true, containerSize: CGSize(width: CGFloat.infinity, height: 393)))
+        XCTAssertNil(VLCVideoAspectHelper.ratioString(fillScreen: true, containerSize: CGSize(width: CGFloat.nan, height: 393)))
+        let zeroHeightFit = VLCVideoAspectHelper.fitSize(videoSize: CGSize(width: 1920, height: 0), inside: CGSize(width: 800, height: 450))
+        XCTAssertEqual(zeroHeightFit.width, 800, accuracy: 0.5)
+        XCTAssertEqual(zeroHeightFit.height, 450, accuracy: 0.5)
+        XCTAssertEqual(VLCVideoAspectHelper.fitSize(videoSize: CGSize(width: 1920, height: 1080), inside: CGSize(width: CGFloat.nan, height: 400)), .zero)
+        let extremeStretch = VLCVideoAspectHelper.stretchTransform(
+            fitSize: CGSize(width: 100, height: 100),
+            containerSize: CGSize(width: 1200, height: 100),
+            fillScreen: true
+        )
+        XCTAssertEqual(extremeStretch.a, 4.0, accuracy: 0.001)
+        XCTAssertEqual(
+            VLCVideoAspectHelper.stretchTransform(fitSize: CGSize(width: CGFloat.nan, height: 100), containerSize: CGSize(width: 800, height: 400), fillScreen: true),
+            .identity
+        )
+
+        // 2. Median-based CameraMotionDetector handles large (~36%) foreground vehicle/person without mean-shift suppression
+        let w = CameraMotionDetector.sampleWidth
+        let h = CameraMotionDetector.sampleHeight
+        let base = [UInt8](repeating: 90, count: w * h)
+        var largeObject = base
+        for y in 20..<75 {
+            for x in 15..<115 { largeObject[y * w + x] = 205 }
+        }
+        let largeRes = CameraMotionDetector.compareLuma(previous: base, current: largeObject, sensitivity: .low)
+        XCTAssertTrue(largeRes.triggered)
+        XCTAssertGreaterThanOrEqual(largeRes.activeBlocks, 6)
+
+        // Global uniform exposure jump (+35) still cleanly rejected by median compensation
+        let uniformShift = base.map { UInt8(min(255, Int($0) + 35)) }
+        XCTAssertFalse(CameraMotionDetector.compareLuma(previous: base, current: uniformShift, sensitivity: .high).triggered)
+
+        // 3. FloatingCameraPIPManager.clearAll() cancels pending openPlayer return transition
+        let manager = FloatingCameraPIPManager.shared
+        manager.clearAll()
+        let cam = GenericRow(id: "cam-cancel", title: "大门监控", subtitle: "", status: "", raw: ["cameraIndexCode": "cam-cancel"])
+        let url = URL(string: "rtsp://127.0.0.1:18554/live")!
+        manager.present(camera: cam, cameras: [cam], plantName: "测试厂区", unitId: "u1", url: url, urlFetchedAt: Date(), preferSoftwareDecode: true)
+        manager.openPlayer(fullscreen: true)
+        manager.clearAll()
+        CameraLiveURLPrefetcher.shared.clear()
+        try? await Task.sleep(nanoseconds: 160_000_000)
+        XCTAssertNil(manager.activeStream)
+        XCTAssertNil(manager.returnTarget)
+    }
+
+    func testRTSPStreamProberParsesResponsesSDPInterleavedRTPAndDigestAuth() throws {
+        // 1. Clean URI strips credentials while keeping path & query
+        let credURL = try XCTUnwrap(URL(string: "rtsp://admin:pass123@10.0.0.5:554/openUrl/abc?t=1"))
+        XCTAssertEqual(RTSPStreamProber.cleanRequestURI(from: credURL), "rtsp://10.0.0.5:554/openUrl/abc?t=1")
+
+        // 2. Parse DESCRIBE 200 OK with SDP and extract m=video control track (ignoring audio track)
+        let sdp = [
+            "v=0",
+            "o=- 1 1 IN IP4 10.0.0.5",
+            "a=control:*",
+            "m=audio 0 RTP/AVP 8",
+            "a=control:trackID=2",
+            "m=video 0 RTP/AVP 96",
+            "a=rtpmap:96 H264/90000",
+            "a=control:trackID=1"
+        ].joined(separator: "\r\n") + "\r\n"
+        let rawResp = "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Base: rtsp://10.0.0.5:554/openUrl/abc/\r\nContent-Length: \(sdp.utf8.count)\r\n\r\n\(sdp)"
+        var buf = Data(rawResp.utf8)
+        let parsed = try XCTUnwrap(RTSPStreamProber.consumeNextResponse(from: &buf))
+        XCTAssertEqual(parsed.response.statusCode, 200)
+        XCTAssertFalse(parsed.sawVideoRTP)
+        XCTAssertTrue(buf.isEmpty)
+
+        let base = try XCTUnwrap(URL(string: parsed.response.headers["content-base"] ?? ""))
+        let track = RTSPStreamProber.extractVideoTrackControl(fromSDP: parsed.response.body, baseURL: base)
+        XCTAssertTrue(track.hasVideo)
+        XCTAssertEqual(track.trackURL.absoluteString, "rtsp://10.0.0.5:554/openUrl/abc/trackID=1")
+
+        // 3. Parse Session & Transport interleaved channel
+        XCTAssertEqual(RTSPStreamProber.parseSessionID(from: "987654321;timeout=60"), "987654321")
+        XCTAssertEqual(RTSPStreamProber.parseInterleavedRTPChannel(from: "RTP/AVP/TCP;unicast;interleaved=2-3"), 2)
+
+        // 4. Interleaved RTP video packet arriving ahead of PLAY 200 OK is detected cleanly
+        var mixed = Data([0x24, 0x00, 0x00, 0x10]) + Data(repeating: 0x80, count: 16)
+        mixed.append(Data("RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n".utf8))
+        let playParsed = try XCTUnwrap(RTSPStreamProber.consumeNextResponse(from: &mixed, videoRTPChannel: 0))
+        XCTAssertEqual(playParsed.response.statusCode, 200)
+        XCTAssertTrue(playParsed.sawVideoRTP)
+
+        // 5. Interleaved RTCP (ch 1) followed by video RTP (ch 0)
+        var mediaBuf = Data([0x24, 0x01, 0x00, 0x08]) + Data(repeating: 0xAA, count: 8)
+        mediaBuf.append(Data([0x24, 0x00, 0x00, 0x14]) + Data(repeating: 0xBB, count: 20))
+        let p1 = try XCTUnwrap(RTSPStreamProber.consumeInterleavedPacket(from: &mediaBuf))
+        XCTAssertEqual(p1.channel, 1)
+        XCTAssertEqual(p1.payloadLength, 8)
+        let p2 = try XCTUnwrap(RTSPStreamProber.consumeInterleavedPacket(from: &mediaBuf))
+        XCTAssertEqual(p2.channel, 0)
+        XCTAssertEqual(p2.payloadLength, 20)
+
+        // 5b. Stray 'R' byte ahead of interleaved '$' packet does not stall parsing
+        var strayBuf = Data([0x52, 0x24, 0x00, 0x00, 0x06]) + Data(repeating: 0xCC, count: 6)
+        let p3 = try XCTUnwrap(RTSPStreamProber.consumeInterleavedPacket(from: &strayBuf))
+        XCTAssertEqual(p3.channel, 0)
+        XCTAssertEqual(p3.payloadLength, 6)
+
+        // 6. Basic & Digest Authorization header builders (including incremented nc)
+        let basic = RTSPStreamProber.buildAuthorizationHeader(
+            wwwAuthenticate: "Basic realm=\"Hikvision\"",
+            method: "DESCRIBE",
+            uri: "rtsp://10.0.0.5:554/stream",
+            user: "admin",
+            password: "secret"
+        )
+        XCTAssertEqual(basic, "Basic YWRtaW46c2VjcmV0")
+
+        let digest = try XCTUnwrap(RTSPStreamProber.buildAuthorizationHeader(
+            wwwAuthenticate: #"Digest realm="IP Camera", nonce="abc12345", qop="auth""#,
+            method: "DESCRIBE",
+            uri: "rtsp://10.0.0.5:554/stream",
+            user: "admin",
+            password: "secret"
+        ))
+        XCTAssertTrue(digest.hasPrefix("Digest username=\"admin\""))
+        XCTAssertTrue(digest.contains("realm=\"IP Camera\""))
+        XCTAssertTrue(digest.contains("nonce=\"abc12345\""))
+        XCTAssertTrue(digest.contains("nc=00000001"))
+        XCTAssertTrue(digest.contains("response=\""))
+
+        let digest2 = try XCTUnwrap(RTSPStreamProber.buildAuthorizationHeader(
+            wwwAuthenticate: #"Digest realm="IP Camera", nonce="abc12345", qop="auth""#,
+            method: "SETUP",
+            uri: "rtsp://10.0.0.5:554/stream/trackID=1",
+            user: "admin",
+            password: "secret",
+            nonceCount: 2
+        ))
+        XCTAssertTrue(digest2.contains("nc=00000002"))
+    }
+
+    @MainActor
+    func testAlarmPlantResolutionCategoryLocalizationAndHiddenStorePersistence() {
+        let orgs = [
+            OrgUnit(id: "p1", name: "那霍镇水质净化厂", type: "W", depth: 1),
+            OrgUnit(id: "p2", name: "望夫镇水质净化厂", type: "W", depth: 1)
+        ]
+        let nestedRow: [String: Any] = [
+            "id": "alm-1",
+            "unit": ["id": "p2", "name": "望夫镇水质净化厂"],
+            "processSection": ["sname": "出水池"],
+            "alarmTypeLv1": "unchange"
+        ]
+        XCTAssertEqual(
+            AlarmStore.resolvePlantName(nestedRow, orgUnits: orgs, fallbackPlantName: "那霍镇水质净化厂", isAggregateUnit: true),
+            "望夫镇水质净化厂"
+        )
+        XCTAssertEqual(AlarmStore.resolveSectionName(nestedRow), "出水池")
+        XCTAssertEqual(AlarmStore.categoryDisplayName(nestedRow), "断流/数据不变")
+
+        let idOnlyRow: [String: Any] = ["id": "alm-2", "unitId": "p1", "alarmTypeLv1": "pro"]
+        XCTAssertEqual(
+            AlarmStore.resolvePlantName(idOnlyRow, orgUnits: orgs, fallbackPlantName: "", isAggregateUnit: true),
+            "那霍镇水质净化厂"
+        )
+        XCTAssertEqual(AlarmStore.categoryDisplayName(idOnlyRow), "水质水量")
+
+        let fallbackRow: [String: Any] = ["id": "alm-3", "alarmType": "COMMU"]
+        XCTAssertEqual(
+            AlarmStore.resolvePlantName(fallbackRow, orgUnits: orgs, fallbackPlantName: "那霍镇水质净化厂", isAggregateUnit: false),
+            "那霍镇水质净化厂"
+        )
+        XCTAssertEqual(AlarmStore.categoryDisplayName(fallbackRow), "通讯")
+
+        let suiteName = "com.patrol.checkin.tests.alarmHidden.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store1 = AlarmHiddenStore(defaults: defaults, namespaceProvider: { "ns-test" })
+        XCTAssertEqual(store1.hiddenCount, 0)
+        store1.hide("alm-1")
+        store1.hideMany(["alm-2", "alm-1"])
+        XCTAssertEqual(store1.hiddenCount, 2)
+        XCTAssertTrue(store1.isHidden("alm-1"))
+        XCTAssertTrue(store1.isHidden("alm-2"))
+
+        // Persists across restart
+        let store2 = AlarmHiddenStore(defaults: defaults, namespaceProvider: { "ns-test" })
+        XCTAssertEqual(store2.hiddenCount, 2)
+        XCTAssertTrue(store2.isHidden("alm-2"))
+
+        store2.restoreAll()
+        XCTAssertEqual(store2.hiddenCount, 0)
+        XCTAssertFalse(store2.isHidden("alm-1"))
+    }
+
+    func testPlantReadingIconClassificationCoversAllCategoriesAndEquipmentTypes() {
+        // 水质各项指标各自独立配色与化学缩写
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "出水 COD").kind, .cod)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "出水 COD").content, .glyph("COD"))
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "出水 PH").kind, .ph)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "出水 PH").content, .glyph("pH"))
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "出水氨氮").kind, .nh3)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "出水氨氮").content, .glyph("NH₃"))
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "出水 TN").kind, .tn)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "出水 TP").kind, .tp)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "好氧池溶解氧").kind, .doValue)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "生化池污泥浓度").kind, .ss)
+
+        // 水量与仪表遥测（仪表优先于设备名）
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "今日进水累计", isWaterVolume: true).kind, .waterVolume)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "进水瞬时流量", isWaterVolume: true).kind, .flowRate)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "集水池液位").kind, .level)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "1#鼓风机频率").kind, .frequency)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "1#进水池提升泵电流").kind, .electrical)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "鼓风机出口压力").kind, .pressure)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "1#鼓风机轴承温度").kind, .temperature)
+
+        // 设备开关量：彻底区分泵/风机/机械/阀门与故障监测，不再千篇一律 Eqp
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "1#进水池提升泵运行").kind, .pump)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "1#进水池提升泵故障").kind, .faultChannel)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "1#鼓风机运行").kind, .blower)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "1#鼓风机故障").kind, .faultChannel)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "1#鼓风机变频器故障").kind, .faultChannel)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "1#提升泵绕组超温报警").kind, .faultChannel)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "粗格栅运行").kind, .mechanical)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "进水泵房粗格栅运行").kind, .mechanical)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "曝气沉砂池提升泵运行").kind, .pump)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "COD分析仪故障").kind, .faultChannel)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "电度累计量").kind, .electrical)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "今日进水累计", isWaterVolume: false).kind, .waterVolume)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "出水 BOD").kind, .bod)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "出水硝态氮").kind, .tn)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "曝气风压").kind, .pressure)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "叠螺脱水机运行").kind, .mechanical)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "进水电动阀远程").kind, .valve)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "系统就地控制").kind, .controlMode)
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "未命名设备状态").kind, .genericEquipment)
+
+        // 开关量 LED 极性校验：超温/报警/过载/急停等故障通道 0=正常灰、1=报警红/橙，严禁反转
+        let overheatOk = PlantReadingValue.digitalStatus(name: "1#提升泵绕组超温报警", value: "0")
+        XCTAssertFalse(overheatOk.active)
+        XCTAssertEqual(overheatOk.label, "正常")
+        let overheatAlarm = PlantReadingValue.digitalStatus(name: "1#提升泵绕组超温报警", value: "1")
+        XCTAssertTrue(overheatAlarm.active)
+        XCTAssertEqual(overheatAlarm.label, "故障报警")
+        let mildWarn = PlantReadingValue.digitalStatus(name: "1#加药泵需维护警告", value: "1")
+        XCTAssertTrue(mildWarn.active)
+        XCTAssertEqual(mildWarn.label, "预警")
+        let pumpStop = PlantReadingValue.digitalStatus(name: "1#进水池提升泵运行", value: "0")
+        XCTAssertTrue(pumpStop.active)
+        XCTAssertEqual(pumpStop.label, "停止")
+        let pumpRun = PlantReadingValue.digitalStatus(name: "1#进水池提升泵运行", value: "1")
+        XCTAssertTrue(pumpRun.active)
+        XCTAssertEqual(pumpRun.label, "运行")
+    }
+
+    @MainActor
+    func testRemoteAttachmentGalleryClassificationDeduplicationAndDiskLRU() throws {
+        // 1. Image vs document classification (checks filename AND filepath fallback)
+        XCTAssertTrue(RemoteAttachmentItem.isImageFile(filename: "IMG_20261214_093719.jpg", path: "/a/b"))
+        XCTAssertTrue(RemoteAttachmentItem.isImageFile(filename: "现场照片", path: "/2026/sv30_60min.JPEG"))
+        XCTAssertTrue(RemoteAttachmentItem.isImageFile(filename: "photo.HEIC", path: "/2026/photo.HEIC"))
+        XCTAssertFalse(RemoteAttachmentItem.isImageFile(filename: "操作规程.pdf", path: "/doc/a.pdf"))
+        XCTAssertFalse(RemoteAttachmentItem.isImageFile(filename: "台账.xlsx", path: "/doc/b.xlsx"))
+
+        // 2. Deduplication across flow steps keeps chronological order and jumps to tapped index
+        let img1 = RemoteAttachmentItem(source: .taskMaterial(path: "2026/1.jpg"), filename: "1.jpg", subtitle: "调度分析")
+        let img2 = RemoteAttachmentItem(source: .taskMaterial(path: "2026/2.jpg"), filename: "2.jpg", subtitle: "调度分析")
+        let pdf1 = RemoteAttachmentItem(source: .taskMaterial(path: "2026/spec.pdf"), filename: "spec.pdf", subtitle: "调度分析")
+        let img1Dup = RemoteAttachmentItem(source: .taskMaterial(path: "2026/1.jpg"), filename: "1.jpg", subtitle: "执行审核")
+        let img3 = RemoteAttachmentItem(source: .taskMaterial(path: "2026/3.png"), filename: "3.png", subtitle: "执行审核")
+
+        let deduped = RemoteAttachmentItem.deduplicatedImages(from: [img1, img2, pdf1, img1Dup, img3])
+        XCTAssertEqual(deduped.count, 3)
+        XCTAssertEqual(deduped.map(\.filename), ["1.jpg", "2.jpg", "3.png"])
+
+        let session = try XCTUnwrap(AttachmentGallerySession.make(items: [img1, img2, pdf1, img1Dup, img3], tapped: img3))
+        XCTAssertEqual(session.items.count, 3)
+        XCTAssertEqual(session.initialIndex, 2)
+
+        // 3. Disk cache round-trip + ImageIO downsampling + LRU eviction
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("att-cache-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let cache = AttachmentMediaCache(cacheDirectory: tempRoot, maxDiskBytes: 2500)
+        let url1 = cache.diskFileURL(for: img1)
+        let url2 = cache.diskFileURL(for: img2)
+        try FileManager.default.createDirectory(at: url1.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: url2.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 200), format: format)
+        let imgData = try XCTUnwrap(renderer.image { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 200))
+        }.jpegData(compressionQuality: 0.9))
+        try imgData.write(to: url1)
+        let newerBytes = Data(repeating: 0xAB, count: 1400)
+        try newerBytes.write(to: url2)
+
+        // Make url1 older than url2 so LRU evicts url1 first while keeping url2 below 80% target
+        let oldDate = Date(timeIntervalSinceNow: -3600)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: url1.path)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: url1.deletingLastPathComponent().path)
+        XCTAssertNotNil(cache.cachedFileURL(for: img1))
+
+        let thumb = try XCTUnwrap(AttachmentMediaCache.downsampleImage(at: url1, maxPixelSize: 80))
+        XCTAssertLessThanOrEqual(max(thumb.size.width, thumb.size.height), 82)
+
+        let trimCap = Int64(imgData.count) + Int64(newerBytes.count) - 100
+        AttachmentMediaCache.trimDiskCache(at: tempRoot, maxBytes: max(1850, trimCap))
+        XCTAssertNil(cache.cachedFileURL(for: img1))
+        XCTAssertNotNil(cache.cachedFileURL(for: img2))
+    }
+
+    func testAuditRegressionsPasswordLongChinesePlantFaultKeywordsAndGenericRow() {
+        // 1. ChangePasswordScreen accepts underscore and rejects whitespace/non-ASCII
+        XCTAssertTrue(ChangePasswordScreen.isValidPassword("Abc_1234"))
+        XCTAssertTrue(ChangePasswordScreen.isValidPassword("Patrol!2026"))
+        XCTAssertFalse(ChangePasswordScreen.isValidPassword("Abc 1234"))
+        XCTAssertFalse(ChangePasswordScreen.isValidPassword("Abc\n1234"))
+        XCTAssertFalse(ChangePasswordScreen.isValidPassword("Abc12345"))
+        XCTAssertFalse(ChangePasswordScreen.isValidPassword("abc_1234"))
+        XCTAssertFalse(ChangePasswordScreen.isValidPassword("ABC_1234"))
+        XCTAssertFalse(ChangePasswordScreen.isValidPassword("Abc_123"))
+
+        // 2. AlarmStore preserves long (24+ char) Chinese plant names instead of treating them as opaque IDs
+        let longPlant = "茂名市电白区那霍镇农村生活污水处理及水质净化示范中心厂"
+        let longPlantRow: [String: Any] = ["id": "alm-long", "unitName": longPlant]
+        XCTAssertEqual(
+            AlarmStore.resolvePlantName(longPlantRow, orgUnits: [], fallbackPlantName: "", isAggregateUnit: true),
+            longPlant
+        )
+
+        // 3. Expanded fault keywords in PlantReadingValue.digitalStatus
+        for name in ["1#泵电机过热告警", "2#泵密封渗漏", "进线断相检测"] {
+            let normal = PlantReadingValue.digitalStatus(name: name, value: "0")
+            XCTAssertFalse(normal.active, "0 应表示正常: \(name)")
+            let triggered = PlantReadingValue.digitalStatus(name: name, value: "1")
+            XCTAssertTrue(triggered.active, "1 应触发故障/告警: \(name)")
+        }
+
+        // 4. GenericRow deduplicates title/subtitle, supports lowercase equipmentname, cleans placeholder dates, preserves non-ISO T
+        let eqRow = GenericRow.from([
+            "id": "eq-1",
+            "equipmentname": "1#提升泵",
+            "insdt": "1900-01-01 00:00:00",
+            "remark": "2026年Test运行正常"
+        ], index: 0)
+        XCTAssertEqual(eqRow.title, "1#提升泵")
+        XCTAssertEqual(eqRow.subtitle, "2026年Test运行正常")
+
+        let isoRow = GenericRow.from(["id": "r-2", "title": "工艺单", "insdt": "2026-12-14T08:30:59"], index: 1)
+        XCTAssertEqual(isoRow.subtitle, "2026-12-14 08:30")
+    }
+
+    @MainActor
+    func testPhase2NumericInputParserUnitNormalizationAndUserDirectoryBatchLearn() {
+        // 1. NumericInputParser handles Chinese/fullwidth digits, punctuation, commas, Unicode minus & rejects malformed tokens
+        XCTAssertEqual(NumericInputParser.parseSignedBound("６。５"), 6.5)
+        XCTAssertEqual(NumericInputParser.parseSignedBound("１００．２５"), 100.25)
+        XCTAssertEqual(NumericInputParser.parseSignedBound("1,250.50"), 1250.5)
+        XCTAssertEqual(NumericInputParser.parseSignedBound("　３５０　"), 350.0)
+        XCTAssertEqual(NumericInputParser.parseSignedBound("−3.5"), -3.5)
+        XCTAssertEqual(NumericInputParser.parseSignedBound("－12.5"), -12.5)
+        XCTAssertEqual(NumericInputParser.parseSignedBound("0"), 0.0)
+        for bad in ["", " ", "-", ".", "NaN", "nan", "Inf", "-infinity", "0x10", "1e5", "1.2.3", "abc"] {
+            XCTAssertNil(NumericInputParser.parseSignedBound(bad), "Should reject invalid bound: \(bad)")
+        }
+
+        XCTAssertEqual(NumericInputParser.parseNonNegativeCurrency("0"), 0.0)
+        XCTAssertEqual(NumericInputParser.parseNonNegativeCurrency("１，２８０。５０"), 1280.5)
+        XCTAssertNil(NumericInputParser.parseNonNegativeCurrency("-1"))
+        XCTAssertNil(NumericInputParser.parseNonNegativeCurrency("NaN"))
+
+        XCTAssertEqual(NumericInputParser.parseNonNegativeInt("0"), 0)
+        XCTAssertEqual(NumericInputParser.parseNonNegativeInt("４２"), 42)
+        XCTAssertNil(NumericInputParser.parseNonNegativeInt("1.5"))
+        XCTAssertNil(NumericInputParser.parseNonNegativeInt("-3"))
+
+        // 2. PlantReadingValue unit normalization preserves displayValue contract
+        XCTAssertEqual(PlantReadingValue.normalizeUnit("m3/h"), "m³/h")
+        XCTAssertEqual(PlantReadingValue.normalizeUnit("m3"), "m³")
+        XCTAssertEqual(PlantReadingValue.normalizeUnit("mg/l"), "mg/L")
+        XCTAssertEqual(PlantReadingValue.displayValue("1.86340000001mg/l"), "1.8634mg/l")
+        XCTAssertEqual(PlantReadingValue.withUnit("12.5", unit: "mg/l"), "12.5 mg/L")
+
+        // 3. UserDirectoryCache.learn(pairs:) batches valid human names and filters opaque IDs
+        let suiteName = "com.patrol.checkin.tests.userdir.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dir = UserDirectoryCache(defaults: defaults, storagePrefix: "test.userdir.")
+        dir.learn(pairs: [
+            (id: "u-1", name: "黄彬威"),
+            (id: "u-2", name: "402881e889ab1234567890abcdef1234"),
+            (id: "", name: "空编号"),
+            (id: "u-3", name: "陈工")
+        ])
+        XCTAssertEqual(dir.namesByID["u-1"], "黄彬威")
+        XCTAssertEqual(dir.namesByID["u-3"], "陈工")
+        XCTAssertNil(dir.namesByID["u-2"])
     }
 }
 

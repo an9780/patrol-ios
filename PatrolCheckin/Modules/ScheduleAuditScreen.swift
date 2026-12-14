@@ -10,6 +10,7 @@ struct ScheduleAuditScreen: View {
     var previewContents = ""
     var previewOrder: [String: Any] = [:]
     var onSubmitted: () -> Void = {}
+    var onDeleted: (() -> Void)? = nil
     var previewOnly = false
 
     @State private var order: [String: Any] = [:]
@@ -56,12 +57,18 @@ struct ScheduleAuditScreen: View {
     @State private var busy = false
     @State private var loadError: String?
     @State private var submitError: String?
-    @State private var confirmDelete = false
     @State private var deleting = false
-    @State private var deleteError: String?
-    private enum PhotoSource: Identifiable {
-        case library, camera
-        var id: Self { self }
+    @State private var activeAlert: AuditAlert?
+
+    private enum AuditAlert: Identifiable {
+        case confirmDelete
+        case deleteError(String)
+        var id: String {
+            switch self {
+            case .confirmDelete: return "confirm-delete"
+            case .deleteError(let msg): return "delete-err-\(msg)"
+            }
+        }
     }
 
     private struct PhotoReviewPresentation: Identifiable {
@@ -71,8 +78,9 @@ struct ScheduleAuditScreen: View {
         let initialIndex: Int
     }
 
-    @State private var photoSource: PhotoSource?
-    @State private var photoSheetDismissed = true
+    @State private var showCamera = false
+    @State private var showLibrary = false
+    @State private var photoPickerDismissed = true
     @State private var pendingBatchReview: [UploadPhotoDraft]?
     @State private var reviewPresentation: PhotoReviewPresentation?
     @State private var selecting: UserSelection?
@@ -120,6 +128,10 @@ struct ScheduleAuditScreen: View {
         Binding(get: { recipients }, set: { selectedRecipients = $0 })
     }
 
+    private var hasDraftInput: Bool {
+        !opinion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !photos.isEmpty
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(
@@ -127,7 +139,7 @@ struct ScheduleAuditScreen: View {
                 trailing: (!previewOnly && !businessId.isEmpty) ? AnyView(
                     Button {
                         Haptics.selection()
-                        confirmDelete = true
+                        activeAlert = .confirmDelete
                     } label: {
                         HeaderGlassPill {
                             HStack(spacing: 4) {
@@ -156,22 +168,24 @@ struct ScheduleAuditScreen: View {
                 details
                 if loading {
                     ProgressView("正在加载审核信息")
+                        .listRowBackground(C.surface)
                 } else if let error = loadError {
                     Section {
                         Text(error).foregroundStyle(.secondary)
                         Button("重试") { Task { await load() } }
                     }
+                    .listRowBackground(C.surface)
                 } else {
-                    approval.disabled(busy)
-                    attachments.disabled(busy)
-                    if !flow.isEmpty {
-                        WorkOrderFlowSection(flow: flow)
-                    }
+                    approval.disabled(busy || deleting)
+                    attachments.disabled(busy || deleting)
                 }
             }
             .hideScrollBackground()
             .background(C.bg)
             .softScrollEdges(.bottom)
+            .refreshable {
+                if !previewOnly && !busy && !deleting { await load() }
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if !loading && loadError == nil { submitBar }
             }
@@ -180,7 +194,8 @@ struct ScheduleAuditScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
-        .interactiveDismissDisabled(busy)
+        .interactiveDismissDisabled(busy || deleting)
+        .navigationPopGuard(disableEdgePop: busy || deleting || hasDraftInput)
         .task {
             if previewOnly {
                 loading = false
@@ -194,96 +209,116 @@ struct ScheduleAuditScreen: View {
         .task(id: app.unit) {
             if !previewOnly && typeNames.isEmpty { await loadTypeNames() }
         }
-        .sheet(item: $photoSource, onDismiss: {
-            photoSheetDismissed = true
-            presentPendingReviewIfReady()
-        }) { source in
-            if source == .library {
-                OrderedPhotoLibraryPicker(
-                    selectionLimit: 0,
-                    quality: 0.75,
-                    onStartImport: { count in importingPhotoCount = count },
-                    onComplete: { imported in
-                        importingPhotoCount = 0
-                        handleImportedBatch(imported)
-                    }
-                )
-            } else {
-                SingleCameraDraftPicker(
-                    quality: 0.75,
-                    onStartImport: { importingPhotoCount = 1 },
-                    onComplete: { draft in
-                        importingPhotoCount = 0
-                        if let draft { handleImportedBatch([draft]) }
-                    }
-                )
-            }
-        }
-        .fullScreenCover(item: $reviewPresentation) { presentation in
-            WeChatPhotoReviewSheet(
-                mode: presentation.mode,
-                drafts: presentation.drafts,
-                initialIndex: presentation.initialIndex,
-                lockedIDs: uploadedPhotoIDs,
-                confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
-                onUpdate: { updated in
-                    if presentation.mode == .browseExisting {
-                        photos = updated
-                    }
-                },
-                onConfirm: { finalDrafts in
-                    if presentation.mode == .confirmBatch {
-                        let deduped = UploadPhotoDraft.deduplicate(incoming: finalDrafts, existing: photos)
-                        if deduped.skipped > 0 {
-                            app.show("已自动跳过 \(deduped.skipped) 张重复照片")
+        .background {
+            Color.clear
+                .fullScreenCover(isPresented: $showCamera, onDismiss: {
+                    photoPickerDismissed = true
+                    presentPendingReviewIfReady()
+                }) {
+                    SingleCameraDraftPicker(
+                        quality: 0.75,
+                        onStartImport: { importingPhotoCount = 1 },
+                        onComplete: { draft in
+                            importingPhotoCount = 0
+                            if let draft { handleImportedBatch([draft]) }
                         }
-                        photos.append(contentsOf: deduped.accepted)
-                    } else {
-                        photos = finalDrafts
-                    }
-                    reviewPresentation = nil
-                },
-                onCancel: {
-                    reviewPresentation = nil
+                    )
+                    .ignoresSafeArea()
                 }
-            )
+        }
+        .background {
+            Color.clear
+                .sheet(isPresented: $showLibrary, onDismiss: {
+                    photoPickerDismissed = true
+                    presentPendingReviewIfReady()
+                }) {
+                    OrderedPhotoLibraryPicker(
+                        selectionLimit: 0,
+                        quality: 0.75,
+                        onStartImport: { count in importingPhotoCount = count },
+                        onComplete: { imported in
+                            importingPhotoCount = 0
+                            handleImportedBatch(imported)
+                        }
+                    )
+                }
+        }
+        .background {
+            Color.clear
+                .fullScreenCover(item: $reviewPresentation) { presentation in
+                    WeChatPhotoReviewSheet(
+                        mode: presentation.mode,
+                        drafts: presentation.drafts,
+                        initialIndex: presentation.initialIndex,
+                        lockedIDs: uploadedPhotoIDs,
+                        confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
+                        onUpdate: { updated in
+                            if presentation.mode == .browseExisting {
+                                photos = updated
+                            }
+                        },
+                        onConfirm: { finalDrafts in
+                            if presentation.mode == .confirmBatch {
+                                let deduped = UploadPhotoDraft.deduplicate(incoming: finalDrafts, existing: photos)
+                                if deduped.skipped > 0 {
+                                    app.show("已自动跳过 \(deduped.skipped) 张重复照片")
+                                }
+                                photos.append(contentsOf: deduped.accepted)
+                            } else {
+                                photos = finalDrafts
+                            }
+                            reviewPresentation = nil
+                        },
+                        onCancel: {
+                            reviewPresentation = nil
+                        }
+                    )
+                }
         }
         .push(item: $selecting) { selection in
             userPicker(selection, selected: selection == .recipients ? recipientSelection : $copies)
         }
-        .alert("确认删除调度单", isPresented: $confirmDelete) {
-            Button("取消", role: .cancel) {}
-            Button("确认删除", role: .destructive) {
-                Task { await deleteOrder() }
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .confirmDelete:
+                let text = Net.str(order, "contents").isEmpty ? previewContents : Net.str(order, "contents")
+                let snippet = text.isEmpty ? "该条调度单" : "「\(text.prefix(40))」"
+                return Alert(
+                    title: Text("确认删除调度单"),
+                    message: Text("确定要删除\(snippet)吗？删除后网页端与手机端将同步删除，不可恢复。"),
+                    primaryButton: .destructive(Text("确认删除")) {
+                        Task { await deleteOrder() }
+                    },
+                    secondaryButton: .cancel(Text("取消"))
+                )
+            case .deleteError(let msg):
+                return Alert(
+                    title: Text("删除失败"),
+                    message: Text(msg),
+                    dismissButton: .cancel(Text("知道了"))
+                )
             }
-        } message: {
-            let text = Net.str(order, "contents").isEmpty ? previewContents : Net.str(order, "contents")
-            let snippet = text.isEmpty ? "该条调度单" : "「\(text.prefix(40))」"
-            Text("确定要删除\(snippet)吗？删除后网页端与手机端将同步删除，不可恢复。")
-        }
-        .alert("删除失败", isPresented: Binding(
-            get: { deleteError != nil },
-            set: { if !$0 { deleteError = nil } }
-        )) {
-            Button("知道了", role: .cancel) { deleteError = nil }
-        } message: {
-            Text(deleteError ?? "")
         }
     }
 
     private func deleteOrder() async {
         guard !deleting, !busy, !businessId.isEmpty else { return }
         deleting = true
-        deleteError = nil
         defer { deleting = false }
         do {
             try await DispatchStore.deleteOrder(id: businessId)
             Haptics.success()
-            app.show("调度单已同步删除")
-            onSubmitted()
+            app.dispatchRevision += 1
+            app.show("调度单已同步删除", style: .success)
+            if let onDeleted {
+                onDeleted()
+            } else {
+                onSubmitted()
+            }
             dismiss()
         } catch {
-            deleteError = error.localizedDescription
+            Haptics.error()
+            activeAlert = .deleteError(error.localizedDescription)
         }
     }
 
@@ -295,13 +330,13 @@ struct ScheduleAuditScreen: View {
         }
         guard !deduped.accepted.isEmpty else { return }
         pendingBatchReview = deduped.accepted
-        if photoSource == nil && photoSheetDismissed {
+        if !showCamera && !showLibrary && photoPickerDismissed {
             presentPendingReviewIfReady()
         }
     }
 
     private func presentPendingReviewIfReady() {
-        guard photoSource == nil, photoSheetDismissed, reviewPresentation == nil,
+        guard !showCamera, !showLibrary, photoPickerDismissed, reviewPresentation == nil,
               let batch = pendingBatchReview, !batch.isEmpty else { return }
         pendingBatchReview = nil
         reviewPresentation = PhotoReviewPresentation(
@@ -312,19 +347,15 @@ struct ScheduleAuditScreen: View {
     }
 
     private var submitBar: some View {
-        VStack(spacing: 4) {
-            if let error = submitError {
-                Text(error)
-                    .font(.footnote)
-                    .foregroundStyle(C.dangerRed)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-            }
-            workOrderSubmit(uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : "提交审核"), busy: busy) {
-                Task { await submit() }
-            }
-            .disabled(busy || importingPhotoCount > 0 || previewOnly)
+        WorkOrderSubmitBar(
+            title: deleting ? "正在删除…" : (uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : "提交审核")),
+            busy: busy || deleting || importingPhotoCount > 0,
+            busyTitle: deleting ? "正在删除…" : (uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : "提交中…")),
+            disabled: busy || deleting || importingPhotoCount > 0 || previewOnly,
+            notice: submitError,
+            noticeIsError: true
+        ) {
+            Task { await submit() }
         }
     }
 
@@ -364,6 +395,7 @@ struct ScheduleAuditScreen: View {
             }
         }
         .listRowSeparatorTint(Color(uiColor: .separator))
+        .listRowBackground(C.surface)
     }
 
     private func detailRow(_ label: String, _ value: String) -> some View {
@@ -389,10 +421,11 @@ struct ScheduleAuditScreen: View {
             }
             .pickerStyle(.menu)
             if needsRecipient {
-                HStack {
+                HStack(spacing: 8) {
                     personRow("接收人", .recipients, recipients)
                     Button("选本人") { selectedRecipients = nil }
                         .buttonStyle(.borderless)
+                        .fixedSize(horizontal: true, vertical: false)
                         .disabled(ownRecipient.isEmpty)
                 }
             } else if !route.isEmpty {
@@ -410,21 +443,36 @@ struct ScheduleAuditScreen: View {
                         .padding(4)
                         .background(C.cardBg,
                                     in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(C.cardHairline, lineWidth: 0.6))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(C.controlBorder, lineWidth: 0.65))
+                        .accessibilityLabel(pass ? "处理备注" : "驳回意见")
                     if opinion.isEmpty {
-                        Text(pass ? "无照片时可在此打字说明处理情况…" : "请输入驳回原因…")
+                        Text(pass ? "无照片时可在此输入处理说明…" : "请输入驳回原因…")
                             .font(.body)
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 12)
                             .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
                 }
             }
             .padding(.vertical, 4)
         }
         .listRowSeparatorTint(Color(uiColor: .separator))
-        .onChange(of: pass) { _ in route = routes.first?.id ?? "" }
+        .listRowBackground(C.surface)
+        .onChange(of: pass) { _ in
+            route = routes.first?.id ?? ""
+            submitError = nil
+        }
+        .onChange(of: route) { _ in
+            if submitError != nil { submitError = nil }
+        }
+        .onChange(of: selectedRecipients) { _ in
+            if submitError != nil { submitError = nil }
+        }
+        .onChange(of: opinion) { _ in
+            if submitError != nil { submitError = nil }
+        }
     }
 
     private var attachments: some View {
@@ -495,12 +543,13 @@ struct ScheduleAuditScreen: View {
                                         Haptics.selection()
                                         photos.removeAll { $0.id == draft.id }
                                     } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.system(size: 18))
-                                            .symbolRenderingMode(.palette)
-                                            .foregroundStyle(.white, Color.black.opacity(0.72))
-                                            .background(Circle().fill(Color.black.opacity(0.25)).padding(2))
-                                            .frame(width: 28, height: 28)
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundColor(.white)
+                                            .frame(width: 22, height: 22)
+                                            .background(Color.black.opacity(0.75), in: Circle())
+                                            .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.8))
+                                            .frame(width: 36, height: 36, alignment: .topTrailing)
                                             .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.borderless)
@@ -525,13 +574,13 @@ struct ScheduleAuditScreen: View {
                 }
                 Menu {
                     Button {
-                        photoSheetDismissed = false
-                        photoSource = .library
+                        photoPickerDismissed = false
+                        showLibrary = true
                     } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
                     if UIImagePickerController.isSourceTypeAvailable(.camera) {
                         Button {
-                            photoSheetDismissed = false
-                            photoSource = .camera
+                            photoPickerDismissed = false
+                            showCamera = true
                         } label: { Label("拍照", systemImage: "camera") }
                     }
                 } label: {
@@ -542,19 +591,25 @@ struct ScheduleAuditScreen: View {
             }
         }
         .listRowSeparatorTint(Color(uiColor: .separator))
+        .listRowBackground(C.surface)
     }
 
     private func personRow(_ title: String, _ selection: UserSelection, _ ids: Set<String>) -> some View {
         let names = ids.sorted().map { id in
-            id == app.currentUserOption?.id ? app.currentUserName : users.first { $0.id == id }?.name ?? id
+            id == app.currentUserOption?.id
+                ? app.currentUserName
+                : (users.first { $0.id == id }?.name ?? userDirectory.namesByID[id] ?? id)
         }
-        return HStack {
+        return HStack(spacing: 8) {
             Text(title)
+                .fixedSize(horizontal: true, vertical: false)
             Button(names.isEmpty ? "点击选择" + selection.rawValue : names.joined(separator: "、")) {
                 userQuery = ""
                 selecting = selection
             }
             .buttonStyle(.borderless)
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
             Spacer(minLength: 0)
         }
         .frame(minHeight: 30)
@@ -574,31 +629,39 @@ struct ScheduleAuditScreen: View {
                     Button { userQuery = "" } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundColor(C.sub)
-                            .frame(width: 32, height: 32)
+                            .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("清空搜索")
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.leading, 12)
+            .padding(.trailing, userQuery.isEmpty ? 12 : 4)
+            .frame(minHeight: 38)
             .adaptiveSearchField()
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             List {
                 if loadingUsers {
                     ProgressView("正在读取人员")
+                        .listRowBackground(C.surface)
                 } else if let error = usersError {
                     Text(error).foregroundColor(C.sub)
+                        .listRowBackground(C.surface)
                     Button("重试") { Task { await loadUsers() } }
+                        .listRowBackground(C.surface)
                 } else if visible.isEmpty {
                     Text(query.isEmpty ? "暂无可选人员" : "未找到匹配姓名").foregroundColor(C.sub)
+                        .listRowBackground(C.surface)
                 }
                 if query.isEmpty && !organization.isEmpty {
                     OutlineGroup(organization, children: \.children) { node in
                         if let user = node.user { userOption(user, selected: selected) }
-                        else { Label(node.name, systemImage: "building.2") }
+                        else {
+                            Label(node.name, systemImage: "building.2")
+                                .listRowBackground(C.surface)
+                        }
                     }
                 } else {
                     ForEach(visible) { user in
@@ -611,16 +674,11 @@ struct ScheduleAuditScreen: View {
             .background(C.bg)
             .softScrollEdges(.vertical)
             .dismissKeyboardOnDrag()
-            Button { selecting = nil } label: {
-                Text("完成（\(selected.wrappedValue.count)）")
-                    .font(.body.weight(.semibold))
-                    .frame(maxWidth: .infinity, minHeight: 34)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                workOrderSubmit("完成（\(selected.wrappedValue.count)）", busy: false) {
+                    selecting = nil
+                }
             }
-            .adaptiveGlassButton(prominent: true, tint: C.bar)
-            .controlSize(.large)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(C.bg, ignoresSafeAreaEdges: .bottom)
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
@@ -629,17 +687,26 @@ struct ScheduleAuditScreen: View {
     }
 
     private func userOption(_ user: FormOption, selected: Binding<Set<String>>) -> some View {
-        Button {
-            if selected.wrappedValue.contains(user.id) { selected.wrappedValue.remove(user.id) }
+        let isSelected = selected.wrappedValue.contains(user.id)
+        return Button {
+            Haptics.selection()
+            if isSelected { selected.wrappedValue.remove(user.id) }
             else { selected.wrappedValue.insert(user.id) }
         } label: {
             HStack {
                 Text(user.name)
+                    .foregroundStyle(.primary)
                 Spacer()
-                if selected.wrappedValue.contains(user.id) { Image(systemName: "checkmark") }
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(C.bar)
+                }
             }
+            .contentShape(Rectangle())
         }
-        .accessibilityAddTraits(selected.wrappedValue.contains(user.id) ? .isSelected : [])
+        .listRowBackground(C.surface)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func loadViewRecordsQuietly() async -> Any? {
@@ -654,11 +721,8 @@ struct ScheduleAuditScreen: View {
         loadError = nil
         defer { loading = false }
         do {
-            async let auditRawTask = Net.shared.getQuery(
+            let raw = try await Net.shared.getQuery(
                 "SIPAIIS_DataCenter/work/processAdjustment/showActCommDetail.do", ["taskId": taskId])
-            async let viewRawTask = loadViewRecordsQuietly()
-            let raw = try await auditRawTask
-            let viewRaw = await viewRawTask
             let envelope = Net.dict(raw)
             var result = Net.dict(envelope["result"])
             if result.isEmpty, let json = envelope["result"] as? String {
@@ -671,19 +735,20 @@ struct ScheduleAuditScreen: View {
                   !Net.str(metadata, "taskDefinitionKey").isEmpty,
                   !Net.str(metadata, "processInstanceId").isEmpty,
                   !Net.str(metadata, "processDefinitionId").isEmpty else {
-                throw APIError.message("后台未返回这张调度单的可办理审核信息。")
+                throw APIError.message("无法获取该调度单的可办理审核信息，请重试。")
             }
             task = metadata
             order = entity
             workTasks = Net.array(result, key: "workTasks")
             route = routes.first?.id ?? ""
-            if let viewRaw {
+            userDirectory.learn(from: [entity, metadata])
+            // Fetch issuer metadata in background without blocking the audit form render
+            Task {
+                guard let viewRaw = await loadViewRecordsQuietly(), !Task.isCancelled else { return }
                 let viewResult = Net.dict(Net.dict(viewRaw)["result"])
                 flow = WorkOrderFlowEntry.decode(viewResult)
                 let viewRecords = Net.array(viewResult, key: "businessUnitRecords")
-                userDirectory.learn(from: [entity, metadata, Net.dict(viewResult["businessEntity"])] + viewRecords)
-            } else {
-                userDirectory.learn(from: [entity, metadata])
+                userDirectory.learn(from: [Net.dict(viewResult["businessEntity"])] + viewRecords)
             }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) {
@@ -701,12 +766,10 @@ struct ScheduleAuditScreen: View {
             let raw = try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do")
             try Task.checkCancellation()
             users = FormOption.treeOptions(from: raw, users: true)
-            for opt in users {
-                userDirectory.learn(id: opt.id, name: opt.name)
-            }
+            userDirectory.learn(pairs: users.map { (id: $0.id, name: $0.name) })
             organization = OrganizationNode.decode(Net.objectRows(Net.dict(raw)["result"]) ?? Net.array(raw))
         } catch {
-            if !Task.isCancelled { usersError = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) { usersError = error.localizedDescription }
         }
     }
 
@@ -725,7 +788,7 @@ struct ScheduleAuditScreen: View {
     }
 
     private func submit() async {
-        guard !busy, importingPhotoCount == 0, !previewOnly else { return }
+        guard !busy, !deleting, importingPhotoCount == 0, !previewOnly else { return }
         if !routes.isEmpty && route.isEmpty {
             submitError = "请选择下一节点。"
             return

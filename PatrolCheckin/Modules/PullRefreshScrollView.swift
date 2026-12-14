@@ -2,26 +2,27 @@ import SwiftUI
 import UIKit
 
 struct PullRefreshScrollView<Content: View>: View {
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     var updatedAt: Date? = nil
     var centerShortContent = false
+    var softEdges: Edge.Set = .vertical
     let refresh: @MainActor () async -> Void
     @ViewBuilder let content: () -> Content
 
     var body: some View {
+        let shortHeight: CGFloat = verticalSizeClass == .compact ? 180 : 340
         if #available(iOS 17.0, *) {
-            // iOS 17–27: Pure native 120Hz ScrollView + `.refreshable` (zero GeometryReader, zero UIKit ScrollProbe).
-            // Cooperates directly with iOS 26/27 TabView soft scroll-edge Liquid Glass blending.
+            // iOS 17–27: Single persistent VStack avoids structural identity resets when centerShortContent flips,
+            // and never clamps tall content to viewport height.
             ScrollView {
-                if centerShortContent {
-                    VStack(spacing: 0, content: content)
-                        .frame(maxWidth: .infinity)
-                        .containerRelativeFrame(.vertical, alignment: .center)
-                } else {
-                    VStack(spacing: 0, content: content)
-                        .frame(maxWidth: .infinity, alignment: .top)
-                }
+                VStack(spacing: 0, content: content)
+                    .frame(
+                        maxWidth: .infinity,
+                        minHeight: centerShortContent ? shortHeight : nil,
+                        alignment: centerShortContent ? .center : .top
+                    )
             }
-            .softScrollEdges(.vertical)
+            .softScrollEdges(softEdges)
             .refreshable { await refresh() }
         } else if #available(iOS 16.0, *) {
             GeometryReader { viewport in
@@ -138,6 +139,8 @@ private struct RefreshControlHost: UIViewRepresentable {
 
         func detach() {
             task?.cancel()
+            task = nil
+            completed = false
             control.endRefreshing()
             if scroll?.refreshControl === control {
                 scroll?.refreshControl = nil
@@ -164,19 +167,22 @@ private struct RefreshControlHost: UIViewRepresentable {
             let refresh = refresh
             let previousUpdate = updatedAt
             updateTitle()
-            task = Task {
+            task = Task { @MainActor [weak self] in
                 defer {
-                    completed = false
-                    control.endRefreshing()
-                    updateTitle()
-                    task = nil
+                    if let self {
+                        self.completed = false
+                        self.control.endRefreshing()
+                        self.updateTitle()
+                        self.task = nil
+                    }
                 }
                 await refresh()
                 // Give SwiftUI time to deliver the updated timestamp to the refresh control.
                 try? await Task.sleep(nanoseconds: 150_000_000)
-                if !Task.isCancelled, let updatedAt, updatedAt != previousUpdate {
-                    completed = true
-                    updateTitle()
+                guard let self, !Task.isCancelled else { return }
+                if let updatedAt = self.updatedAt, updatedAt != previousUpdate {
+                    self.completed = true
+                    self.updateTitle()
                     try? await Task.sleep(nanoseconds: 450_000_000)
                 }
             }

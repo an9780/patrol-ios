@@ -61,12 +61,14 @@ final class FaultStore: ObservableObject {
     @Published var loading = false
     @Published private(set) var loadingMore = false
     @Published var error: String?
+    @Published private(set) var lastFailedWasNextPage = false
     @Published private(set) var hasMore = false
     @Published private(set) var updatedAt: Date?
     @Published private(set) var hasLoadedCurrent = false
     private var page = 0
     private let pageSize = 20
     private var requestNumber = 0
+    private var inFlight = false
     private var filter: Filter?
     private var cache: [Filter: [GenericRow]] = [:]
     private var cacheDates: [Filter: Date] = [:]
@@ -77,36 +79,61 @@ final class FaultStore: ObservableObject {
         let search: String
     }
 
+    /// 切换页签时同步应用缓存或骨架态，避免异步 Task 启动前出现 1 帧空态闪烁
+    func prepareTabSwitch(tab: FaultTab, unit: String, search: String) {
+        let next = Filter(tab: tab, unit: unit, search: search)
+        guard filter != next else { return }
+        requestNumber += 1
+        inFlight = false
+        loadingMore = false
+        filter = next
+        error = nil
+        lastFailedWasNextPage = false
+        if let cached = cache[next] {
+            rows = cached
+            hasLoadedCurrent = true
+            updatedAt = cacheDates[next]
+            page = cached.isEmpty ? 0 : 1
+            loading = false
+        } else {
+            rows = []
+            hasLoadedCurrent = false
+            updatedAt = nil
+            page = 0
+            loading = true
+        }
+        hasMore = false
+    }
+
+    func removeRow(id: String) {
+        rows.removeAll { $0.id == id }
+        if let filter {
+            cache[filter]?.removeAll { $0.id == id }
+        }
+    }
+
     func load(tab: FaultTab, unit: String, search: String, nextPage: Bool = false) async {
         let next = Filter(tab: tab, unit: unit, search: search)
         let sameFilter = filter == next
         if nextPage {
-            guard sameFilter, !loading, hasMore else { return }
+            guard sameFilter, !inFlight, hasMore else { return }
         } else {
-            guard !loading || !sameFilter else { return }
+            guard !inFlight || !sameFilter else { return }
         }
         if !sameFilter {
-            filter = next
-            if let cached = cache[next] {
-                rows = cached
-                hasLoadedCurrent = true
-                updatedAt = cacheDates[next]
-            } else {
-                rows = []
-                hasLoadedCurrent = false
-                updatedAt = nil
-            }
-            page = rows.isEmpty ? 0 : 1
-            hasMore = false
+            prepareTabSwitch(tab: tab, unit: unit, search: search)
         }
         let requestedPage = nextPage ? page + 1 : 1
         requestNumber += 1
         let request = requestNumber
+        inFlight = true
         loading = true
-        if nextPage { loadingMore = true }
+        loadingMore = nextPage
         error = nil
+        lastFailedWasNextPage = false
         defer {
             if requestNumber == request {
+                inFlight = false
                 loading = false
                 loadingMore = false
             }
@@ -135,7 +162,10 @@ final class FaultStore: ObservableObject {
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
             hasMore = !decoded.isEmpty && (total > 0 ? page * pageSize < total : decoded.count == pageSize)
         } catch {
-            if requestNumber == request && !Task.isCancelled { self.error = error.localizedDescription }
+            if requestNumber == request && !Task.isCancelled && !(error is CancellationError) {
+                self.error = error.localizedDescription
+                self.lastFailedWasNextPage = nextPage
+            }
         }
     }
 
@@ -175,11 +205,12 @@ struct FaultScreen: View {
     @State private var dispatchRefreshTrigger = 0
     @State private var search = ""
     @State private var lastLoadedKey = ""
+    @State private var tabLoadTask: Task<Void, Never>?
 
     private func openFaultReport() {
         Haptics.selection()
         if app.isAggregateUnit {
-            app.show("非厂级单位，请先在顶部切换至具体厂区后再上报异常")
+            app.show("请先在顶部选择具体厂区后再上报异常", style: .warning)
         } else {
             app.pushRoot(.faultReport)
         }
@@ -237,52 +268,56 @@ struct FaultScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // ── 标题栏：顶部渐变 + 液态玻璃交互胶囊（历史 + 精简撰写上报入口）──
+            // ── 标题栏：顶部渐变 + 统一液态玻璃容器（厂区切换 + 历史 + 精简撰写上报入口）──
             ZStack {
                 Text("异常处理")
                     .font(.system(size: 17.5, weight: .semibold))
                     .foregroundColor(.white)
                     .lineLimit(1)
                     .padding(.horizontal, 108)
+                    .accessibilityAddTraits(.isHeader)
 
-                HStack(spacing: 0) {
-                    if app.orgUnits.count > 1 {
-                        Menu {
-                            ForEach(app.orgUnits) { node in
-                                Button {
-                                    if app.unit != node.id {
-                                        Haptics.selection()
-                                        app.unit = node.id
+                AdaptiveGlassContainer(spacing: 6) {
+                    HStack(spacing: 0) {
+                        if app.orgUnits.count > 1 {
+                            Menu {
+                                ForEach(app.orgUnits) { node in
+                                    Button {
+                                        if app.unit != node.id {
+                                            Haptics.selection()
+                                            app.unit = node.id
+                                        }
+                                    } label: {
+                                        let indent = String(repeating: "　", count: min(node.depth, 3))
+                                        let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                        let label = "\(indent)\(prefix)\(node.name)"
+                                        if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                                        else { Text(label) }
                                     }
-                                } label: {
-                                    let indent = String(repeating: "　", count: min(node.depth, 3))
-                                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                                    let label = "\(indent)\(prefix)\(node.name)"
-                                    if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                                    else { Text(label) }
                                 }
-                            }
-                        } label: {
-                            HeaderGlassPill(subtlePillOnLegacy: true) {
-                                HStack(spacing: 3) {
-                                    Text(app.unitName)
-                                        .font(.caption.weight(.medium))
-                                        .lineLimit(1)
-                                    Image(systemName: "chevron.down")
-                                        .font(.system(size: 9, weight: .semibold))
+                            } label: {
+                                HeaderGlassPill(subtlePillOnLegacy: true) {
+                                    HStack(spacing: 3) {
+                                        Text(app.unitName)
+                                            .font(.caption.weight(.medium))
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 9, weight: .semibold))
+                                            .accessibilityHidden(true)
+                                    }
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 6)
                                 }
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
+                                .frame(maxWidth: 100, minHeight: 44, alignment: .leading)
                             }
-                            .frame(maxWidth: 100, minHeight: 44, alignment: .leading)
+                            .accessibilityLabel("切换厂区")
+                            .accessibilityValue(app.unitName)
+                            .padding(.leading, 10)
                         }
-                        .padding(.leading, 10)
-                    }
 
-                    Spacer(minLength: 8)
+                        Spacer(minLength: 8)
 
-                    AdaptiveGlassContainer(spacing: 4) {
                         HStack(spacing: 4) {
                             Button {
                                 Haptics.selection()
@@ -302,11 +337,11 @@ struct FaultScreen: View {
 
                             headerComposeAction
                         }
+                        .padding(.trailing, 8)
                     }
-                    .padding(.trailing, 8)
                 }
             }
-            .frame(height: BlueHeader.standardHeight)
+            .frame(minHeight: BlueHeader.standardHeight)
             .background(
                 C.headerGradient,
                 ignoresSafeAreaEdges: .top
@@ -317,12 +352,13 @@ struct FaultScreen: View {
                 }
             }
 
-            // ── 搜索行：全宽纯净液态玻璃搜索胶囊 ──
+            // ── 搜索行 ──
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                TextField("搜索\(tab.rawValue)", text: $search)
+                    .accessibilityHidden(true)
+                TextField(tab == .abnormity ? "搜索异常记录" : "搜索\(tab.rawValue)", text: $search)
                     .font(.system(size: 15))
                     .submitLabel(.search)
                     .onSubmit { Task { await reload() } }
@@ -333,15 +369,16 @@ struct FaultScreen: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
-                            .frame(width: 32, height: 32)
+                            .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("清除搜索")
                 }
             }
-            .padding(.horizontal, 12)
-            .frame(height: 36)
+            .padding(.leading, 12)
+            .padding(.trailing, search.isEmpty ? 12 : 4)
+            .frame(minHeight: 38)
             .adaptiveSearchField()
             .padding(.horizontal, 12)
             .padding(.top, 8)
@@ -359,10 +396,12 @@ struct FaultScreen: View {
             .padding(.vertical, 4)
             .onChange(of: tab) { newTab in
                 Haptics.selection()
+                tabLoadTask?.cancel()
                 if newTab == .dispatch {
                     visitedDispatch = true
                 } else {
-                    Task { await reload() }
+                    store.prepareTabSwitch(tab: newTab, unit: app.unit, search: search)
+                    tabLoadTask = Task { await reload() }
                 }
             }
 
@@ -389,6 +428,7 @@ struct FaultScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
+        .onDisappear { tabLoadTask?.cancel() }
         .task(id: [app.unit, String(app.foregroundRefresh), String(app.faultListRevision)]) {
             Task { await userDirectory.ensureLoaded() }
             guard tab != .dispatch else { return }
@@ -407,18 +447,15 @@ struct FaultScreen: View {
             if showInitialLoading {
                 WorkOrderSkeletonList()
             } else if store.rows.isEmpty {
-                VStack(spacing: 8) {
-                    EmptyHint(text: store.error ?? "暂无工单")
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16)
-                    if store.error != nil {
-                        Button("重新加载") { Task { await reload() } }
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(C.bar)
-                            .frame(minHeight: 44)
-                            .disabled(store.loading)
-                    }
-                }
+                EmptyHint(
+                    text: store.error ?? (search.isEmpty ? "暂无工单" : "未找到匹配「\(search)」的工单"),
+                    systemImage: store.error == nil && !search.isEmpty ? "magnifyingglass" : nil,
+                    isError: store.error != nil,
+                    actionTitle: store.error != nil ? "重新加载" : (search.isEmpty ? nil : "清除搜索"),
+                    action: store.error != nil
+                        ? { Task { await reload() } }
+                        : (search.isEmpty ? nil : { search = ""; Task { await reload() } })
+                )
             } else {
                 LazyVStack(spacing: 10) {
                     ForEach(store.rows) { row in
@@ -436,16 +473,13 @@ struct FaultScreen: View {
                             }
                         }
                     }
-                    if store.loadingMore {
-                        ProgressView().padding()
-                    } else if let error = store.error {
-                        Text(error).font(.footnote).foregroundColor(C.sub)
-                        Button("重试") { Task { await reload(nextPage: store.hasMore) } }
-                            .frame(minHeight: 40)
-                    } else if store.hasMore {
-                        Button("加载更多") { Task { await reload(nextPage: true) } }
-                            .frame(minHeight: 44)
-                    }
+                    ListPaginationFooter(
+                        loadingMore: store.loadingMore,
+                        hasMore: store.hasMore,
+                        error: store.error,
+                        count: store.rows.count,
+                        onLoadMore: { Task { await reload(nextPage: store.error == nil ? true : store.lastFailedWasNextPage) } }
+                    )
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 6)
@@ -466,8 +500,8 @@ struct FaultScreen: View {
         let displayTime = issuerInfo.time.isEmpty ? WorkOrderIssuerInfo.cleanTimestamp(r.subtitle) : issuerInfo.time
         let effectiveInfo = WorkOrderIssuerInfo(person: issuerInfo.person, time: displayTime)
         let issuerLabel = tab == .abnormity ? "上报" : "下发"
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .top, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
                 Text(r.title)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(C.text)
@@ -475,20 +509,21 @@ struct FaultScreen: View {
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if !r.status.isEmpty {
-                    Text(statusText(r.status))
-                        .font(.system(size: 12, weight: .medium)).foregroundColor(C.bar)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 10).frame(height: 22)
-                        .background(C.doingBg, in: Capsule())
+                    StatusPill(text: statusText(r.status), color: C.barAccent)
                 }
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 3)
+                    .accessibilityHidden(true)
             }
             if !effectiveInfo.isEmpty {
                 WorkOrderIssuerLine(label: issuerLabel, info: effectiveInfo)
             }
         }
-        .padding(12)
-        .elevatedCard(cornerRadius: 12)
+        .padding(14)
+        .elevatedCard(cornerRadius: 14)
+        .accessibilityElement(children: .combine)
     }
 
     private func statusText(_ s: String) -> String {
@@ -504,9 +539,15 @@ struct FaultScreen: View {
     private func destination(for r: GenericRow) -> some View {
         switch tab {
         case .abnormity:
-            FaultDetailScreen(report: r) { Task { await reload() } }
+            FaultDetailScreen(report: r) {
+                store.removeRow(id: r.id)
+                Task { await reload() }
+            }
         case .dispose, .repairTask, .maintainTask:
-            FaultAuditScreen(order: r, title: tab.rawValue) { Task { await reload() } }
+            FaultAuditScreen(order: r, title: tab.rawValue) {
+                store.removeRow(id: r.id)
+                Task { await reload() }
+            }
         case .dispatch:
             EmptyView()
         }

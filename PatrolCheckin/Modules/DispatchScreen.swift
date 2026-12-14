@@ -91,17 +91,26 @@ final class DispatchStore: ObservableObject {
     @Published var loading = false
     @Published private(set) var loadingMore = false
     @Published var listError: String?
+    @Published private(set) var lastFailedWasNextPage = false
     @Published private(set) var hasMore = false
     @Published private(set) var updatedAt: Date?
     private var listPage = 0
     private let pageSize = 20
 
+    private var listGeneration = 0
+    private var deletedBusinessIDs: Set<String> = []
+
     func resetForUnitChange() {
+        listGeneration &+= 1
         orders = []
         listPage = 0
         hasMore = false
+        loading = false
+        loadingMore = false
         updatedAt = nil
         listError = nil
+        lastFailedWasNextPage = false
+        deletedBusinessIDs.removeAll()
     }
 
     @Published var contents = ""
@@ -115,14 +124,23 @@ final class DispatchStore: ObservableObject {
     /// 照 j5/a.smali：调度单页签走 processAdjustment/getTaskList.do
     /// 参数 page / rows / sort / order / taskIds
     func loadList(nextPage: Bool = false) async {
-        guard !loading, !nextPage || hasMore else { return }
+        if nextPage {
+            guard !loading, hasMore else { return }
+        } else {
+            guard !(loading && !loadingMore) else { return }
+            listGeneration &+= 1
+        }
+        let generation = listGeneration
         let page = nextPage ? listPage + 1 : 1
         loading = true
-        if nextPage { loadingMore = true }
+        loadingMore = nextPage
         listError = nil
+        lastFailedWasNextPage = false
         defer {
-            loading = false
-            loadingMore = false
+            if listGeneration == generation {
+                loading = false
+                loadingMore = false
+            }
         }
         do {
             let raw = try await Net.shared.query(
@@ -130,6 +148,7 @@ final class DispatchStore: ObservableObject {
                 ["page": String(page), "rows": String(pageSize), "sort": "insdt",
                  "order": "desc", "taskIds": ""])
             try Task.checkCancellation()
+            guard listGeneration == generation else { return }
             let root = Net.dict(raw)
             let result = Net.dict(root["result"])
             guard let records = Net.objectRows(result["rows"]) ?? Net.objectRows(root["rows"]) else {
@@ -137,18 +156,26 @@ final class DispatchStore: ObservableObject {
             }
             let pageOrders = records.compactMap(DispatchOrder.init)
             guard records.isEmpty || !pageOrders.isEmpty else {
-                throw APIError.message("后台返回的调度单数据无法读取")
+                throw APIError.message("无法读取调度单列表，请重试")
             }
             UserDirectoryCache.shared.learn(from: records.flatMap { [$0, Net.dict($0["businessEntity"]), Net.dict($0["task"])] })
+            let filteredPage = pageOrders.filter { !deletedBusinessIDs.contains($0.businessId) }
+            if !nextPage {
+                let serverIDs = Set(pageOrders.map(\.businessId))
+                deletedBusinessIDs = deletedBusinessIDs.intersection(serverIDs)
+            }
             var identifiers = Set(nextPage ? orders.map(\.id) : [])
-            let newOrders = pageOrders.filter { identifiers.insert($0.id).inserted }
+            let newOrders = filteredPage.filter { identifiers.insert($0.id).inserted }
             orders = nextPage ? orders + newOrders : newOrders
             listPage = page
             let total = Net.str(result, "total").isEmpty ? Net.str(root, "total") : Net.str(result, "total")
             hasMore = !newOrders.isEmpty && (Int(total).map { page * pageSize < $0 } ?? (records.count == pageSize))
             if !nextPage { updatedAt = Date() }
         } catch {
-            if !Task.isCancelled { listError = error.localizedDescription }
+            if listGeneration == generation && !Task.isCancelled && !(error is CancellationError) {
+                listError = error.localizedDescription
+                lastFailedWasNextPage = nextPage
+            }
         }
     }
 
@@ -220,7 +247,7 @@ final class DispatchStore: ObservableObject {
             steps = out
             detailRows = Self.fields(for: be, steps: out, userDirectory: UserDirectoryCache.shared.namesByID)
         } catch {
-            if !Task.isCancelled { detailError = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) { detailError = error.localizedDescription }
         }
     }
 
@@ -241,7 +268,13 @@ final class DispatchStore: ObservableObject {
     }
 
     func removeOrder(businessId: String) {
+        if !businessId.isEmpty { deletedBusinessIDs.insert(businessId) }
         orders.removeAll { $0.businessId == businessId }
+    }
+
+    func removeTask(taskId: String) {
+        guard !taskId.isEmpty else { return }
+        orders.removeAll { $0.taskId == taskId }
     }
 
 }
@@ -251,43 +284,58 @@ struct DispatchScreen: View {
     @StateObject private var store = DispatchStore()
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @State private var lastLoadedUnit = ""
-    @State private var pendingDeleteOrder: DispatchOrder?
+    @State private var activeAlert: ActiveAlert?
     @State private var deletingOrderID: String?
-    @State private var deleteErrorMessage: String?
     let keyword: String
     var refreshTrigger: Int = 0
 
+    private enum ActiveAlert: Identifiable {
+        case confirmDelete(DispatchOrder)
+        case deleteError(String)
+        var id: String {
+            switch self {
+            case .confirmDelete(let order): return "del-\(order.businessId)"
+            case .deleteError(let msg): return "err-\(msg)"
+            }
+        }
+    }
+
     private var visibleOrders: [DispatchOrder] {
         let query = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        if query.isEmpty { return store.orders }
         return store.orders.filter { order in
             let issuer = order.issuerInfo(userDirectory: userDirectory.namesByID).person
-            return query.isEmpty || [order.statusText, order.contents, order.company, issuer].contains {
+            return [order.statusText, order.contents, order.company, issuer].contains {
                 $0.localizedCaseInsensitiveContains(query)
             }
         }
     }
 
     var body: some View {
+        let items = visibleOrders
         let showInitialLoading = store.loading && store.updatedAt == nil && store.orders.isEmpty
         return PullRefreshScrollView(updatedAt: store.updatedAt,
-                                     centerShortContent: !showInitialLoading && visibleOrders.isEmpty,
+                                     centerShortContent: !showInitialLoading && items.isEmpty,
                                      refresh: { await store.loadList() }) {
             if showInitialLoading {
                 WorkOrderSkeletonList(topPadding: 10)
             } else if let error = store.listError, store.orders.isEmpty {
-                VStack(spacing: 0) {
-                    EmptyHint(text: error)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16)
-                    retryButton
-                }
-                .frame(maxWidth: .infinity, minHeight: 360)
+                EmptyHint(
+                    text: error,
+                    isError: true,
+                    actionTitle: "重新加载",
+                    action: { Task { await store.loadList() } }
+                )
             } else {
                 LazyVStack(spacing: 10) {
-                    if visibleOrders.isEmpty {
-                        EmptyHint(text: store.orders.isEmpty ? "暂无工单" : "暂无匹配工单")
+                    if items.isEmpty {
+                        EmptyHint(
+                            text: store.orders.isEmpty ? "暂无调度单" : "未找到匹配「\(keyword)」的调度单",
+                            systemImage: store.orders.isEmpty ? nil : "magnifyingglass"
+                        )
                     }
-                    ForEach(visibleOrders) { order in
+                    ForEach(items) { order in
+                        let isDeleting = deletingOrderID == order.businessId
                         Button {
                             app.pushRootView {
                                 if order.taskId.isEmpty {
@@ -301,38 +349,41 @@ struct DispatchScreen: View {
                                     ScheduleAuditScreen(taskId: order.taskId, businessId: order.businessId,
                                                         previewContents: order.contents, previewOrder: order.previewOrder,
                                                         onSubmitted: {
+                                        store.removeTask(taskId: order.taskId)
                                         Task { await store.loadList() }
+                                    }, onDeleted: {
+                                        store.removeOrder(businessId: order.businessId)
                                     })
                                 }
                             }
                         } label: {
-                            card(order)
+                            card(order, isDeleting: isDeleting)
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+                        .disabled(isDeleting)
                         .contextMenu {
-                            Button(role: .destructive) {
-                                Haptics.selection()
-                                pendingDeleteOrder = order
-                            } label: {
-                                Label("删除调度单", systemImage: "trash")
+                            if deletingOrderID == nil {
+                                Button(role: .destructive) {
+                                    Haptics.selection()
+                                    activeAlert = .confirmDelete(order)
+                                } label: {
+                                    Label("删除调度单", systemImage: "trash")
+                                }
                             }
                         }
                         .onAppear {
-                            if store.hasMore && !store.loading && order.id == visibleOrders.last?.id {
+                            if store.hasMore && !store.loading && order.id == items.last?.id {
                                 Task { await store.loadList(nextPage: true) }
                             }
                         }
                     }
-                    if store.loadingMore {
-                        ProgressView().padding()
-                    } else if let error = store.listError {
-                        Text(error).font(.footnote).foregroundColor(C.sub)
-                        retryButton
-                    } else if store.hasMore {
-                        Button("加载更多") { Task { await store.loadList(nextPage: true) } }
-                            .frame(minHeight: 44)
-                            .disabled(store.loading)
-                    }
+                    ListPaginationFooter(
+                        loadingMore: store.loadingMore,
+                        hasMore: store.hasMore,
+                        error: store.listError,
+                        count: items.count,
+                        onLoadMore: { Task { await store.loadList(nextPage: store.listError == nil ? true : store.lastFailedWasNextPage) } }
+                    )
                 }
                 .padding(12)
             }
@@ -350,31 +401,31 @@ struct DispatchScreen: View {
         .onChange(of: app.foregroundRefresh) { _ in
             Task { await store.loadList() }
         }
+        .onChange(of: app.dispatchRevision) { _ in
+            Task { await store.loadList() }
+        }
         .onChange(of: refreshTrigger) { _ in
             Task { await store.loadList() }
         }
-        .alert("确认删除调度单", isPresented: Binding(
-            get: { pendingDeleteOrder != nil },
-            set: { if !$0 { pendingDeleteOrder = nil } }
-        )) {
-            Button("取消", role: .cancel) { pendingDeleteOrder = nil }
-            Button("删除", role: .destructive) {
-                if let target = pendingDeleteOrder {
-                    pendingDeleteOrder = nil
-                    Task { await performDelete(target) }
-                }
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .confirmDelete(let order):
+                let snippet = order.contents.isEmpty ? "该条调度单" : "「\(order.contents.prefix(36))」"
+                return Alert(
+                    title: Text("确认删除调度单"),
+                    message: Text("确定要删除\(snippet)吗？删除后网页端与手机端将同步删除，不可恢复。"),
+                    primaryButton: .destructive(Text("删除")) {
+                        Task { await performDelete(order) }
+                    },
+                    secondaryButton: .cancel(Text("取消"))
+                )
+            case .deleteError(let msg):
+                return Alert(
+                    title: Text("删除失败"),
+                    message: Text(msg),
+                    dismissButton: .cancel(Text("知道了"))
+                )
             }
-        } message: {
-            let preview = pendingDeleteOrder?.contents.prefix(36) ?? ""
-            Text("确定要删除「\(preview)」这条调度单吗？删除后网页端与手机端将同步删除，不可恢复。")
-        }
-        .alert("删除失败", isPresented: Binding(
-            get: { deleteErrorMessage != nil },
-            set: { if !$0 { deleteErrorMessage = nil } }
-        )) {
-            Button("知道了", role: .cancel) { deleteErrorMessage = nil }
-        } message: {
-            Text(deleteErrorMessage ?? "")
         }
     }
 
@@ -388,60 +439,56 @@ struct DispatchScreen: View {
             withAnimation(.easeOut(duration: 0.2)) {
                 store.removeOrder(businessId: order.businessId)
             }
-            app.show("调度单已同步删除")
+            app.dispatchRevision += 1
+            app.show("调度单已同步删除", style: .success)
         } catch {
-            deleteErrorMessage = error.localizedDescription
+            Haptics.error()
+            activeAlert = .deleteError(error.localizedDescription)
         }
     }
 
-    private var retryButton: some View {
-        Button("重新加载") { Task { await store.loadList() } }
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundColor(C.bar)
-            .frame(minHeight: 44)
-            .disabled(store.loading)
-    }
-
-    private func card(_ order: DispatchOrder) -> some View {
+    private func card(_ order: DispatchOrder, isDeleting: Bool) -> some View {
         let issuer = order.issuerInfo(userDirectory: userDirectory.namesByID)
-        return VStack(alignment: .leading, spacing: 7) {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image("moudle_flow").resizable().scaledToFit().frame(width: 17, height: 17)
+                AdaptiveIconBadge(content: .symbol("arrow.triangle.branch"), accent: C.bar, size: 24)
                 Text(order.statusText)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(C.text)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                if !order.company.isEmpty {
-                    Text(order.company)
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(C.bar)
-                        .lineLimit(1)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2.5)
-                        .background(C.bar.opacity(0.10), in: Capsule())
+                if isDeleting {
+                    ProgressView().scaleEffect(0.75)
+                } else {
+                    if !order.company.isEmpty {
+                        StatusPill(text: order.company, color: C.barAccent)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
                 }
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.tertiary)
             }
             Text(order.contents)
                 .font(.subheadline)
-                .foregroundStyle(.primary)
+                .foregroundStyle(C.bodyText)
                 .lineLimit(3)
                 .multilineTextAlignment(.leading)
             Divider()
             WorkOrderIssuerLine(label: "下发", info: issuer)
         }
-        .padding(12)
+        .opacity(isDeleting ? 0.55 : 1)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .elevatedCard(cornerRadius: 12)
+        .elevatedCard(cornerRadius: 14)
+        .accessibilityElement(children: .combine)
     }
 }
 
 struct DispatchDetailScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
     let orderId: String
     var previewContents = ""
@@ -450,18 +497,27 @@ struct DispatchDetailScreen: View {
     var onDeleted: (() -> Void)? = nil
     @StateObject private var store = DispatchStore()
     @State private var downloadingPath: String?
-    @State private var downloadedCache: [String: URL] = [:]
-    @State private var attachmentFailure: AttachmentFailure?
-    @State private var attachmentPreview: URL?
-    @State private var confirmDelete = false
+    @State private var previewItem: PreviewDocItem?
+    @State private var gallerySession: AttachmentGallerySession?
     @State private var deleting = false
-    @State private var deleteError: String?
+    @State private var activeAlert: DetailAlert?
 
-    private struct AttachmentFailure: Identifiable {
+    private struct PreviewDocItem: Identifiable {
         let id = UUID()
-        let file: FlowFileItem
-        let message: String
-        var canRetry = true
+        let url: URL
+    }
+
+    private enum DetailAlert: Identifiable {
+        case attachmentFailure(file: FlowFileItem, message: String, canRetry: Bool)
+        case confirmDelete
+        case deleteError(String)
+        var id: String {
+            switch self {
+            case .attachmentFailure(let f, let m, _): return "att-\(f.id)-\(m)"
+            case .confirmDelete: return "confirm-del"
+            case .deleteError(let m): return "del-err-\(m)"
+            }
+        }
     }
 
     var body: some View {
@@ -471,7 +527,7 @@ struct DispatchDetailScreen: View {
                 trailing: orderId.isEmpty ? nil : AnyView(
                     Button {
                         Haptics.selection()
-                        confirmDelete = true
+                        activeAlert = .confirmDelete
                     } label: {
                         HeaderGlassPill {
                             HStack(spacing: 4) {
@@ -496,7 +552,7 @@ struct DispatchDetailScreen: View {
                 ),
                 back: { if !deleting { dismiss() } }
             )
-            ScrollView {
+            PullRefreshScrollView(refresh: { await store.loadDetail(orderId) }) {
                 VStack(alignment: .leading, spacing: 14) {
                     orderCard
                     if store.loading && store.steps.isEmpty {
@@ -519,45 +575,65 @@ struct DispatchDetailScreen: View {
                 }
                 .padding(14)
             }
-            .softScrollEdges(.vertical)
-            .refreshable { await store.loadDetail(orderId) }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
+        .navigationPopGuard(disableEdgePop: deleting)
         .task(id: orderId) {
             Task { await userDirectory.ensureLoaded() }
             if store.steps.isEmpty && store.detailRows.isEmpty {
                 await store.loadDetail(orderId)
             }
         }
-        .quickLookPreview($attachmentPreview)
-        .alert(item: $attachmentFailure) { failure in
-            if failure.canRetry {
-                return Alert(title: Text("附件无法打开"), message: Text(failure.message),
-                             primaryButton: .default(Text("重试")) {
-                                 Task { await openAttachment(failure.file) }
-                             }, secondaryButton: .cancel())
-            }
-            return Alert(title: Text("附件无法打开"), message: Text(failure.message),
-                         dismissButton: .default(Text("关闭")))
+        .background {
+            Color.clear
+                .sheet(item: $previewItem) { doc in
+                    DarkAdaptedQuickLookSheet(url: doc.url)
+                        .ignoresSafeArea()
+                }
         }
-        .alert("确认删除调度单", isPresented: $confirmDelete) {
-            Button("取消", role: .cancel) {}
-            Button("确认删除", role: .destructive) {
-                Task { await deleteCurrentOrder() }
-            }
-        } message: {
-            let text = store.contents.isEmpty ? previewContents : store.contents
-            let snippet = text.isEmpty ? "该条调度单" : "「\(text.prefix(40))」"
-            Text("确定要删除\(snippet)吗？删除后网页端与手机端将同步删除，不可恢复。")
+        .background {
+            Color.clear
+                .fullScreenCover(item: $gallerySession) { session in
+                    AttachmentGalleryViewer(items: session.items, initialIndex: session.initialIndex)
+                }
         }
-        .alert("删除失败", isPresented: Binding(
-            get: { deleteError != nil },
-            set: { if !$0 { deleteError = nil } }
-        )) {
-            Button("知道了", role: .cancel) { deleteError = nil }
-        } message: {
-            Text(deleteError ?? "")
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .attachmentFailure(let file, let message, let canRetry):
+                if canRetry {
+                    return Alert(
+                        title: Text("附件无法打开"),
+                        message: Text(message),
+                        primaryButton: .default(Text("重试")) {
+                            Task { await openAttachment(file) }
+                        },
+                        secondaryButton: .cancel(Text("取消"))
+                    )
+                }
+                return Alert(
+                    title: Text("附件无法打开"),
+                    message: Text(message),
+                    dismissButton: .default(Text("关闭"))
+                )
+            case .confirmDelete:
+                let text = store.contents.isEmpty ? previewContents : store.contents
+                let snippet = text.isEmpty ? "该条调度单" : "「\(text.prefix(40))」"
+                return Alert(
+                    title: Text("确认删除调度单"),
+                    message: Text("确定要删除\(snippet)吗？删除后网页端与手机端将同步删除，不可恢复。"),
+                    primaryButton: .destructive(Text("确认删除")) {
+                        Task { await deleteCurrentOrder() }
+                    },
+                    secondaryButton: .cancel(Text("取消"))
+                )
+            case .deleteError(let msg):
+                return Alert(
+                    title: Text("删除失败"),
+                    message: Text(msg),
+                    dismissButton: .cancel(Text("知道了"))
+                )
+            }
         }
     }
 
@@ -568,11 +644,13 @@ struct DispatchDetailScreen: View {
         do {
             try await DispatchStore.deleteOrder(id: orderId)
             Haptics.success()
-            app.show("调度单已同步删除")
+            app.dispatchRevision += 1
+            app.show("调度单已同步删除", style: .success)
             onDeleted?()
             dismiss()
         } catch {
-            deleteError = error.localizedDescription
+            Haptics.error()
+            activeAlert = .deleteError(error.localizedDescription)
         }
     }
 
@@ -581,35 +659,54 @@ struct DispatchDetailScreen: View {
             if loaded is NSNull || (loaded as? String)?.isEmpty == true { return preview }
             return loaded
         }
-        let fields = DispatchStore.fields(
+        let nonEmptyFields = DispatchStore.fields(
             for: mergedEntity,
             steps: store.steps,
             userDirectory: userDirectory.namesByID
-        )
+        ).filter { !$0.1.isEmpty }
         let details = store.contents.isEmpty ? previewContents : store.contents
+        let resolvedStatus: String = {
+            if !store.status.isEmpty {
+                let map = ["0": "草稿", "1": "办理中", "2": "已完成", "3": "已驳回"]
+                if let mapped = map[store.status] { return mapped }
+                if !store.status.allSatisfy(\.isNumber) { return store.status }
+            }
+            return previewStatus
+        }()
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("调度信息", systemImage: "doc.text")
                     .font(.headline).foregroundColor(C.text)
                 Spacer()
-                if !previewStatus.isEmpty {
-                    StatusPill(text: previewStatus, color: previewStatus == "已完成" ? C.okGreen : C.bar)
+                if !resolvedStatus.isEmpty {
+                    StatusPill(text: resolvedStatus, color: resolvedStatus == "已完成" ? C.okGreen : (resolvedStatus == "已驳回" ? C.dangerRed : C.bar))
                 }
             }
 
             VStack(spacing: 0) {
-                ForEach(fields.indices, id: \.self) { index in
-                    let (label, value) = fields[index]
-                    if !value.isEmpty {
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Text(label)
-                                .foregroundColor(C.sub)
-                                .frame(width: 74, alignment: .leading)
-                            Text(value)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                ForEach(nonEmptyFields.indices, id: \.self) { index in
+                    let (label, value) = nonEmptyFields[index]
+                    Group {
+                        if dynamicTypeSize.isAccessibilitySize {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(label).font(.caption).foregroundColor(C.sub)
+                                Text(value).font(.subheadline).foregroundColor(C.text)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Text(label)
+                                    .foregroundColor(C.sub)
+                                    .frame(width: 74, alignment: .leading)
+                                Text(value)
+                                    .foregroundColor(C.text)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .font(.subheadline)
                         }
-                        .font(.subheadline)
-                        .padding(.vertical, 9)
+                    }
+                    .padding(.vertical, 9)
+                    if index < nonEmptyFields.count - 1 {
                         Divider()
                     }
                 }
@@ -618,26 +715,81 @@ struct DispatchDetailScreen: View {
             if !details.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("调度内容").font(.footnote).foregroundColor(C.sub)
-                    Text(details).font(.body).textSelection(.enabled)
+                    Text(details).font(.body).foregroundColor(C.text).textSelection(.enabled)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
-                .background(RoundedRectangle(cornerRadius: 8).fill(C.doingBg))
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(C.doingBg))
             }
         }
         .padding(14)
-        .elevatedCard(cornerRadius: 16)
+        .elevatedCard(cornerRadius: 14)
+    }
+
+    private var allFlowImageItems: [RemoteAttachmentItem] {
+        var collected: [RemoteAttachmentItem] = []
+        for step in store.steps {
+            let stepTitle = step.taskName.isEmpty ? "流程附件" : step.taskName
+            for file in step.files where !file.filepath.isEmpty {
+                let item = RemoteAttachmentItem(
+                    source: .taskMaterial(path: file.filepath),
+                    filename: file.filename,
+                    subtitle: stepTitle
+                )
+                if item.isImage { collected.append(item) }
+            }
+        }
+        return RemoteAttachmentItem.deduplicatedImages(from: collected)
     }
 
     private var timeline: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("流程记录", systemImage: "clock.arrow.circlepath")
-                .font(.headline).foregroundColor(C.text)
+        let allImages = allFlowImageItems
+        let prefetchKey = allImages.map(\.cacheKey).joined(separator: ",")
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("流程记录", systemImage: "clock.arrow.circlepath")
+                    .font(.headline).foregroundColor(C.text)
+                Spacer()
+                if allImages.count >= 2 {
+                    Button {
+                        Haptics.selection()
+                        gallerySession = AttachmentGallerySession(items: allImages, initialIndex: 0)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "photo.on.rectangle.angled")
+                                .font(.caption2.weight(.semibold))
+                            Text("全部 \(allImages.count) 张图")
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundColor(C.bar)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(C.bar.opacity(0.11), in: Capsule())
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+                }
+            }
 
             if store.steps.isEmpty {
                 Text("暂无流程记录").font(.subheadline).foregroundColor(C.sub)
             }
             ForEach(Array(store.steps.enumerated()), id: \.offset) { index, step in
+                let stepTitle = step.taskName.isEmpty ? "流程附件" : step.taskName
+                let stepImages: [RemoteAttachmentItem] = step.files.compactMap { file in
+                    guard !file.filepath.isEmpty else { return nil }
+                    let item = RemoteAttachmentItem(
+                        source: .taskMaterial(path: file.filepath),
+                        filename: file.filename,
+                        subtitle: stepTitle
+                    )
+                    return item.isImage ? item : nil
+                }
+                let nonImageFiles: [(Int, FlowFileItem)] = step.files.enumerated().compactMap { idx, file in
+                    if !file.filepath.isEmpty && RemoteAttachmentItem.isImageFile(filename: file.filename, path: file.filepath) {
+                        return nil
+                    }
+                    return (idx, file)
+                }
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: index == store.steps.count - 1 ? "circle.inset.filled" : "circle.fill")
                         .font(.system(size: 10)).foregroundColor(C.blue)
@@ -653,7 +805,17 @@ struct DispatchDetailScreen: View {
                         if !metadata.isEmpty {
                             Text(metadata).font(.caption).foregroundColor(C.sub)
                         }
-                        ForEach(Array(step.files.enumerated()), id: \.offset) { fileIndex, file in
+                        if !stepImages.isEmpty {
+                            AttachmentThumbnailGrid(
+                                items: stepImages,
+                                onTap: { tapped in
+                                    gallerySession = AttachmentGallerySession.make(items: allImages, tapped: tapped)
+                                        ?? AttachmentGallerySession(items: stepImages, initialIndex: 0)
+                                }
+                            )
+                            .padding(.top, 2)
+                        }
+                        ForEach(nonImageFiles, id: \.0) { fileIndex, file in
                             attachmentRow(file, number: fileIndex + 1)
                         }
                     }
@@ -664,7 +826,12 @@ struct DispatchDetailScreen: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .elevatedCard(cornerRadius: 16)
+        .elevatedCard(cornerRadius: 14)
+        .task(id: prefetchKey) {
+            if !allImages.isEmpty {
+                AttachmentMediaCache.shared.prefetchImages(allImages)
+            }
+        }
     }
 
     private func attachmentRow(_ file: FlowFileItem, number: Int) -> some View {
@@ -690,7 +857,7 @@ struct DispatchDetailScreen: View {
             .foregroundColor(hasPath ? C.bar : C.sub)
             .padding(.horizontal, 10)
             .frame(minHeight: 44)
-            .background(RoundedRectangle(cornerRadius: 6).fill(C.bg))
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(C.cardBg))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -698,29 +865,35 @@ struct DispatchDetailScreen: View {
     }
 
     private func openAttachment(_ file: FlowFileItem) async {
-        if let cached = downloadedCache[file.filepath], FileManager.default.fileExists(atPath: cached.path) {
-            attachmentPreview = cached
+        let item = RemoteAttachmentItem(source: .taskMaterial(path: file.filepath), filename: file.filename)
+        if item.isImage {
+            let allImages = allFlowImageItems
+            gallerySession = AttachmentGallerySession.make(items: allImages, tapped: item)
+                ?? AttachmentGallerySession(items: [item], initialIndex: 0)
+            return
+        }
+        if let cached = AttachmentMediaCache.shared.cachedFileURL(for: item) {
+            guard QLPreviewController.canPreview(cached as NSURL) else {
+                activeAlert = .attachmentFailure(file: file, message: "当前设备暂不支持直接预览该格式文件", canRetry: false)
+                return
+            }
+            previewItem = PreviewDocItem(url: cached)
             return
         }
         guard downloadingPath == nil else { return }
         downloadingPath = file.filepath
         defer { if downloadingPath == file.filepath { downloadingPath = nil } }
         do {
-            let url = try await Net.shared.downloadTaskAttachment(path: file.filepath, displayName: file.filename)
-            if Task.isCancelled {
-                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
-                return
-            }
+            let url = try await AttachmentMediaCache.shared.fetchFile(for: item, priority: URLSessionTask.highPriority)
+            if Task.isCancelled { return }
             guard QLPreviewController.canPreview(url as NSURL) else {
-                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
-                attachmentFailure = AttachmentFailure(file: file, message: "iPhone 无法预览此文件格式", canRetry: false)
+                activeAlert = .attachmentFailure(file: file, message: "当前设备暂不支持直接预览该格式文件", canRetry: false)
                 return
             }
-            downloadedCache[file.filepath] = url
-            attachmentPreview = url
+            previewItem = PreviewDocItem(url: url)
         } catch {
-            if !Task.isCancelled {
-                attachmentFailure = AttachmentFailure(file: file, message: error.localizedDescription)
+            if !Task.isCancelled && !(error is CancellationError) {
+                activeAlert = .attachmentFailure(file: file, message: error.localizedDescription, canRetry: true)
             }
         }
     }
@@ -744,12 +917,14 @@ struct CameraPicker: UIViewControllerRepresentable {
         return p
     }
 
-    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {
+        context.coordinator.parent = self
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
-        let parent: CameraPicker
+        var parent: CameraPicker
         private var didFinish = false
         init(_ parent: CameraPicker) { self.parent = parent }
 
@@ -797,13 +972,15 @@ extension UIImage {
     }
 
     func resized(maxSide: CGFloat) -> UIImage {
-        let w = size.width, h = size.height
-        let m = max(w, h)
-        guard m > maxSide else { return self }
-        let scale = maxSide / m
-        let newSize = CGSize(width: w * scale, height: h * scale)
+        let pixelW = size.width * scale
+        let pixelH = size.height * scale
+        let m = max(pixelW, pixelH)
+        guard m > maxSide, m > 0 else { return self }
+        let ratio = maxSide / m
+        let newSize = CGSize(width: max(1, (pixelW * ratio).rounded()), height: max(1, (pixelH * ratio).rounded()))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
+        format.preferredRange = .standard
         return UIGraphicsImageRenderer(size: newSize, format: format).image { _ in
             draw(in: CGRect(origin: .zero, size: newSize))
         }

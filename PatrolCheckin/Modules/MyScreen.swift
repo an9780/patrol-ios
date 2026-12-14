@@ -5,222 +5,324 @@ import SwiftUI
 struct MyScreen: View {
     @EnvironmentObject var app: AppState
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage("alarmSoundEnabled") private var voiceOn = true
     @AppStorage("appAppearanceMode") private var appearanceModeRaw = 0
-    @State private var confirmExit = false
-    @State private var confirmClearCache = false
+    @State private var activeAlert: ActiveAlert?
     @State private var clearingCache = false
     @State private var cacheSizeText = "计算中…"
 
-    private let titleColor = C.text
-    private let lineColor = Color(uiColor: .separator)
+    private enum ActiveAlert: Identifiable {
+        case clearCache
+        case logout
+        var id: Self { self }
+    }
+
+    private var displayName: String {
+        app.caption.isEmpty ? app.user : app.caption
+    }
+
+    private var avatarInitial: String {
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first else { return "" }
+        return String(first).uppercased()
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
             if colorScheme == .dark {
                 C.bg.ignoresSafeArea()
                 VStack(spacing: 0) {
-                    C.headerTop.frame(height: 126)
+                    C.headerTop.frame(height: 86)
                     LinearGradient(colors: [C.headerTop, C.bg], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 64)
+                        .frame(height: 46)
                 }
                 .ignoresSafeArea(edges: .top)
                 .allowsHitTesting(false)
             } else {
                 C.bg.ignoresSafeArea(.container, edges: .bottom)
+                VStack(spacing: 0) {
+                    C.headerTop.frame(height: 88)
+                    Spacer(minLength: 0)
+                }
+                .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
             }
             ScrollView {
                 VStack(spacing: 0) {
                     ZStack(alignment: .topLeading) {
-                        Image("moudle_ic_default_man")
-                            .resizable().scaledToFill()
-                            .frame(width: 52, height: 52)
-                            .clipShape(Circle())
-                            .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
+                        monogramAvatar
                             .padding(.leading, 16)
                             .padding(.top, 14)
                     }
                     .frame(maxWidth: .infinity, minHeight: 84, alignment: .topLeading)
                     .background { HeaderArtwork(asset: "moudle_fifth_fg_bg") }
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Text(app.caption.isEmpty ? app.user : app.caption)
-                                .font(.system(size: 20, weight: .bold))
-                                .foregroundColor(C.text)
-                            if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
-                                Text(badge)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(C.bar)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(C.bar.opacity(0.14), in: Capsule())
+                    VStack(spacing: 12) {
+                        profileCard
+                            .padding(.top, -12)
+
+                        VStack(spacing: 0) {
+                            menuRow("关于软件", systemName: "info.circle.fill", accent: C.bar, showArrow: true) {
+                                app.pushRoot(.about)
                             }
-                            if app.plants.count > 1 {
-                                Text("管辖 \(app.plants.count) 厂")
-                                    .font(.caption2.weight(.medium))
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(Color(uiColor: .secondarySystemFill), in: Capsule())
+                            rowDivider
+                            menuRow("知识库", systemName: "book.closed.fill", accent: C.infoTeal, showArrow: true) {
+                                app.pushRoot(.knowledge)
+                            }
+                            rowDivider
+                            menuRow("修改密码", systemName: "key.fill", accent: C.warnOrange, showArrow: true) {
+                                app.pushRoot(.changePwd)
                             }
                         }
-                        if !app.unitName.isEmpty {
-                            Label(app.unitName, systemImage: app.isAggregateUnit ? "building.2" : "building")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(C.bar)
-                        }
-                        Divider().padding(.vertical, 2)
-                        Text("登录时长：  " + (app.totalLoginHours.isEmpty ? "—" : app.totalLoginHours + " 小时"))
-                            .font(.system(size: 13))
-                        Text("上次登录：  " + (app.lastLogin.isEmpty ? "—" : app.lastLogin))
-                            .font(.system(size: 13))
-                    }
-                    .foregroundColor(C.sub)
-                    .padding(.vertical, 13)
-                    .padding(.horizontal, 14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .elevatedCard(cornerRadius: 13, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
-                    .padding(.horizontal, 12)
-                    .padding(.top, -12)
+                        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
 
-                    VStack(spacing: 0) {
-                        menuRow("关于软件", "moudle_about", showArrow: true) { app.pushRoot(.about) }
-                        divider
-                        menuRow("知识库", "moudle_doc", showArrow: true) { app.pushRoot(.knowledge) }
-                        divider
-                        menuRow("修改密码", "moudle_switch", showArrow: true) { app.pushRoot(.changePwd) }
-                        divider
-
-                        HStack(spacing: 0) {
-                            Image(systemName: "circle.lefthalf.filled")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 22, height: 22)
-                                .background(C.bar, in: Circle())
-                                .frame(width: 44, height: 44)
-                            Text("外观模式")
-                                .font(.system(size: 16.5)).foregroundColor(titleColor)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Picker("外观模式", selection: $appearanceModeRaw) {
-                                ForEach(AppAppearanceMode.allCases) { mode in
-                                    Text(mode.title).tag(mode.rawValue)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .frame(width: 152)
-                            .padding(.trailing, 14)
-                            .onChange(of: appearanceModeRaw) { _ in Haptics.selection() }
+                        VStack(spacing: 0) {
+                            appearanceRow
+                            rowDivider
+                            alarmSoundRow
+                            rowDivider
+                            cacheRow
                         }
-                        .frame(height: 52)
-                        divider
-
-                        HStack(spacing: 0) {
-                            Image("moudle_ic_voice")
-                                .resizable().scaledToFit()
-                                .padding(11).frame(width: 44, height: 44)
-                            Text("报警声音")
-                                .font(.system(size: 16.5)).foregroundColor(titleColor)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Toggle("", isOn: $voiceOn)
-                                .labelsHidden()
-                                .tint(C.bar)
-                                .padding(.trailing, 14)
-                                .accessibilityLabel("报警声音")
-                        }
-                        .frame(height: 52)
-                        divider
+                        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
 
                         Button {
-                            guard !clearingCache else { return }
-                            confirmClearCache = true
+                            activeAlert = .logout
                         } label: {
-                            HStack(spacing: 0) {
-                                Image(systemName: "trash.fill")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 22, height: 22)
-                                    .background(Color(uiColor: .systemGray), in: Circle())
-                                    .frame(width: 44, height: 44)
-                                Text("清理缓存")
-                                    .font(.system(size: 16.5)).foregroundColor(titleColor)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                Text(cacheSizeText)
-                                    .font(.system(size: 13).monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .padding(.trailing, 6)
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                                    .padding(.trailing, 14)
+                            HStack(spacing: 8) {
+                                Image(systemName: "rectangle.portrait.and.arrow.right")
+                                    .font(.system(size: 15, weight: .semibold))
+                                Text("退出登录")
+                                    .font(.system(size: 16, weight: .semibold))
                             }
-                            .frame(height: 52)
+                            .foregroundStyle(C.dangerRed)
+                            .frame(maxWidth: .infinity, minHeight: 50)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
-                        divider
+                        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
 
-                        menuRow("退出登录", "moudle_exit", showArrow: true) { confirmExit = true }
+                        Spacer(minLength: 24)
                     }
-                    .elevatedCard(cornerRadius: 13, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                     .padding(.horizontal, 12)
-                    .padding(.top, 10)
-
-                    Spacer(minLength: 30)
+                    .background(colorScheme == .dark ? Color.clear : C.bg)
                 }
             }
             .softScrollEdges(colorScheme == .dark ? .vertical : .bottom)
         }
         .hideSystemNavBar()
         .onAppear { refreshCacheSize() }
-        .alert("清理缓存", isPresented: $confirmClearCache) {
-            Button("取消", role: .cancel) {}
-            Button("立即清理", role: .destructive) { clearLocalCache() }
-        } message: {
-            Text("将清理本地临时缓存与下载附件，不会退出登录或清除监控收藏。")
-        }
-        .alert("退出登录", isPresented: $confirmExit) {
-            Button("取消", role: .cancel) {}
-            Button("退出登录", role: .destructive) { app.logout() }
-        } message: {
-            Text("是否确认退出当前账号？")
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .clearCache:
+                return Alert(
+                    title: Text("清理缓存"),
+                    message: Text("将清理本地临时缓存与下载附件，不会退出登录或清除监控收藏。"),
+                    primaryButton: .destructive(Text("立即清理")) { clearLocalCache() },
+                    secondaryButton: .cancel(Text("取消"))
+                )
+            case .logout:
+                return Alert(
+                    title: Text("退出登录"),
+                    message: Text("是否确认退出当前账号？"),
+                    primaryButton: .destructive(Text("退出登录")) { app.logout() },
+                    secondaryButton: .cancel(Text("取消"))
+                )
+            }
         }
     }
 
-    private var divider: some View {
-        Rectangle().fill(lineColor.opacity(0.65)).frame(height: 0.5).padding(.leading, 48)
+    private var monogramAvatar: some View {
+        ZStack {
+            Circle()
+                .fill(
+                    LinearGradient(
+                        colors: colorScheme == .dark
+                            ? [C.bar.opacity(0.45), C.bar.opacity(0.22)]
+                            : [Color.white.opacity(0.28), Color.white.opacity(0.14)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            Circle()
+                .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.24 : 0.45), lineWidth: 1)
+            if avatarInitial.isEmpty {
+                Image(systemName: "person.fill")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(.white)
+            } else {
+                Text(avatarInitial)
+                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+            }
+        }
+        .frame(width: 52, height: 52)
+        .accessibilityHidden(true)
     }
 
-    private func menuRow(_ title: String, _ icon: String,
+    private var profileCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(displayName)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundColor(C.text)
+                if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
+                    StatusPill(text: badge, color: C.bar)
+                }
+                if app.plants.count > 1 {
+                    Text("管辖 \(app.plants.count) 厂")
+                        .font(.caption2.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(C.sub)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(C.cardBg, in: Capsule())
+                }
+            }
+            if !app.unitName.isEmpty {
+                Label(app.unitName, systemImage: app.isAggregateUnit ? "building.2" : "building")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(C.barAccent)
+            }
+            Divider().padding(.vertical, 2)
+            HStack(spacing: 12) {
+                Text("登录时长")
+                    .font(.caption)
+                    .foregroundStyle(C.sub)
+                Text(app.totalLoginHours.isEmpty ? "—" : "\(app.totalLoginHours) 小时")
+                    .font(.system(size: 13).monospacedDigit())
+                    .foregroundStyle(C.bodyText)
+            }
+            HStack(spacing: 12) {
+                Text("上次登录")
+                    .font(.caption)
+                    .foregroundStyle(C.sub)
+                Text(app.lastLogin.isEmpty ? "—" : app.lastLogin)
+                    .font(.system(size: 13).monospacedDigit())
+                    .foregroundStyle(C.bodyText)
+            }
+        }
+        .padding(.vertical, 14)
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+    }
+
+    @ViewBuilder
+    private var appearanceRow: some View {
+        let pickerControl = Picker("外观模式", selection: $appearanceModeRaw) {
+            ForEach(AppAppearanceMode.allCases) { mode in
+                Text(mode.title).tag(mode.rawValue)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .onChange(of: appearanceModeRaw) { _ in Haptics.selection() }
+
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    AdaptiveIconBadge(content: .symbol("circle.lefthalf.filled"), accent: C.bar, size: 28)
+                    Text("外观模式")
+                        .font(.system(size: 16))
+                        .foregroundColor(C.text)
+                }
+                pickerControl
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+        } else {
+            HStack(spacing: 12) {
+                AdaptiveIconBadge(content: .symbol("circle.lefthalf.filled"), accent: C.bar, size: 28)
+                Text("外观模式")
+                    .font(.system(size: 16))
+                    .foregroundColor(C.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                pickerControl
+                    .frame(width: 152)
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 52)
+        }
+    }
+
+    private var alarmSoundRow: some View {
+        HStack(spacing: 12) {
+            AdaptiveIconBadge(content: .symbol("speaker.wave.2.fill"), accent: C.warnOrange, size: 28)
+            Text("报警声音")
+                .font(.system(size: 16))
+                .foregroundColor(C.text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Toggle("", isOn: $voiceOn)
+                .labelsHidden()
+                .tint(C.bar)
+                .accessibilityLabel("报警声音")
+        }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 52)
+    }
+
+    private var cacheRow: some View {
+        Button {
+            guard !clearingCache else { return }
+            activeAlert = .clearCache
+        } label: {
+            HStack(spacing: 12) {
+                AdaptiveIconBadge(content: .symbol("trash.fill"), accent: C.sub, size: 28)
+                Text("清理缓存")
+                    .font(.system(size: 16))
+                    .foregroundColor(C.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if clearingCache {
+                    ProgressView()
+                        .scaleEffect(0.85)
+                } else {
+                    Text(cacheSizeText)
+                        .font(.system(size: 13).monospacedDigit())
+                        .foregroundStyle(C.sub)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 52)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+        .disabled(clearingCache)
+    }
+
+    private var rowDivider: some View {
+        Rectangle().fill(C.line).frame(height: 0.5).padding(.leading, 54)
+    }
+
+    private func menuRow(_ title: String, systemName: String, accent: Color,
                          showArrow: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 0) {
-                Image(icon)
-                    .resizable().scaledToFit()
-                    .padding(11).frame(width: 44, height: 44)
+            HStack(spacing: 12) {
+                AdaptiveIconBadge(content: .symbol(systemName), accent: accent, size: 28)
                 Text(title)
-                    .font(.system(size: 16.5)).foregroundColor(titleColor)
+                    .font(.system(size: 16))
+                    .foregroundColor(C.text)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if showArrow {
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.tertiary)
-                        .padding(.trailing, 14)
                 }
             }
-            .frame(height: 52)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 52)
             .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
     }
 
     private func refreshCacheSize() {
+        guard !clearingCache else { return }
         Task {
             let text = await Task.detached(priority: .utility) {
                 let fm = FileManager.default
@@ -228,11 +330,14 @@ struct MyScreen: View {
                     + Int64(URLCache.shared.currentDiskUsage)
                 if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
                     let thumbs = caches.appendingPathComponent("PatrolCameraThumbs", isDirectory: true)
-                    bytes += Self.directoryByteSize(thumbs)
+                    let attachments = caches.appendingPathComponent(AttachmentMediaCache.diskFolderName, isDirectory: true)
+                    bytes += Self.directoryByteSize(thumbs) + Self.directoryByteSize(attachments)
                 }
                 return Self.formatByteSize(bytes)
             }.value
-            cacheSizeText = text
+            if !clearingCache {
+                cacheSizeText = text
+            }
         }
     }
 
@@ -241,13 +346,22 @@ struct MyScreen: View {
         clearingCache = true
         cacheSizeText = "清理中…"
         Task {
-            defer { clearingCache = false }
-            VideoCatalogScreen.clearThumbnailCache()
+            await VideoCatalogScreen.clearThumbnailCacheAndWait()
+            await AttachmentMediaCache.shared.clearAllCacheAndWait()
             await Task.detached(priority: .utility) {
                 let fm = FileManager.default
                 let tmp = fm.temporaryDirectory
-                if let entries = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) {
+                let now = Date()
+                if let entries = try? fm.contentsOfDirectory(
+                    at: tmp,
+                    includingPropertiesForKeys: [.contentModificationDateKey]
+                ) {
                     for url in entries {
+                        // 跳过 5 秒内刚刚写入的临时文件，避免误删进行中的导入/分享文件
+                        if let mod = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                           abs(now.timeIntervalSince(mod)) < 5 {
+                            continue
+                        }
                         try? fm.removeItem(at: url)
                     }
                 }
@@ -261,6 +375,7 @@ struct MyScreen: View {
                     }
                 }
             }.value
+            clearingCache = false
             Haptics.success()
             refreshCacheSize()
             app.show("缓存已清理")
@@ -269,12 +384,18 @@ struct MyScreen: View {
 
     nonisolated private static func directoryByteSize(_ url: URL) -> Int64 {
         let fm = FileManager.default
-        guard let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
             return 0
         }
         var total: Int64 = 0
         for case let fileURL as URL in enumerator {
-            if let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+            if let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+               values.isRegularFile == true,
+               let size = values.fileSize {
                 total += Int64(size)
             }
         }

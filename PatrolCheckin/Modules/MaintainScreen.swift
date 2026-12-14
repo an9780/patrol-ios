@@ -8,12 +8,33 @@ final class MaintainStore: ObservableObject {
     @Published var loading = false
     @Published private(set) var loadingMore = false
     @Published var error: String?
+    @Published private(set) var lastFailedWasNextPage = false
     @Published private(set) var hasMore = false
     @Published private(set) var updatedAt: Date?
     private var page = 0
     private let pageSize = 20
     private var requestNumber = 0
     private var lastFilter = ""
+
+    private struct CacheEntry {
+        let rows: [GenericRow]
+        let updatedAt: Date
+    }
+
+    private static var sharedCache: [String: CacheEntry] = [:]
+
+    static func clearCache() {
+        sharedCache.removeAll()
+    }
+
+    static func invalidateUnitCache(_ unit: String) {
+        let prefix = "\(Net.server)|\(Net.shared.userid)|\(unit)|"
+        sharedCache = sharedCache.filter { !$0.key.hasPrefix(prefix) }
+    }
+
+    private static func cacheKey(for filterKey: String) -> String {
+        "\(Net.server)|\(Net.shared.userid)|\(filterKey)"
+    }
 
     private static let dateFormatter: DateFormatter = {
         let format = DateFormatter()
@@ -23,9 +44,33 @@ final class MaintainStore: ObservableObject {
         return format
     }()
 
+    /// 切换状态页签或重进页面时同步命中内存缓存，避免无谓闪现骨架屏或 1 帧空态
+    func prepareFilter(unit: String, start: Date, end: Date, status: String) {
+        let format = Self.dateFormatter
+        let filterKey = "\(unit)|\(format.string(from: start))|\(format.string(from: end))|\(status)"
+        guard filterKey != lastFilter || (rows.isEmpty && updatedAt == nil) else { return }
+        requestNumber += 1
+        loadingMore = false
+        lastFilter = filterKey
+        page = 0
+        hasMore = false
+        error = nil
+        lastFailedWasNextPage = false
+        if let cached = Self.sharedCache[Self.cacheKey(for: filterKey)] {
+            rows = cached.rows
+            updatedAt = cached.updatedAt
+            page = cached.rows.isEmpty ? 0 : 1
+            loading = false
+        } else {
+            rows = []
+            updatedAt = nil
+            loading = true
+        }
+    }
+
     func load(unit: String, start: Date, end: Date, status: String, nextPage: Bool = false) async {
         guard DateRangeBar.calendar.compare(start, to: end, toGranularity: .day) != .orderedDescending else {
-            error = "开始日期应早于结束日期"
+            error = "开始日期不能晚于结束日期"
             loading = false
             return
         }
@@ -37,18 +82,15 @@ final class MaintainStore: ObservableObject {
             guard filterKey == lastFilter, !loading, hasMore else { return }
         }
         if filterKey != lastFilter {
-            lastFilter = filterKey
-            rows = []
-            page = 0
-            hasMore = false
-            updatedAt = nil
+            prepareFilter(unit: unit, start: start, end: end, status: status)
         }
         let requestedPage = nextPage ? page + 1 : 1
         requestNumber += 1
         let request = requestNumber
         loading = true
-        if nextPage { loadingMore = true }
+        loadingMore = nextPage
         error = nil
+        lastFailedWasNextPage = false
         defer {
             if requestNumber == request {
                 loading = false
@@ -67,7 +109,7 @@ final class MaintainStore: ObservableObject {
             let result = Net.dict(root["result"])
             let records = root["rows"] ?? result["rows"] ?? raw
             guard let rawRows = Net.objectRows(records) else {
-                throw APIError.message(Net.message(raw, fallback: "后台未返回维保工单"))
+                throw APIError.message(Net.message(raw, fallback: "未获取到维保工单"))
             }
             let baseOffset = (requestedPage - 1) * pageSize
             let incoming = rawRows.enumerated().map { GenericRow.from($0.element, index: baseOffset + $0.offset) }
@@ -75,14 +117,24 @@ final class MaintainStore: ObservableObject {
                 var seen = Set(rows.map(\.id))
                 rows.append(contentsOf: incoming.filter { seen.insert($0.id).inserted })
             } else {
+                let now = Date()
                 rows = incoming
-                updatedAt = Date()
+                updatedAt = now
+                if Self.sharedCache.count >= 24 {
+                    if let oldest = Self.sharedCache.min(by: { $0.value.updatedAt < $1.value.updatedAt })?.key {
+                        Self.sharedCache.removeValue(forKey: oldest)
+                    }
+                }
+                Self.sharedCache[Self.cacheKey(for: filterKey)] = CacheEntry(rows: incoming, updatedAt: now)
             }
             page = requestedPage
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
             hasMore = !incoming.isEmpty && (total > 0 ? page * pageSize < total : incoming.count == pageSize)
         } catch {
-            if requestNumber == request && !Task.isCancelled { self.error = error.localizedDescription }
+            if requestNumber == request && !Task.isCancelled && !(error is CancellationError) {
+                self.error = error.localizedDescription
+                self.lastFailedWasNextPage = nextPage
+            }
         }
     }
 }
@@ -96,6 +148,7 @@ struct MaintainScreen: View {
     @State private var start = DateRangeBar.calendar.dateInterval(of: .month, for: Date())?.start ?? Date()
     @State private var end = Date()
     @State private var lastLoadedTaskKey = ""
+    @State private var selectedOrder: GenericRow?
 
     private func reload(nextPage: Bool = false) async {
         await store.load(unit: app.unit, start: start, end: end, status: status, nextPage: nextPage)
@@ -150,11 +203,22 @@ struct MaintainScreen: View {
                 .labelsHidden()
                 .padding(.horizontal, 12)
                 .padding(.bottom, 6)
-                .onChange(of: status) { _ in Haptics.selection() }
+                .onChange(of: status) { newStatus in
+                    Haptics.selection()
+                    store.prepareFilter(unit: app.unit, start: start, end: end, status: newStatus)
+                }
             }
 
             if let error = store.error, !store.rows.isEmpty {
-                Text(error).font(.footnote).foregroundColor(.red).padding(.bottom, 4)
+                HStack(spacing: 8) {
+                    Text(error).font(.footnote).foregroundColor(C.dangerRed)
+                    Spacer()
+                    Button("重试") { Task { await reload(nextPage: store.lastFailedWasNextPage) } }
+                        .font(.footnote.weight(.medium))
+                        .foregroundColor(C.bar)
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 4)
             }
 
             let showInitialLoading = store.loading && store.updatedAt == nil && store.rows.isEmpty
@@ -164,19 +228,17 @@ struct MaintainScreen: View {
                 if showInitialLoading {
                     WorkOrderSkeletonList()
                 } else if store.rows.isEmpty {
-                    VStack(spacing: 10) {
-                        EmptyHint(text: store.error ?? "暂无维保工单")
-                        if store.error != nil {
-                            Button("重试") { Task { await reload() } }
-                        }
-                    }
+                    EmptyHint(
+                        text: store.error ?? "暂无保养工单",
+                        isError: store.error != nil,
+                        actionTitle: store.error != nil ? "重新加载" : nil,
+                        action: store.error != nil ? { Task { await reload() } } : nil
+                    )
                 } else {
                     LazyVStack(spacing: 10) {
                         ForEach(store.rows) { r in
-                            NavigationLink {
-                                MaintainDetailScreen(order: r)
-                                    .environmentObject(app)
-                                    .hideTabBar()
+                            Button {
+                                selectedOrder = r
                             } label: {
                                 maintainCard(r)
                             }
@@ -187,12 +249,13 @@ struct MaintainScreen: View {
                                 }
                             }
                         }
-                        if store.loadingMore {
-                            ProgressView().padding()
-                        } else if store.hasMore {
-                            Button("加载更多") { Task { await reload(nextPage: true) } }
-                                .frame(minHeight: 44)
-                        }
+                        ListPaginationFooter(
+                            loadingMore: store.loadingMore,
+                            hasMore: store.hasMore,
+                            error: store.lastFailedWasNextPage ? store.error : nil,
+                            count: store.rows.count,
+                            onLoadMore: { Task { await reload(nextPage: true) } }
+                        )
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
@@ -201,13 +264,19 @@ struct MaintainScreen: View {
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
-        .task(id: "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)") {
+        .push(item: $selectedOrder) { order in
+            MaintainDetailScreen(order: order)
+                .environmentObject(app)
+        }
+        .onAppear {
+            store.prepareFilter(unit: app.unit, start: start, end: end, status: status)
+        }
+        .task(id: "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)|\(app.maintainRevision)") {
             Task { await userDirectory.ensureLoaded() }
-            let key = "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)"
+            let key = "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)|\(app.maintainRevision)"
             if store.updatedAt != nil && store.error == nil && lastLoadedTaskKey == key { return }
             lastLoadedTaskKey = key
             await reload()
-            userDirectory.learn(from: store.rows.map(\.raw))
         }
     }
 
@@ -215,66 +284,51 @@ struct MaintainScreen: View {
         let meta = MaintainOrderMeta(order: row, fallbackPlant: app.unitName, userDirectory: userDirectory.namesByID)
         let badgeColor = statusColor(meta.statusCode)
         let issuerInfo = WorkOrderIssuerInfo(person: meta.issuer, time: meta.issuedAt)
+        let primaryTitle = meta.orderTitle.isEmpty ? meta.plantName : meta.orderTitle
+        let showPlantSubtitle = !meta.plantName.isEmpty && meta.plantName != primaryTitle && (app.orgUnits.count > 1 || app.isAggregateUnit)
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text(meta.plantName)
+            HStack(alignment: .top, spacing: 8) {
+                Text(primaryTitle)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(C.text)
-                    .lineLimit(1)
-                if !meta.monthText.isEmpty {
-                    Text(meta.monthText)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(C.bar)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(C.bar.opacity(0.11), in: Capsule())
-                }
-                Spacer(minLength: 6)
-                Text(meta.statusText)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                StatusPill(text: meta.statusText, color: badgeColor)
+                Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(badgeColor)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(badgeColor.opacity(0.12), in: Capsule())
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 3)
+                    .accessibilityHidden(true)
             }
-            if !meta.orderTitle.isEmpty && meta.orderTitle != meta.plantName {
-                Text(meta.orderTitle)
-                    .font(.system(size: 14))
-                    .foregroundStyle(C.bodyText)
-                    .lineLimit(1)
+            if !meta.monthText.isEmpty || showPlantSubtitle {
+                HStack(spacing: 6) {
+                    if !meta.monthText.isEmpty {
+                        StatusPill(text: meta.monthText, color: C.barAccent)
+                    }
+                    if showPlantSubtitle {
+                        Text(meta.plantName)
+                            .font(.caption)
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
+                }
             }
             if !issuerInfo.isEmpty {
                 WorkOrderIssuerLine(label: "下发", info: issuerInfo)
             }
-            HStack(spacing: 6) {
-                if !row.id.isEmpty {
-                    Text("单号 " + row.id)
-                        .font(.caption2)
-                        .monospacedDigit()
-                        .foregroundStyle(C.grayText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-            }
         }
-        .padding(13)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .elevatedCard(cornerRadius: 13, shadowRadius: 5)
+        .elevatedCard(cornerRadius: 14, shadowRadius: 5)
+        .accessibilityElement(children: .combine)
     }
 
     private func statusColor(_ s: String) -> Color {
         switch s {
         case "1": return C.bar
         case "2": return C.warnOrange
-        case "3": return C.infoTeal
+        case "3": return C.okGreen
         default:  return .secondary
         }
     }

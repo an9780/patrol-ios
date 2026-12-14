@@ -105,10 +105,22 @@ struct PatrolLocationFix {
 @MainActor
 final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
     private let manager = CLLocationManager()
+    private let requirePreciseAccuracy: Bool
     private var result: CheckedContinuation<PatrolLocationFix, Error>?
     private var timeout: Task<Void, Never>?
+    private var bestCandidateFix: CLLocation?
 
-    init(desiredAccuracy: CLLocationAccuracy = kCLLocationAccuracyNearestTenMeters) {
+    private var maxHorizontalAccuracy: CLLocationAccuracy {
+        requirePreciseAccuracy ? 35 : 100
+    }
+
+    private var timeoutFallbackMaxAccuracy: CLLocationAccuracy {
+        requirePreciseAccuracy ? 60 : 250
+    }
+
+    init(desiredAccuracy: CLLocationAccuracy = kCLLocationAccuracyNearestTenMeters,
+         requirePreciseAccuracy: Bool = false) {
+        self.requirePreciseAccuracy = requirePreciseAccuracy
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = desiredAccuracy
@@ -116,6 +128,7 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
 
     func read() async throws -> PatrolLocationFix {
         guard result == nil else { throw APIError.message("正在获取现场定位") }
+        bestCandidateFix = nil
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 guard !Task.isCancelled else {
@@ -134,28 +147,47 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
         }
     }
 
+    private func isValidChinaCoordinate(_ coordinate: CLLocationCoordinate2D) -> Bool {
+        CLLocationCoordinate2DIsValid(coordinate)
+            && (73.66...135.05).contains(coordinate.longitude)
+            && (3.86...53.55).contains(coordinate.latitude)
+    }
+
     private func startIfAuthorized() {
         guard result != nil else { return }
         switch manager.authorizationStatus {
         case .authorizedWhenInUse, .authorizedAlways:
+            if requirePreciseAccuracy && manager.accuracyAuthorization == .reducedAccuracy {
+                finish(.failure(APIError.message("当前仅开启了「大致位置」，请在系统设置 → 隐私与安全性 → 定位服务 → 运营管理 中开启「精确位置」后重试")))
+                return
+            }
             if let cached = manager.location,
-               CLLocationCoordinate2DIsValid(cached.coordinate),
-               cached.horizontalAccuracy >= 0, cached.horizontalAccuracy <= 100,
-               abs(cached.timestamp.timeIntervalSinceNow) <= 20,
-               (73.66...135.05).contains(cached.coordinate.longitude),
-               (3.86...53.55).contains(cached.coordinate.latitude) {
+               isValidChinaCoordinate(cached.coordinate),
+               cached.horizontalAccuracy >= 0, cached.horizontalAccuracy <= maxHorizontalAccuracy,
+               abs(cached.timestamp.timeIntervalSinceNow) <= 20 {
                 finish(.success(PatrolLocationFix(coordinate: cached.coordinate, timestamp: cached.timestamp)))
                 return
             }
             guard timeout == nil else { return }
-            manager.requestLocation()
+            manager.startUpdatingLocation()
             timeout = Task { [weak self] in
                 do { try await Task.sleep(nanoseconds: 15_000_000_000) }
                 catch { return }
-                self?.finish(.failure(APIError.message("现场定位超时，请到信号较好的位置重试")))
+                guard let self else { return }
+                if let fallback = self.bestCandidateFix,
+                   self.isValidChinaCoordinate(fallback.coordinate),
+                   fallback.horizontalAccuracy >= 0,
+                   fallback.horizontalAccuracy <= self.timeoutFallbackMaxAccuracy,
+                   abs(fallback.timestamp.timeIntervalSinceNow) <= 30 {
+                    self.finish(.success(PatrolLocationFix(coordinate: fallback.coordinate, timestamp: fallback.timestamp)))
+                } else if self.bestCandidateFix != nil && self.requirePreciseAccuracy {
+                    self.finish(.failure(APIError.message("现场 GPS 精度不足，请移步信号较好的空旷处重试")))
+                } else {
+                    self.finish(.failure(APIError.message("现场定位超时，请到信号较好的位置重试")))
+                }
             }
         case .denied, .restricted:
-            finish(.failure(APIError.message("请在 iPhone 设置中允许运营管理使用定位后重试")))
+            finish(.failure(APIError.message("请在系统设置中允许「运营管理」使用定位后重试")))
         case .notDetermined:
             break
         @unknown default:
@@ -166,6 +198,7 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
     private func finish(_ value: Result<PatrolLocationFix, Error>) {
         guard let result else { return }
         self.result = nil
+        bestCandidateFix = nil
         timeout?.cancel()
         timeout = nil
         manager.stopUpdatingLocation()
@@ -178,23 +211,41 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         Task { @MainActor [weak self] in
-            guard let fix = locations.last(where: {
+            guard let self, self.result != nil else { return }
+            if self.requirePreciseAccuracy && self.manager.accuracyAuthorization == .reducedAccuracy {
+                self.finish(.failure(APIError.message("当前仅开启了「大致位置」，请在系统设置中为运营管理开启「精确位置」后重试")))
+                return
+            }
+            let recentValid = locations.filter {
                 CLLocationCoordinate2DIsValid($0.coordinate) && $0.horizontalAccuracy >= 0
                     && abs($0.timestamp.timeIntervalSinceNow) <= 30
-            }) else {
-                self?.finish(.failure(APIError.message("未获取到新的现场定位，请重试")))
+            }
+            guard !recentValid.isEmpty else { return }
+            let chinaFixes = recentValid.filter { self.isValidChinaCoordinate($0.coordinate) }
+            guard !chinaFixes.isEmpty else {
+                self.finish(.failure(APIError.message("当前位置超出巡检定位范围")))
                 return
             }
-            let coordinate = fix.coordinate
-            guard (73.66...135.05).contains(coordinate.longitude), (3.86...53.55).contains(coordinate.latitude) else {
-                self?.finish(.failure(APIError.message("当前位置超出巡检定位范围")))
-                return
+            for candidate in chinaFixes {
+                if let best = self.bestCandidateFix {
+                    if candidate.horizontalAccuracy <= best.horizontalAccuracy
+                        || candidate.timestamp.timeIntervalSince(best.timestamp) > 5 {
+                        self.bestCandidateFix = candidate
+                    }
+                } else {
+                    self.bestCandidateFix = candidate
+                }
             }
-            self?.finish(.success(PatrolLocationFix(coordinate: coordinate, timestamp: fix.timestamp)))
+            if let accurate = chinaFixes.last(where: { $0.horizontalAccuracy <= self.maxHorizontalAccuracy }) {
+                self.finish(.success(PatrolLocationFix(coordinate: accurate.coordinate, timestamp: accurate.timestamp)))
+            }
         }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        if let clError = error as? CLError, clError.code == .locationUnknown {
+            return
+        }
         let isDenied = (error as? CLError)?.code == .denied
         Task { @MainActor [weak self] in
             let msg = isDenied

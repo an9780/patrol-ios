@@ -32,7 +32,7 @@ struct UserPickerScreen: View {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundColor(C.sub)
-                    TextField("姓名", text: $keyword)
+                    TextField("搜索姓名", text: $keyword)
                         .font(.system(size: 15))
                         .submitLabel(.search)
                         .disableAutocorrection(true)
@@ -42,7 +42,7 @@ struct UserPickerScreen: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundColor(C.sub)
-                                .frame(width: 32, height: 32)
+                                .frame(width: 34, height: 34)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -50,7 +50,7 @@ struct UserPickerScreen: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 6)
+                .frame(minHeight: 38)
                 .adaptiveSearchField()
                 .padding(12)
 
@@ -59,9 +59,15 @@ struct UserPickerScreen: View {
                 } else if filtered.isEmpty {
                     VStack(spacing: 10) {
                         if !users.isEmpty {
-                            EmptyHint(text: "未找到匹配人员")
-                            Button("清除筛选") { keyword = "" }
-                                .buttonStyle(.bordered)
+                            EmptyHint(text: error != nil ? "未找到匹配人员（完整列表加载失败）" : "未找到匹配人员")
+                            HStack(spacing: 10) {
+                                Button("清除筛选") { keyword = "" }
+                                    .buttonStyle(.bordered)
+                                if error != nil {
+                                    Button("重试") { Task { await load() } }
+                                        .buttonStyle(.bordered)
+                                }
+                            }
                         } else {
                             EmptyHint(text: error ?? "没有人员")
                             if error != nil {
@@ -83,6 +89,7 @@ struct UserPickerScreen: View {
                         }
                         ForEach(filtered) { u in
                             Button {
+                                Haptics.selection()
                                 if multiple {
                                     if selected.contains(u.id) { selected.remove(u.id) }
                                     else { selected.insert(u.id) }
@@ -117,21 +124,14 @@ struct UserPickerScreen: View {
                     .softScrollEdges(.vertical)
                     .dismissKeyboardOnDrag()
                 }
-
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
                 if multiple {
-                    Button {
+                    workOrderSubmit("确定（\(selected.count)）", busy: false) {
+                        Haptics.success()
                         onPick(users.filter { selected.contains($0.id) })
                         dismiss()
-                    } label: {
-                        Text("确定（\(selected.count)）")
-                            .font(.body.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 34)
                     }
-                    .adaptiveGlassButton(prominent: true, tint: C.bar)
-                    .controlSize(.large)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(C.bg, ignoresSafeAreaEdges: .bottom)
                 }
             }
             .background(C.bg)
@@ -140,7 +140,7 @@ struct UserPickerScreen: View {
             .keyboardDoneToolbar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button("取消") { dismiss() }
                 }
             }
             .task { await load() }
@@ -173,17 +173,20 @@ struct UserPickerScreen: View {
             guard let arr = resolved else {
                 throw APIError.message(Net.message(raw, fallback: "后台未返回人员列表"))
             }
-            let directory: [FormOption] = arr.compactMap {
-                let id = Net.str($0, "id")
-                let cap = Net.str($0, "caption")
-                let name = Net.str($0, "name")
-                guard !id.isEmpty else { return nil }
+            var seenIDs = Set(preselected.map(\.id))
+            var merged = preselected
+            for row in arr {
+                let id = Net.str(row, "id")
+                guard !id.isEmpty else { continue }
+                let cap = Net.str(row, "caption")
+                let name = Net.str(row, "name")
                 let display = cap.isEmpty ? name : cap
                 UserDirectoryCache.shared.learn(id: id, name: display)
-                return FormOption(id: id, name: display)
+                if seenIDs.insert(id).inserted {
+                    merged.append(FormOption(id: id, name: display))
+                }
             }
-            let selectedIDs = Set(preselected.map(\.id))
-            users = preselected + directory.filter { !selectedIDs.contains($0.id) }
+            users = merged
         } catch {
             if !Task.isCancelled && !(error is CancellationError) {
                 self.error = error.localizedDescription
@@ -204,9 +207,9 @@ enum PatrolPhotoUploader {
     @MainActor
     static func upload(_ photos: [UIImage], recordId: String) async throws {
         guard !recordId.isEmpty, !photos.isEmpty else { return }
-        var drafts: [UploadPhotoDraft] = []
-        for img in photos {
-            drafts.append(await UploadPhotoDraft.make(from: img, quality: 0.72))
+        let encoded = try await UIImage.uploadJPEGs(photos, quality: 0.72)
+        let drafts = zip(photos, encoded).map { img, data in
+            UploadPhotoDraft(image: img, jpegData: data)
         }
         let result = await uploadDrafts(drafts, recordId: recordId)
         if let error = result.error { throw error }
@@ -267,68 +270,8 @@ enum PatrolPhotoUploader {
     }
 }
 
-struct MultiPhotoLibraryPicker: UIViewControllerRepresentable {
-    var selectionLimit: Int = 0
-    let onPick: ([UIImage]) -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    func makeUIViewController(context: Context) -> PHPickerViewController {
-        var config = PHPickerConfiguration(photoLibrary: .shared())
-        config.filter = .images
-        config.selectionLimit = selectionLimit
-        config.selection = .ordered
-        let picker = PHPickerViewController(configuration: config)
-        picker.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ picker: PHPickerViewController, context: Context) {}
-    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
-
-    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
-        let parent: MultiPhotoLibraryPicker
-        private var didFinish = false
-        init(parent: MultiPhotoLibraryPicker) { self.parent = parent }
-
-        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-            guard !didFinish else { return }
-            didFinish = true
-            let entries: [(assetID: String?, provider: NSItemProvider)] = results.compactMap { result in
-                guard result.itemProvider.canLoadObject(ofClass: UIImage.self) else { return nil }
-                return (result.assetIdentifier, result.itemProvider)
-            }
-            let onPick = parent.onPick
-            parent.dismiss()
-            guard !entries.isEmpty else { return }
-            Task { @MainActor in
-                var drafts: [UploadPhotoDraft] = []
-                for entry in entries {
-                    let image: UIImage? = await withCheckedContinuation { continuation in
-                        _ = entry.provider.loadObject(ofClass: UIImage.self) { object, _ in
-                            continuation.resume(returning: object as? UIImage)
-                        }
-                    }
-                    if let image {
-                        let draft = await UploadPhotoDraft.make(from: image, assetID: entry.assetID, quality: 0.72)
-                        drafts.append(draft)
-                    }
-                }
-                let deduped = UploadPhotoDraft.deduplicate(incoming: drafts, existing: [])
-                if !deduped.accepted.isEmpty {
-                    onPick(deduped.accepted.map(\.image))
-                }
-            }
-        }
-    }
-}
-
 /// 120dp 高的图片网格（对应 GridView，支持微信风格选图预览与编辑）
 struct PhotoGrid: View {
-    private enum Source: String, Identifiable {
-        case camera, library
-        var id: String { rawValue }
-    }
-
     private struct ReviewPresentation: Identifiable {
         let id = UUID()
         let mode: WeChatPhotoReviewSheet.Mode
@@ -337,8 +280,9 @@ struct PhotoGrid: View {
     }
 
     @Binding var photos: [UIImage]
-    @State private var photoSource: Source?
-    @State private var photoSheetDismissed = true
+    @State private var showCameraPicker = false
+    @State private var showLibraryPicker = false
+    @State private var photoPickerDismissed = true
     @State private var pendingBatchReview: [UploadPhotoDraft]?
     @State private var reviewPresentation: ReviewPresentation?
 
@@ -358,17 +302,26 @@ struct PhotoGrid: View {
                             Image(uiImage: img).resizable().scaledToFill()
                                 .frame(width: 100, height: 100)
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(C.cardHairline, lineWidth: 0.6)
+                                )
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("预览并编辑第 \(idx + 1) 张照片")
 
                         Button {
+                            Haptics.light()
                             if photos.indices.contains(idx) { photos.remove(at: idx) }
                         } label: {
-                            Image(systemName: "xmark.circle.fill")
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .bold))
                                 .foregroundColor(.white)
-                                .background(Circle().fill(Color.black.opacity(0.55)))
-                                .frame(width: 28, height: 28)
+                                .frame(width: 22, height: 22)
+                                .background(Color.black.opacity(0.72), in: Circle())
+                                .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.9))
+                                .frame(width: 40, height: 40, alignment: .topTrailing)
+                                .padding(4)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -378,48 +331,63 @@ struct PhotoGrid: View {
                 Menu {
                     if UIImagePickerController.isSourceTypeAvailable(.camera) {
                         Button {
-                            photoSheetDismissed = false
-                            photoSource = .camera
+                            photoPickerDismissed = false
+                            showCameraPicker = true
                         } label: {
                             Label("拍照", systemImage: "camera")
                         }
                     }
                     Button {
-                        photoSheetDismissed = false
-                        photoSource = .library
+                        photoPickerDismissed = false
+                        showLibraryPicker = true
                     } label: {
                         Label("从相册选择", systemImage: "photo.on.rectangle")
                     }
                 } label: {
-                    Image(systemName: "camera.fill")
-                        .font(.system(size: 24)).foregroundColor(C.blue)
-                        .frame(width: 100, height: 100)
-                        .background(
-                            C.surface,
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(C.cardBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
-                        )
+                    VStack(spacing: 6) {
+                        Image(systemName: "camera.fill")
+                            .font(.system(size: 22, weight: .medium))
+                            .foregroundColor(C.blue)
+                        Text("添加照片")
+                            .font(.caption2.weight(.medium))
+                            .foregroundColor(C.sub)
+                    }
+                    .frame(width: 100, height: 100)
+                    .background(
+                        C.surface,
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(C.cardBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
+                    )
                 }
+                .accessibilityLabel("添加照片")
             }
             .padding(.horizontal, 8)
         }
-        .sheet(item: $photoSource, onDismiss: {
-            photoSheetDismissed = true
-            presentPendingReviewIfReady()
-        }) { source in
-            if source == .camera {
-                SingleCameraDraftPicker(quality: 0.72) { draft in
-                    if let draft { queueReview([draft]) }
+        .background(
+            Color.clear
+                .fullScreenCover(isPresented: $showCameraPicker, onDismiss: {
+                    photoPickerDismissed = true
+                    presentPendingReviewIfReady()
+                }) {
+                    SingleCameraDraftPicker(quality: 0.72) { draft in
+                        if let draft { queueReview([draft]) }
+                    }
                 }
-            } else {
-                OrderedPhotoLibraryPicker(selectionLimit: 0, quality: 0.72) { imported in
-                    if !imported.isEmpty { queueReview(imported) }
+        )
+        .background(
+            Color.clear
+                .sheet(isPresented: $showLibraryPicker, onDismiss: {
+                    photoPickerDismissed = true
+                    presentPendingReviewIfReady()
+                }) {
+                    OrderedPhotoLibraryPicker(selectionLimit: 0, quality: 0.72) { imported in
+                        if !imported.isEmpty { queueReview(imported) }
+                    }
                 }
-            }
-        }
+        )
         .fullScreenCover(item: $reviewPresentation) { presentation in
             WeChatPhotoReviewSheet(
                 mode: presentation.mode,
@@ -448,13 +416,13 @@ struct PhotoGrid: View {
 
     private func queueReview(_ batch: [UploadPhotoDraft]) {
         pendingBatchReview = batch
-        if photoSource == nil && photoSheetDismissed {
+        if !showCameraPicker && !showLibraryPicker && photoPickerDismissed {
             presentPendingReviewIfReady()
         }
     }
 
     private func presentPendingReviewIfReady() {
-        guard photoSource == nil, photoSheetDismissed, reviewPresentation == nil,
+        guard !showCameraPicker, !showLibraryPicker, photoPickerDismissed, reviewPresentation == nil,
               let batch = pendingBatchReview, !batch.isEmpty else { return }
         pendingBatchReview = nil
         reviewPresentation = ReviewPresentation(mode: .confirmBatch, drafts: batch, initialIndex: 0)

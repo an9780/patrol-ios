@@ -120,6 +120,7 @@ struct PipelineEditorScreen: View {
     @State private var query = ""
     @State private var saved = Set<String>()
     @State private var updatedAttributes: [String: [String: Any]] = [:]
+    @State private var editingAsset: PipelineEditableAsset?
 
     private var effectiveAssets: [PipelineEditableAsset] {
         assets.map { item in
@@ -128,12 +129,9 @@ struct PipelineEditorScreen: View {
         }
     }
 
-    private var lineCount: Int { effectiveAssets.filter { $0.kind == .line }.count }
-    private var pointCount: Int { effectiveAssets.filter { $0.kind == .point }.count }
-
-    private var matches: [PipelineEditableAsset] {
+    private func matchingAssets(in source: [PipelineEditableAsset]) -> [PipelineEditableAsset] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return effectiveAssets.filter {
+        return source.filter {
             $0.kind == kind && (q.isEmpty
                 || $0.name.localizedCaseInsensitiveContains(q)
                 || $0.code.localizedCaseInsensitiveContains(q)
@@ -142,6 +140,10 @@ struct PipelineEditorScreen: View {
     }
 
     var body: some View {
+        let currentAssets = effectiveAssets
+        let lineCount = currentAssets.reduce(0) { $0 + ($1.kind == .line ? 1 : 0) }
+        let pointCount = currentAssets.count - lineCount
+        let matches = matchingAssets(in: currentAssets)
         VStack(spacing: 0) {
             BlueHeader(title: "管网设施编辑", back: { dismiss() })
 
@@ -174,8 +176,18 @@ struct PipelineEditorScreen: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .frame(height: 38)
+                .frame(minHeight: 38)
                 .adaptiveSearchField()
+                if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    HStack {
+                        Text("找到 \(matches.count) 条匹配")
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 4)
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -183,24 +195,26 @@ struct PipelineEditorScreen: View {
             ScrollView {
                 LazyVStack(spacing: 8) {
                     if matches.isEmpty {
-                        EmptyHint(text: query.isEmpty ? "暂无可编辑的\(kind.rawValue)" : "未找到匹配「\(query)」的\(kind.rawValue)")
+                        EmptyHint(
+                            text: query.isEmpty ? "暂无可编辑的\(kind.rawValue)" : "未找到匹配「\(query)」的\(kind.rawValue)",
+                            systemImage: "map",
+                            actionTitle: query.isEmpty ? nil : "清除搜索",
+                            action: query.isEmpty ? nil : { query = "" }
+                        )
+                        .padding(.vertical, 24)
                     } else {
                         ForEach(matches) { asset in
-                            NavigationLink {
-                                PipelineAssetForm(plant: plant, asset: asset, onSaved: {
-                                    saved.insert(asset.id)
-                                    onSaved()
-                                }, onAttributesSaved: { merged in
-                                    updatedAttributes[asset.id] = merged
-                                })
-                                .hideTabBar()
+                            Button {
+                                Haptics.selection()
+                                editingAsset = asset
                             } label: {
                                 HStack(spacing: 10) {
-                                    Image(systemName: asset.kind == .line ? "point.topleft.down.curvedto.point.bottomright.up" : "mappin.circle.fill")
-                                        .font(.system(size: 18))
-                                        .foregroundColor(saved.contains(asset.id) ? C.okGreen : C.bar)
-                                        .frame(width: 34, height: 34)
-                                        .background((saved.contains(asset.id) ? C.okGreen : C.bar).opacity(0.11), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    AdaptiveIconBadge(
+                                        content: .symbol(asset.kind == .line ? "point.topleft.down.curvedto.point.bottomright.up" : "mappin.circle.fill"),
+                                        accent: saved.contains(asset.id) ? C.okGreen : C.bar,
+                                        size: 34,
+                                        cornerRatio: 0.28
+                                    )
                                     VStack(alignment: .leading, spacing: 3) {
                                         HStack(spacing: 6) {
                                             Text(asset.name)
@@ -208,17 +222,11 @@ struct PipelineEditorScreen: View {
                                                 .foregroundColor(C.text)
                                                 .lineLimit(1)
                                             if saved.contains(asset.id) {
-                                                Text("已更新")
-                                                    .font(.caption2.weight(.semibold))
-                                                    .foregroundColor(C.okGreen)
-                                                    .lineLimit(1)
-                                                    .fixedSize(horizontal: true, vertical: false)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(C.okGreen.opacity(0.12), in: Capsule())
+                                                StatusPill(text: "已更新", color: C.okGreen)
                                             }
                                         }
-                                        let sub = [asset.code, asset.summaryLine].filter { !$0.isEmpty }.joined(separator: " · ")
+                                        let codePart = (asset.code.isEmpty || asset.code == asset.name) ? "" : asset.code
+                                        let sub = [codePart, asset.summaryLine].filter { !$0.isEmpty }.joined(separator: " · ")
                                         if !sub.isEmpty {
                                             Text(sub)
                                                 .font(.caption)
@@ -232,7 +240,7 @@ struct PipelineEditorScreen: View {
                                         .foregroundStyle(.tertiary)
                                 }
                                 .padding(12)
-                                .elevatedCard(cornerRadius: 13, shadowRadius: 4)
+                                .elevatedCard(cornerRadius: 14, shadowRadius: 4)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
@@ -248,6 +256,14 @@ struct PipelineEditorScreen: View {
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .keyboardDoneToolbar()
+        .push(item: $editingAsset) { asset in
+            PipelineAssetForm(plant: plant, asset: asset, onSaved: {
+                saved.insert(asset.id)
+                onSaved()
+            }, onAttributesSaved: { merged in
+                updatedAttributes[asset.id] = merged
+            })
+        }
         .onAppear {
             if !assets.contains(where: { $0.kind == .line }) && assets.contains(where: { $0.kind == .point }) {
                 kind = .point
@@ -258,55 +274,147 @@ struct PipelineEditorScreen: View {
 
 struct PipelineAssetForm: View {
     @EnvironmentObject private var app: AppState
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let plant: String
     let asset: PipelineEditableAsset
     let onSaved: () -> Void
     var onAttributesSaved: (([String: Any]) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
-    @State private var edits: [String: String] = [:]
+    @State private var drafts: [String: String] = [:]
     @State private var saving = false
-    @State private var confirming = false
-    @State private var confirmDiscard = false
+    @State private var activeAlert: ActiveAlert?
     @State private var error: String?
+    @FocusState private var focusedFieldKey: String?
+
+    private enum ActiveAlert: Identifiable {
+        case confirmSave
+        case confirmDiscard
+        var id: Int { self == .confirmSave ? 0 : 1 }
+    }
+
+    private enum FieldInputKind {
+        case text
+        case nonNegativeDecimal
+        case signedDecimal
+        case nonNegativeInteger
+    }
+
+    private static func inputKind(for key: String) -> FieldInputKind {
+        switch key {
+        case "NUMBEROFCA", "NUMBEROFHO":
+            return .nonNegativeInteger
+        case "PIPELENGTH", "PRESSURE", "SDEPTH", "EDEPTH", "DEPTH", "ANGLE":
+            return .nonNegativeDecimal
+        case "PIPE_NDBG", "SPH", "EH", "H", "DMGC", "SP_LGTD", "SP_LTTD", "EP_LGTD", "EP_LTTD", "LGTD", "LTTD":
+            return .signedDecimal
+        default:
+            return .text
+        }
+    }
+
+    private static func keyboardType(for kind: FieldInputKind) -> UIKeyboardType {
+        switch kind {
+        case .nonNegativeInteger: return .numberPad
+        case .nonNegativeDecimal: return .decimalPad
+        case .signedDecimal:      return .numbersAndPunctuation
+        case .text:               return .default
+        }
+    }
+
+    private var allFieldKeys: [String] {
+        asset.kind.fields.map(\.key)
+    }
+
+    private func stepFocus(delta: Int) {
+        let keys = allFieldKeys
+        guard let current = focusedFieldKey, let idx = keys.firstIndex(of: current) else { return }
+        let next = idx + delta
+        if keys.indices.contains(next) {
+            focusedFieldKey = keys[next]
+        }
+    }
+
+    private var dirtyEdits: [String: String] {
+        var out: [String: String] = [:]
+        for field in asset.kind.fields {
+            guard let raw = drafts[field.key] else { continue }
+            let original = PlantReadingValue.clean(Net.str(asset.attributes, field.key))
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed != original {
+                out[field.key] = trimmed
+            }
+        }
+        return out
+    }
 
     var body: some View {
+        let currentEdits = dirtyEdits
         VStack(spacing: 0) {
             BlueHeader(title: asset.name, back: {
                 guard !saving else { return }
-                if edits.isEmpty { dismiss() }
-                else { confirmDiscard = true }
+                if currentEdits.isEmpty { dismiss() }
+                else { activeAlert = .confirmDiscard }
             })
             Form {
                 Section("归属信息") {
                     workOrderValue("所属厂区", plant)
                     workOrderValue("设施类型", asset.kind.rawValue)
-                    workOrderValue("图层表名", asset.table)
                 }
+                .listRowBackground(C.surface)
+
                 ForEach(asset.kind.fieldGroups) { group in
                     Section(group.title) {
                         ForEach(group.fields.indices, id: \.self) { index in
                             let field = group.fields[index]
                             let original = PlantReadingValue.clean(Net.str(asset.attributes, field.key))
-                            let changed = edits[field.key] != nil
-                            HStack(spacing: 10) {
-                                Text(field.label)
-                                    .font(.system(size: 14))
-                                    .foregroundColor(changed ? C.bar : C.sub)
-                                    .frame(width: 84, alignment: .leading)
-                                TextField("未填写", text: Binding(
-                                    get: { edits[field.key] ?? original },
-                                    set: { value in
-                                        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        edits[field.key] = trimmed == original ? nil : value
-                                    }))
-                                    .font(.system(size: 14.5))
-                                    .foregroundColor(C.text)
-                                    .multilineTextAlignment(.trailing)
-                                    .submitLabel(.done)
-                                    .accessibilityLabel(field.label)
+                            let changed = currentEdits[field.key] != nil
+                            let kind = Self.inputKind(for: field.key)
+                            let textField = TextField("未填写", text: Binding(
+                                get: { drafts[field.key] ?? original },
+                                set: { value in
+                                    drafts[field.key] = value
+                                    if error != nil { error = nil }
+                                }))
+                                .font(.body)
+                                .foregroundColor(C.text)
+                                .keyboardType(Self.keyboardType(for: kind))
+                                .focused($focusedFieldKey, equals: field.key)
+                                .multilineTextAlignment(dynamicTypeSize.isAccessibilitySize ? .leading : .trailing)
+                                .submitLabel(.next)
+                                .onSubmit { stepFocus(delta: 1) }
+                                .accessibilityLabel(field.label)
+
+                            Group {
+                                if dynamicTypeSize.isAccessibilitySize {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        HStack(spacing: 6) {
+                                            Text(field.label)
+                                                .font(.subheadline.weight(changed ? .semibold : .regular))
+                                                .foregroundColor(changed ? C.bar : C.sub)
+                                            if changed {
+                                                changedTag(for: field.key)
+                                            }
+                                        }
+                                        textField
+                                    }
+                                } else {
+                                    HStack(spacing: 8) {
+                                        HStack(spacing: 4) {
+                                            Text(field.label)
+                                                .font(.subheadline.weight(changed ? .semibold : .regular))
+                                                .foregroundColor(changed ? C.bar : C.sub)
+                                            if changed {
+                                                changedTag(for: field.key)
+                                            }
+                                        }
+                                        .frame(minWidth: 84, alignment: .leading)
+                                        textField
+                                    }
+                                }
                             }
                         }
                     }
+                    .listRowBackground(C.surface)
                 }
             }
             .hideScrollBackground()
@@ -314,54 +422,149 @@ struct PipelineAssetForm: View {
             .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
             .disabled(saving)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    let keys = allFieldKeys
+                    let idx = focusedFieldKey.flatMap { keys.firstIndex(of: $0) }
+                    Button {
+                        stepFocus(delta: -1)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                    }
+                    .disabled(idx == nil || idx == 0)
+                    .accessibilityLabel("上一项")
+
+                    Button {
+                        stepFocus(delta: 1)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                    }
+                    .disabled(idx == nil || idx == keys.count - 1)
+                    .accessibilityLabel("下一项")
+
+                    Spacer()
+                    Button("完成") {
+                        focusedFieldKey = nil
+                    }
+                    .font(.body.weight(.semibold))
+                }
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 0) {
-                    if let error {
-                        Text(error)
-                            .font(.footnote)
-                            .foregroundStyle(C.dangerRed)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(C.surface)
+                WorkOrderSubmitBar(
+                    title: currentEdits.isEmpty ? "暂无修改" : "保存修改（\(currentEdits.count) 项）",
+                    busy: saving,
+                    busyTitle: "保存中…",
+                    disabled: currentEdits.isEmpty || saving,
+                    notice: error,
+                    noticeIsError: true
+                ) {
+                    if validate(currentEdits) {
+                        activeAlert = .confirmSave
                     }
-                    workOrderSubmit(
-                        edits.isEmpty ? "暂无修改" : "保存修改（\(edits.count) 项）",
-                        busy: saving
-                    ) {
-                        confirming = true
-                    }
-                    .disabled(edits.isEmpty || saving)
                 }
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
-        .keyboardDoneToolbar()
-        .alert("保存修改", isPresented: $confirming) {
-            Button("取消", role: .cancel) {}
-            Button("确认保存") { Task { await save() } }
-        } message: {
-            Text("确认保存对「\(asset.name)」的 \(edits.count) 项管网资料修改？")
-        }
-        .alert("放弃未保存的修改？", isPresented: $confirmDiscard) {
-            Button("继续编辑", role: .cancel) {}
-            Button("放弃", role: .destructive) { dismiss() }
-        } message: {
-            Text("当前有 \(edits.count) 项管网资料修改尚未保存，返回将丢失这些更改。")
+        .navigationPopGuard(disableEdgePop: saving || !currentEdits.isEmpty)
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .confirmSave:
+                return Alert(
+                    title: Text("保存修改"),
+                    message: Text("确认保存对「\(asset.name)」的 \(currentEdits.count) 项管网资料修改？"),
+                    primaryButton: .default(Text("确认保存")) { Task { await save() } },
+                    secondaryButton: .cancel()
+                )
+            case .confirmDiscard:
+                return Alert(
+                    title: Text("放弃未保存的修改？"),
+                    message: Text("当前有 \(currentEdits.count) 项管网资料修改尚未保存，返回将丢失这些更改。"),
+                    primaryButton: .destructive(Text("放弃")) { dismiss() },
+                    secondaryButton: .cancel(Text("继续编辑"))
+                )
+            }
         }
     }
 
+    private func changedTag(for key: String) -> some View {
+        Button {
+            Haptics.selection()
+            drafts.removeValue(forKey: key)
+            error = nil
+        } label: {
+            HStack(spacing: 2) {
+                Text("已改")
+                    .font(.system(size: 10, weight: .semibold))
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.system(size: 9, weight: .bold))
+            }
+            .foregroundColor(C.bar)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(C.bar.opacity(0.12), in: Capsule())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("撤销此项修改")
+    }
+
+    private func validate(_ edits: [String: String]) -> Bool {
+        let labelByKey = Dictionary(asset.kind.fields.map { ($0.key, $0.label) }, uniquingKeysWith: { first, _ in first })
+        for (key, value) in edits {
+            guard !value.isEmpty else { continue }
+            let kind = Self.inputKind(for: key)
+            let label = labelByKey[key] ?? key
+            switch kind {
+            case .text:
+                continue
+            case .nonNegativeInteger:
+                guard NumericInputParser.parseNonNegativeInt(value) != nil else {
+                    Haptics.warning()
+                    error = "「\(label)」请输入有效的非负整数"
+                    focusedFieldKey = key
+                    return false
+                }
+            case .nonNegativeDecimal:
+                guard NumericInputParser.parseNonNegativeCurrency(value) != nil else {
+                    Haptics.warning()
+                    error = "「\(label)」请输入有效的非负数字"
+                    focusedFieldKey = key
+                    return false
+                }
+            case .signedDecimal:
+                guard NumericInputParser.parseSignedBound(value) != nil else {
+                    Haptics.warning()
+                    error = "「\(label)」请输入有效的数字"
+                    focusedFieldKey = key
+                    return false
+                }
+            }
+        }
+        error = nil
+        return true
+    }
+
     private func save() async {
-        guard !saving, !edits.isEmpty else { return }
+        let pendingEdits = dirtyEdits
+        guard !saving, !pendingEdits.isEmpty, validate(pendingEdits) else { return }
         guard !Net.shared.token.isEmpty else {
+            Haptics.error()
             error = "登录状态已失效，请重新登录"
             return
         }
         let fields = asset.kind.fields.map(\.key)
         var payload = asset.attributes.filter { fields.contains($0.key) }
-        for (key, value) in edits {
-            payload[key] = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        var normalizedEdits: [String: String] = [:]
+        for (key, value) in pendingEdits {
+            let finalValue: String
+            switch Self.inputKind(for: key) {
+            case .text:
+                finalValue = value
+            case .nonNegativeInteger, .nonNegativeDecimal, .signedDecimal:
+                finalValue = value.isEmpty ? "" : NumericInputParser.normalize(value)
+            }
+            payload[key] = finalValue
+            normalizedEdits[key] = finalValue
         }
         payload["TABLE_NAME"] = asset.table
         payload["OBJECTID"] = asset.attributes["OBJECTID"]
@@ -371,18 +574,19 @@ struct PipelineAssetForm: View {
         do {
             let result = try await Net.shared.postJSON(asset.kind.endpoint, payload)
             guard ["true", "1"].contains(Net.str(Net.dict(result), "IsSuccess").lowercased()) else {
-                throw APIError.message(Net.message(result, fallback: "后台未确认保存管网资料"))
+                throw APIError.message(Net.message(result, fallback: "管网资料保存未完成，请重试"))
             }
             Haptics.success()
             app.show("管网资料已保存 ✓")
             var merged = asset.attributes
-            for (key, value) in edits {
-                merged[key] = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            for (key, value) in normalizedEdits {
+                merged[key] = value
             }
             onAttributesSaved?(merged)
             dismiss()
             onSaved()
         } catch {
+            Haptics.error()
             self.error = error.localizedDescription
         }
     }

@@ -52,9 +52,16 @@ struct PersistedSession: Codable {
     @discardableResult
     static func save(_ session: PersistedSession) -> Bool {
         guard let data = try? JSONEncoder().encode(session) else { return false }
-        let status = SecItemUpdate(baseQuery as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let status = SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary)
         var keychainOK = (status == errSecSuccess)
-        if status == errSecItemNotFound {
+        if !keychainOK {
+            if status != errSecItemNotFound {
+                SecItemDelete(baseQuery as CFDictionary)
+            }
             var item = baseQuery
             item[kSecValueData as String] = data
             item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -64,7 +71,9 @@ struct PersistedSession: Codable {
             UserDefaults.standard.removeObject(forKey: fallbackDefaultsKey)
             return true
         }
-        // Fallback when a re-signed IPA lacks Keychain entitlements: keep active session token without plaintext password.
+        // Fallback when a re-signed IPA lacks Keychain entitlements: remove any stale Keychain item
+        // so load() reads the fresh UserDefaults fallback instead of stale Keychain bytes.
+        SecItemDelete(baseQuery as CFDictionary)
         let tokenOnly = PersistedSession(
             server: session.server, user: session.user, password: "",
             token: session.token, userid: session.userid, caption: session.caption,
@@ -129,9 +138,10 @@ enum RememberedLogin {
     }
 
     static func password(for user: String) -> String? {
-        guard !user.isEmpty else { return nil }
-        let credential = read(account: key(for: user)) ?? read(account: Net.server)
-        return credential?.user == user ? credential?.password : nil
+        let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let credential = read(account: key(for: trimmed)) ?? read(account: Net.server)
+        return credential?.user == trimmed ? credential?.password : nil
     }
 
     private static func key(for user: String) -> String { Net.server + "\n" + user }
@@ -148,15 +158,20 @@ enum RememberedLogin {
 
     @discardableResult
     static func save(user: String, password: String) -> Bool {
-        guard let data = try? JSONEncoder().encode(Credential(user: user, password: password))
+        let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let data = try? JSONEncoder().encode(Credential(user: trimmed, password: password))
         else { return false }
         let attributes: [String: Any] = [
-            kSecValueData as String: data
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
-        let request = query(key(for: user))
+        let request = query(key(for: trimmed))
         let status = SecItemUpdate(request as CFDictionary, attributes as CFDictionary)
         if status == errSecSuccess { return true }
-        guard status == errSecItemNotFound else { return false }
+        if status != errSecItemNotFound {
+            SecItemDelete(request as CFDictionary)
+        }
         var item = request
         item[kSecValueData as String] = data
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -164,9 +179,10 @@ enum RememberedLogin {
     }
 
     static func clear(user: String) {
-        guard !user.isEmpty else { return }
-        SecItemDelete(query(key(for: user)) as CFDictionary)
-        if read(account: Net.server)?.user == user {
+        let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        SecItemDelete(query(key(for: trimmed)) as CFDictionary)
+        if read(account: Net.server)?.user == trimmed {
             SecItemDelete(query(Net.server) as CFDictionary)
         }
     }

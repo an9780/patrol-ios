@@ -1,7 +1,7 @@
 import SwiftUI
 
 private struct ProductionBoardPayloadError: LocalizedError {
-    var errorDescription: String? { "后台返回的看板数据格式无法读取" }
+    var errorDescription: String? { "看板数据格式异常，请稍后重试" }
 }
 
 enum ProductionBoardKind: String, CaseIterable, Identifiable {
@@ -159,7 +159,7 @@ struct ProductionBoardGroup: Identifiable {
             if label.contains("瞬时") || label.contains("实时") {
                 return candidates.first(where: { $0.name.contains("出水") && $0.name.contains("瞬时") })?.pointId
                     ?? candidates.first(where: { $0.name.contains("瞬时") })?.pointId
-                    ?? candidates.first(where: { $0.name.contains("流量") })?.pointId
+                    ?? candidates.first(where: { $0.name.contains("流量") && !$0.name.contains("累计") })?.pointId
             }
             return nil
         }
@@ -210,12 +210,11 @@ struct ProductionBoardScreen: View {
     @State private var loadID = UUID()
     @State private var selectedHistory: HistoryTarget?
     @State private var lastLoadedKey = ""
-    @State private var lastForegroundRefresh = 0
 
     var body: some View {
         VStack(spacing: 0) {
             if embedded {
-                BlueHeader(title: "生产监视", trailing: app.orgUnits.count > 1 ? AnyView(unitSwitchMenu) : nil)
+                BlueHeader(title: "生产监视", leading: app.orgUnits.count > 1 ? AnyView(unitSwitchMenu) : nil)
             } else {
                 BlueHeader(title: "生产看板", back: { dismiss() })
             }
@@ -223,6 +222,8 @@ struct ProductionBoardScreen: View {
                 ForEach(ProductionBoardKind.allCases) { item in Text(item.rawValue).tag(item) }
             }
             .pickerStyle(.segmented)
+            .labelsHidden()
+            .accessibilityLabel("看板类型")
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .onChange(of: kind) { _ in Haptics.selection() }
@@ -233,72 +234,90 @@ struct ProductionBoardScreen: View {
             }
             List {
                 if !app.unit.isEmpty {
-                    HStack(spacing: 10) {
-                        Image(systemName: app.isAggregateUnit ? "building.2.fill" : "building.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(C.bar)
-                            .frame(width: 32, height: 32)
-                            .background(C.bar.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(app.isAggregateUnit ? "当前管辖单位" : "当前厂区")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            HStack(spacing: 6) {
-                                Text(app.unitName)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
-                                    Text(badge)
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(C.bar)
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(C.bar.opacity(0.10), in: Capsule())
+                    Section {
+                        HStack(spacing: 10) {
+                            AdaptiveIconBadge(
+                                content: .symbol(app.isAggregateUnit ? "building.2.fill" : "building.fill"),
+                                accent: C.bar,
+                                size: 34,
+                                cornerRatio: 0.28
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(app.isAggregateUnit ? "当前管辖单位" : "当前厂区")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                HStack(spacing: 6) {
+                                    Text(app.unitName)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
+                                        Text(badge)
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(C.bar)
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(C.bar.opacity(0.11), in: Capsule())
+                                    }
                                 }
                             }
+                            Spacer()
                         }
-                        Spacer()
+                        .padding(.vertical, 2)
+                    } footer: {
+                        if kind == .flow && !loading && !groups.isEmpty {
+                            Text(snapshot
+                                 ? "下方为当前厂区实时水量测点，点击可查上方所选时段的历史曲线与累计差值。"
+                                 : "「水量概况」为当前汇总（不随上方日期变化）；点击带箭头的测点可查所选时段历史曲线与累计差值。")
+                        }
                     }
-                    .padding(.vertical, 2)
+                    .listRowBackground(C.surface)
                 }
                 if loading && groups.isEmpty {
-                    HStack {
-                        Spacer()
-                        ProgressView("正在读取看板数据")
-                        Spacer()
+                    Section {
+                        HStack {
+                            Spacer()
+                            ProgressView("正在读取看板数据…")
+                                .font(.footnote)
+                            Spacer()
+                        }
+                        .padding(.vertical, 16)
                     }
-                    .padding(.vertical, 16)
+                    .listRowBackground(C.surface)
                 } else if let message {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(message).foregroundStyle(.secondary)
-                        Button("重试") { Task { await load() } }
-                            .buttonStyle(.bordered)
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(message).foregroundStyle(.secondary)
+                            Button("重试") { Task { await load() } }
+                                .buttonStyle(.bordered)
+                                .tint(C.bar)
+                        }
                     }
+                    .listRowBackground(C.surface)
                 } else if !loading && groups.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(kind == .flow ? "当前厂区暂未返回水量数据" : "当前厂区暂未返回\(kind.rawValue)数据")
-                            .foregroundStyle(.secondary)
-                        Button("重试") { Task { await load() } }
-                            .buttonStyle(.bordered)
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(kind == .flow ? "当前厂区暂无水量数据" : "当前厂区暂无\(kind.rawValue)数据")
+                                .foregroundStyle(.secondary)
+                            Button("重试") { Task { await load() } }
+                                .buttonStyle(.bordered)
+                                .tint(C.bar)
+                        }
                     }
-                }
-                if kind == .flow && !loading && !groups.isEmpty {
-                    Text(snapshot
-                         ? "下方为当前厂区实时水量测点，点击可查上方所选时段的历史曲线与累计差值。"
-                         : "「水量概况」为后台当前汇总（不随上方日期变化）；点击任意带箭头的测点可查所选时段历史曲线与累计差值。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    .listRowBackground(C.surface)
                 }
                 ForEach(groups) { group in
                     Section(group.title) {
                         ForEach(group.rows) { row in
                             if let pointID = row.pointID {
                                 Button {
+                                    Haptics.selection()
                                     let iv = kind == .flow ? historyInterval : nil
                                     if embedded {
-                                        app.pushRoot(.pointHistory(id: pointID, name: row.label, interval: iv))
+                                        app.pushRootView {
+                                            PointHistoryScreen(pointId: pointID, pointName: row.label, initialInterval: iv)
+                                        }
                                     } else {
                                         selectedHistory = HistoryTarget(
                                             pointID: pointID,
@@ -307,36 +326,61 @@ struct ProductionBoardScreen: View {
                                         )
                                     }
                                 } label: {
-                                    HStack(spacing: 8) {
+                                    HStack(spacing: 9) {
+                                        PlantReadingIcon(name: row.label, size: 26)
                                         Text(row.label)
-                                            .font(.system(size: 15.5, weight: .medium))
+                                            .font(.system(size: 15, weight: .medium))
                                             .foregroundStyle(C.text)
-                                        Spacer(minLength: 12)
-                                        Text(row.value)
-                                            .font(.system(size: 16.5, weight: .semibold))
-                                            .monospacedDigit()
-                                            .foregroundStyle(C.text)
-                                            .multilineTextAlignment(.trailing)
+                                        Spacer(minLength: 10)
+                                        PlantReadingValue(
+                                            name: row.label,
+                                            value: row.value,
+                                            digital: false,
+                                            valueColor: C.text,
+                                            numberSize: 15.5,
+                                            unitSize: 11.5,
+                                            numberWeight: .semibold
+                                        )
+                                        .fixedSize(horizontal: true, vertical: false)
                                         Image(systemName: "chevron.right")
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(.tertiary)
                                     }
-                                    .frame(minHeight: 36)
+                                    .frame(minHeight: 38)
                                     .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
                             } else {
-                                workOrderValue(row.label, row.value)
+                                HStack(spacing: 9) {
+                                    PlantReadingIcon(name: row.label, size: 26)
+                                    Text(row.label)
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(C.text)
+                                    Spacer(minLength: 8)
+                                    PlantReadingValue(
+                                        name: row.label,
+                                        value: row.value,
+                                        digital: false,
+                                        valueColor: (row.value.isEmpty || row.value == "—") ? C.sub : C.text,
+                                        numberSize: 15.5,
+                                        unitSize: 11.5,
+                                        numberWeight: .semibold
+                                    )
+                                    .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .frame(minHeight: 38)
+                                .listRowSeparatorTint(Color(uiColor: .separator))
                             }
                         }
                     }
+                    .listRowBackground(C.surface)
                 }
                 if kind == .flow && !loading && !groups.isEmpty {
                     let hasHistoryPoints = groups.flatMap(\.rows).contains { $0.pointID != nil }
                     if !hasHistoryPoints {
                         Section("历史曲线") {
-                            Text("后台未提供水量历史曲线的测点。").font(.footnote).foregroundStyle(.secondary)
+                            Text("暂未配置可查看历史曲线的水量测点").font(.footnote).foregroundStyle(.secondary)
                         }
+                        .listRowBackground(C.surface)
                     }
                 }
             }
@@ -349,22 +393,21 @@ struct ProductionBoardScreen: View {
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .background {
-            if !embedded {
-                Color.clear
-                    .push(item: $selectedHistory) { target in
-                        PointHistoryScreen(pointId: target.pointID, pointName: target.label, initialInterval: target.interval)
-                    }
-            }
+            Color.clear
+                .push(item: $selectedHistory) { target in
+                    PointHistoryScreen(pointId: target.pointID, pointName: target.label, initialInterval: target.interval)
+                        .environmentObject(app)
+                        .hideTabBar()
+                }
         }
         .task(id: [app.unit, kind.rawValue, fromDay, throughDay, String(app.foregroundRefresh)]) {
             let key = "\(app.unit)|\(kind.rawValue)|\(fromDay)|\(throughDay)|\(app.foregroundRefresh)"
             if !groups.isEmpty && message == nil && lastLoadedKey == key { return }
-            let foregroundOnly = app.foregroundRefresh != lastForegroundRefresh
-                && lastLoadedKey.hasPrefix("\(app.unit)|\(kind.rawValue)|\(fromDay)|\(throughDay)|")
-                && !groups.isEmpty
-            lastForegroundRefresh = app.foregroundRefresh
-            lastLoadedKey = key
-            await load(quiet: foregroundOnly)
+            let keepVisible = !groups.isEmpty && lastLoadedKey.hasPrefix("\(app.unit)|\(kind.rawValue)|")
+            await load(quiet: keepVisible)
+            if !Task.isCancelled && message == nil {
+                lastLoadedKey = key
+            }
         }
     }
 
@@ -386,15 +429,18 @@ struct ProductionBoardScreen: View {
             }
         } label: {
             HeaderGlassPill(subtlePillOnLegacy: true) {
-                HStack(spacing: 4) {
-                    Text("切换单位").font(.caption.weight(.medium))
-                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                HStack(spacing: 3) {
+                    Text(app.unitName)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
                 }
                 .foregroundColor(.white)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 6)
             }
-            .frame(minHeight: 44)
+            .frame(maxWidth: 112, minHeight: 44, alignment: .leading)
         }
     }
 
@@ -463,6 +509,7 @@ struct ProductionBoardScreen: View {
                 let flowReadings = plantReadings?[.flow] ?? []
                 if !visualGroups.isEmpty {
                     groups = ProductionBoardGroup.enrichFlowGroups(visualGroups, with: flowReadings)
+                    snapshot = false
                     return
                 }
                 if let readings = plantReadings {
@@ -476,6 +523,8 @@ struct ProductionBoardScreen: View {
                 if let visualError {
                     throw visualError
                 }
+                groups = []
+                snapshot = false
                 return
             }
             let result: [ProductionBoardGroup]
@@ -494,6 +543,7 @@ struct ProductionBoardScreen: View {
                 try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
             } else {
                 groups = result
+                snapshot = false
                 if result.isEmpty { message = qualityReadError }
             }
         } catch {

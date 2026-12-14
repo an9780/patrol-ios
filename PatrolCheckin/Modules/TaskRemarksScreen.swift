@@ -21,6 +21,8 @@ enum TaskRemarksScreen {
 
 struct TaskRemarksDialog: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let recordId: String
     @Binding var isPresented: Bool
     var onSaved: () -> Void = {}
@@ -55,6 +57,10 @@ struct TaskRemarksDialog: View {
                 .dismissKeyboardOnDrag()
             }
         }
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) {
+            requestDismiss()
+        }
         .keyboardDoneToolbar()
         .onAppear {
             let loaded = TaskRemarksScreen.draft(userID: Net.shared.userid, unit: app.unit, recordID: recordId)
@@ -71,33 +77,26 @@ struct TaskRemarksDialog: View {
 
     @ViewBuilder
     private var dialogBody: some View {
+        let isCompact = verticalSizeClass == .compact
+        let editorMinH: CGFloat = isCompact ? 86 : 136
+        let editorMaxH: CGFloat = isCompact ? 120 : 188
         let card = VStack(spacing: 14) {
-            HStack {
-                Text("任务备注")
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                Spacer()
-                Button {
-                    requestDismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭")
-            }
-            .padding(.trailing, -10)
+            Text("任务备注")
+                .font(.headline)
+                .foregroundStyle(C.text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityAddTraits(.isHeader)
 
             ZStack(alignment: .topLeading) {
-                remarksEditor
+                TextEditor(text: $remarks)
+                    .focused($editorFocused)
+                    .hideScrollBackground()
                     .font(.system(size: 15))
-                    .foregroundColor(.primary)
+                    .foregroundColor(C.text)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
-                    .frame(minHeight: 144, maxHeight: 188)
+                    .frame(minHeight: editorMinH, maxHeight: editorMaxH)
+                    .accessibilityLabel("任务备注")
                 if remarks.isEmpty {
                     Text("填写任务备注或未巡检说明…")
                         .font(.system(size: 15))
@@ -105,34 +104,27 @@ struct TaskRemarksDialog: View {
                         .padding(.horizontal, 15)
                         .padding(.vertical, 16)
                         .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }
             .background(C.cardBg,
                         in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(C.cardHairline, lineWidth: 0.6)
+                    .strokeBorder(C.controlBorder, lineWidth: 0.65)
             )
 
-            AdaptiveGlassContainer(spacing: 10) {
-                HStack(spacing: 10) {
-                    Button {
-                        requestDismiss()
-                    } label: {
-                        Text("取消")
-                            .font(.subheadline.weight(.medium))
-                            .frame(maxWidth: .infinity, minHeight: 32)
+            Group {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(spacing: 8) {
+                        saveButton
+                        cancelButton
                     }
-                    .adaptiveGlassButton(prominent: false)
-
-                    Button {
-                        save()
-                    } label: {
-                        Text("保存备注")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 32)
+                } else {
+                    HStack(spacing: 10) {
+                        cancelButton
+                        saveButton
                     }
-                    .adaptiveGlassButton(prominent: true, tint: C.bar)
                 }
             }
         }
@@ -152,16 +144,58 @@ struct TaskRemarksDialog: View {
         }
     }
 
-    @ViewBuilder
-    private var remarksEditor: some View {
-        if #available(iOS 16.0, *) {
-            TextEditor(text: $remarks)
-                .focused($editorFocused)
-                .scrollContentBackground(.hidden)
-        } else {
-            TextEditor(text: $remarks)
-                .focused($editorFocused)
+    private var cancelButton: some View {
+        Button {
+            requestDismiss()
+        } label: {
+            if #available(iOS 26.0, *) {
+                Text("取消")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(Color(uiColor: .secondarySystemFill), in: Capsule())
+                    .contentShape(Capsule())
+            } else {
+                Text("取消")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(C.text)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(
+                        C.cardBg,
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(C.controlBorder, lineWidth: 0.65)
+                    )
+            }
         }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+    }
+
+    private var saveButton: some View {
+        Button {
+            save()
+        } label: {
+            if #available(iOS 26.0, *) {
+                Text("保存备注")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(C.bar, in: Capsule())
+                    .contentShape(Capsule())
+            } else {
+                Text("保存备注")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(
+                        C.bar,
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    )
+            }
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
     }
 
     private func handleBackdropTap() {
@@ -174,7 +208,9 @@ struct TaskRemarksDialog: View {
     }
 
     private func requestDismiss() {
-        if remarks != initialRemarks {
+        let trimmedNow = remarks.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedInitial = initialRemarks.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedNow != trimmedInitial {
             editorFocused = false
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
             confirmDiscard = true
@@ -192,11 +228,19 @@ struct TaskRemarksDialog: View {
     }
 
     private func save() {
+        editorFocused = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        TaskRemarksScreen.saveDraft(remarks, userID: Net.shared.userid, unit: app.unit, recordID: recordId)
+        guard !recordId.isEmpty else {
+            app.show("当前任务缺少编号，无法保存备注", style: .error)
+            return
+        }
+        let isCleared = remarks.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let textToSave = isCleared ? "" : remarks
+        remarks = textToSave
+        TaskRemarksScreen.saveDraft(textToSave, userID: Net.shared.userid, unit: app.unit, recordID: recordId)
         Haptics.success()
         onSaved()
-        app.show(remarks.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "备注已清空" : "备注已保存")
+        app.show(isCleared ? "备注已清空" : "备注已保存", style: .success)
         withAnimation(.easeInOut(duration: 0.18)) {
             isPresented = false
         }

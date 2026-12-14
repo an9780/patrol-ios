@@ -56,6 +56,14 @@ struct OrgUnit: Identifiable, Hashable, Codable {
     let depth: Int
     let hasChildren: Bool
 
+    init(id: String, name: String, type: String, depth: Int, hasChildren: Bool = false) {
+        self.id = id
+        self.name = name
+        self.type = type
+        self.depth = depth
+        self.hasChildren = hasChildren
+    }
+
     var normalizedType: String {
         type.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
     }
@@ -129,6 +137,8 @@ final class FormStore: ObservableObject {
     @Published var values: [String: String] = [:]
     @Published var photos: [UIImage] = []
     @Published var options: [String: [FormOption]] = [:]
+    @Published var loadedOptionFields: Set<String> = []
+    @Published var failedOptionFields: Set<String> = []
     @Published var loading = false
     @Published var submitting = false
     @Published var error: String?
@@ -137,6 +147,7 @@ final class FormStore: ObservableObject {
     /// 加载某个 picker 字段的选项
     func loadOptions(field: String, path: String, params: [String: String],
                      idKey: String = "id", nameKey: String = "name") async {
+        failedOptionFields.remove(field)
         do {
             let raw = try await Net.shared.query(path, params)
             try Task.checkCancellation()
@@ -155,8 +166,10 @@ final class FormStore: ObservableObject {
                 guard !id.isEmpty else { return nil }
                 return FormOption(id: id, name: name.isEmpty ? id : name)
             }
+            loadedOptionFields.insert(field)
         } catch {
             if !Task.isCancelled && !(error is CancellationError) {
+                failedOptionFields.insert(field)
                 self.error = error.localizedDescription
             }
         }
@@ -167,11 +180,13 @@ final class FormStore: ObservableObject {
 
     func validate(_ fields: [FormField]) -> Bool {
         for f in fields where f.required {
-            if value(f.key).trimmingCharacters(in: .whitespaces).isEmpty {
-                error = "请填写「\(f.label)」"
+            if value(f.key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let verb = (f.kind == .picker || f.kind == .date) ? "请选择" : "请填写"
+                error = "\(verb)「\(f.label)」"
                 return false
             }
         }
+        error = nil
         return true
     }
 }
@@ -183,11 +198,6 @@ struct FormView: View {
     var allowPhotos: Bool = true
     var onSubmit: () async -> Bool
 
-    private enum PhotoSource: Identifiable {
-        case camera, library
-        var id: Self { self }
-    }
-
     private struct PhotoReviewPresentation: Identifiable {
         let id = UUID()
         let mode: WeChatPhotoReviewSheet.Mode
@@ -195,9 +205,15 @@ struct FormView: View {
         let initialIndex: Int
     }
 
-    @State private var photoSource: PhotoSource?
+    @State private var showCamera = false
+    @State private var showLibrary = false
+    @State private var photoPickerDismissed = true
     @State private var pendingBatchReview: [UploadPhotoDraft]?
     @State private var reviewPresentation: PhotoReviewPresentation?
+
+    private var hasDraftInput: Bool {
+        !store.photos.isEmpty || store.values.values.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
 
     var body: some View {
         ScrollView {
@@ -209,96 +225,102 @@ struct FormView: View {
                 if allowPhotos {
                     photoBlock
                 }
-
-                VStack(spacing: 8) {
-                    Button {
-                        Task {
-                            guard store.validate(fields) else { return }
-                            store.submitting = true
-                            let ok = await onSubmit()
-                            store.submitting = false
-                            if ok {
-                                Haptics.success()
-                                store.done = true
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 8) {
-                            if store.submitting { ProgressView().tint(.white) }
-                            Text(store.submitting ? "提交中…" : submitTitle)
-                                .font(.body.weight(.semibold))
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 34)
-                    }
-                    .adaptiveGlassButton(prominent: true, tint: C.bar)
-                    .controlSize(.large)
-                    .disabled(store.submitting)
-
-                    if let e = store.error {
-                        Text(e).font(.caption).foregroundColor(.red)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .padding(12)
-                .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(C.cardHairline, lineWidth: 0.6)
-                )
             }
             .padding(12)
+            .disabled(store.submitting)
         }
         .softScrollEdges(.vertical)
+        .dismissKeyboardOnDrag()
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .keyboardDoneToolbar()
-        .sheet(item: $photoSource, onDismiss: {
-            presentPendingReviewIfReady()
-        }) { source in
-            if source == .camera {
-                SingleCameraDraftPicker(quality: 0.75) { draft in
-                    if let draft { queueReview([draft]) }
-                }
-            } else {
-                OrderedPhotoLibraryPicker(selectionLimit: 0, quality: 0.75) { imported in
-                    if !imported.isEmpty { queueReview(imported) }
+        .navigationPopGuard(disableEdgePop: store.submitting || hasDraftInput)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            WorkOrderSubmitBar(
+                title: submitTitle,
+                busy: store.submitting,
+                disabled: store.submitting,
+                notice: store.error,
+                noticeIsError: true
+            ) {
+                Task {
+                    guard !store.submitting else { return }
+                    guard store.validate(fields) else {
+                        Haptics.warning()
+                        return
+                    }
+                    store.submitting = true
+                    defer { store.submitting = false }
+                    let ok = await onSubmit()
+                    if ok {
+                        Haptics.success()
+                        store.done = true
+                    } else {
+                        Haptics.error()
+                    }
                 }
             }
         }
-        .fullScreenCover(item: $reviewPresentation) { presentation in
-            WeChatPhotoReviewSheet(
-                mode: presentation.mode,
-                drafts: presentation.drafts,
-                initialIndex: presentation.initialIndex,
-                confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
-                onUpdate: { updated in
-                    if presentation.mode == .browseExisting {
-                        store.photos = updated.map(\.image)
+        .keyboardDoneToolbar()
+        .background {
+            Color.clear
+                .fullScreenCover(isPresented: $showCamera, onDismiss: {
+                    photoPickerDismissed = true
+                    presentPendingReviewIfReady()
+                }) {
+                    SingleCameraDraftPicker(quality: 0.75) { draft in
+                        if let draft { queueReview([draft]) }
                     }
-                },
-                onConfirm: { finalDrafts in
-                    if presentation.mode == .confirmBatch {
-                        store.photos.append(contentsOf: finalDrafts.map(\.image))
-                    } else {
-                        store.photos = finalDrafts.map(\.image)
-                    }
-                    reviewPresentation = nil
-                },
-                onCancel: {
-                    reviewPresentation = nil
+                    .ignoresSafeArea()
                 }
-            )
+        }
+        .background {
+            Color.clear
+                .sheet(isPresented: $showLibrary, onDismiss: {
+                    photoPickerDismissed = true
+                    presentPendingReviewIfReady()
+                }) {
+                    OrderedPhotoLibraryPicker(selectionLimit: 0, quality: 0.75) { imported in
+                        if !imported.isEmpty { queueReview(imported) }
+                    }
+                }
+        }
+        .background {
+            Color.clear
+                .fullScreenCover(item: $reviewPresentation) { presentation in
+                    WeChatPhotoReviewSheet(
+                        mode: presentation.mode,
+                        drafts: presentation.drafts,
+                        initialIndex: presentation.initialIndex,
+                        confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
+                        onUpdate: { updated in
+                            if presentation.mode == .browseExisting {
+                                store.photos = updated.map(\.image)
+                            }
+                        },
+                        onConfirm: { finalDrafts in
+                            if presentation.mode == .confirmBatch {
+                                store.photos.append(contentsOf: finalDrafts.map(\.image))
+                            } else {
+                                store.photos = finalDrafts.map(\.image)
+                            }
+                            reviewPresentation = nil
+                        },
+                        onCancel: {
+                            reviewPresentation = nil
+                        }
+                    )
+                }
         }
     }
 
     private func queueReview(_ batch: [UploadPhotoDraft]) {
         pendingBatchReview = batch
-        if photoSource == nil {
+        if !showCamera && !showLibrary && photoPickerDismissed {
             presentPendingReviewIfReady()
         }
     }
 
     private func presentPendingReviewIfReady() {
-        guard photoSource == nil, reviewPresentation == nil,
+        guard !showCamera, !showLibrary, photoPickerDismissed, reviewPresentation == nil,
               let batch = pendingBatchReview, !batch.isEmpty else { return }
         pendingBatchReview = nil
         reviewPresentation = PhotoReviewPresentation(mode: .confirmBatch, drafts: batch, initialIndex: 0)
@@ -308,8 +330,11 @@ struct FormView: View {
     private func fieldView(_ f: FormField) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 3) {
-                Text(f.label).font(.system(size: 12)).foregroundColor(C.sub)
-                if f.required { Text("*").font(.system(size: 12)).foregroundColor(.red) }
+                Text(f.label).font(.caption.weight(.medium)).foregroundColor(C.sub)
+                if f.required {
+                    Text("*").font(.caption.weight(.bold)).foregroundColor(C.dangerRed)
+                        .accessibilityLabel("必填")
+                }
             }
 
             switch f.kind {
@@ -325,7 +350,7 @@ struct FormView: View {
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(C.cardHairline, lineWidth: 0.6)
+                            .strokeBorder(C.controlBorder, lineWidth: 0.65)
                     )
 
             case .multiline:
@@ -333,12 +358,15 @@ struct FormView: View {
                     TextEditor(text: Binding(get: { store.value(f.key) },
                                              set: { store.set(f.key, $0) }))
                         .font(.system(size: 15)).frame(minHeight: 92)
+                        .hideScrollBackground()
                         .padding(8)
+                        .accessibilityLabel(f.label)
                     if store.value(f.key).isEmpty {
                         Text(f.placeholder).font(.system(size: 15))
-                            .foregroundColor(C.sub.opacity(0.6))
+                            .foregroundColor(C.sub.opacity(0.65))
                             .padding(.horizontal, 14).padding(.vertical, 14)
                             .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
                 }
                 .background(
@@ -347,83 +375,136 @@ struct FormView: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(C.cardHairline, lineWidth: 0.6)
+                        .strokeBorder(C.controlBorder, lineWidth: 0.65)
                 )
 
             case .picker:
-                let opts = store.options[f.key] ?? []
+                let opts = store.options[f.key] ?? f.options
+                let selectedName = store.value(f.key + "_name")
+                let emptyHint: String = {
+                    if store.failedOptionFields.contains(f.key) { return "选项加载失败" }
+                    if store.loadedOptionFields.contains(f.key) || !f.options.isEmpty { return "暂无可选项" }
+                    return "加载中…"
+                }()
                 Menu {
-                    ForEach(opts) { o in
-                        Button(o.name) { store.set(f.key, o.id); store.set(f.key + "_name", o.name) }
+                    if opts.isEmpty {
+                        Text(emptyHint)
+                    } else {
+                        ForEach(opts) { o in
+                            Button {
+                                Haptics.selection()
+                                store.set(f.key, o.id)
+                                store.set(f.key + "_name", o.name)
+                            } label: {
+                                if store.value(f.key) == o.id {
+                                    Label(o.name, systemImage: "checkmark")
+                                } else {
+                                    Text(o.name)
+                                }
+                            }
+                        }
                     }
                 } label: {
                     HStack {
-                        Text(store.value(f.key + "_name").isEmpty
-                             ? (opts.isEmpty ? "加载中…" : "请选择")
-                             : store.value(f.key + "_name"))
+                        Text(selectedName.isEmpty
+                             ? (opts.isEmpty ? emptyHint : "请选择")
+                             : selectedName)
                             .font(.system(size: 15))
-                            .foregroundColor(store.value(f.key + "_name").isEmpty ? C.sub : C.text)
+                            .foregroundColor(selectedName.isEmpty ? C.sub : C.text)
                         Spacer()
-                        Image(systemName: "chevron.down").font(.system(size: 12)).foregroundColor(C.sub)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(C.sub)
+                            .accessibilityHidden(true)
                     }
-                    .padding(.horizontal, 12).padding(.vertical, 11)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
                     .background(
                         C.cardBg,
                         in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(C.cardHairline, lineWidth: 0.6)
+                            .strokeBorder(C.controlBorder, lineWidth: 0.65)
                     )
                 }
+                .accessibilityLabel(f.label)
+                .accessibilityValue(selectedName.isEmpty ? "未选择" : selectedName)
 
             case .date:
-                BusinessDateButton(title: f.label, date: store.value(f.key).isEmpty ? nil : FormView.parseDate(store.value(f.key))) {
-                    store.set(f.key, FormView.formatDate($0))
+                HStack(spacing: 8) {
+                    Image(systemName: "calendar")
+                        .font(.subheadline)
+                        .foregroundStyle(C.sub)
+                        .accessibilityHidden(true)
+                    BusinessDateButton(title: f.label, date: store.value(f.key).isEmpty ? nil : FormView.parseDate(store.value(f.key))) {
+                        store.set(f.key, FormView.formatDate($0))
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
                 }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(
+                    C.cardBg,
+                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(C.controlBorder, lineWidth: 0.65)
+                )
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
-        .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(C.cardHairline, lineWidth: 0.6)
-        )
+        .elevatedCard(cornerRadius: 14)
     }
 
     private var photoBlock: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("现场照片").font(.system(size: 12)).foregroundColor(C.sub)
+            Text("现场照片").font(.caption.weight(.medium)).foregroundColor(C.sub)
             if store.photos.isEmpty {
                 HStack(spacing: 10) {
-                    Button { photoSource = .camera } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: "camera.fill").font(.system(size: 20))
-                            Text("拍照").font(.system(size: 11))
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                        Button {
+                            photoPickerDismissed = false
+                            showCamera = true
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: "camera.fill").font(.system(size: 20)).foregroundStyle(C.bar)
+                                Text("拍照").font(.caption.weight(.medium)).foregroundStyle(C.bodyText)
+                            }
+                            .frame(maxWidth: .infinity).padding(.vertical, 18)
+                            .background(C.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(C.controlBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
+                            )
                         }
-                        .frame(maxWidth: .infinity).padding(.vertical, 18)
-                        .background(C.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(C.cardBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
-                        )
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+                        .accessibilityLabel("拍摄现场照片")
                     }
-                    .buttonStyle(.plain)
 
-                    Button { photoSource = .library } label: {
+                    Button {
+                        photoPickerDismissed = false
+                        showLibrary = true
+                    } label: {
                         VStack(spacing: 4) {
-                            Image(systemName: "photo.on.rectangle").font(.system(size: 20))
-                            Text("相册").font(.system(size: 11))
+                            Image(systemName: "photo.on.rectangle").font(.system(size: 20)).foregroundStyle(C.bar)
+                            Text("相册").font(.caption.weight(.medium)).foregroundStyle(C.bodyText)
                         }
                         .frame(maxWidth: .infinity).padding(.vertical, 18)
                         .background(C.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(C.cardBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
+                                .strokeBorder(C.controlBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+                    .accessibilityLabel("从相册选择照片")
                 }
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -441,48 +522,62 @@ struct FormView: View {
                                     Image(uiImage: img).resizable().scaledToFill()
                                         .frame(width: 84, height: 84)
                                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(C.controlBorder, lineWidth: 0.6)
+                                        )
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("预览并编辑第 \(idx + 1) 张照片")
 
                                 Button {
+                                    Haptics.light()
                                     if store.photos.indices.contains(idx) { store.photos.remove(at: idx) }
                                 } label: {
-                                    Image(systemName: "xmark.circle.fill")
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 10, weight: .bold))
                                         .foregroundColor(.white)
-                                        .background(Circle().fill(Color.black.opacity(0.55)))
-                                        .padding(4)
+                                        .frame(width: 22, height: 22)
+                                        .background(Color.black.opacity(0.72), in: Circle())
+                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.8))
+                                        .frame(width: 36, height: 36, alignment: .topTrailing)
+                                        .padding(2)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel("删除第 \(idx + 1) 张照片")
                             }
                         }
                         Menu {
                             if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                                Button { photoSource = .camera } label: { Label("拍照", systemImage: "camera") }
+                                Button {
+                                    photoPickerDismissed = false
+                                    showCamera = true
+                                } label: { Label("拍照", systemImage: "camera") }
                             }
-                            Button { photoSource = .library } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
+                            Button {
+                                photoPickerDismissed = false
+                                showLibrary = true
+                            } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
                         } label: {
                             Image(systemName: "plus")
-                                .font(.system(size: 22, weight: .semibold)).foregroundColor(C.blue)
+                                .font(.system(size: 22, weight: .semibold)).foregroundColor(C.bar)
                                 .frame(width: 84, height: 84)
                                 .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(C.cardBorder, lineWidth: 0.8)
+                                        .strokeBorder(C.controlBorder, lineWidth: 0.8)
                                 )
                         }
+                        .accessibilityLabel("添加照片")
                     }
                 }
-                Text("共 \(store.photos.count) 张（点图可编辑）").font(.system(size: 11)).foregroundColor(C.sub)
+                Text("共 \(store.photos.count) 张（点图可编辑）").font(.caption).foregroundColor(C.sub)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
-        .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(C.cardHairline, lineWidth: 0.6)
-        )
+        .elevatedCard(cornerRadius: 14)
     }
 
     private static let dateParser: DateFormatter = {

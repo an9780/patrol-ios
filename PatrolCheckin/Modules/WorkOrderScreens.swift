@@ -85,10 +85,20 @@ struct FaultDetailScreen: View {
                     let remark = PlantReadingValue.clean(Net.str(report.raw, "remark"))
                     if !remark.isEmpty { workOrderValue("备注", remark) }
                 }
+                .listRowBackground(C.surface)
                 WorkOrderAttachments(masterID: report.id, abnormal: true, mayDelete: mayDeleteAttachments)
                 Section("生成缺陷") {
                     Button { activeSheet = .fault } label: {
-                        workOrderValue("故障库", fault?.name ?? "选填")
+                        HStack(spacing: 6) {
+                            Text("故障库").foregroundStyle(.primary)
+                            Spacer(minLength: 4)
+                            Text(fault?.name ?? "选填")
+                                .foregroundColor(fault != nil ? C.text : C.sub)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
                     }
                     if fault != nil {
                         Button("清除故障条目", role: .destructive) { fault = nil }
@@ -99,26 +109,49 @@ struct FaultDetailScreen: View {
                     LabeledContentRow("计划完成日期") {
                         BusinessDateButton(title: "计划完成日期", date: due) { due = $0 }
                     }
-                    TextField("计划费用", text: $cost).keyboardType(.decimalPad)
-                    Button(solver?.name ?? "选择接收人") { activeSheet = .solver }
-                    Button("选本人") { chosenSolver = nil }
-                        .disabled(app.currentUserOption == nil)
+                    LabeledContentRow("计划费用（元）") {
+                        TextField("0", text: $cost).keyboardType(.decimalPad)
+                    }
+                    Button { activeSheet = .solver } label: {
+                        HStack(spacing: 6) {
+                            Text("接收人").foregroundStyle(.primary)
+                            Spacer(minLength: 4)
+                            Text(solver?.name ?? "选择接收人")
+                                .foregroundColor(solver != nil ? C.text : C.sub)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    if chosenSolver != nil, app.currentUserOption != nil {
+                        Button("选本人") { chosenSolver = nil }
+                    }
                 }
+                .listRowBackground(C.surface)
                 .disabled(busy)
-                if let message { Text(message).font(.footnote).foregroundStyle(.red) }
             }
             .hideScrollBackground()
-        .background(C.bg)
-        .softScrollEdges(.bottom)
+            .background(C.bg)
+            .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                workOrderSubmit("生成缺陷", busy: busy) { Task { await createDefect() } }
-                    .disabled(solver == nil || busy)
+                WorkOrderSubmitBar(
+                    title: "生成缺陷",
+                    busy: busy,
+                    busyTitle: "生成中…",
+                    disabled: solver == nil || busy,
+                    notice: message ?? (solver == nil ? "请先选择接收人" : nil),
+                    noticeIsError: message != nil
+                ) {
+                    Task { await createDefect() }
+                }
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .keyboardDoneToolbar()
+        .navigationPopGuard(disableEdgePop: busy || !cost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || fault != nil)
         .task {
             userDirectory.learn(from: [report.raw])
             await userDirectory.ensureLoaded()
@@ -136,8 +169,8 @@ struct FaultDetailScreen: View {
     private func createDefect() async {
         guard !busy, let solver, !solver.id.isEmpty else { return }
         let amount = cost.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsedAmount = Decimal(string: amount.isEmpty ? "0" : amount, locale: Locale(identifier: "en_US_POSIX")),
-              parsedAmount >= 0 else {
+        guard let parsedAmount = parseNonNegativeDecimal(amount) else {
+            Haptics.warning()
             message = "请输入有效的计划费用"
             return
         }
@@ -168,6 +201,7 @@ struct FaultDetailScreen: View {
             onChanged()
             dismiss()
         } catch {
+            Haptics.error()
             message = error.localizedDescription
         }
     }
@@ -238,6 +272,7 @@ struct FaultAuditScreen: View {
     @State private var claimedBy = ""
     @State private var loadError: String?
     @State private var actionError: String?
+    @State private var pendingTransfer: FormOption?
     @State private var transfer: FormOption?
     @State private var routeOptions: [[String: Any]] = []
     @State private var selectedRoute = ""
@@ -258,6 +293,7 @@ struct FaultAuditScreen: View {
     @State private var fieldValues: [Int: String] = [:]
     @State private var selectedHandler: FormOption?
     @State private var activeSheet: ActiveSheet?
+    @State private var showCamera = false
     @State private var photoSheetDismissed = true
     @State private var importingAttachments = false
     @State private var importingPhotoCount = 0
@@ -269,6 +305,7 @@ struct FaultAuditScreen: View {
     @State private var reviewPresentation: PhotoReviewPresentation?
     @State private var uploadedCount = 0
     @State private var choosingParts = false
+    @State private var choosingRepairItems = false
     @State private var flow: [WorkOrderFlowEntry] = []
     @State private var flowError: String?
     @State private var loadedOrderID = ""
@@ -286,8 +323,20 @@ struct FaultAuditScreen: View {
     }
 
     private enum ActiveSheet: String, Identifiable {
-        case transfer, handler, camera, library
+        case transfer, handler, library
         var id: Self { self }
+    }
+
+    private var hasDraftInput: Bool {
+        !outcome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !materials.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !opinion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !evaluationOpinion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !actualCost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !attachments.isEmpty
+            || !photos.isEmpty
+            || staffRating > 0
+            || resultRating > 0
     }
 
     private var task: [String: Any] { Net.dict(order.raw["task"]) }
@@ -305,7 +354,7 @@ struct FaultAuditScreen: View {
     private var canClaim: Bool { node?.supportsClaim == true && isUnassigned && !isMine && !Net.shared.userid.isEmpty }
     private var showsForm: Bool { !loading && loadError == nil && supportsWorkflow && !workflow.isEmpty }
     private var mayEdit: Bool { isMine || canClaim }
-    private var routeRequest: Bool? { showsForm && mayEdit ? passed : nil }
+    private var routeRequest: String? { showsForm && mayEdit ? "\(passed)|\(isMine)" : nil }
     private var workflow: [String: Any] { Net.dict(detail[audit ? "businessUnitAudit" : "businessUnitHandle"]) }
     private var recordID: String { Net.str(Net.dict(detail["maintenanceDetail"]), "id") }
     private var workflowFields: [[String: Any]] { Net.array(workflow, key: "details") }
@@ -328,28 +377,55 @@ struct FaultAuditScreen: View {
             BlueHeader(title: title, back: { if !busy { dismiss() } })
             Form {
                 summary
-                if loading { ProgressView("正在读取工单…") }
+                if loading {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在读取工单…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 6)
+                    }
+                    .listRowBackground(C.surface)
+                }
                 if let loadError {
                     Section {
                         Text(loadError).foregroundStyle(.secondary)
                         Button("重试") { Task { await load() } }
                     }
+                    .listRowBackground(C.surface)
                 }
                 WorkOrderAttachments(masterID: order.id, abnormal: false)
                 if showsForm {
                     workflowForm.disabled(busy || !mayEdit)
                     if isMine && node == .commonHandle {
-                        Button { choosingParts = true } label: { Label("设备备件", systemImage: "wrench.and.screwdriver") }
-                            .disabled(busy)
-                    }
-                    if isMine && node == .commonHandle && !recordID.isEmpty {
-                        NavigationLink {
-                            WorkOrderRepairItemsScreen(recordID: recordID)
-                                .environmentObject(app)
-                                .hideTabBar()
-                        } label: {
-                            Label("故障部件登记", systemImage: "checklist")
+                        Section("关联登记") {
+                            Button { choosingParts = true } label: {
+                                HStack {
+                                    Label("设备备件", systemImage: "wrench.and.screwdriver")
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            if !recordID.isEmpty {
+                                Button { choosingRepairItems = true } label: {
+                                    HStack {
+                                        Label("故障部件登记", systemImage: "checklist")
+                                            .foregroundStyle(.primary)
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                }
+                            }
                         }
+                        .listRowBackground(C.surface)
                         .disabled(busy)
                     }
                 }
@@ -361,11 +437,12 @@ struct FaultAuditScreen: View {
                         Text(flowError).foregroundStyle(.secondary)
                         Button("重试") { Task { await loadFlow() } }
                     }
+                    .listRowBackground(C.surface)
                 }
             }
             .hideScrollBackground()
-        .background(C.bg)
-        .softScrollEdges(.bottom)
+            .background(C.bg)
+            .softScrollEdges(.bottom)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if showsForm { workflowSubmitBar }
             }
@@ -374,6 +451,7 @@ struct FaultAuditScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
+        .navigationPopGuard(disableEdgePop: busy || hasDraftInput)
         .task(id: order.id) {
             Task { await userDirectory.ensureLoaded() }
             if loadedOrderID == order.id && !detail.isEmpty { return }
@@ -384,18 +462,40 @@ struct FaultAuditScreen: View {
         .task(id: recordID) {
             if !recordID.isEmpty, flow.isEmpty { await loadFlow() }
         }
-        .sheet(item: $activeSheet, onDismiss: {
-            photoSheetDismissed = true
-            presentPendingReviewIfReady()
-        }) { sheet in
-            switch sheet {
-            case .transfer:
-                UserPickerScreen(multiple: false) { transfer = $0.first }
-            case .handler:
-                UserPickerScreen(multiple: false, preselected: handler.map { [$0] } ?? []) {
-                    selectedHandler = $0.first
+        .background {
+            Color.clear.sheet(item: $activeSheet, onDismiss: {
+                photoSheetDismissed = true
+                if let chosen = pendingTransfer {
+                    pendingTransfer = nil
+                    transfer = chosen
                 }
-            case .camera:
+                presentPendingReviewIfReady()
+            }) { sheet in
+                switch sheet {
+                case .transfer:
+                    UserPickerScreen(multiple: false) { pendingTransfer = $0.first }
+                case .handler:
+                    UserPickerScreen(multiple: false, preselected: handler.map { [$0] } ?? []) {
+                        selectedHandler = $0.first
+                    }
+                case .library:
+                    OrderedPhotoLibraryPicker(
+                        selectionLimit: 0,
+                        quality: 0.75,
+                        onStartImport: { count in importingPhotoCount = count },
+                        onComplete: { imported in
+                            importingPhotoCount = 0
+                            handleImportedBatch(imported)
+                        }
+                    )
+                }
+            }
+        }
+        .background {
+            Color.clear.fullScreenCover(isPresented: $showCamera, onDismiss: {
+                photoSheetDismissed = true
+                presentPendingReviewIfReady()
+            }) {
                 SingleCameraDraftPicker(
                     quality: 0.75,
                     onStartImport: { importingPhotoCount = 1 },
@@ -404,91 +504,83 @@ struct FaultAuditScreen: View {
                         if let draft { handleImportedBatch([draft]) }
                     }
                 )
-            case .library:
-                OrderedPhotoLibraryPicker(
-                    selectionLimit: 0,
-                    quality: 0.75,
-                    onStartImport: { count in importingPhotoCount = count },
-                    onComplete: { imported in
-                        importingPhotoCount = 0
-                        handleImportedBatch(imported)
+            }
+        }
+        .background {
+            Color.clear.fullScreenCover(item: $reviewPresentation) { presentation in
+                WeChatPhotoReviewSheet(
+                    mode: presentation.mode,
+                    drafts: presentation.drafts,
+                    initialIndex: presentation.initialIndex,
+                    lockedIDs: uploadedPhotoIDs,
+                    confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
+                    onUpdate: { updated in
+                        if presentation.mode == .browseExisting {
+                            photos = updated
+                        }
+                    },
+                    onConfirm: { finalDrafts in
+                        if presentation.mode == .confirmBatch {
+                            let deduped = UploadPhotoDraft.deduplicate(incoming: finalDrafts, existing: photos)
+                            if deduped.skipped > 0 {
+                                app.show("已自动跳过 \(deduped.skipped) 张重复照片")
+                            }
+                            photos.append(contentsOf: deduped.accepted)
+                        } else {
+                            photos = finalDrafts
+                        }
+                        reviewPresentation = nil
+                    },
+                    onCancel: {
+                        reviewPresentation = nil
                     }
                 )
             }
         }
-        .fullScreenCover(item: $reviewPresentation) { presentation in
-            WeChatPhotoReviewSheet(
-                mode: presentation.mode,
-                drafts: presentation.drafts,
-                initialIndex: presentation.initialIndex,
-                lockedIDs: uploadedPhotoIDs,
-                confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
-                onUpdate: { updated in
-                    if presentation.mode == .browseExisting {
-                        photos = updated
-                    }
-                },
-                onConfirm: { finalDrafts in
-                    if presentation.mode == .confirmBatch {
-                        let deduped = UploadPhotoDraft.deduplicate(incoming: finalDrafts, existing: photos)
-                        if deduped.skipped > 0 {
-                            app.show("已自动跳过 \(deduped.skipped) 张重复照片")
-                        }
-                        photos.append(contentsOf: deduped.accepted)
-                    } else {
-                        photos = finalDrafts
-                    }
-                    reviewPresentation = nil
-                },
-                onCancel: {
-                    reviewPresentation = nil
-                }
-            )
-        }
         .push(isPresented: $choosingParts) {
             WorkOrderPartsScreen()
         }
-        .fileImporter(isPresented: $importingAttachments, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            switch result {
-            case .success(let files):
-                for file in files where !attachments.contains(where: { $0.url == file }) {
-                    attachments.append(PendingAttachment(url: file))
+        .push(isPresented: $choosingRepairItems) {
+            WorkOrderRepairItemsScreen(recordID: recordID)
+        }
+        .background {
+            Color.clear.fileImporter(isPresented: $importingAttachments, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+                switch result {
+                case .success(let files):
+                    for file in files where !attachments.contains(where: { $0.url == file }) {
+                        attachments.append(PendingAttachment(url: file))
+                    }
+                case .failure(let error): actionError = error.localizedDescription
                 }
-            case .failure(let error): actionError = error.localizedDescription
             }
         }
-        .alert(item: $transfer) { person in
-            Alert(title: Text("转派工单"), message: Text("将工单转派给\(person.name)"),
-                  primaryButton: .default(Text("确认转派")) { Task { await act(receiver: person) } },
-                  secondaryButton: .cancel())
+        .background {
+            Color.clear.alert(item: $transfer) { person in
+                Alert(title: Text("转派工单"), message: Text("将工单转派给\(person.name)"),
+                      primaryButton: .default(Text("确认转派")) { Task { await act(receiver: person) } },
+                      secondaryButton: .cancel())
+            }
         }
     }
 
     private var workflowSubmitBar: some View {
-        VStack(spacing: 4) {
-            if let actionError {
-                Text(actionError)
-                    .font(.footnote)
-                    .foregroundStyle(C.dangerRed)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-            } else if let hint = workflowSubmitHint {
-                Text(hint)
-                    .font(.footnote).foregroundStyle(.secondary)
-                    .padding(.horizontal, 16)
+        let barTitle = uploadProgressText
+            ?? (importingPhotoCount > 0 ? "正在导入照片…" : (canClaim ? "领取工单" : submitTitle))
+        let isDisabled = busy || importingPhotoCount > 0 || (!canClaim && (!isMine || readingRoutes || destination == nil || (requiresHandler && handler == nil)))
+        return WorkOrderSubmitBar(
+            title: barTitle,
+            busy: busy || importingPhotoCount > 0,
+            busyTitle: uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : (canClaim ? "领取中…" : "提交中…")),
+            disabled: isDisabled,
+            notice: actionError ?? workflowSubmitHint,
+            noticeIsError: actionError != nil
+        ) {
+            Task {
+                if canClaim { await act(receiver: nil) }
+                else { await submitWorkflow() }
             }
-            let barTitle = uploadProgressText
-                ?? (importingPhotoCount > 0 ? "正在导入照片…" : (canClaim ? "领取工单" : submitTitle))
-            workOrderSubmit(barTitle, busy: busy) {
-                Task {
-                    if canClaim { await act(receiver: nil) }
-                    else { await submitWorkflow() }
-                }
-            }
-            .disabled(busy || importingPhotoCount > 0 || (!canClaim && (!isMine || readingRoutes || destination == nil || (requiresHandler && handler == nil))))
-            .accessibilityIdentifier("work-order-submit")
         }
+        .accessibilityIdentifier("work-order-submit")
     }
 
     private var submitTitle: String {
@@ -498,12 +590,13 @@ struct FaultAuditScreen: View {
 
     private var workflowSubmitHint: String? {
         if busy { return nil }
-        if canClaim { return "可先填写。领取成功后即可提交。" }
+        if canClaim { return "可先填写，领取后即可提交。" }
         if !isMine {
-            return isUnassigned ? "后台尚未确认此工单由当前账号审核。" : "该工单由其他人员办理。"
+            return isUnassigned ? "当前账号暂不可审核此工单。" : "该工单由其他人员办理。"
         }
         if readingRoutes { return "正在读取下一节点…" }
-        if destination == nil { return "暂未取得可提交的下一节点。" }
+        if destination == nil { return "暂未获取到可提交的下一节点。" }
+        if requiresHandler && handler == nil { return "请先选择接收人。" }
         return nil
     }
 
@@ -511,7 +604,7 @@ struct FaultAuditScreen: View {
     private var workOrderActions: some View {
         if !loading, loadError == nil, supportsWorkflow {
             let canTransfer = supportsHandoff && isMine && !Net.str(workflow, "taskid").isEmpty
-            if canTransfer || (!showsForm && (canClaim || !isMine || workflow.isEmpty)) || actionError != nil {
+            if canTransfer || (!showsForm && (canClaim || !isMine || workflow.isEmpty || actionError != nil)) {
                 Section("工单操作") {
                     if canTransfer {
                         Button { activeSheet = .transfer } label: { Label("转派工单", systemImage: "person.2") }
@@ -522,10 +615,11 @@ struct FaultAuditScreen: View {
                     } else if !showsForm && !isMine {
                         Text(isUnassigned ? "等待工单分配" : "该工单由其他人员办理").foregroundStyle(.secondary)
                     } else if !showsForm && workflow.isEmpty {
-                        Text("后台未返回此节点的办理表单").foregroundStyle(.secondary)
+                        Text("该节点暂无可填写表单").foregroundStyle(.secondary)
                     }
-                    if let actionError { Text(actionError).font(.footnote).foregroundStyle(.red) }
+                    if !showsForm, let actionError { Text(actionError).font(.footnote).foregroundStyle(C.dangerRed) }
                 }
+                .listRowBackground(C.surface)
                 .disabled(busy)
             }
         }
@@ -537,8 +631,7 @@ struct FaultAuditScreen: View {
         let history = entries.isEmpty ? Net.array(detail, key: "businessUnitHandleDetailsList") : entries
         if !history.isEmpty {
             Section("处理记录") {
-                ForEach(history.indices, id: \.self) { index in
-                    let entry = history[index]
+                ForEach(Array(history.enumerated()), id: \.offset) { _, entry in
                     let text = Net.str(entry, "handledetail")
                     let note = Net.str(entry, "detailsupplement")
                     let metadata = [Net.str(entry, "insuserName"), Net.str(entry, "handledt")]
@@ -550,6 +643,7 @@ struct FaultAuditScreen: View {
                     }
                 }
             }
+            .listRowBackground(C.surface)
         }
     }
 
@@ -557,15 +651,28 @@ struct FaultAuditScreen: View {
         Section(node == .workEvaluate ? "维修评价" : (audit ? "审核工单" : "填写处理结果")) {
             if node == .workEvaluate {
                 Group {
-                    Picker("维修人员评分", selection: $staffRating) {
-                        Text("未评分").tag(0)
-                        ForEach(1...5, id: \.self) { Text("\($0) 星").tag($0) }
+                    starRatingRow("维修人员评分", rating: $staffRating)
+                    starRatingRow("维修结果评分", rating: $resultRating)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("评价意见")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        ZStack(alignment: .topLeading) {
+                            TextEditor(text: $evaluationOpinion)
+                                .frame(minHeight: 84)
+                                .hideScrollBackground()
+                                .accessibilityLabel("评价意见")
+                            if evaluationOpinion.isEmpty {
+                                Text("请填写维修评价意见…")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.top, 8)
+                                    .padding(.leading, 5)
+                                    .allowsHitTesting(false)
+                            }
+                        }
                     }
-                    Picker("维修结果评分", selection: $resultRating) {
-                        Text("未评分").tag(0)
-                        ForEach(1...5, id: \.self) { Text("\($0) 星").tag($0) }
-                    }
-                    TextField("评价意见", text: $evaluationOpinion)
+                    .padding(.vertical, 2)
                 }
                 .disabled(evaluationSaved)
             } else if audit {
@@ -573,9 +680,51 @@ struct FaultAuditScreen: View {
                     Text("通过").tag(true)
                     Text("驳回").tag(false)
                 }
-                if !passed { TextField("驳回意见", text: $opinion) }
+                .pickerStyle(.segmented)
+                .onChange(of: passed) { _ in Haptics.selection() }
+                if !passed {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("驳回意见")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        ZStack(alignment: .topLeading) {
+                            TextEditor(text: $opinion)
+                                .frame(minHeight: 84)
+                                .hideScrollBackground()
+                                .accessibilityLabel("驳回意见")
+                            if opinion.isEmpty {
+                                Text("请填写驳回原因或整改说明…")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.top, 8)
+                                    .padding(.leading, 5)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
             } else {
-                LabeledContentRow("维修内容") { TextField("填写维修内容", text: $outcome) }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("维修内容")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $outcome)
+                            .frame(minHeight: 88)
+                            .hideScrollBackground()
+                            .accessibilityLabel("维修内容")
+                        if outcome.isEmpty {
+                            Text("请填写具体维修处理情况…")
+                                .font(.subheadline)
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 8)
+                                .padding(.leading, 5)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
                 LabeledContentRow("使用材料") { TextField("填写使用材料", text: $materials) }
                 LabeledContentRow("实际费用（元）") {
                     TextField("0", text: $actualCost).keyboardType(.decimalPad)
@@ -584,8 +733,7 @@ struct FaultAuditScreen: View {
                     BusinessDateButton(title: "维修日期", date: serviceDate) { serviceDate = $0 }
                 }
             }
-            ForEach(workflowFields.indices, id: \.self) { index in
-                let row = workflowFields[index]
+            ForEach(Array(workflowFields.enumerated()), id: \.offset) { index, row in
                 let title = Net.str(row, "formDesc")
                 if !title.isEmpty {
                     TextField(title, text: Binding(get: { fieldValues[index] ?? Net.str(row, "formValue") },
@@ -594,18 +742,30 @@ struct FaultAuditScreen: View {
             }
             if readingRoutes { ProgressView("正在读取下一节点…") }
             if let routeError {
-                Text(routeError).font(.footnote).foregroundStyle(.secondary)
+                Text(routeError).font(.footnote).foregroundStyle(C.dangerRed)
+                Button("重新读取下一节点") { Task { await readRoutes() } }
+            } else if !readingRoutes && availableRoutes.isEmpty {
                 Button("重新读取下一节点") { Task { await readRoutes() } }
             }
             Picker("下一节点", selection: $selectedRoute) {
                 if availableRoutes.isEmpty { Text("暂无可选节点").tag("") }
-                ForEach(availableRoutes.indices, id: \.self) { index in
-                    let route = availableRoutes[index]
-                    Text(routeName(route)).tag(Net.str(route, "routeNum"))
+                ForEach(availableRoutes.map { (id: Net.str($0, "routeNum"), name: routeName($0)) }, id: \.id) { route in
+                    Text(route.name).tag(route.id)
                 }
             }
             if requiresHandler {
-                Button { activeSheet = .handler } label: { workOrderValue("接收人", handler?.name ?? "选择人员") }
+                Button { activeSheet = .handler } label: {
+                    HStack(spacing: 6) {
+                        Text("接收人").foregroundStyle(.primary)
+                        Spacer(minLength: 4)
+                        Text(handler?.name ?? "选择人员")
+                            .foregroundColor(handler != nil ? C.text : C.sub)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
                 if selectedHandler != nil, app.currentUserOption != nil {
                     Button("选本人") { selectedHandler = nil }
                 }
@@ -662,7 +822,7 @@ struct FaultAuditScreen: View {
                 } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
                 Button {
                     photoSheetDismissed = false
-                    activeSheet = .camera
+                    showCamera = true
                 } label: { Label("拍照", systemImage: "camera") }
                     .disabled(!UIImagePickerController.isSourceTypeAvailable(.camera))
                 Button { importingAttachments = true } label: { Label("从文件选择", systemImage: "folder") }
@@ -672,6 +832,7 @@ struct FaultAuditScreen: View {
             }
             .disabled(importingPhotoCount > 0)
         }
+        .listRowBackground(C.surface)
     }
 
     private func routeName(_ route: [String: Any]) -> String {
@@ -703,6 +864,7 @@ struct FaultAuditScreen: View {
             if !plan.isEmpty { workOrderValue("计划费用", "\(plan) 元") }
             Text(contents.isEmpty ? order.title : contents).textSelection(.enabled)
         }
+        .listRowBackground(C.surface)
     }
 
     private func load(quiet: Bool = false) async {
@@ -719,7 +881,7 @@ struct FaultAuditScreen: View {
             let result = Net.dict(root["result"])
             let loaded = result.isEmpty ? root : result
             guard !Net.dict(loaded["maintenanceDetail"]).isEmpty else {
-                throw APIError.message(Net.message(raw, fallback: "后台未返回工单详情"))
+                throw APIError.message(Net.message(raw, fallback: "未获取到工单详情"))
             }
             try Task.checkCancellation()
             detail = loaded
@@ -727,7 +889,7 @@ struct FaultAuditScreen: View {
             userDirectory.learn(from: [loaded, Net.dict(loaded["maintenanceDetail"]), order.raw] + Net.array(loaded, key: "businessUnitRecords"))
             flowError = nil
         } catch {
-            if !Task.isCancelled {
+            if !Task.isCancelled && !(error is CancellationError) {
                 if quiet {
                     actionError = error.localizedDescription
                 } else {
@@ -749,7 +911,7 @@ struct FaultAuditScreen: View {
             flow = WorkOrderFlowEntry.decode(resolved)
             userDirectory.learn(from: [resolved, Net.dict(resolved["maintenanceDetail"])] + Net.array(resolved, key: "businessUnitRecords"))
         } catch {
-            if !Task.isCancelled && node == .audit { flowError = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && node == .audit { flowError = error.localizedDescription }
         }
     }
 
@@ -774,7 +936,7 @@ struct FaultAuditScreen: View {
             try Task.checkCancellation()
             guard requestID == routeRequestID, passed == decision else { return }
             let rows = Net.objectRows(response) ?? Net.objectRows(Net.dict(response)["result"])
-            guard let rows else { throw APIError.message(Net.message(response, fallback: "后台未返回下一节点")) }
+            guard let rows else { throw APIError.message(Net.message(response, fallback: "未获取到下一节点")) }
             routeOptions = rows.compactMap { row in
                 guard !routeName(row).isEmpty else { return nil }
                 var route = row
@@ -785,7 +947,7 @@ struct FaultAuditScreen: View {
             }
             selectedRoute = availableRoutes.first.map { Net.str($0, "routeNum") } ?? ""
         } catch {
-            if !Task.isCancelled, requestID == routeRequestID, passed == decision { routeError = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError), requestID == routeRequestID, passed == decision { routeError = error.localizedDescription }
         }
     }
 
@@ -798,7 +960,8 @@ struct FaultAuditScreen: View {
         let businessID = Net.str(workflow, "businessid")
         let taskKey = Net.str(workflow, "taskdefinitionkey")
         guard ![recordID, taskID, processID, businessID, taskKey].contains("") else {
-            actionError = "后台缺少这张工单的流程信息。"
+            Haptics.warning()
+            actionError = "工单流程信息不完整，请返回重试。"
             return
         }
         let result = outcome.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -806,13 +969,22 @@ struct FaultAuditScreen: View {
         let cost = actualCost.trimmingCharacters(in: .whitespacesAndNewlines)
         let evaluating = node == .workEvaluate
         let evaluation = evaluationOpinion.trimmingCharacters(in: .whitespacesAndNewlines)
-        let missingText = evaluating ? evaluation.isEmpty : (audit ? !passed && reason.isEmpty : result.isEmpty)
-        guard !missingText else {
-            actionError = evaluating ? "请填写评价意见。" : (audit ? "请填写驳回意见。" : "请填写处理结果。")
+        if evaluating && !evaluationSaved && (staffRating < 1 || resultRating < 1) {
+            Haptics.warning()
+            actionError = "请先为维修人员和维修结果打分（1–5 星）。"
             return
         }
-        guard let amount = Decimal(string: cost.isEmpty ? "0" : cost, locale: Locale(identifier: "en_US_POSIX")),
-              amount >= 0 else { actionError = "请输入有效的实际费用。"; return }
+        let missingText = evaluating ? evaluation.isEmpty : (audit ? !passed && reason.isEmpty : result.isEmpty)
+        guard !missingText else {
+            Haptics.warning()
+            actionError = evaluating ? "请填写评价意见。" : (audit ? "请填写驳回意见。" : "请填写维修内容。")
+            return
+        }
+        guard let amount = parseNonNegativeDecimal(cost) else {
+            Haptics.warning()
+            actionError = "请输入有效的实际费用。"
+            return
+        }
         busy = true
         actionError = nil
         uploadProgressText = nil
@@ -865,19 +1037,20 @@ struct FaultAuditScreen: View {
                     ["id": businessID, "baseOpinion": evaluation,
                      "judgemaintainerstaff": String(staffRating), "judgeresult": String(resultRating)])
                 guard ["1", "2"].contains(Net.str(Net.dict(raw), "res")) else {
-                    throw APIError.message(Net.message(raw, fallback: "后台未确认保存评价"))
+                    throw APIError.message(Net.message(raw, fallback: "评价保存未完成，请重试"))
                 }
                 evaluationSaved = true
             }
             let raw = try await Net.shared.post(endpoint, fields)
             guard WorkOrderNode.submitSucceeded(raw) else {
-                throw APIError.message(Net.message(raw, fallback: "后台未确认提交"))
+                throw APIError.message(Net.message(raw, fallback: "提交未完成，请重试"))
             }
             Haptics.success()
             app.show(evaluating ? "维修评价已提交" : (audit ? "工单审核已提交" : "工单处理结果已提交"))
             onChanged()
             dismiss()
         } catch {
+            Haptics.error()
             actionError = evaluating && evaluationSaved
                 ? "评价已保存，工单流程提交失败。\(error.localizedDescription)"
                 : error.localizedDescription
@@ -896,13 +1069,13 @@ struct FaultAuditScreen: View {
         }
         guard !deduped.accepted.isEmpty else { return }
         pendingBatchReview = deduped.accepted
-        if activeSheet == nil && photoSheetDismissed {
+        if activeSheet == nil && !showCamera && photoSheetDismissed {
             presentPendingReviewIfReady()
         }
     }
 
     private func presentPendingReviewIfReady() {
-        guard activeSheet == nil, photoSheetDismissed, reviewPresentation == nil,
+        guard activeSheet == nil, !showCamera, photoSheetDismissed, reviewPresentation == nil,
               let batch = pendingBatchReview, !batch.isEmpty else { return }
         pendingBatchReview = nil
         reviewPresentation = PhotoReviewPresentation(mode: .confirmBatch, drafts: batch, initialIndex: 0)
@@ -944,7 +1117,7 @@ struct FaultAuditScreen: View {
         do {
             let raw = try await Net.shared.post("SIPAIIS_Base/activiti/workflow/task/\(action).do", fields)
             guard Net.isOK(raw) || raw as? Int == 1 || raw as? String == "1" else {
-                throw APIError.message(Net.message(raw, fallback: "后台未确认工单操作"))
+                throw APIError.message(Net.message(raw, fallback: "工单操作未完成，请重试"))
             }
             if receiver == nil {
                 guard Net.shared.userid == requestingUser else { return }
@@ -959,6 +1132,7 @@ struct FaultAuditScreen: View {
             onChanged()
             if receiver != nil { dismiss() }
         } catch {
+            Haptics.error()
             actionError = error.localizedDescription
         }
     }
@@ -975,10 +1149,15 @@ struct WorkOrderAttachments: View {
     @State private var loadError: String?
     @State private var downloadError: String?
     @State private var opening: String?
-    @State private var downloadedCache: [String: URL] = [:]
-    @State private var preview: URL?
+    @State private var previewDoc: PreviewDoc?
+    @State private var gallerySession: AttachmentGallerySession?
     @State private var pendingDeletion: Attachment?
     @State private var deleting = false
+
+    private struct PreviewDoc: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
 
     private struct Attachment: Identifiable {
         let file: FlowFileItem
@@ -988,7 +1167,21 @@ struct WorkOrderAttachments: View {
 
     private var namespace: String { abnormal ? "maintenanceproblemfile" : "taskmaterial" }
 
+    private func remoteItem(for file: FlowFileItem) -> RemoteAttachmentItem {
+        RemoteAttachmentItem(
+            source: .workOrder(path: file.filepath, namespace: namespace),
+            filename: file.filename,
+            subtitle: abnormal ? "异常附件" : "工单附件"
+        )
+    }
+
     var body: some View {
+        let imageAttachments = files.filter { RemoteAttachmentItem.isImageFile(filename: $0.file.filename, path: $0.file.filepath) }
+        let imageItems = imageAttachments.map { remoteItem(for: $0.file) }
+        let docAttachments = files.filter { !RemoteAttachmentItem.isImageFile(filename: $0.file.filename, path: $0.file.filepath) }
+        let canDeleteAny = abnormal && mayDelete && imageAttachments.contains { $0.serverKey != nil }
+        let prefetchKey = imageItems.map(\.cacheKey).joined(separator: ",")
+
         Section("附件") {
             if loading {
                 ProgressView("正在读取附件")
@@ -998,17 +1191,45 @@ struct WorkOrderAttachments: View {
             } else if files.isEmpty {
                 Text("暂无附件").foregroundStyle(.secondary)
             }
-            ForEach(files) { attachment in
+            if !imageItems.isEmpty {
+                let deletableKeys = Set(
+                    imageAttachments
+                        .filter { abnormal && mayDelete && $0.serverKey != nil }
+                        .map { remoteItem(for: $0.file).cacheKey }
+                )
+                AttachmentThumbnailGrid(
+                    items: imageItems,
+                    onTap: { tapped in
+                        gallerySession = AttachmentGallerySession.make(items: imageItems, tapped: tapped)
+                            ?? AttachmentGallerySession(items: imageItems, initialIndex: 0)
+                    },
+                    onDelete: canDeleteAny ? { target in
+                        if let matched = imageAttachments.first(where: { remoteItem(for: $0.file).cacheKey == target.cacheKey && $0.serverKey != nil }) {
+                            pendingDeletion = matched
+                        }
+                    } : nil,
+                    canDelete: { deletableKeys.contains($0.cacheKey) },
+                    deleteDisabled: opening != nil || deleting
+                )
+                .padding(.vertical, 4)
+            }
+            ForEach(docAttachments) { attachment in
                 let file = attachment.file
                 Button { Task { await open(file) } } label: {
                     HStack {
                         Label(file.filename, systemImage: "paperclip")
+                            .foregroundStyle(.primary)
                         Spacer()
-                        if opening == file.id { ProgressView() }
+                        if opening == file.id {
+                            ProgressView()
+                        } else {
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .swipeActions(allowsFullSwipe: false) {
                     if abnormal && mayDelete && attachment.serverKey != nil {
                         Button(role: .destructive) { pendingDeletion = attachment } label: {
@@ -1018,17 +1239,34 @@ struct WorkOrderAttachments: View {
                     }
                 }
             }
-            if let downloadError { Text(downloadError).font(.footnote).foregroundStyle(.red) }
+            if let downloadError { Text(downloadError).font(.footnote).foregroundColor(C.dangerRed) }
         }
+        .listRowBackground(C.surface)
         .task(id: masterID) {
             if hasLoaded && loadedMasterID == masterID && loadError == nil { return }
             await load()
         }
-        .quickLookPreview($preview)
-        .alert(item: $pendingDeletion) { attachment in
-            Alert(title: Text("删除已上传附件？"), message: Text(attachment.file.filename),
-                  primaryButton: .destructive(Text("删除")) { Task { await remove(attachment) } },
-                  secondaryButton: .cancel())
+        .task(id: prefetchKey) {
+            if !imageItems.isEmpty {
+                AttachmentMediaCache.shared.prefetchImages(imageItems)
+            }
+        }
+        .background {
+            Color.clear.sheet(item: $previewDoc) { doc in
+                DarkAdaptedQuickLookSheet(url: doc.url)
+            }
+        }
+        .background {
+            Color.clear.fullScreenCover(item: $gallerySession) { session in
+                AttachmentGalleryViewer(items: session.items, initialIndex: session.initialIndex)
+            }
+        }
+        .background {
+            Color.clear.alert(item: $pendingDeletion) { attachment in
+                Alert(title: Text("删除已上传附件？"), message: Text(attachment.file.filename),
+                      primaryButton: .destructive(Text("删除")) { Task { await remove(attachment) } },
+                      secondaryButton: .cancel())
+            }
         }
     }
 
@@ -1043,7 +1281,7 @@ struct WorkOrderAttachments: View {
                                 : "SIPAIIS_Base/base/getFileList.do"
             let raw = try await Net.shared.query(path, fields)
             guard let rows = Net.objectRows(Net.dict(raw)["result"]) ?? Net.objectRows(raw) else {
-                throw APIError.message(Net.message(raw, fallback: "后台未返回附件列表"))
+                throw APIError.message(Net.message(raw, fallback: "未获取到附件列表"))
             }
             try Task.checkCancellation()
             var seen: Set<String> = []
@@ -1060,17 +1298,24 @@ struct WorkOrderAttachments: View {
             hasLoaded = true
             loadedMasterID = masterID
         } catch {
-            if !Task.isCancelled { loadError = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) { loadError = error.localizedDescription }
         }
     }
 
     private func open(_ file: FlowFileItem) async {
-        if let cached = downloadedCache[file.filepath], FileManager.default.fileExists(atPath: cached.path) {
+        let item = remoteItem(for: file)
+        if item.isImage {
+            let allImages = files.map { remoteItem(for: $0.file) }.filter(\.isImage)
+            gallerySession = AttachmentGallerySession.make(items: allImages, tapped: item)
+                ?? AttachmentGallerySession(items: [item], initialIndex: 0)
+            return
+        }
+        if let cached = AttachmentMediaCache.shared.cachedFileURL(for: item) {
             guard QLPreviewController.canPreview(cached as NSURL) else {
                 downloadError = "当前设备暂不支持直接预览该格式附件"
                 return
             }
-            preview = cached
+            previewDoc = PreviewDoc(url: cached)
             return
         }
         guard opening == nil, !deleting else { return }
@@ -1078,16 +1323,16 @@ struct WorkOrderAttachments: View {
         downloadError = nil
         defer { opening = nil }
         do {
-            let url = try await Net.shared.downloadWorkOrderFile(path: file.filepath, namespace: namespace,
-                                                                 displayName: file.filename)
-            downloadedCache[file.filepath] = url
+            let url = try await AttachmentMediaCache.shared.fetchFile(for: item, priority: URLSessionTask.highPriority)
             guard QLPreviewController.canPreview(url as NSURL) else {
                 downloadError = "当前设备暂不支持直接预览该格式附件"
                 return
             }
-            preview = url
+            previewDoc = PreviewDoc(url: url)
         } catch {
-            downloadError = error.localizedDescription
+            if !Task.isCancelled && !(error is CancellationError) {
+                downloadError = error.localizedDescription
+            }
         }
     }
 
@@ -1102,10 +1347,12 @@ struct WorkOrderAttachments: View {
             let raw = try await Net.shared.post("SIPAIIS_Base/base/deleteInputFile.do",
                 ["key": key, "nameSpace": namespace, "tbName": "tb_maintenance_problem_fille"])
             guard Net.dict(raw)["suc"] as? Bool == true else {
-                throw APIError.message(Net.message(raw, fallback: "后台未确认删除附件"))
+                throw APIError.message(Net.message(raw, fallback: "删除附件未完成，请重试"))
             }
             files.removeAll { $0.id == attachment.id }
+            Haptics.success()
         } catch {
+            Haptics.error()
             downloadError = error.localizedDescription
         }
     }
@@ -1318,6 +1565,7 @@ struct MaintainDetailScreen: View {
     @State private var statusFilter = 0 // 0 全部, 1 待保养, 2 已完成
     @State private var searchText = ""
     @State private var loadedOrderID = ""
+    @State private var loadGeneration = 0
 
     private var meta: MaintainOrderMeta {
         MaintainOrderMeta(order: order, fallbackPlant: app.unitName, entries: entries, userDirectory: userDirectory.namesByID)
@@ -1387,7 +1635,7 @@ struct MaintainDetailScreen: View {
         let m = meta
         VStack(spacing: 0) {
             BlueHeader(title: "保养工单详情", back: { dismiss() })
-            ScrollView {
+            PullRefreshScrollView(refresh: { await load() }) {
                 VStack(alignment: .leading, spacing: 12) {
                     // ── 工单总览卡片 ──
                     VStack(alignment: .leading, spacing: 10) {
@@ -1412,15 +1660,15 @@ struct MaintainDetailScreen: View {
                                         .monospacedDigit()
                                         .foregroundColor(pendingCount == 0 ? C.okGreen : C.bar)
                                 }
-                                GeometryReader { geo in
-                                    ZStack(alignment: .leading) {
-                                        Capsule().fill(Color(uiColor: .systemGray5))
-                                        Capsule()
-                                            .fill(pendingCount == 0 ? C.okGreen : C.bar)
-                                            .frame(width: max(ratio > 0 ? 6 : 0, geo.size.width * CGFloat(ratio)))
-                                    }
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(C.trackBg)
+                                    Capsule()
+                                        .fill(pendingCount == 0 ? C.okGreen : C.bar)
+                                        .scaleEffect(x: CGFloat(max(0, min(1, ratio))), y: 1, anchor: .leading)
                                 }
                                 .frame(height: 5)
+                                .accessibilityLabel("保养进度")
+                                .accessibilityValue("\(Int((ratio * 100).rounded()))%")
                             }
                             .padding(.vertical, 2)
                         }
@@ -1458,7 +1706,7 @@ struct MaintainDetailScreen: View {
                     if !entries.isEmpty {
                         VStack(spacing: 8) {
                             HStack {
-                                Text("保养明细（\(entries.count) 项）")
+                                Text(entries.count > 1 ? "保养明细" : "保养明细（\(entries.count) 项）")
                                     .font(.system(size: 15, weight: .semibold))
                                     .foregroundColor(C.text)
                                 Spacer()
@@ -1494,7 +1742,7 @@ struct MaintainDetailScreen: View {
                                 }
                                 .padding(.leading, 12)
                                 .padding(.trailing, searchText.isEmpty ? 12 : 4)
-                                .frame(height: 36)
+                                .frame(minHeight: 38)
                                 .adaptiveSearchField()
                             }
                         }
@@ -1527,9 +1775,8 @@ struct MaintainDetailScreen: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 12)
             }
-            .softScrollEdges(.vertical)
+            .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
-            .refreshable { await load() }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 workOrderSubmit("新增保养明细", busy: false) {
                     showEntryForm = true
@@ -1546,7 +1793,11 @@ struct MaintainDetailScreen: View {
             await load()
         }
         .push(isPresented: $showEntryForm) {
-            MaintainFillScreen(maintenanceId: order.id) { Task { await load() } }
+            MaintainFillScreen(maintenanceId: order.id) {
+                MaintainStore.invalidateUnitCache(app.unit)
+                app.maintainRevision += 1
+                Task { await load() }
+            }
         }
         .push(item: $editingEntry) { entry in
             let parsed = entryChecklist(entry)
@@ -1555,7 +1806,11 @@ struct MaintainDetailScreen: View {
                 entryID: entry.id,
                 equipmentName: entryDeviceName(entry),
                 checklist: parsed.requirements
-            ) { Task { await load() } }
+            ) {
+                MaintainStore.invalidateUnitCache(app.unit)
+                app.maintainRevision += 1
+                Task { await load() }
+            }
         }
     }
 
@@ -1579,7 +1834,7 @@ struct MaintainDetailScreen: View {
                     Image(systemName: "doc.on.doc")
                         .font(.caption)
                         .foregroundColor(C.sub)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1631,9 +1886,11 @@ struct MaintainDetailScreen: View {
                         HStack(spacing: 12) {
                             if !sectionName.isEmpty {
                                 Label(sectionName, systemImage: "mappin.and.ellipse")
+                                    .lineLimit(1)
                             }
                             if !worker.isEmpty {
                                 Label("保养人 " + worker, systemImage: "person")
+                                    .lineLimit(1)
                             }
                         }
                     }
@@ -1642,10 +1899,12 @@ struct MaintainDetailScreen: View {
                             if !issued.isEmpty {
                                 Label("下发 " + issued, systemImage: "clock")
                                     .monospacedDigit()
+                                    .lineLimit(1)
                             }
                             if !due.isEmpty {
                                 Label("截止 " + String(due.prefix(10)), systemImage: "calendar")
                                     .monospacedDigit()
+                                    .lineLimit(1)
                             }
                         }
                     }
@@ -1736,23 +1995,28 @@ struct MaintainDetailScreen: View {
     }
 
     private func load() async {
+        loadGeneration += 1
+        let gen = loadGeneration
         loading = true
         error = nil
-        defer { loading = false }
+        defer { if loadGeneration == gen { loading = false } }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Equipment/maintenance/getListMaintenanceDetail.do",
                 ["maintenanceId": order.id, "page": "1", "rows": "100", "sort": "insdt", "order": "desc"])
             let payload = Net.dict(raw)
             guard let rows = Net.objectRows(payload["rows"] ?? Net.dict(payload["result"])["rows"]) else {
-                throw APIError.message(Net.message(raw, fallback: "后台未返回保养明细"))
+                throw APIError.message(Net.message(raw, fallback: "未获取到保养明细"))
             }
             try Task.checkCancellation()
+            guard loadGeneration == gen else { return }
             entries = rows.enumerated().map { GenericRow.from($0.element, index: $0.offset) }
             hasLoaded = true
             userDirectory.learn(from: [order.raw] + rows)
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            if loadGeneration == gen && !Task.isCancelled && !(error is CancellationError) {
+                self.error = error.localizedDescription
+            }
         }
     }
 }
@@ -1770,10 +2034,10 @@ private struct MaintainResultScreen: View {
     @State private var busy = false
     @State private var error: String?
 
-    private let quickTemplates = [
-        "已按保养标准完成全部检查与维护，设备运行正常。",
-        "已完成清洁除尘、接线紧固及绝缘检测，无异常。",
-        "已完成润滑与机封检查，设备运行平稳无渗漏。"
+    private let quickTemplates: [(label: String, text: String)] = [
+        ("标准保养正常", "已按保养标准完成全部检查与维护，设备运行正常。"),
+        ("清洁紧固正常", "已完成清洁除尘、接线紧固及绝缘检测，无异常。"),
+        ("润滑机封正常", "已完成润滑与机封检查，设备运行平稳无渗漏。")
     ]
 
     var body: some View {
@@ -1796,6 +2060,7 @@ private struct MaintainResultScreen: View {
                             }
                         }
                     }
+                    .listRowBackground(C.surface)
                 }
                 Section("完成情况") {
                     LabeledContentRow("完成时间") {
@@ -1803,20 +2068,20 @@ private struct MaintainResultScreen: View {
                                            invalidMessage: "完成时间不能晚于现在", isValid: { $0 <= Date() }) { completed = $0 }
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(quickTemplates, id: \.self) { tpl in
+                        HStack(spacing: 8) {
+                            ForEach(quickTemplates, id: \.label) { tpl in
                                 Button {
                                     Haptics.selection()
-                                    result = tpl
+                                    result = tpl.text
                                 } label: {
-                                    Text("\(tpl.prefix(12))…")
+                                    Text(tpl.label)
                                         .font(.caption.weight(.medium))
                                         .foregroundColor(C.bar)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(C.bar.opacity(0.10), in: Capsule())
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(C.bar.opacity(0.11), in: Capsule())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.borderless)
                             }
                         }
                         .padding(.vertical, 2)
@@ -1836,7 +2101,7 @@ private struct MaintainResultScreen: View {
                         }
                     }
                 }
-                if let error { Text(error).foregroundStyle(.red) }
+                .listRowBackground(C.surface)
             }
             .hideScrollBackground()
             .background(C.bg)
@@ -1844,14 +2109,23 @@ private struct MaintainResultScreen: View {
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                workOrderSubmit("提交保养结果", busy: busy) { Task { await submit() } }
-                    .disabled(busy || result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                let emptyResult = result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                WorkOrderSubmitBar(
+                    title: "提交保养结果",
+                    busy: busy,
+                    disabled: busy || emptyResult,
+                    notice: error ?? (emptyResult ? "请先填写保养结果说明" : nil),
+                    noticeIsError: error != nil
+                ) {
+                    Task { await submit() }
+                }
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
+        .navigationPopGuard(disableEdgePop: busy || !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     private func submit() async {
@@ -1865,12 +2139,15 @@ private struct MaintainResultScreen: View {
                 "id": entryID, "maintenanceid": maintenanceID, "status": "1",
                 "problemresult": outcome, "solvetime": WorkOrderTimestamp.formatter.string(from: completed)
             ])
-            guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "后台未确认保养结果")) }
+            guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "保养结果提交未完成，请重试")) }
             Haptics.success()
             app.show("保养结果已提交")
             onSaved()
             dismiss()
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            Haptics.error()
+            self.error = error.localizedDescription
+        }
     }
 }
 
@@ -1944,8 +2221,11 @@ struct MaintainFillScreen: View {
                                 .foregroundStyle(.tertiary)
                         }
                     }
-                    TextField("计划费用（元）", text: $cost).keyboardType(.decimalPad)
+                    LabeledContentRow("计划费用（元）") {
+                        TextField("0", text: $cost).keyboardType(.decimalPad)
+                    }
                 }
+                .listRowBackground(C.surface)
                 Section("工作要求") {
                     ZStack(alignment: .topLeading) {
                         TextEditor(text: $instructions)
@@ -1961,22 +2241,42 @@ struct MaintainFillScreen: View {
                         }
                     }
                 }
-                if let error { Text(error).font(.footnote).foregroundStyle(.red) }
+                .listRowBackground(C.surface)
             }
             .hideScrollBackground()
-        .background(C.bg)
-        .softScrollEdges(.bottom)
+            .background(C.bg)
+            .softScrollEdges(.bottom)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                workOrderSubmit("提交保养明细", busy: busy) { Task { await submit() } }
-                    .disabled(busy || !ready)
+                let missingHint: String? = {
+                    if equipment == nil { return "请先选择保养设备" }
+                    if staff.isEmpty { return "请先选择保养人员" }
+                    if start > end { return "预计完成时间不能早于开始时间" }
+                    if instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "请填写具体保养工作要求" }
+                    return nil
+                }()
+                WorkOrderSubmitBar(
+                    title: "提交保养明细",
+                    busy: busy,
+                    disabled: busy || !ready,
+                    notice: error ?? missingHint,
+                    noticeIsError: error != nil
+                ) {
+                    Task { await submit() }
+                }
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
+        .navigationPopGuard(
+            disableEdgePop: busy
+                || equipment != nil
+                || !instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !cost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        )
         .onChange(of: start) { value in if end < value { end = value } }
         .push(isPresented: $chooseEquipment) {
             EquipmentSearchScreen(onSelect: { row in
@@ -1992,8 +2292,8 @@ struct MaintainFillScreen: View {
     private func submit() async {
         guard !busy, ready, let equipment else { return }
         let amount = cost.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsedAmount = Decimal(string: amount.isEmpty ? "0" : amount, locale: Locale(identifier: "en_US_POSIX")),
-              parsedAmount >= 0 else {
+        guard let parsedAmount = parseNonNegativeDecimal(amount) else {
+            Haptics.warning()
             error = "请输入有效的计划费用"
             return
         }
@@ -2009,18 +2309,20 @@ struct MaintainFillScreen: View {
                  "startDate": WorkOrderTimestamp.formatter.string(from: start),
                  "plannedenddt": WorkOrderTimestamp.formatter.string(from: end),
                  "planMoney": normalizedAmount, "problemcontent": instructions.trimmingCharacters(in: .whitespacesAndNewlines)])
-            guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "后台未确认保养明细")) }
+            guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "保养明细提交未完成，请重试")) }
             Haptics.success()
             app.show("保养明细已提交")
             onSaved()
             dismiss()
         } catch {
+            Haptics.error()
             self.error = error.localizedDescription
         }
     }
 }
 
 private struct LabeledContentRow<Content: View>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let title: String
     let content: () -> Content
 
@@ -2030,46 +2332,112 @@ private struct LabeledContentRow<Content: View>: View {
     }
 
     var body: some View {
-        HStack {
-            Text(title)
-            Spacer()
-            content().multilineTextAlignment(.trailing)
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title).foregroundStyle(.secondary)
+                content().multilineTextAlignment(.leading)
+            }
+        } else {
+            HStack {
+                Text(title)
+                Spacer(minLength: 8)
+                content().multilineTextAlignment(.trailing)
+            }
         }
+    }
+}
+
+private struct WorkOrderValueRow: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let name: String
+    let value: String
+
+    var body: some View {
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(name)
+                    Text(value.isEmpty ? "—" : value)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(name)
+                    Spacer(minLength: 4)
+                    Text(value.isEmpty ? "—" : value)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
+        }
+        .listRowSeparatorTint(Color(uiColor: .separator))
     }
 }
 
 func workOrderValue(_ name: String, _ value: String) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: 10) {
-        Text(name)
-        Spacer(minLength: 4)
-        Text(value.isEmpty ? "—" : value).foregroundStyle(.secondary)
-            .multilineTextAlignment(.trailing)
-    }
-    .listRowSeparatorTint(Color(uiColor: .separator))
+    WorkOrderValueRow(name: name, value: value)
 }
 
-@ViewBuilder
-func workOrderSubmit(_ title: String, busy: Bool, action: @escaping () -> Void) -> some View {
-    let button = Button(action: action) {
-        HStack(spacing: 8) {
-            if busy { ProgressView().tint(.white) }
-            Text(busy ? "提交中…" : title)
-                .font(.body.weight(.semibold))
-        }
-        .frame(maxWidth: .infinity, minHeight: 34)
-    }
-    .adaptiveGlassButton(prominent: true, tint: C.bar)
-    .controlSize(.large)
-    .padding(.horizontal, 16)
-    .padding(.vertical, 8)
+private struct StarRatingRowView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let title: String
+    @Binding var rating: Int
 
-    if #available(iOS 26.0, *) {
-        button
-    } else {
-        VStack(spacing: 0) {
-            Divider()
-            button
+    var body: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title)
+                starsView(size: 44, spacing: 4)
+            }
+            .padding(.vertical, 2)
+        } else {
+            HStack(spacing: 8) {
+                Text(title)
+                Spacer(minLength: 4)
+                starsView(size: 36, spacing: 2)
+            }
         }
-        .background(.ultraThinMaterial, ignoresSafeAreaEdges: .bottom)
     }
+
+    private func starsView(size: CGFloat, spacing: CGFloat) -> some View {
+        HStack(spacing: spacing) {
+            ForEach(1...5, id: \.self) { star in
+                Button {
+                    Haptics.selection()
+                    rating = star
+                } label: {
+                    Image(systemName: star <= rating ? "star.fill" : "star")
+                        .font(.system(size: 19))
+                        .foregroundStyle(star <= rating ? C.warnOrange : C.sub.opacity(0.45))
+                        .frame(width: size, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("\(title) \(star) 星")
+                .accessibilityAddTraits(star <= rating ? .isSelected : [])
+            }
+        }
+    }
+}
+
+private func starRatingRow(_ title: String, rating: Binding<Int>) -> some View {
+    StarRatingRowView(title: title, rating: rating)
+}
+
+private func parseNonNegativeDecimal(_ raw: String) -> Decimal? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return Decimal(0) }
+    guard NumericInputParser.parseNonNegativeCurrency(trimmed) != nil else { return nil }
+    let normalized = NumericInputParser.normalize(trimmed)
+    let stripped = normalized.hasPrefix("+") ? String(normalized.dropFirst()) : normalized
+    guard let parsed = Decimal(string: stripped, locale: Locale(identifier: "en_US_POSIX")),
+          !parsed.isNaN, parsed >= 0 else {
+        return nil
+    }
+    return parsed
+}
+
+func workOrderSubmit(_ title: String, busy: Bool, action: @escaping () -> Void) -> some View {
+    WorkOrderSubmitBar(title: title, busy: busy, action: action)
 }

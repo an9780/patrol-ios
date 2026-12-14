@@ -13,6 +13,19 @@ struct WorkOrderRepairItemsScreen: View {
     @State private var saving = false
     @State private var loadedDeviceID = ""
     @State private var message: String?
+    @State private var messageIsError = true
+    @State private var initialSnapshot = ""
+    @State private var pendingSwitchDeviceID: String?
+
+    private var currentDraftSnapshot: String {
+        let faultSnap = faults.map { "\($0.id):\($0.selected ? 1 : 0):\($0.remark)" }.joined(separator: "|")
+        let partSnap = parts.map { "\($0.id):\($0.quantity)" }.joined(separator: "|")
+        return "\(taskDescription)||\(faultSnap)||\(partSnap)"
+    }
+
+    private var hasUnsavedChanges: Bool {
+        !loadedDeviceID.isEmpty && !initialSnapshot.isEmpty && currentDraftSnapshot != initialSnapshot
+    }
 
     private struct Device: Identifiable {
         let id: String
@@ -39,13 +52,26 @@ struct WorkOrderRepairItemsScreen: View {
             BlueHeader(title: "故障部件登记", back: { if !saving { dismiss() } })
             Form {
                 if !devices.isEmpty {
-                    Picker("设备", selection: $selectedID) {
+                    Picker("设备", selection: Binding(
+                        get: { selectedID },
+                        set: { nextID in
+                            guard nextID != selectedID else { return }
+                            if hasUnsavedChanges {
+                                pendingSwitchDeviceID = nextID
+                            } else {
+                                selectedID = nextID
+                            }
+                        }
+                    )) {
                         ForEach(devices) { Text($0.name).tag($0.id) }
                     }
                     .disabled(saving)
+                    .listRowBackground(C.surface)
                 }
-                if loading { ProgressView("正在读取登记内容") }
-                if let message { Text(message).foregroundStyle(.secondary) }
+                if loading {
+                    ProgressView("正在读取登记内容")
+                        .listRowBackground(C.surface)
+                }
                 if !loading && loadedDeviceID.isEmpty {
                     Button("重新读取") {
                         Task {
@@ -53,34 +79,72 @@ struct WorkOrderRepairItemsScreen: View {
                             else { await loadDetails(selectedID) }
                         }
                     }
+                    .listRowBackground(C.surface)
                 }
                 if !loadedDeviceID.isEmpty && loadedDeviceID == selectedID {
                     Section("任务描述") {
                         TextField("填写任务描述", text: $taskDescription)
                     }
+                    .listRowBackground(C.surface)
                     Section("故障项目") {
                         ForEach($faults) { $fault in
                             Toggle(fault.name, isOn: $fault.selected)
+                                .tint(C.bar)
                             if fault.selected {
                                 TextField("备注", text: $fault.remark)
                             }
                         }
                         if faults.isEmpty { Text("暂无故障项目").foregroundStyle(.secondary) }
                     }
+                    .listRowBackground(C.surface)
                     Section("更换备件") {
                         ForEach($parts) { $part in
-                            HStack(spacing: 10) {
+                            HStack(spacing: 8) {
                                 Text(part.name)
-                                    .foregroundStyle(.primary)
-                                Spacer(minLength: 8)
-                                TextField("数量", text: $part.quantity)
-                                    .keyboardType(.numberPad)
-                                    .multilineTextAlignment(.trailing)
-                                    .frame(width: 72)
+                                    .foregroundStyle(C.text)
+                                Spacer(minLength: 6)
+                                let qty = NumericInputParser.parseNonNegativeInt(part.quantity) ?? 0
+                                HStack(spacing: 2) {
+                                    Button {
+                                        Haptics.selection()
+                                        let next = max(0, qty - 1)
+                                        part.quantity = next == 0 ? "" : String(next)
+                                    } label: {
+                                        Image(systemName: "minus.circle.fill")
+                                            .font(.system(size: 22))
+                                            .foregroundStyle(qty > 0 ? C.bar : C.mutedIcon.opacity(0.45))
+                                            .frame(width: 44, height: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .disabled(qty == 0)
+                                    .accessibilityLabel("减少 \(part.name) 数量")
+
+                                    TextField("0", text: $part.quantity)
+                                        .keyboardType(.numberPad)
+                                        .multilineTextAlignment(.center)
+                                        .monospacedDigit()
+                                        .frame(width: 44)
+                                        .accessibilityLabel("\(part.name) 数量")
+
+                                    Button {
+                                        Haptics.selection()
+                                        part.quantity = String(qty + 1)
+                                    } label: {
+                                        Image(systemName: "plus.circle.fill")
+                                            .font(.system(size: 22))
+                                            .foregroundStyle(C.bar)
+                                            .frame(width: 44, height: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("增加 \(part.name) 数量")
+                                }
                             }
                         }
                         if parts.isEmpty { Text("暂无可选备件").foregroundStyle(.secondary) }
                     }
+                    .listRowBackground(C.surface)
                 }
             }
             .hideScrollBackground()
@@ -89,13 +153,36 @@ struct WorkOrderRepairItemsScreen: View {
             .disabled(saving)
             .dismissKeyboardOnDrag()
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                workOrderSubmit("保存登记", busy: saving) { Task { await save() } }
-                    .disabled(saving || loading || loadedDeviceID.isEmpty || loadedDeviceID != selectedID)
+                WorkOrderSubmitBar(
+                    title: "保存登记",
+                    busy: saving,
+                    busyTitle: "保存中…",
+                    disabled: saving || loading || loadedDeviceID.isEmpty || loadedDeviceID != selectedID,
+                    notice: message,
+                    noticeIsError: messageIsError
+                ) {
+                    Task { await save() }
+                }
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .keyboardDoneToolbar()
+        .navigationPopGuard(disableEdgePop: saving || hasUnsavedChanges)
+        .alert("放弃未保存的修改？", isPresented: Binding(
+            get: { pendingSwitchDeviceID != nil },
+            set: { if !$0 { pendingSwitchDeviceID = nil } }
+        )) {
+            Button("继续编辑", role: .cancel) { pendingSwitchDeviceID = nil }
+            Button("切换设备", role: .destructive) {
+                if let next = pendingSwitchDeviceID {
+                    pendingSwitchDeviceID = nil
+                    selectedID = next
+                }
+            }
+        } message: {
+            Text("当前设备的故障部件登记尚未保存，切换设备后未保存的修改将丢失。")
+        }
         .task {
             if devices.isEmpty { await loadDevices() }
         }
@@ -112,7 +199,7 @@ struct WorkOrderRepairItemsScreen: View {
                 "SIPAIIS_Equipment/maintenancePlanRecordEquipment/getList", ["recordId": recordID])
             try Task.checkCancellation()
             guard let rows = Net.objectRows(Net.dict(raw)["result"]) else {
-                throw APIError.message(Net.message(raw, fallback: "后台未返回工单设备"))
+                throw APIError.message(Net.message(raw, fallback: "未获取到工单设备"))
             }
             var ids = Set<String>()
             devices = rows.compactMap {
@@ -124,16 +211,20 @@ struct WorkOrderRepairItemsScreen: View {
                               taskDescription: PlantReadingValue.clean(Net.str($0, "taskDesc")))
             }
             if let first = devices.first?.id {
+                // `.task(id: selectedID)` triggers `loadDetails(first)` cleanly without firing duplicate concurrent fetches.
                 selectedID = first
-                await loadDetails(first)
             } else {
                 selectedID = ""
                 loading = false
+                messageIsError = false
                 message = "此工单暂无可登记的设备"
             }
         } catch {
             loading = false
-            if !Task.isCancelled { message = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) {
+                messageIsError = true
+                message = error.localizedDescription
+            }
         }
     }
 
@@ -161,12 +252,18 @@ struct WorkOrderRepairItemsScreen: View {
             let partResult = Net.dict(Net.dict(partRaw)["result"])
             guard let faultRows = Net.objectRows(faultResult["faults"]),
                   let partRows = Net.objectRows(partResult["equipmentPartsList"]) else {
-                throw APIError.message("后台未返回故障项目或备件列表")
+                throw APIError.message("未获取到故障项目或备件列表")
             }
             let savedRecord = Net.dict(faultResult["record"])
             let savedParts = Net.array(savedRecord, key: "changePartsList")
             var quantities: [String: String] = [:]
-            for row in savedParts { quantities[Net.str(row, "id")] = Net.str(row, "num") }
+            for row in savedParts {
+                let id = Net.str(row, "id")
+                let rawNum = Net.str(row, "num").trimmingCharacters(in: .whitespacesAndNewlines)
+                if let n = Int(rawNum), n > 0 {
+                    quantities[id] = String(n)
+                }
+            }
             var faultIDs = Set<String>()
             faults = faultRows.compactMap {
                 let key = Net.str($0, "id")
@@ -188,45 +285,60 @@ struct WorkOrderRepairItemsScreen: View {
             taskDescription = savedRecord["taskDesc"] == nil ? device.taskDescription
                 : PlantReadingValue.clean(Net.str(savedRecord, "taskDesc"))
             loadedDeviceID = id
+            initialSnapshot = currentDraftSnapshot
         } catch {
-            if !Task.isCancelled, id == selectedID { message = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError), id == selectedID {
+                messageIsError = true
+                message = error.localizedDescription
+            }
         }
     }
 
     private func save() async {
         guard !saving, !loading, loadedDeviceID == selectedID,
               let device = devices.first(where: { $0.id == selectedID }) else { return }
-        let usedParts = parts.filter { !$0.quantity.trimmingCharacters(in: .whitespaces).isEmpty }
-        guard usedParts.allSatisfy({ Int($0.quantity.trimmingCharacters(in: .whitespaces)).map { $0 > 0 } == true }) else {
-            let err = "备件数量必须为正整数。留空表示未更换。"
-            message = err
-            app.show(err)
-            return
+        var normalizedParts: [(id: String, num: String)] = []
+        for part in parts {
+            let trimmed = part.quantity.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            guard let count = NumericInputParser.parseNonNegativeInt(trimmed) else {
+                Haptics.warning()
+                messageIsError = true
+                message = "「\(part.name)」的数量请输入有效整数，留空或填 0 表示未更换。"
+                return
+            }
+            if count > 0 {
+                normalizedParts.append((id: part.id, num: String(count)))
+            }
         }
         let payload: [String: Any] = [
             "recordId": device.recordID, "equipmentId": device.id,
             "taskDesc": taskDescription.trimmingCharacters(in: .whitespacesAndNewlines),
             "dataList": faults.filter(\.selected).map { ["id": $0.id, "status": "1", "remark": $0.remark] },
-            "changePartsList": usedParts.map { ["id": $0.id, "num": $0.quantity.trimmingCharacters(in: .whitespaces)] }
+            "changePartsList": normalizedParts.map { ["id": $0.id, "num": $0.num] }
         ]
         saving = true
         message = nil
-        defer { saving = false }
+        messageIsError = true
         do {
             let raw = try await Net.shared.postJSONArray(
                 "SIPAIIS_Equipment/maintenancePlanRecordEquipment/updateRecordEmFaultBlock.do", [payload])
             guard Net.str(Net.dict(raw), "code") == "1" else {
-                throw APIError.message(Net.message(raw, fallback: "后台未确认保存"))
+                throw APIError.message(Net.message(raw, fallback: "保存未完成，请重试"))
             }
+            saving = false
+            Haptics.success()
+            messageIsError = false
+            message = "登记已保存"
+            app.show("故障部件登记已保存", style: .success)
             await loadDetails(device.id, quiet: true)
-            if message == nil {
-                Haptics.success()
-                message = "登记已保存"
-                app.show("故障部件登记已保存")
-            }
         } catch {
-            message = error.localizedDescription
-            app.show(error.localizedDescription)
+            saving = false
+            if !(error is CancellationError) {
+                Haptics.error()
+                messageIsError = true
+                message = error.localizedDescription
+            }
         }
     }
 }

@@ -17,7 +17,7 @@ xcodebuild -workspace PatrolCheckin.xcworkspace -scheme PatrolCheckin \
   CODE_SIGN_IDENTITY="" build
 app="$stage/products/Build/Products/Release-iphoneos/PatrolCheckin.app"
 info="$app/Info.plist"
-revision="$(git rev-parse HEAD)"
+revision="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 plutil -insert PatrolBuildRevision -string "$revision" "$info"
 plutil -lint "$info"
 test "$(plutil -extract CFBundleIdentifier raw "$info")" = "com.patrol.checkin"
@@ -30,7 +30,7 @@ ditto "$app" "$stage/Payload/PatrolCheckin.app"
 (cd "$stage" && /usr/bin/zip -qr -y "$stage/current.ipa" Payload)
 unzip -tq "$stage/current.ipa"
 cp "$stage/current.ipa" "$out/PatrolCheckin-unsigned.ipa"
-(cd "$out" && /usr/bin/zip -q -0 Operations-Management-1.23.zip PatrolCheckin-unsigned.ipa)
+(cd "$out" && /usr/bin/zip -q -0 Operations-Management-1.24.zip PatrolCheckin-unsigned.ipa)
 ditto -c -k --keepParent PatrolCheckin.xcodeproj "$out/XcodeProject.zip"
 (cd "$out" && shasum -a 256 PatrolCheckin-unsigned.ipa > SHA256.txt)
 printf '%s\n' "$revision" > "$out/commit.txt"

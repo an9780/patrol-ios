@@ -3,7 +3,9 @@ import AVKit
 import AudioToolbox
 import CoreGraphics
 import CoreVideo
+import CryptoKit
 import Foundation
+import Network
 import Photos
 import SwiftUI
 import UIKit
@@ -69,25 +71,33 @@ struct MotionAnalysisResult: Equatable, Sendable {
 
 /// Pure, allocation-light grayscale block-grid frame differencing detector.
 /// - Masks out top 15% (Hikvision ticking timestamp OSD) and bottom 10% (camera name OSD).
-/// - Subtracts global luminance shift so auto-exposure / IR night-vision flicker does NOT false-alarm.
+/// - Subtracts median global luminance shift (O(N) 511-bin histogram) so auto-exposure / IR flicker
+///   does NOT false-alarm while large close-range foreground objects/vehicles still trigger reliably.
 final class CameraMotionDetector: @unchecked Sendable {
     static let sampleWidth = 160
     static let sampleHeight = 90
     private static let gridCols = 8
     private static let gridRows = 5
+    private static let grayColorSpace = CGColorSpaceCreateDeviceGray()
 
+    private let lock = NSLock()
     private var previousLuma: [UInt8]?
 
     func reset() {
+        lock.lock()
         previousLuma = nil
+        lock.unlock()
     }
 
     func analyze(image: UIImage, sensitivity: MotionSensitivity) -> MotionAnalysisResult {
         guard let current = Self.extractLuma(from: image) else {
             return MotionAnalysisResult(score: 0, activeBlocks: 0, triggered: false)
         }
-        defer { previousLuma = current }
-        guard let prev = previousLuma, prev.count == current.count else {
+        lock.lock()
+        let prev = previousLuma
+        previousLuma = current
+        lock.unlock()
+        guard let prev, prev.count == current.count else {
             return MotionAnalysisResult(score: 0, activeBlocks: 0, triggered: false)
         }
         return Self.compareLuma(previous: prev, current: current, sensitivity: sensitivity)
@@ -99,7 +109,6 @@ final class CameraMotionDetector: @unchecked Sendable {
         let w = sampleWidth
         let h = sampleHeight
         var buffer = [UInt8](repeating: 0, count: w * h)
-        let colorSpace = CGColorSpaceCreateDeviceGray()
         let ok = buffer.withUnsafeMutableBytes { ptr -> Bool in
             guard let base = ptr.baseAddress,
                   let ctx = CGContext(
@@ -108,7 +117,7 @@ final class CameraMotionDetector: @unchecked Sendable {
                     height: h,
                     bitsPerComponent: 8,
                     bytesPerRow: w,
-                    space: colorSpace,
+                    space: grayColorSpace,
                     bitmapInfo: CGImageAlphaInfo.none.rawValue
                   ) else { return false }
             ctx.interpolationQuality = .low
@@ -130,17 +139,29 @@ final class CameraMotionDetector: @unchecked Sendable {
         let yEnd = Int(Double(h) * 0.90)
         let activeHeight = max(1, yEnd - yStart)
 
-        // Compute global luminance shift across active region to cancel IR / auto-exposure jumps
-        var sumDiff = 0
+        // Compute O(N) exact median luminance shift via a 511-bucket histogram (-255...255).
+        // Unlike arithmetic mean, a median stays ~0 when a large foreground car/person covers 30-45%
+        // of the frame, while still cancelling true full-frame auto-exposure / IR brightness shifts.
+        var hist = [Int](repeating: 0, count: 511)
         var totalSamples = 0
         for y in yStart..<yEnd {
             let row = y * w
             for x in 0..<w {
-                sumDiff += Int(current[row + x]) - Int(previous[row + x])
+                let diff = Int(current[row + x]) - Int(previous[row + x])
+                hist[diff + 255] += 1
                 totalSamples += 1
             }
         }
-        let globalShift = totalSamples > 0 ? (sumDiff / totalSamples) : 0
+        let halfTarget = totalSamples / 2
+        var accum = 0
+        var globalShift = 0
+        for bin in 0..<511 {
+            accum += hist[bin]
+            if accum > halfTarget {
+                globalShift = bin - 255
+                break
+            }
+        }
 
         // Reject massive uniform full-screen IR switch/blackout frames (>48 luma uniform jump)
         if abs(globalShift) > 48 {
@@ -207,19 +228,30 @@ struct CameraMotionEvent: Identifiable, Codable, Equatable {
     var unread: Bool
 }
 
+/// High-frequency live motion activity score isolated from `CameraDetail` & `CameraMotionEventsPanel`
+/// so 1Hz meter updates never trigger full view rebuilds or collapse open SwiftUI menus.
+@MainActor
+final class CameraMotionLiveMeter: ObservableObject {
+    @Published var score: Double = 0
+}
+
 @MainActor
 final class CameraMotionEventStore: ObservableObject {
     static let shared = CameraMotionEventStore()
 
     @Published private(set) var events: [CameraMotionEvent] = []
+    @Published private(set) var thumbnailRevision: Int = 0
 
     private let baseDir: URL?
     private let indexURL: URL?
     private let maxEvents = 120
     private let thumbCache = NSCache<NSString, UIImage>()
+    private var loadingThumbs: Set<String> = []
+    private let ioQueue = DispatchQueue(label: "com.patrol.checkin.motion-events.io", qos: .utility)
 
     private init() {
-        thumbCache.countLimit = 80
+        thumbCache.countLimit = 60
+        thumbCache.totalCostLimit = 24 * 1024 * 1024
         if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
             let dir = caches.appendingPathComponent("PatrolMotionEvents", isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -229,7 +261,11 @@ final class CameraMotionEventStore: ObservableObject {
             baseDir = nil
             indexURL = nil
         }
-        loadIndex()
+        loadIndexAsync()
+    }
+
+    private static func imageCost(_ img: UIImage) -> Int {
+        max(1, Int(img.size.width * img.size.height * img.scale * img.scale * 4))
     }
 
     func events(for cameraKey: String) -> [CameraMotionEvent] {
@@ -253,10 +289,14 @@ final class CameraMotionEventStore: ObservableObject {
     func recordEvent(cameraKey: String, cameraTitle: String, image: UIImage, score: Double) -> CameraMotionEvent {
         let id = UUID().uuidString
         let fileName = "evt_\(id).jpg"
-        if let dir = baseDir, let jpeg = image.jpegData(compressionQuality: 0.80) {
+        thumbCache.setObject(image, forKey: fileName as NSString, cost: Self.imageCost(image))
+        if let dir = baseDir {
             let target = dir.appendingPathComponent(fileName)
-            try? jpeg.write(to: target, options: .atomic)
-            thumbCache.setObject(image, forKey: fileName as NSString)
+            ioQueue.async {
+                if let jpeg = image.jpegData(compressionQuality: 0.80) {
+                    try? jpeg.write(to: target, options: .atomic)
+                }
+            }
         }
         let intensity = min(99, max(8, Int(round(score * 100))))
         let event = CameraMotionEvent(
@@ -276,34 +316,93 @@ final class CameraMotionEventStore: ObservableObject {
         return event
     }
 
-    func attachClip(eventID: String, sourceURL: URL, durationSeconds: Int) {
-        guard let idx = events.firstIndex(where: { $0.id == eventID }), let dir = baseDir else { return }
+    func attachClip(eventID: String, sourceURL: URL, durationSeconds: Int, removeSource: Bool = false) {
+        guard events.contains(where: { $0.id == eventID }), let dir = baseDir else {
+            if removeSource { try? FileManager.default.removeItem(at: sourceURL) }
+            return
+        }
         let clipName = "clip_\(eventID).mp4"
         let dest = dir.appendingPathComponent(clipName)
-        do {
-            if FileManager.default.fileExists(atPath: dest.path) {
-                try? FileManager.default.removeItem(at: dest)
+        let safeDuration = max(1, durationSeconds)
+        ioQueue.async { [weak self] in
+            var copied = false
+            do {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try? FileManager.default.removeItem(at: dest)
+                }
+                if removeSource {
+                    do {
+                        try FileManager.default.moveItem(at: sourceURL, to: dest)
+                        copied = true
+                    } catch {
+                        try FileManager.default.copyItem(at: sourceURL, to: dest)
+                        try? FileManager.default.removeItem(at: sourceURL)
+                        copied = true
+                    }
+                } else {
+                    try FileManager.default.copyItem(at: sourceURL, to: dest)
+                    copied = true
+                }
+            } catch {
+                if removeSource { try? FileManager.default.removeItem(at: sourceURL) }
             }
-            try FileManager.default.copyItem(at: sourceURL, to: dest)
-            events[idx].clipFileName = clipName
-            events[idx].clipDurationSeconds = max(1, durationSeconds)
-            saveIndex()
-        } catch {
-            // Keep event snapshot intact even if local clip copy failed
+            guard copied else { return }
+            DispatchQueue.main.async {
+                guard let self, let idx = self.events.firstIndex(where: { $0.id == eventID }) else {
+                    // Event was deleted while copying clip — clean up orphaned file
+                    try? FileManager.default.removeItem(at: dest)
+                    return
+                }
+                self.events[idx].clipFileName = clipName
+                self.events[idx].clipDurationSeconds = safeDuration
+                self.saveIndex()
+            }
         }
     }
 
+    /// Non-blocking cache read for 120Hz SwiftUI rows; triggers off-main-thread decode on cache miss.
     func image(for event: CameraMotionEvent) -> UIImage? {
-        if let hit = thumbCache.object(forKey: event.imageFileName as NSString) {
+        _ = thumbnailRevision
+        let key = event.imageFileName as NSString
+        if let hit = thumbCache.object(forKey: key) {
             return hit
         }
+        guard let dir = baseDir, !loadingThumbs.contains(event.imageFileName) else { return nil }
+        let fileName = event.imageFileName
+        let url = dir.appendingPathComponent(fileName)
+        loadingThumbs.insert(fileName)
+        ioQueue.async { [weak self] in
+            let decoded: UIImage? = {
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                return UIImage(data: data)
+            }()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.loadingThumbs.remove(fileName)
+                if let decoded {
+                    self.thumbCache.setObject(decoded, forKey: fileName as NSString, cost: Self.imageCost(decoded))
+                    self.thumbnailRevision &+= 1
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Synchronous read ONLY for explicit user actions (share/report) if thumbnail wasn't warm yet.
+    func imageSync(for event: CameraMotionEvent) -> UIImage? {
+        let key = event.imageFileName as NSString
+        if let hit = thumbCache.object(forKey: key) { return hit }
         guard let dir = baseDir else { return nil }
         let url = dir.appendingPathComponent(event.imageFileName)
         if let data = try? Data(contentsOf: url), let img = UIImage(data: data) {
-            thumbCache.setObject(img, forKey: event.imageFileName as NSString)
+            thumbCache.setObject(img, forKey: key, cost: Self.imageCost(img))
             return img
         }
         return nil
+    }
+
+    func imageFileURL(for event: CameraMotionEvent) -> URL? {
+        baseDir?.appendingPathComponent(event.imageFileName)
     }
 
     func clipURL(for event: CameraMotionEvent) -> URL? {
@@ -328,9 +427,11 @@ final class CameraMotionEventStore: ObservableObject {
     private func removeFiles(for event: CameraMotionEvent) {
         guard let dir = baseDir else { return }
         thumbCache.removeObject(forKey: event.imageFileName as NSString)
-        try? FileManager.default.removeItem(at: dir.appendingPathComponent(event.imageFileName))
-        if let clip = event.clipFileName {
-            try? FileManager.default.removeItem(at: dir.appendingPathComponent(clip))
+        let imgURL = dir.appendingPathComponent(event.imageFileName)
+        let clipURL = event.clipFileName.map { dir.appendingPathComponent($0) }
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: imgURL)
+            if let clipURL { try? FileManager.default.removeItem(at: clipURL) }
         }
     }
 
@@ -341,17 +442,69 @@ final class CameraMotionEventStore: ObservableObject {
         events = Array(events.prefix(maxEvents))
     }
 
-    private func loadIndex() {
-        guard let url = indexURL,
-              let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([CameraMotionEvent].self, from: data) else { return }
-        events = decoded.sorted { $0.timestamp > $1.timestamp }
+    private func loadIndexAsync() {
+        guard let url = indexURL else { return }
+        let dir = baseDir
+        ioQueue.async { [weak self] in
+            guard let data = try? Data(contentsOf: url),
+                  var decoded = try? JSONDecoder().decode([CameraMotionEvent].self, from: data) else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.reconcileOrphanFiles(keeping: [])
+                }
+                return
+            }
+            var changed = false
+            if let dir {
+                for i in decoded.indices {
+                    if let clip = decoded[i].clipFileName,
+                       !FileManager.default.fileExists(atPath: dir.appendingPathComponent(clip).path) {
+                        decoded[i].clipFileName = nil
+                        decoded[i].clipDurationSeconds = nil
+                        changed = true
+                    }
+                }
+            }
+            let sorted = decoded.sorted { $0.timestamp > $1.timestamp }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.events.isEmpty {
+                    self.events = sorted
+                } else {
+                    let existingIDs = Set(self.events.map(\.id))
+                    let merged = self.events + sorted.filter { !existingIDs.contains($0.id) }
+                    self.events = merged.sorted { $0.timestamp > $1.timestamp }
+                }
+                if changed { self.saveIndex() }
+                self.reconcileOrphanFiles(keeping: self.events)
+            }
+        }
+    }
+
+    private func reconcileOrphanFiles(keeping activeEvents: [CameraMotionEvent]) {
+        guard let dir = baseDir else { return }
+        var validNames: Set<String> = ["events.json"]
+        for evt in activeEvents {
+            validNames.insert(evt.imageFileName)
+            if let clip = evt.clipFileName { validNames.insert(clip) }
+        }
+        ioQueue.async {
+            guard let files = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+            for name in files where !validNames.contains(name) {
+                if name.hasPrefix("evt_") || name.hasPrefix("clip_") {
+                    try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+                }
+            }
+        }
     }
 
     private func saveIndex() {
-        guard let url = indexURL,
-              let encoded = try? JSONEncoder().encode(events) else { return }
-        try? encoded.write(to: url, options: .atomic)
+        guard let url = indexURL else { return }
+        let snapshot = events
+        ioQueue.async {
+            if let encoded = try? JSONEncoder().encode(snapshot) {
+                try? encoded.write(to: url, options: .atomic)
+            }
+        }
     }
 }
 
@@ -372,6 +525,13 @@ struct RecordedCameraClip: Identifiable {
 /// - 0% black frames (validates complete PNG IEND chunk before encoding)
 /// - 0% main-thread stutter (100% offloaded to background serial queue)
 final class CameraMP4Recorder {
+    enum PhotoSaveResult: Equatable {
+        case saved
+        case permissionDenied
+        case failed(String)
+    }
+
+    private static let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
     private let writerQueue = DispatchQueue(label: "com.patrol.checkin.mp4-recorder", qos: .userInitiated)
     private let lock = NSLock()
 
@@ -381,11 +541,32 @@ final class CameraMP4Recorder {
     private var outputURL: URL?
     private var outputSize: CGSize = CGSize(width: 960, height: 540)
     private var startHostTime: CFTimeInterval = 0
+    private var sessionStarted = false
     private var lastPTS: CMTime = .invalid
     private var frameCount = 0
+    private var inFlightFrames = 0
     private var firstThumbnail: UIImage?
+    private var lastHostTime: CFTimeInterval = 0
     private var isStopping = false
     private var active = false
+
+    deinit {
+        lock.lock()
+        let abandonedWriter = writer
+        let abandonedURL = outputURL
+        writer = nil
+        input = nil
+        adaptor = nil
+        outputURL = nil
+        active = false
+        lock.unlock()
+        if let abandonedWriter, abandonedWriter.status == .writing {
+            abandonedWriter.cancelWriting()
+        }
+        if let abandonedURL {
+            try? FileManager.default.removeItem(at: abandonedURL)
+        }
+    }
 
     var isActive: Bool {
         lock.lock()
@@ -403,10 +584,13 @@ final class CameraMP4Recorder {
     func start(videoSize: CGSize) throws -> URL {
         lock.lock()
         defer { lock.unlock() }
-        let vw = videoSize.width > 64 ? videoSize.width : 1280
-        let vh = videoSize.height > 64 ? videoSize.height : 720
-        let maxW: CGFloat = 960
-        let scale = vw > maxW ? (maxW / vw) : 1.0
+        let validPair = videoSize.width.isFinite && videoSize.height.isFinite
+            && videoSize.width > 64 && videoSize.height > 64
+        let vw = validPair ? videoSize.width : 1280
+        let vh = validPair ? videoSize.height : 720
+        let maxLongEdge: CGFloat = 960
+        let longEdge = max(vw, vh)
+        let scale = longEdge > maxLongEdge ? (maxLongEdge / longEdge) : 1.0
         let evenW = max(320, Int((vw * scale) / 2.0) * 2)
         let evenH = max(180, Int((vh * scale) / 2.0) * 2)
         let size = CGSize(width: evenW, height: evenH)
@@ -450,27 +634,41 @@ final class CameraMP4Recorder {
         guard assetWriter.startWriting() else {
             throw assetWriter.error ?? APIError.message("视频录制启动失败")
         }
-        assetWriter.startSession(atSourceTime: .zero)
-
+        // Defer `startSession(atSourceTime: .zero)` to the first actual frame so there is 0ms black lead-in gap.
         self.writer = assetWriter
         self.input = writerInput
         self.adaptor = pbAdaptor
         self.outputURL = url
         self.outputSize = size
-        self.startHostTime = CACurrentMediaTime()
+        self.startHostTime = 0
+        self.lastHostTime = 0
+        self.sessionStarted = false
         self.lastPTS = .invalid
         self.frameCount = 0
+        self.inFlightFrames = 0
         self.firstThumbnail = nil
         self.isStopping = false
         self.active = true
         return url
     }
 
-    /// Appends a captured video frame asynchronously on the encoder queue.
+    /// Appends a captured video frame asynchronously on the encoder queue (bounded backpressure <= 3 frames).
     func append(image: UIImage, capturedAt: CFTimeInterval = CACurrentMediaTime()) {
-        guard isActive else { return }
+        lock.lock()
+        guard active, !isStopping, inFlightFrames < 3 else {
+            lock.unlock()
+            return
+        }
+        inFlightFrames += 1
+        lock.unlock()
+
         writerQueue.async { [weak self] in
             guard let self else { return }
+            defer {
+                self.lock.lock()
+                self.inFlightFrames = max(0, self.inFlightFrames - 1)
+                self.lock.unlock()
+            }
             self.encodeFrame(image: image, capturedAt: capturedAt)
         }
     }
@@ -484,13 +682,26 @@ final class CameraMP4Recorder {
             return
         }
         let size = outputSize
-        let startT = startHostTime
+        var started = sessionStarted
+        var startT = startHostTime
+        let prevHostT = lastHostTime
         let prevPTS = lastPTS
         let captureThumb = (firstThumbnail == nil)
         lock.unlock()
 
         guard input.isReadyForMoreMediaData, let cgImage = image.cgImage else { return }
-        let elapsed = max(0, capturedAt - startT)
+        var effectiveStartT = startT
+        let isFirstFrame = !started
+        if isFirstFrame {
+            effectiveStartT = capturedAt
+        } else if prevHostT > 0 {
+            // Collapse multi-second pauses (e.g. playback paused during recording) so MP4 has no frozen gap
+            let gap = capturedAt - prevHostT
+            if gap > 1.2 {
+                effectiveStartT += (gap - 0.12)
+            }
+        }
+        let elapsed = max(0, capturedAt - effectiveStartT)
         var pts = CMTime(seconds: elapsed, preferredTimescale: 600)
         if prevPTS.isValid && pts <= prevPTS {
             pts = CMTimeAdd(prevPTS, CMTime(value: 10, timescale: 600))
@@ -509,26 +720,30 @@ final class CameraMP4Recorder {
             let width = Int(size.width)
             let height = Int(size.height)
             let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
-            let colorSpace = CGColorSpaceCreateDeviceRGB()
-            let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
             guard let ctx = CGContext(
                 data: base,
                 width: width,
                 height: height,
                 bitsPerComponent: 8,
                 bytesPerRow: bytesPerRow,
-                space: colorSpace,
+                space: Self.rgbColorSpace,
                 bitmapInfo: bitmapInfo
             ) else { return }
 
-            ctx.setFillColor(UIColor.black.cgColor)
-            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
             ctx.interpolationQuality = .medium
             ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
+            if isFirstFrame {
+                writer.startSession(atSourceTime: .zero)
+                pts = .zero
+            }
             if adaptor.append(pb, withPresentationTime: pts) {
                 lock.lock()
+                if isFirstFrame { sessionStarted = true }
+                startHostTime = effectiveStartT
                 lastPTS = pts
+                lastHostTime = capturedAt
                 frameCount += 1
                 if captureThumb { firstThumbnail = image }
                 lock.unlock()
@@ -536,56 +751,116 @@ final class CameraMP4Recorder {
         }
     }
 
-    /// Finalizes the MP4 file cleanly and invokes completion on the main thread.
+    /// Finalizes the MP4 file cleanly (capturing `self` strongly and requesting iOS background time)
+    /// and invokes completion on the main thread.
+    @MainActor
     func finish(completion: @escaping @MainActor (Result<(url: URL, duration: Int, thumbnail: UIImage?), Error>) -> Void) {
         lock.lock()
         guard active, !isStopping else {
             lock.unlock()
-            Task { @MainActor in completion(.failure(APIError.message("当前未在录制"))) }
+            completion(.failure(APIError.message("当前未在录制")))
             return
         }
         isStopping = true
         lock.unlock()
 
-        writerQueue.async { [weak self] in
-            guard let self else { return }
+        final class BackgroundTaskToken {
+            var id: UIBackgroundTaskIdentifier = .invalid
+        }
+        let bgToken = BackgroundTaskToken()
+        let endBgTask: @MainActor () -> Void = {
+            if bgToken.id != .invalid {
+                UIApplication.shared.endBackgroundTask(bgToken.id)
+                bgToken.id = .invalid
+            }
+        }
+        bgToken.id = UIApplication.shared.beginBackgroundTask(withName: "PatrolFinishMP4") {
+            Task { @MainActor in endBgTask() }
+        }
+
+        // Strongly capture `self` for the one-shot finalization so caller clearing `activeRecorder = nil`
+        // NEVER deallocates the recorder before `finishWriting` flushes and fires `completion`.
+        writerQueue.async {
             self.lock.lock()
             let writer = self.writer
             let input = self.input
             let url = self.outputURL
             let frames = self.frameCount
             let thumb = self.firstThumbnail
-            let elapsed = max(1, Int(round(CACurrentMediaTime() - self.startHostTime)))
+            let ptsSeconds = self.lastPTS.isValid ? self.lastPTS.seconds : 0
+            let elapsed = max(1, Int(round(ptsSeconds > 0 ? ptsSeconds : 1)))
+            let started = self.sessionStarted
             self.writer = nil
             self.input = nil
             self.adaptor = nil
             self.outputURL = nil
             self.active = false
             self.isStopping = false
+            self.sessionStarted = false
             self.lock.unlock()
 
             guard let writer, let input, let url else {
-                Task { @MainActor in completion(.failure(APIError.message("录制器未就绪"))) }
+                Task { @MainActor in
+                    completion(.failure(APIError.message("录制器未就绪")))
+                    endBgTask()
+                }
                 return
             }
-            guard writer.status == .writing, frames >= 2 else {
+            guard writer.status == .writing, started, frames >= 2 else {
                 let err = writer.error ?? APIError.message(frames < 2 ? "录制时间过短，未采集到足够画面" : "视频写入异常，请检查存储空间")
                 if writer.status == .writing { writer.cancelWriting() }
                 try? FileManager.default.removeItem(at: url)
-                Task { @MainActor in completion(.failure(err)) }
+                Task { @MainActor in
+                    completion(.failure(err))
+                    endBgTask()
+                }
                 return
             }
 
+            // Re-verify immediately before markAsFinished to avoid NSInternalInconsistencyException if encoder failed asynchronously
+            guard writer.status == .writing else {
+                let err = writer.error ?? APIError.message("录制已被系统中断")
+                try? FileManager.default.removeItem(at: url)
+                Task { @MainActor in
+                    completion(.failure(err))
+                    endBgTask()
+                }
+                return
+            }
             input.markAsFinished()
             writer.finishWriting {
                 if writer.status == .completed {
                     Task { @MainActor in
                         completion(.success((url: url, duration: elapsed, thumbnail: thumb)))
+                        endBgTask()
                     }
                 } else {
                     let err = writer.error ?? APIError.message("导出视频失败")
                     try? FileManager.default.removeItem(at: url)
-                    Task { @MainActor in completion(.failure(err)) }
+                    Task { @MainActor in
+                        completion(.failure(err))
+                        endBgTask()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sweeps abandoned temporary `patrol_rec_*.mp4` and orphaned VLC snapshot/thumb PNGs older than 30 minutes.
+    static func cleanupStaleTempFiles(olderThanSeconds: TimeInterval = 1800) {
+        DispatchQueue.global(qos: .utility).async {
+            let tmp = FileManager.default.temporaryDirectory
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: tmp.path) else { return }
+            let cutoff = Date().addingTimeInterval(-olderThanSeconds)
+            let pngPrefixes = ["vlc-frame-", "camera-snap-", "camera-thumb-", "quad-thumb-"]
+            for name in names {
+                let isStaleMP4 = name.hasPrefix("patrol_rec_") && name.hasSuffix(".mp4")
+                let isStalePNG = name.hasSuffix(".png") && pngPrefixes.contains { name.hasPrefix($0) }
+                guard isStaleMP4 || isStalePNG else { continue }
+                let url = tmp.appendingPathComponent(name)
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                   let mod = attrs[.modificationDate] as? Date, mod < cutoff {
+                    try? FileManager.default.removeItem(at: url)
                 }
             }
         }
@@ -600,17 +875,29 @@ final class CameraMP4Recorder {
         return suffix.elementsEqual(iend)
     }
 
-    static func saveMP4ToPhotoLibrary(_ fileURL: URL, completion: @escaping @MainActor (Bool) -> Void) {
+    static func saveMP4ToPhotoLibraryDetailed(_ fileURL: URL, completion: @escaping @MainActor (PhotoSaveResult) -> Void) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
-                Task { @MainActor in completion(false) }
+                Task { @MainActor in completion(.permissionDenied) }
                 return
             }
             PHPhotoLibrary.shared().performChanges({
                 PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
-            }) { success, _ in
-                Task { @MainActor in completion(success) }
+            }) { success, error in
+                Task { @MainActor in
+                    if success {
+                        completion(.saved)
+                    } else {
+                        completion(.failed(error?.localizedDescription ?? "写入相册失败"))
+                    }
+                }
             }
+        }
+    }
+
+    static func saveMP4ToPhotoLibrary(_ fileURL: URL, completion: @escaping @MainActor (Bool) -> Void) {
+        saveMP4ToPhotoLibraryDetailed(fileURL) { result in
+            completion(result == .saved)
         }
     }
 
@@ -625,19 +912,36 @@ final class CameraMP4Recorder {
 struct CameraClipPlayerSheet: UIViewControllerRepresentable {
     let url: URL
 
+    final class Coordinator {
+        var loadedURL: URL?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let vc = AVPlayerViewController()
         let player = AVPlayer(url: url)
+        context.coordinator.loadedURL = url
         vc.player = player
         vc.showsPlaybackControls = true
+        vc.allowsPictureInPicturePlayback = false
+        vc.view.backgroundColor = .black
+        vc.overrideUserInterfaceStyle = .dark
         player.play()
         return vc
     }
 
-    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
+        if context.coordinator.loadedURL != url {
+            context.coordinator.loadedURL = url
+            uiViewController.player?.replaceCurrentItem(with: AVPlayerItem(url: url))
+            uiViewController.player?.play()
+        }
+    }
 
-    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: ()) {
+    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: Coordinator) {
         uiViewController.player?.pause()
+        uiViewController.player?.replaceCurrentItem(with: nil)
         uiViewController.player = nil
     }
 }
@@ -649,6 +953,11 @@ struct CameraFileShareSheet: UIViewControllerRepresentable {
         let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
         if let popover = controller.popoverPresentationController {
             popover.permittedArrowDirections = []
+            if let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
+               let rootView = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController?.view {
+                popover.sourceView = rootView
+                popover.sourceRect = CGRect(x: rootView.bounds.midX, y: rootView.bounds.midY, width: 1, height: 1)
+            }
         }
         return controller
     }
@@ -658,6 +967,38 @@ struct CameraFileShareSheet: UIViewControllerRepresentable {
 
 // MARK: - 5. 萤石云同款「动检报警事件时间轴」+ 事件详情弹窗
 
+private struct MotionLiveMeterBar: View {
+    @ObservedObject var meter: CameraMotionLiveMeter
+
+    var body: some View {
+        let score = min(1, max(0, meter.score))
+        let pct = Int(round(score * 100))
+        let level: (text: String, color: Color) = score > 0.35
+            ? ("高", C.dangerRed)
+            : (score > 0.16 ? ("中", C.partialText) : ("低", C.okGreen))
+        HStack(spacing: 8) {
+            Text("实时变动")
+                .font(.caption)
+                .foregroundStyle(C.sub)
+            ZStack(alignment: .leading) {
+                Capsule().fill(C.trackBg)
+                Capsule()
+                    .fill(level.color)
+                    .scaleEffect(x: max(0.02, score), y: 1, anchor: .leading)
+                    .animation(.easeOut(duration: 0.2), value: score)
+            }
+            .frame(height: 6)
+            Text("\(pct)% \(level.text)")
+                .font(.caption2.weight(.semibold).monospacedDigit())
+                .foregroundStyle(level.color)
+                .frame(minWidth: 44, alignment: .trailing)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("实时变动")
+        .accessibilityValue("\(pct)%，\(level.text)")
+    }
+}
+
 struct CameraMotionEventsPanel: View {
     let cameraKey: String
     let cameraTitle: String
@@ -666,14 +1007,13 @@ struct CameraMotionEventsPanel: View {
     @Binding var sensitivity: MotionSensitivity
     @Binding var alertSoundEnabled: Bool
     @Binding var autoRecordClip: Bool
-    let liveMotionScore: Double
+    @ObservedObject var liveMeter: CameraMotionLiveMeter
     let onToggleGuard: (Bool) -> Void
-    let onJumpReplay: (Date) -> Void
-    let onReportEvent: (UIImage, Date) -> Void
+    let onSelectEvent: (CameraMotionEvent) -> Void
 
     @ObservedObject private var store = CameraMotionEventStore.shared
     @State private var dayFilter: DayFilter = .today
-    @State private var selectedEvent: CameraMotionEvent? = nil
+    @State private var unreadSnapshot: Set<String> = []
     @State private var confirmClear = false
 
     private static var motionSymbol: String {
@@ -780,20 +1120,39 @@ struct CameraMotionEventsPanel: View {
             }
 
             if groupedByHour.isEmpty {
+                let hasAnyForCamera = !store.events(for: cameraKey).isEmpty
                 VStack(spacing: 10) {
                     Image(systemName: guardEnabled ? "checkmark.shield.fill" : Self.motionSymbol)
                         .font(.system(size: 32))
                         .foregroundStyle(guardEnabled ? C.okGreen : C.sub.opacity(0.65))
-                    Text(guardEnabled ? "哨兵动检正在值守中…" : "暂无动检报警记录")
+                    Text(hasAnyForCamera && dayFilter != .all
+                         ? "\(dayFilter.rawValue)暂无动检记录"
+                         : (guardEnabled ? "哨兵动检正在值守中…" : "暂无动检报警记录"))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(C.text)
-                    Text(guardEnabled
-                         ? "画面一旦检测到人/车闯入或剧烈异动，将自动鸣警抓拍并生成事件轴"
-                         : "打开上方「哨兵动检」开关即可实时监测本路画面，有人闯入自动报警、抓拍并录下回放")
+                    Text(hasAnyForCamera && dayFilter != .all
+                         ? "其他日期共有 \(store.events(for: cameraKey).count) 条历史记录"
+                         : (guardEnabled
+                            ? "画面一旦检测到人/车闯入或剧烈异动，将自动鸣警抓拍并生成事件轴"
+                            : "打开上方「哨兵动检」开关即可实时监测本路画面，有人闯入自动报警、抓拍并录下回放"))
                         .font(.caption)
                         .foregroundStyle(C.sub)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 16)
+                    if hasAnyForCamera && dayFilter != .all {
+                        Button {
+                            Haptics.selection()
+                            dayFilter = .all
+                        } label: {
+                            Text("查看全部记录")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .background(C.bar, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 30)
@@ -819,9 +1178,11 @@ struct CameraMotionEventsPanel: View {
             }
         }
         .onAppear {
+            unreadSnapshot = Set(store.events(for: cameraKey).filter(\.unread).map(\.id))
             store.markAllRead(for: cameraKey)
         }
         .onChange(of: cameraKey) { nextKey in
+            unreadSnapshot = Set(store.events(for: nextKey).filter(\.unread).map(\.id))
             store.markAllRead(for: nextKey)
         }
         .alert("清空本路动检记录？", isPresented: $confirmClear) {
@@ -831,23 +1192,6 @@ struct CameraMotionEventsPanel: View {
             }
         } message: {
             Text("将删除「\(cameraTitle)」本机保存的动检抓拍图片与自动录像片段。")
-        }
-        .sheet(item: $selectedEvent) { evt in
-            CameraMotionEventDetailSheet(
-                event: evt,
-                onJumpReplay: { date in
-                    selectedEvent = nil
-                    onJumpReplay(date)
-                },
-                onReportEvent: { img, date in
-                    selectedEvent = nil
-                    onReportEvent(img, date)
-                },
-                onDelete: {
-                    selectedEvent = nil
-                    store.deleteEvent(evt)
-                }
-            )
         }
     }
 
@@ -868,12 +1212,7 @@ struct CameraMotionEventsPanel: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(C.text)
                         if guardEnabled {
-                            Text("值守中")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(C.okGreen, in: Capsule())
+                            StatusPill(text: "值守中", color: C.okGreen)
                         }
                     }
                     Text(guardEnabled
@@ -881,7 +1220,8 @@ struct CameraMotionEventsPanel: View {
                          : (isLivePlaying ? "开启后实时监测画面变动，自动留存证据" : "开启后自动开始监测实时画面"))
                         .font(.caption)
                         .foregroundStyle(C.sub)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
                 Toggle("", isOn: Binding(
@@ -897,28 +1237,10 @@ struct CameraMotionEventsPanel: View {
 
             if guardEnabled {
                 Divider()
-                VStack(spacing: 8) {
-                    HStack(spacing: 8) {
-                        Text("实时变动")
-                            .font(.caption)
-                            .foregroundStyle(C.sub)
-                        GeometryReader { g in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(Color.primary.opacity(0.08))
-                                Capsule()
-                                    .fill(liveMotionScore > 0.35 ? C.dangerRed : (liveMotionScore > 0.16 ? C.warnOrange : C.okGreen))
-                                    .frame(width: max(4, g.size.width * min(1, max(0, liveMotionScore))))
-                                    .animation(.easeOut(duration: 0.2), value: liveMotionScore)
-                            }
-                        }
-                        .frame(height: 6)
-                        Text("\(Int(round(liveMotionScore * 100)))%")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(C.sub)
-                            .frame(width: 30, alignment: .trailing)
-                    }
+                VStack(spacing: 9) {
+                    MotionLiveMeterBar(meter: liveMeter)
 
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Text("灵敏度")
                             .font(.caption)
                             .foregroundStyle(C.sub)
@@ -930,47 +1252,44 @@ struct CameraMotionEventsPanel: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .frame(width: 112)
+                    }
 
-                        Spacer(minLength: 2)
-
+                    HStack(spacing: 8) {
                         Button {
                             Haptics.selection()
                             alertSoundEnabled.toggle()
                         } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: alertSoundEnabled ? "speaker.wave.2.fill" : "speaker.slash")
-                                    .font(.caption2)
-                                Text("鸣警")
-                                    .font(.caption2.weight(.semibold))
+                            HStack(spacing: 4) {
+                                Image(systemName: alertSoundEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                                    .font(.caption)
+                                Text(alertSoundEnabled ? "报警鸣音已开" : "报警鸣音已关")
+                                    .font(.caption.weight(.semibold))
                                     .lineLimit(1)
                             }
                             .foregroundStyle(alertSoundEnabled ? .white : C.sub)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(alertSoundEnabled ? C.bar : Color.primary.opacity(0.08), in: Capsule())
-                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                            .background(alertSoundEnabled ? C.bar : C.cardBg, in: Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                        .accessibilityAddTraits(alertSoundEnabled ? .isSelected : [])
 
                         Button {
                             Haptics.selection()
                             autoRecordClip.toggle()
                         } label: {
-                            HStack(spacing: 3) {
+                            HStack(spacing: 4) {
                                 Image(systemName: autoRecordClip ? "video.fill" : "video.slash")
-                                    .font(.caption2)
-                                Text("自动录10s")
-                                    .font(.caption2.weight(.semibold))
+                                    .font(.caption)
+                                Text(autoRecordClip ? "自动录10s已开" : "自动录10s已关")
+                                    .font(.caption.weight(.semibold))
                                     .lineLimit(1)
                             }
                             .foregroundStyle(autoRecordClip ? .white : C.sub)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(autoRecordClip ? C.dangerRed : Color.primary.opacity(0.08), in: Capsule())
-                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                            .background(autoRecordClip ? C.dangerRedSolid : C.cardBg, in: Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                        .accessibilityAddTraits(autoRecordClip ? .isSelected : [])
                     }
                 }
             }
@@ -980,9 +1299,12 @@ struct CameraMotionEventsPanel: View {
     }
 
     private func eventTimelineRow(_ event: CameraMotionEvent, isLast: Bool) -> some View {
-        Button {
+        let showUnreadDot = event.unread || unreadSnapshot.contains(event.id)
+        let hasClipFile = event.clipFileName != nil
+        return Button {
             Haptics.selection()
-            selectedEvent = event
+            unreadSnapshot.remove(event.id)
+            onSelectEvent(event)
         } label: {
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
@@ -1002,7 +1324,7 @@ struct CameraMotionEventsPanel: View {
                                     .font(.system(size: 13, weight: .bold))
                                     .foregroundStyle(.white)
                             }
-                        if event.unread {
+                        if showUnreadDot {
                             Circle()
                                 .fill(Color(hex: 0xEF4444))
                                 .frame(width: 8, height: 8)
@@ -1016,7 +1338,15 @@ struct CameraMotionEventsPanel: View {
                             Text("动检报警")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(C.text)
-                            if let secs = event.clipDurationSeconds {
+                            if showUnreadDot {
+                                Text("新")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(C.dangerRedSolid, in: Capsule())
+                            }
+                            if hasClipFile, let secs = event.clipDurationSeconds {
                                 HStack(spacing: 2) {
                                     Image(systemName: "video.fill")
                                         .font(.system(size: 8.5))
@@ -1034,8 +1364,8 @@ struct CameraMotionEventsPanel: View {
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(C.sub)
                             Text("变动 \(event.intensityPercent)%")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(C.warnOrange)
+                                .font(.caption2.weight(.medium).monospacedDigit())
+                                .foregroundStyle(C.partialText)
                         }
                     }
 
@@ -1052,7 +1382,7 @@ struct CameraMotionEventsPanel: View {
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6)
                                 )
-                            if event.clipFileName != nil {
+                            if hasClipFile {
                                 Image(systemName: "play.circle.fill")
                                     .font(.system(size: 16))
                                     .foregroundStyle(.white)
@@ -1083,17 +1413,33 @@ struct CameraMotionEventsPanel: View {
     }
 }
 
-private struct CameraMotionEventDetailSheet: View {
+struct CameraMotionEventDetailSheet: View {
     let event: CameraMotionEvent
     let onJumpReplay: (Date) -> Void
     let onReportEvent: (UIImage, Date) -> Void
     let onDelete: () -> Void
 
+    private enum DetailModal: Identifiable {
+        case playClip(URL)
+        case share([Any])
+        var id: String {
+            switch self {
+            case .playClip(let u): return "clip-\(u.lastPathComponent)"
+            case .share: return "share"
+            }
+        }
+    }
+
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ObservedObject private var store = CameraMotionEventStore.shared
-    @State private var playClipURL: URL? = nil
-    @State private var shareItems: [Any]? = nil
-    @State private var toast: String? = nil
+    @State private var activeModal: DetailModal? = nil
+    @State private var toast: (text: String, isError: Bool)? = nil
+    @State private var toastTask: Task<Void, Never>? = nil
+    @State private var confirmDelete = false
+    @State private var loadedImage: UIImage? = nil
+    @State private var imageLoadCompleted = false
+    @State private var savingClip = false
 
     private static let fullTimeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -1103,154 +1449,266 @@ private struct CameraMotionEventDetailSheet: View {
         return f
     }()
 
+    private func showToast(_ text: String, isError: Bool) {
+        toastTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.18)) {
+            toast = (text, isError)
+        }
+        toastTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 2_600_000_000) } catch { return }
+            withAnimation(.easeOut(duration: 0.2)) { toast = nil }
+        }
+    }
+
     var body: some View {
         let liveEvent = store.events.first(where: { $0.id == event.id }) ?? event
-        let image = store.image(for: liveEvent)
+        let image = loadedImage ?? store.image(for: liveEvent)
         let clipURL = store.clipURL(for: liveEvent)
 
         return StackNavigation {
             ScrollView {
-                VStack(spacing: 14) {
-                    if let image {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: .infinity)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.7)
-                            )
-                    }
-
-                    VStack(spacing: 0) {
-                        detailRow("报警点位", liveEvent.cameraTitle)
-                        Divider().padding(.leading, 12)
-                        detailRow("触发时间", Self.fullTimeFormatter.string(from: liveEvent.timestamp))
-                        Divider().padding(.leading, 12)
-                        detailRow("画面变动", "\(liveEvent.intensityPercent)%")
-                        if let secs = liveEvent.clipDurationSeconds {
-                            Divider().padding(.leading, 12)
-                            detailRow("自动录像", "已录 \(secs) 秒（MP4 原画）")
-                        }
-                    }
-                    .elevatedCard(cornerRadius: 13, shadowRadius: 4)
-
-                    VStack(spacing: 10) {
-                        if let clipURL {
-                            Button {
-                                Haptics.selection()
-                                playClipURL = clipURL
-                            } label: {
-                                Label("播放现场自动录像（\(liveEvent.clipDurationSeconds ?? 10)s）", systemImage: "play.circle.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 12)
-                                    .background(C.bar, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            }
-                            .buttonStyle(TactilePressButtonStyle())
-                        }
-
-                        Button {
-                            Haptics.selection()
-                            onJumpReplay(liveEvent.timestamp)
-                        } label: {
-                            Label("跳转 NVR 录像回放（报警前 15 秒）", systemImage: "clock.arrow.circlepath")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(clipURL == nil ? .white : C.bar)
+                Group {
+                    if verticalSizeClass == .compact {
+                        HStack(alignment: .top, spacing: 14) {
+                            eventPreviewImage(image)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
-                                .background(
-                                    clipURL == nil ? C.bar : C.bar.opacity(0.12),
-                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                )
-                        }
-                        .buttonStyle(TactilePressButtonStyle())
-
-                        HStack(spacing: 10) {
-                            if let image {
-                                Button {
-                                    Haptics.selection()
-                                    if let clipURL {
-                                        shareItems = [clipURL]
-                                    } else {
-                                        shareItems = [image]
-                                    }
-                                } label: {
-                                    Label(clipURL != nil ? "分享录像" : "分享图片", systemImage: "square.and.arrow.up")
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(C.text)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 11)
-                                        .elevatedCard(cornerRadius: 11, shadowRadius: 3)
-                                }
-                                .buttonStyle(.plain)
-
-                                Button {
-                                    Haptics.selection()
-                                    onReportEvent(image, liveEvent.timestamp)
-                                } label: {
-                                    Label("带图报异常", systemImage: "exclamationmark.triangle.fill")
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(C.warnOrange)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 11)
-                                        .elevatedCard(cornerRadius: 11, shadowRadius: 3)
-                                }
-                                .buttonStyle(.plain)
+                            VStack(spacing: 12) {
+                                eventMetaCard(liveEvent: liveEvent, clipURL: clipURL)
+                                eventActionStack(liveEvent: liveEvent, image: image, clipURL: clipURL)
                             }
+                            .frame(maxWidth: .infinity)
                         }
-
-                        if let clipURL {
-                            Button {
-                                Haptics.selection()
-                                CameraMP4Recorder.saveMP4ToPhotoLibrary(clipURL) { ok in
-                                    toast = ok ? "录像已保存到手机相册" : "无相册权限，请直接点上方「分享录像」"
-                                }
-                            } label: {
-                                Label("保存该段录像到相册", systemImage: "square.and.arrow.down")
-                                    .font(.footnote.weight(.medium))
-                                    .foregroundStyle(C.sub)
-                                    .padding(.vertical, 6)
-                            }
-                            .buttonStyle(.plain)
+                    } else {
+                        VStack(spacing: 14) {
+                            eventPreviewImage(image)
+                            eventMetaCard(liveEvent: liveEvent, clipURL: clipURL)
+                            eventActionStack(liveEvent: liveEvent, image: image, clipURL: clipURL)
                         }
-                    }
-
-                    if let toast {
-                        Text(toast)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(C.okGreen)
                     }
                 }
                 .padding(14)
+                .padding(.bottom, toast != nil ? 44 : 0)
             }
             .background(C.bg)
+            .overlay(alignment: .bottom) {
+                if let toast {
+                    HStack(spacing: 6) {
+                        Image(systemName: toast.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(toast.isError ? C.warnOrange : C.okGreen)
+                        Text(toast.text)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Color.black.opacity(0.84), in: Capsule())
+                    .padding(.bottom, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
             .navigationTitle("动检报警详情")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
-                ToolbarItem(placement: .destructiveAction) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button(role: .destructive) {
-                        onDelete()
+                        Haptics.selection()
+                        confirmDelete = true
                     } label: {
                         Image(systemName: "trash")
+                            .foregroundStyle(.red)
+                    }
+                    .accessibilityLabel("删除该条动检记录")
+                }
+            }
+            .task(id: liveEvent.id) {
+                imageLoadCompleted = false
+                if let cached = store.image(for: liveEvent) {
+                    loadedImage = cached
+                    imageLoadCompleted = true
+                } else if let fileURL = store.imageFileURL(for: liveEvent) {
+                    let img = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+                        return UIImage(data: data)
+                    }.value
+                    if !Task.isCancelled {
+                        loadedImage = img
+                        imageLoadCompleted = true
+                    }
+                } else {
+                    imageLoadCompleted = true
+                }
+            }
+            .background {
+                Color.clear.alert("删除这条动检记录？", isPresented: $confirmDelete) {
+                    Button("取消", role: .cancel) {}
+                    Button("删除", role: .destructive) {
+                        onDelete()
+                        dismiss()
+                    }
+                } message: {
+                    Text("将同时移除本机保存的抓拍图片与自动录像片段。")
+                }
+            }
+            .background {
+                Color.clear.sheet(item: $activeModal) { modal in
+                    switch modal {
+                    case .playClip(let url):
+                        CameraClipPlayerSheet(url: url)
+                            .background(Color.black.ignoresSafeArea())
+                            .ignoresSafeArea()
+                            .preferredColorScheme(.dark)
+                    case .share(let items):
+                        CameraFileShareSheet(items: items)
                     }
                 }
             }
-            .sheet(isPresented: Binding(get: { playClipURL != nil }, set: { if !$0 { playClipURL = nil } })) {
-                if let url = playClipURL {
-                    CameraClipPlayerSheet(url: url)
-                        .ignoresSafeArea()
+            .onDisappear {
+                toastTask?.cancel()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func eventPreviewImage(_ image: UIImage?) -> some View {
+        if let image {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(C.cardHairline, lineWidth: 0.7)
+                )
+        } else if !imageLoadCompleted {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(C.surface)
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .overlay {
+                    ProgressView()
+                }
+        }
+    }
+
+    private func eventMetaCard(liveEvent: CameraMotionEvent, clipURL: URL?) -> some View {
+        VStack(spacing: 0) {
+            detailRow("报警点位", liveEvent.cameraTitle)
+            Divider().padding(.leading, 12)
+            detailRow("触发时间", Self.fullTimeFormatter.string(from: liveEvent.timestamp))
+            Divider().padding(.leading, 12)
+            detailRow("画面变动", "\(liveEvent.intensityPercent)%")
+            if clipURL != nil, let secs = liveEvent.clipDurationSeconds {
+                Divider().padding(.leading, 12)
+                detailRow("自动录像", "已录 \(secs) 秒（MP4 原画）")
+            }
+        }
+        .elevatedCard(cornerRadius: 14, shadowRadius: 4)
+    }
+
+    private func eventActionStack(liveEvent: CameraMotionEvent, image: UIImage?, clipURL: URL?) -> some View {
+        VStack(spacing: 10) {
+            if let clipURL {
+                Button {
+                    Haptics.selection()
+                    activeModal = .playClip(clipURL)
+                } label: {
+                    Label("播放现场自动录像（\(liveEvent.clipDurationSeconds ?? 10)s）", systemImage: "play.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(C.bar, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(TactilePressButtonStyle())
+            }
+
+            Button {
+                Haptics.selection()
+                onJumpReplay(liveEvent.timestamp)
+            } label: {
+                Label("跳转 NVR 录像回放（报警前 15 秒）", systemImage: "clock.arrow.circlepath")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(clipURL == nil ? .white : C.bar)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(
+                        clipURL == nil ? C.bar : C.bar.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+            }
+            .buttonStyle(TactilePressButtonStyle())
+
+            if clipURL != nil || image != nil {
+                HStack(spacing: 10) {
+                    Button {
+                        Haptics.selection()
+                        if let clipURL {
+                            activeModal = .share([clipURL])
+                        } else if let image {
+                            activeModal = .share([image])
+                        }
+                    } label: {
+                        Label(clipURL != nil ? "分享录像" : "分享图片", systemImage: "square.and.arrow.up")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(C.text)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .elevatedCard(cornerRadius: 12, shadowRadius: 3)
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+
+                    if let image {
+                        Button {
+                            Haptics.selection()
+                            onReportEvent(image, liveEvent.timestamp)
+                        } label: {
+                            Label("带图报异常", systemImage: "exclamationmark.triangle.fill")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(C.partialText)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .elevatedCard(cornerRadius: 12, shadowRadius: 3)
+                        }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+                    }
                 }
             }
-            .sheet(isPresented: Binding(get: { shareItems != nil }, set: { if !$0 { shareItems = nil } })) {
-                if let items = shareItems {
-                    CameraFileShareSheet(items: items)
+
+            if let clipURL {
+                Button {
+                    guard !savingClip else { return }
+                    savingClip = true
+                    Haptics.selection()
+                    CameraMP4Recorder.saveMP4ToPhotoLibraryDetailed(clipURL) { result in
+                        savingClip = false
+                        switch result {
+                        case .saved:
+                            Haptics.success()
+                            showToast("录像已保存到手机相册", isError: false)
+                        case .permissionDenied:
+                            Haptics.warning()
+                            showToast("无相册权限，请点上方「分享录像」保存", isError: true)
+                        case .failed(let msg):
+                            Haptics.error()
+                            showToast("保存失败：\(msg)", isError: true)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if savingClip { ProgressView().scaleEffect(0.75) }
+                        else { Image(systemName: "square.and.arrow.down") }
+                        Text(savingClip ? "正在保存…" : "保存该段录像到相册")
+                    }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(C.sub)
+                    .frame(minHeight: 40)
                 }
+                .buttonStyle(.plain)
+                .disabled(savingClip)
             }
         }
     }
@@ -1263,5 +1721,831 @@ private struct CameraMotionEventDetailSheet: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
+    }
+}
+
+// MARK: - 6. 轻量原生 RTSP 实流可播探测引擎（DESCRIBE → SETUP → PLAY → 首包视频 RTP → TEARDOWN）
+
+enum RTSPProbeOutcome: Equatable {
+    /// Confirmed live video stream delivering real RTP video packets over TCP.
+    case online
+    /// Server rejected stream (404/410/454/500/502/503/504), refused connection, or sent 0 video packets.
+    case offline
+    /// Transient busy (453/429), local network unavailable, auth required without credentials, or cancelled.
+    case inconclusive
+}
+
+/// Zero-decoder lightweight RTSP prober using `Network.framework` (`NWConnection`).
+/// Verifies real camera playability instead of trusting Hikvision ISC's `getCameraPreview.do` URL generation
+/// (which returns signed `rtsp://.../openUrl/...` URLs even for physically powered-off / disconnected cameras).
+enum RTSPStreamProber {
+    struct ParsedResponse: Equatable {
+        let statusCode: Int
+        let headers: [String: String]
+        let body: String
+    }
+
+    private enum ProbeIOError: Error {
+        case timeout
+        case refused
+        case localNetworkBlocked
+        case eof
+        case closed
+        case bufferOverflow
+        case failed
+    }
+
+    /// Probes an `rtsp://` or `rtsps://` URL end-to-end and tears down the session immediately
+    /// upon receiving the very first video RTP packet (typically 0.3–0.8s for online cameras).
+    static func probe(url: URL, overallTimeout: TimeInterval = 10.0) async -> RTSPProbeOutcome {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "rtsp" || scheme == "rtsps",
+              let host = url.host, !host.isEmpty else {
+            return .offline
+        }
+        let overallDeadline = Date().addingTimeInterval(overallTimeout)
+        var currentURL = url
+        let originalUser = url.user
+        let originalPassword = url.password
+
+        for _ in 0...2 {
+            if Task.isCancelled { return .inconclusive }
+            if Date() >= overallDeadline { return .offline }
+            switch await probeSingleHop(
+                url: currentURL,
+                fallbackUser: originalUser,
+                fallbackPassword: originalPassword,
+                overallDeadline: overallDeadline
+            ) {
+            case .outcome(let result):
+                return result
+            case .redirect(let nextURL):
+                currentURL = nextURL
+                continue
+            }
+        }
+        return .offline
+    }
+
+    private enum HopResult {
+        case outcome(RTSPProbeOutcome)
+        case redirect(URL)
+    }
+
+    private static func probeSingleHop(
+        url: URL,
+        fallbackUser: String?,
+        fallbackPassword: String?,
+        overallDeadline: Date
+    ) async -> HopResult {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "rtsp" || scheme == "rtsps",
+              let host = url.host, !host.isEmpty else {
+            return .outcome(.offline)
+        }
+        let isTLS = (scheme == "rtsps")
+        let portNum = url.port ?? (isTLS ? 322 : 554)
+        guard let port = NWEndpoint.Port(rawValue: UInt16(clamping: portNum)) else {
+            return .outcome(.offline)
+        }
+        let user = url.user ?? fallbackUser
+        let password = url.password ?? fallbackPassword
+        let cleanURI = cleanRequestURI(from: url)
+
+        let client = AsyncTCPClient(host: host, port: port, isTLS: isTLS)
+        var sessionID: String? = nil
+        var activeBaseURI = cleanURI
+        var cseq = 1
+        var lastWWWAuth: String? = nil
+        var digestNC = 0
+
+        func nextAuthHeader(method: String, uri: String, www: String? = nil) -> String? {
+            let challenge = www ?? lastWWWAuth
+            guard let challenge, let user, !user.isEmpty else { return nil }
+            if www != nil {
+                lastWWWAuth = www
+                digestNC = 0
+            }
+            digestNC += 1
+            return buildAuthorizationHeader(
+                wwwAuthenticate: challenge,
+                method: method,
+                uri: uri,
+                user: user,
+                password: password ?? "",
+                nonceCount: digestNC
+            )
+        }
+
+        func finishWithTeardown(_ outcome: RTSPProbeOutcome) async -> HopResult {
+            if let sid = sessionID {
+                var teardown = "TEARDOWN \(activeBaseURI) RTSP/1.0\r\nCSeq: \(cseq)\r\nSession: \(sid)\r\nUser-Agent: PatrolCheckin\r\n"
+                if let header = nextAuthHeader(method: "TEARDOWN", uri: activeBaseURI) {
+                    teardown += "Authorization: \(header)\r\n"
+                }
+                teardown += "\r\n"
+                await client.sendBestEffort(Data(teardown.utf8), timeout: 0.25)
+            }
+            client.cancel()
+            return .outcome(outcome)
+        }
+
+        do {
+            // 1. TCP/TLS connect
+            let connectTimeout = min(3.5, max(0.5, overallDeadline.timeIntervalSinceNow))
+            try await client.connect(timeout: connectTimeout)
+
+            // 2. DESCRIBE (with optional 401 Basic/Digest auth retry)
+            var describeResp: ParsedResponse?
+            var authHeader: String? = nil
+            for attempt in 0..<2 {
+                let req = buildRequest(
+                    method: "DESCRIBE",
+                    uri: cleanURI,
+                    cseq: cseq,
+                    extraHeaders: ["Accept": "application/sdp"],
+                    authorization: authHeader
+                )
+                cseq += 1
+                try await client.send(Data(req.utf8), deadline: min(overallDeadline, Date().addingTimeInterval(2.5)))
+                let (resp, _) = try await readRTSPResponse(
+                    client: client,
+                    deadline: min(overallDeadline, Date().addingTimeInterval(3.5)),
+                    videoRTPChannel: nil
+                )
+                if resp.statusCode == 301 || resp.statusCode == 302 {
+                    if let loc = resp.headers["location"],
+                       let next = URL(string: loc, relativeTo: url)?.absoluteURL {
+                        client.cancel()
+                        return .redirect(next)
+                    }
+                    return await finishWithTeardown(.offline)
+                }
+                if resp.statusCode == 401 && attempt == 0,
+                   let www = resp.headers["www-authenticate"],
+                   let built = nextAuthHeader(method: "DESCRIBE", uri: cleanURI, www: www) {
+                    authHeader = built
+                    continue
+                }
+                describeResp = resp
+                break
+            }
+
+            guard let describeResp else { return await finishWithTeardown(.offline) }
+            if describeResp.statusCode == 401 { return await finishWithTeardown(.inconclusive) }
+            if describeResp.statusCode == 453 || describeResp.statusCode == 429 { return await finishWithTeardown(.inconclusive) }
+            guard describeResp.statusCode == 200 else { return await finishWithTeardown(.offline) }
+
+            let baseURLForSDP: URL = {
+                if let cb = describeResp.headers["content-base"], let parsed = URL(string: cb) { return parsed }
+                if let cl = describeResp.headers["content-location"], let parsed = URL(string: cl) { return parsed }
+                return URL(string: cleanURI) ?? url
+            }()
+            activeBaseURI = cleanRequestURI(from: baseURLForSDP)
+
+            let trackInfo = extractVideoTrackControl(fromSDP: describeResp.body, baseURL: baseURLForSDP)
+            guard trackInfo.hasVideo else { return await finishWithTeardown(.offline) }
+            let setupURI = cleanRequestURI(from: trackInfo.trackURL)
+
+            // 3. SETUP video track over TCP interleaved (0-1)
+            var setupAuth = nextAuthHeader(method: "SETUP", uri: setupURI)
+            var setupResp: ParsedResponse?
+            for attempt in 0..<2 {
+                let req = buildRequest(
+                    method: "SETUP",
+                    uri: setupURI,
+                    cseq: cseq,
+                    extraHeaders: ["Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"],
+                    authorization: setupAuth
+                )
+                cseq += 1
+                try await client.send(Data(req.utf8), deadline: min(overallDeadline, Date().addingTimeInterval(2.5)))
+                let (resp, _) = try await readRTSPResponse(
+                    client: client,
+                    deadline: min(overallDeadline, Date().addingTimeInterval(3.0)),
+                    videoRTPChannel: nil
+                )
+                if resp.statusCode == 401 && attempt == 0,
+                   let www = resp.headers["www-authenticate"],
+                   let built = nextAuthHeader(method: "SETUP", uri: setupURI, www: www) {
+                    setupAuth = built
+                    continue
+                }
+                setupResp = resp
+                break
+            }
+
+            guard let setupResp else { return await finishWithTeardown(.offline) }
+            if setupResp.statusCode == 401 || setupResp.statusCode == 453 || setupResp.statusCode == 429 || setupResp.statusCode == 461 {
+                return await finishWithTeardown(.inconclusive)
+            }
+            if setupResp.statusCode == 404 || setupResp.statusCode == 454 {
+                let sdpLow = describeResp.body.lowercased()
+                if sdpLow.contains("sprop-parameter-sets") || sdpLow.contains("sprop-sps") || sdpLow.contains("sprop-vps") {
+                    return await finishWithTeardown(.inconclusive)
+                }
+            }
+            guard setupResp.statusCode == 200 else { return await finishWithTeardown(.offline) }
+
+            sessionID = parseSessionID(from: setupResp.headers["session"])
+            let videoRTPChannel = parseInterleavedRTPChannel(from: setupResp.headers["transport"])
+
+            // 4. PLAY (omit Range header on live streams so Hikvision gateways never reject with 457 Invalid Range)
+            var playHeaders: [String: String] = [:]
+            if let sid = sessionID { playHeaders["Session"] = sid }
+            var playAuth = nextAuthHeader(method: "PLAY", uri: activeBaseURI)
+            var playResp: ParsedResponse?
+            var sawVideoBeforeReply = false
+            for attempt in 0..<2 {
+                let playReq = buildRequest(
+                    method: "PLAY",
+                    uri: activeBaseURI,
+                    cseq: cseq,
+                    extraHeaders: playHeaders,
+                    authorization: playAuth
+                )
+                cseq += 1
+                try await client.send(Data(playReq.utf8), deadline: min(overallDeadline, Date().addingTimeInterval(2.5)))
+                let (resp, sawVideo) = try await readRTSPResponse(
+                    client: client,
+                    deadline: min(overallDeadline, Date().addingTimeInterval(3.0)),
+                    videoRTPChannel: videoRTPChannel
+                )
+                sawVideoBeforeReply = sawVideoBeforeReply || sawVideo
+                if resp.statusCode == 401 && attempt == 0,
+                   let www = resp.headers["www-authenticate"],
+                   let built = nextAuthHeader(method: "PLAY", uri: activeBaseURI, www: www) {
+                    playAuth = built
+                    continue
+                }
+                playResp = resp
+                break
+            }
+            guard let playResp else { return await finishWithTeardown(.offline) }
+            if playResp.statusCode == 401 || playResp.statusCode == 453 || playResp.statusCode == 429 {
+                return await finishWithTeardown(.inconclusive)
+            }
+            guard playResp.statusCode == 200 else {
+                return await finishWithTeardown(.offline)
+            }
+            if sawVideoBeforeReply {
+                return await finishWithTeardown(.online)
+            }
+
+            // 5. Wait up to 4.5s (minimum 3.5s floor after PLAY 200 OK) for the very first real video RTP packet
+            let mediaDeadline = max(min(overallDeadline, Date().addingTimeInterval(4.5)), Date().addingTimeInterval(3.5))
+            while Date() < mediaDeadline {
+                if Task.isCancelled { return await finishWithTeardown(.inconclusive) }
+                if let pkt = consumeInterleavedPacket(from: &client.buffer) {
+                    if pkt.channel == videoRTPChannel && pkt.payloadLength >= 12 {
+                        return await finishWithTeardown(.online)
+                    }
+                    continue
+                }
+                try await client.receiveMore(deadline: mediaDeadline)
+            }
+            return await finishWithTeardown(.offline)
+        } catch is CancellationError {
+            return await finishWithTeardown(.inconclusive)
+        } catch ProbeIOError.localNetworkBlocked {
+            return await finishWithTeardown(.inconclusive)
+        } catch {
+            if Task.isCancelled { return await finishWithTeardown(.inconclusive) }
+            return await finishWithTeardown(.offline)
+        }
+    }
+
+    // MARK: Pure RFC 2326 / SDP / Digest Helpers (Unit-Tested)
+
+    static func cleanRequestURI(from url: URL) -> String {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url.absoluteString
+        }
+        comps.user = nil
+        comps.password = nil
+        return comps.string ?? url.absoluteString
+    }
+
+    private static func buildRequest(
+        method: String,
+        uri: String,
+        cseq: Int,
+        extraHeaders: [String: String],
+        authorization: String?
+    ) -> String {
+        var req = "\(method) \(uri) RTSP/1.0\r\nCSeq: \(cseq)\r\nUser-Agent: PatrolCheckin\r\n"
+        for (k, v) in extraHeaders {
+            req += "\(k): \(v)\r\n"
+        }
+        if let authorization, !authorization.isEmpty {
+            req += "Authorization: \(authorization)\r\n"
+        }
+        req += "\r\n"
+        return req
+    }
+
+    static func consumeNextResponse(
+        from buffer: inout Data,
+        videoRTPChannel: UInt8? = nil
+    ) -> (response: ParsedResponse, sawVideoRTP: Bool)? {
+        var sawVideoRTP = false
+        guard let parsed = consumeNextResponseTrackingRTP(
+            from: &buffer,
+            videoRTPChannel: videoRTPChannel,
+            sawVideoRTP: &sawVideoRTP
+        ) else {
+            return nil
+        }
+        return (parsed, sawVideoRTP)
+    }
+
+    private static func consumeNextResponseTrackingRTP(
+        from buffer: inout Data,
+        videoRTPChannel: UInt8?,
+        sawVideoRTP: inout Bool
+    ) -> ParsedResponse? {
+        while true {
+            // Skip any interleaved RTP/RTCP binary frames preceding the RTSP response text
+            while !buffer.isEmpty, buffer[buffer.startIndex] == 0x24 {
+                guard buffer.count >= 4 else { return nil }
+                let channel = buffer[buffer.startIndex + 1]
+                let len = (Int(buffer[buffer.startIndex + 2]) << 8) | Int(buffer[buffer.startIndex + 3])
+                guard buffer.count >= 4 + len else { return nil }
+                if let expected = videoRTPChannel, channel == expected, len >= 12 {
+                    sawVideoRTP = true
+                }
+                buffer.removeFirst(4 + len)
+            }
+            guard !buffer.isEmpty else { return nil }
+
+            let crlfSep = Data([0x0D, 0x0A, 0x0D, 0x0A])
+            let lfSep = Data([0x0A, 0x0A])
+            let crlfRange = buffer.range(of: crlfSep)
+            let lfRange = buffer.range(of: lfSep)
+            let headerEndRange: Range<Data.Index>
+            switch (crlfRange, lfRange) {
+            case let (r1?, r2?):
+                headerEndRange = r1.lowerBound <= r2.lowerBound ? r1 : r2
+            case let (r1?, nil):
+                headerEndRange = r1
+            case let (nil, r2?):
+                headerEndRange = r2
+            case (nil, nil):
+                return nil
+            }
+
+            let headerData = buffer[buffer.startIndex..<headerEndRange.lowerBound]
+            guard let headerString = String(data: headerData, encoding: .utf8)
+                ?? String(data: headerData, encoding: .isoLatin1) else {
+                return nil
+            }
+            let lines = headerString
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map(String.init)
+            guard let statusLine = lines.first else { return nil }
+
+            var headers: [String: String] = [:]
+            for line in lines.dropFirst() {
+                if let colon = line.firstIndex(of: ":") {
+                    let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    if !key.isEmpty {
+                        // Prefer Digest over Basic when camera sends multiple WWW-Authenticate headers
+                        if key == "www-authenticate", let existing = headers[key],
+                           existing.lowercased().hasPrefix("digest "),
+                           !val.lowercased().hasPrefix("digest ") {
+                            continue
+                        }
+                        headers[key] = val
+                    }
+                }
+            }
+            let contentLength = max(0, Int(headers["content-length"] ?? "") ?? 0)
+            let bodyStart = headerEndRange.upperBound
+            let totalNeeded = buffer.distance(from: buffer.startIndex, to: bodyStart) + contentLength
+            guard buffer.count >= totalNeeded else { return nil }
+
+            let statusParts = statusLine.split(separator: " ")
+            guard statusParts.count >= 2,
+                  statusParts[0].uppercased().hasPrefix("RTSP/"),
+                  let statusCode = Int(statusParts[1]) else {
+                // Skip non-RTSP prefix or server-initiated async request (including its Content-Length body)
+                buffer.removeFirst(totalNeeded)
+                continue
+            }
+
+            let body: String
+            if contentLength > 0 {
+                let bodyEnd = buffer.index(bodyStart, offsetBy: contentLength)
+                let bodyData = buffer[bodyStart..<bodyEnd]
+                body = String(data: bodyData, encoding: .utf8)
+                    ?? String(data: bodyData, encoding: .isoLatin1) ?? ""
+            } else {
+                body = ""
+            }
+            buffer.removeFirst(totalNeeded)
+            return ParsedResponse(statusCode: statusCode, headers: headers, body: body)
+        }
+    }
+
+    private static let rtspPrefix = Data("RTSP/".utf8)
+
+    static func consumeInterleavedPacket(from buffer: inout Data) -> (channel: UInt8, payloadLength: Int)? {
+        while !buffer.isEmpty {
+            let first = buffer[buffer.startIndex]
+            if first == 0x24 {
+                guard buffer.count >= 4 else { return nil }
+                let channel = buffer[buffer.startIndex + 1]
+                let len = (Int(buffer[buffer.startIndex + 2]) << 8) | Int(buffer[buffer.startIndex + 3])
+                guard buffer.count >= 4 + len else { return nil }
+                buffer.removeFirst(4 + len)
+                return (channel, len)
+            }
+            // Server may send an asynchronous RTSP response/message; require actual "RTSP/" prefix so stray 'R' bytes never stall
+            if buffer.count >= 5, buffer.prefix(5) == rtspPrefix {
+                if consumeNextResponse(from: &buffer) != nil { continue }
+                return nil
+            }
+            // Skip stray non-frame byte until next '$' (0x24)
+            if let dollarIdx = buffer.firstIndex(of: 0x24) {
+                buffer.removeSubrange(buffer.startIndex..<dollarIdx)
+            } else {
+                buffer.removeAll(keepingCapacity: true)
+                return nil
+            }
+        }
+        return nil
+    }
+
+    static func extractVideoTrackControl(fromSDP sdp: String, baseURL: URL) -> (hasVideo: Bool, trackURL: URL) {
+        let lines = sdp
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        var hasVideo = false
+        var inVideoSection = false
+        var sawAnyMedia = false
+        var videoControl: String? = nil
+        var sessionControl: String? = nil
+
+        for line in lines {
+            let low = line.lowercased()
+            if low.hasPrefix("m=") {
+                sawAnyMedia = true
+                inVideoSection = low.hasPrefix("m=video")
+                if inVideoSection { hasVideo = true }
+            } else if low.hasPrefix("a=control:") {
+                let ctrl = String(line.dropFirst("a=control:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if inVideoSection && videoControl == nil {
+                    videoControl = ctrl
+                } else if !sawAnyMedia && sessionControl == nil {
+                    sessionControl = ctrl
+                }
+            }
+        }
+        let chosen = videoControl ?? sessionControl ?? ""
+        return (hasVideo, resolveControlURL(chosen, baseURL: baseURL))
+    }
+
+    private static func resolveControlURL(_ control: String, baseURL: URL) -> URL {
+        let trimmed = control.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "*" else { return baseURL }
+        let low = trimmed.lowercased()
+        if low.hasPrefix("rtsp://") || low.hasPrefix("rtsps://") {
+            return URL(string: trimmed) ?? baseURL
+        }
+        let parts = trimmed.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let pathPart = String(parts[0])
+        let queryPart = parts.count > 1 ? String(parts[1]) : nil
+        if pathPart.hasPrefix("/") {
+            var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+            comps?.path = pathPart
+            comps?.percentEncodedQuery = queryPart
+            return comps?.url ?? baseURL
+        }
+        guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return baseURL
+        }
+        var path = comps.path
+        if !path.hasSuffix("/") { path += "/" }
+        comps.path = path + pathPart
+        if let queryPart { comps.percentEncodedQuery = queryPart }
+        return comps.url ?? baseURL
+    }
+
+    static func parseSessionID(from header: String?) -> String? {
+        guard let header else { return nil }
+        let id = header.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return id.isEmpty ? nil : id
+    }
+
+    static func parseInterleavedRTPChannel(from transportHeader: String?) -> UInt8 {
+        guard let transportHeader else { return 0 }
+        let pattern = #"interleaved\s*=\s*(\d+)"#
+        if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+           let match = regex.firstMatch(in: transportHeader, range: NSRange(transportHeader.startIndex..., in: transportHeader)),
+           let range = Range(match.range(at: 1), in: transportHeader),
+           let num = UInt8(transportHeader[range]) {
+            return num
+        }
+        return 0
+    }
+
+    static func buildAuthorizationHeader(
+        wwwAuthenticate: String,
+        method: String,
+        uri: String,
+        user: String,
+        password: String,
+        nonceCount: Int = 1
+    ) -> String? {
+        let trimmed = wwwAuthenticate.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("digest ") {
+            func param(_ name: String) -> String? {
+                let pattern = #"(?:^|[,\s])"# + NSRegularExpression.escapedPattern(for: name) + #"\s*=\s*(?:"([^"]*)"|([^,\s]+))"#
+                guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+                      let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)) else {
+                    return nil
+                }
+                for idx in 1...2 {
+                    if let r = Range(match.range(at: idx), in: trimmed) {
+                        return String(trimmed[r])
+                    }
+                }
+                return nil
+            }
+            guard let realm = param("realm"), let nonce = param("nonce") else { return nil }
+            let ha1 = md5Hex("\(user):\(realm):\(password)")
+            let ha2 = md5Hex("\(method):\(uri)")
+            if let qop = param("qop"), qop.lowercased().contains("auth") {
+                let nc = String(format: "%08x", max(1, nonceCount))
+                let cnonce = String(UUID().uuidString.prefix(12)).lowercased()
+                let resp = md5Hex("\(ha1):\(nonce):\(nc):\(cnonce):auth:\(ha2)")
+                return #"Digest username="\#(user)", realm="\#(realm)", nonce="\#(nonce)", uri="\#(uri)", qop=auth, nc=\#(nc), cnonce="\#(cnonce)", response="\#(resp)""#
+            } else {
+                let resp = md5Hex("\(ha1):\(nonce):\(ha2)")
+                return #"Digest username="\#(user)", realm="\#(realm)", nonce="\#(nonce)", uri="\#(uri)", response="\#(resp)""#
+            }
+        }
+        if trimmed.lowercased().hasPrefix("basic") {
+            let token = Data("\(user):\(password)".utf8).base64EncodedString()
+            return "Basic \(token)"
+        }
+        return nil
+    }
+
+    private static func md5Hex(_ text: String) -> String {
+        let digest = Insecure.MD5.hash(data: Data(text.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func readRTSPResponse(
+        client: AsyncTCPClient,
+        deadline: Date,
+        videoRTPChannel: UInt8?
+    ) async throws -> (response: ParsedResponse, sawVideoRTP: Bool) {
+        var sawAnyVideo = false
+        while true {
+            if let parsed = consumeNextResponseTrackingRTP(
+                from: &client.buffer,
+                videoRTPChannel: videoRTPChannel,
+                sawVideoRTP: &sawAnyVideo
+            ) {
+                return (parsed, sawAnyVideo)
+            }
+            if client.buffer.count > 256 * 1024 {
+                throw ProbeIOError.bufferOverflow
+            }
+            try await client.receiveMore(deadline: deadline)
+        }
+    }
+
+    private final class AsyncTCPClient: @unchecked Sendable {
+        private let connection: NWConnection
+        private let queue = DispatchQueue(label: "com.patrol.checkin.rtsp-probe.\(UUID().uuidString.prefix(8))", qos: .utility)
+        private var closed = false
+        private var activeCancelHook: (() -> Void)?
+        var buffer = Data()
+
+        init(host: String, port: NWEndpoint.Port, isTLS: Bool) {
+            let params: NWParameters = isTLS ? .tls : .tcp
+            self.connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
+        }
+
+        private static func classify(_ error: NWError) -> Error {
+            switch error {
+            case .posix(let code):
+                if code == .ECONNREFUSED { return ProbeIOError.refused }
+                if code == .ENETDOWN || code == .ENETUNREACH || code == .EHOSTUNREACH || code == .EPERM {
+                    return ProbeIOError.localNetworkBlocked
+                }
+            case .dns(let dnsErr):
+                if dnsErr == -65570 { // kDNSServiceErr_PolicyDenied (iOS Local Network privacy denial)
+                    return ProbeIOError.localNetworkBlocked
+                }
+            default:
+                break
+            }
+            return ProbeIOError.failed
+        }
+
+        func connect(timeout: TimeInterval) async throws {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    queue.async {
+                        guard !self.closed else {
+                            cont.resume(throwing: ProbeIOError.closed)
+                            return
+                        }
+                        var settled = false
+                        let timer = DispatchWorkItem { [weak self] in
+                            guard !settled else { return }
+                            settled = true
+                            self?.connection.stateUpdateHandler = nil
+                            self?.activeCancelHook = nil
+                            self?.closeInternal()
+                            cont.resume(throwing: ProbeIOError.timeout)
+                        }
+                        let finish: (Result<Void, Error>) -> Void = { [weak self] result in
+                            guard !settled else { return }
+                            settled = true
+                            timer.cancel()
+                            self?.connection.stateUpdateHandler = nil
+                            self?.activeCancelHook = nil
+                            switch result {
+                            case .success: cont.resume()
+                            case .failure(let err): cont.resume(throwing: err)
+                            }
+                        }
+                        self.activeCancelHook = {
+                            finish(.failure(CancellationError()))
+                        }
+                        self.connection.stateUpdateHandler = { state in
+                            switch state {
+                            case .ready:
+                                finish(.success(()))
+                            case .failed(let nwErr):
+                                finish(.failure(Self.classify(nwErr)))
+                            case .waiting(let nwErr):
+                                let classified = Self.classify(nwErr)
+                                if case ProbeIOError.refused = classified {
+                                    finish(.failure(ProbeIOError.refused))
+                                } else if case ProbeIOError.localNetworkBlocked = classified {
+                                    finish(.failure(ProbeIOError.localNetworkBlocked))
+                                }
+                            case .cancelled:
+                                finish(.failure(CancellationError()))
+                            default:
+                                break
+                            }
+                        }
+                        self.queue.asyncAfter(deadline: .now() + max(0.2, timeout), execute: timer)
+                        self.connection.start(queue: self.queue)
+                    }
+                }
+            } onCancel: {
+                self.cancel()
+            }
+        }
+
+        func send(_ data: Data, deadline: Date) async throws {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { throw ProbeIOError.timeout }
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    queue.async {
+                        guard !self.closed else {
+                            cont.resume(throwing: ProbeIOError.closed)
+                            return
+                        }
+                        var settled = false
+                        let timer = DispatchWorkItem { [weak self] in
+                            guard !settled else { return }
+                            settled = true
+                            self?.activeCancelHook = nil
+                            self?.closeInternal()
+                            cont.resume(throwing: ProbeIOError.timeout)
+                        }
+                        let finish: (Result<Void, Error>) -> Void = { [weak self] result in
+                            guard !settled else { return }
+                            settled = true
+                            timer.cancel()
+                            self?.activeCancelHook = nil
+                            switch result {
+                            case .success: cont.resume()
+                            case .failure(let err): cont.resume(throwing: err)
+                            }
+                        }
+                        self.activeCancelHook = { finish(.failure(CancellationError())) }
+                        self.queue.asyncAfter(deadline: .now() + remaining, execute: timer)
+                        self.connection.send(content: data, completion: .contentProcessed { error in
+                            if let error {
+                                finish(.failure(Self.classify(error)))
+                            } else {
+                                finish(.success(()))
+                            }
+                        })
+                    }
+                }
+            } onCancel: {
+                self.cancel()
+            }
+        }
+
+        func sendBestEffort(_ data: Data, timeout: TimeInterval) async {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                queue.async {
+                    guard !self.closed else {
+                        cont.resume()
+                        return
+                    }
+                    var settled = false
+                    let timer = DispatchWorkItem {
+                        guard !settled else { return }
+                        settled = true
+                        cont.resume()
+                    }
+                    self.queue.asyncAfter(deadline: .now() + timeout, execute: timer)
+                    self.connection.send(content: data, completion: .contentProcessed { _ in
+                        guard !settled else { return }
+                        settled = true
+                        timer.cancel()
+                        cont.resume()
+                    })
+                }
+            }
+        }
+
+        func receiveMore(deadline: Date) async throws {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { throw ProbeIOError.timeout }
+            let chunk: Data = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+                    queue.async {
+                        guard !self.closed else {
+                            cont.resume(throwing: ProbeIOError.closed)
+                            return
+                        }
+                        var settled = false
+                        let timer = DispatchWorkItem { [weak self] in
+                            guard !settled else { return }
+                            settled = true
+                            self?.activeCancelHook = nil
+                            self?.closeInternal()
+                            cont.resume(throwing: ProbeIOError.timeout)
+                        }
+                        let finish: (Result<Data, Error>) -> Void = { [weak self] result in
+                            guard !settled else { return }
+                            settled = true
+                            timer.cancel()
+                            self?.activeCancelHook = nil
+                            switch result {
+                            case .success(let data): cont.resume(returning: data)
+                            case .failure(let err): cont.resume(throwing: err)
+                            }
+                        }
+                        self.activeCancelHook = { finish(.failure(CancellationError())) }
+                        self.queue.asyncAfter(deadline: .now() + remaining, execute: timer)
+                        self.connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, isComplete, error in
+                            if let data, !data.isEmpty {
+                                finish(.success(data))
+                            } else if let error {
+                                finish(.failure(Self.classify(error)))
+                            } else if isComplete {
+                                finish(.failure(ProbeIOError.eof))
+                            } else {
+                                finish(.failure(ProbeIOError.eof))
+                            }
+                        }
+                    }
+                }
+            } onCancel: {
+                self.cancel()
+            }
+            buffer.append(chunk)
+        }
+
+        private func closeInternal() {
+            guard !closed else { return }
+            closed = true
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+        }
+
+        func cancel() {
+            queue.async {
+                let hook = self.activeCancelHook
+                self.activeCancelHook = nil
+                self.closeInternal()
+                hook?()
+            }
+        }
+
+        deinit {
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+        }
     }
 }

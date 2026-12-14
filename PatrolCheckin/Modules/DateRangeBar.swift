@@ -4,6 +4,7 @@ struct DateRangeBar: View {
     @Binding var start: Date
     @Binding var end: Date
     var includesTime = false
+    var horizontalPadding: CGFloat = 12
     @State private var editing: Boundary?
 
     private enum Boundary: String, Identifiable {
@@ -27,8 +28,7 @@ struct DateRangeBar: View {
             Text("至").font(.footnote).foregroundColor(C.sub)
             button(.end, value: end)
         }
-        .frame(maxWidth: includesTime ? 470 : 390)
-        .padding(.horizontal, 12)
+        .padding(.horizontal, horizontalPadding)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity)
         .sheet(item: $editing) { boundary in
@@ -62,9 +62,12 @@ struct DateRangeBar: View {
         let calendar = Self.calendar
         let other = boundary == .start ? end : start
         return BusinessDatePickerSheet(title: title, date: boundary == .start ? start : end, includesTime: includesTime,
-            invalidMessage: includesTime ? "开始时间不能晚于结束时间" : "开始日期不能晚于结束日期",
+            invalidMessage: includesTime ? "开始时间需早于结束时间" : "开始日期不能晚于结束日期",
             isValid: { draft in
                 let comparison = calendar.compare(draft, to: other, toGranularity: includesTime ? .minute : .day)
+                if includesTime {
+                    return boundary == .start ? comparison == .orderedAscending : comparison == .orderedDescending
+                }
                 return boundary == .start ? comparison != .orderedDescending : comparison != .orderedAscending
             }) { draft in
                 if boundary == .start { start = draft } else { end = draft }
@@ -123,6 +126,7 @@ struct BusinessDatePickerSheet: View {
     let isValid: (Date) -> Bool
     let onSelect: (Date) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var draft: Date
 
     init(title: String, date: Date, includesTime: Bool, invalidMessage: String = "请选择有效日期",
@@ -136,52 +140,77 @@ struct BusinessDatePickerSheet: View {
     }
 
     var body: some View {
-        if #available(iOS 16.0, *) {
-            controls.presentationDetents([.height(340)])
+        let content = controls
+            .background(C.bg.ignoresSafeArea())
+            .tint(C.bar)
+        if #available(iOS 16.4, *) {
+            content
+                .presentationDetents(verticalSizeClass == .compact ? [.large] : [.height(368), .large])
+                .presentationDragIndicator(.visible)
+                .presentationBackground(C.bg)
+        } else if #available(iOS 16.0, *) {
+            content
+                .presentationDetents(verticalSizeClass == .compact ? [.large] : [.height(368), .large])
+                .presentationDragIndicator(.visible)
         } else {
-            controls.frame(maxHeight: .infinity, alignment: .top)
+            content.frame(maxHeight: .infinity, alignment: .top)
         }
     }
 
     private var controls: some View {
         let valid = isValid(draft)
-        return VStack(spacing: 4) {
-            HStack {
-                Button("取消") { dismiss() }
+        return ScrollView {
+            VStack(spacing: 4) {
+                HStack(spacing: 8) {
+                    Button("取消") { dismiss() }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                    Spacer()
+                    Text(title)
+                        .font(.headline)
+                        .foregroundStyle(C.text)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button(includesTime ? "现在" : "今天") {
+                        Haptics.selection()
+                        draft = Date()
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(C.bar)
+                    .frame(minWidth: 40, minHeight: 44)
+                    .contentShape(Rectangle())
+                    Button("确定") {
+                        Haptics.selection()
+                        let calendar = DateRangeBar.calendar
+                        let value = includesTime ? calendar.dateInterval(of: .minute, for: draft)?.start ?? draft
+                                                 : calendar.startOfDay(for: draft)
+                        onSelect(value)
+                        dismiss()
+                    }
+                    .font(.body.weight(.semibold))
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
-                Spacer()
-                Text(title).font(.headline).accessibilityAddTraits(.isHeader)
-                Spacer()
-                Button("确定") {
-                    Haptics.selection()
-                    let calendar = DateRangeBar.calendar
-                    let value = includesTime ? calendar.dateInterval(of: .minute, for: draft)?.start ?? draft
-                                             : calendar.startOfDay(for: draft)
-                    onSelect(value)
-                    dismiss()
+                    .disabled(!valid)
                 }
-                .font(.body.weight(.semibold))
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
-                .disabled(!valid)
+                DatePicker(title, selection: $draft, displayedComponents: includesTime ? [.date, .hourAndMinute] : .date)
+                    .labelsHidden()
+                    .datePickerStyle(.wheel)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 216)
+                    .clipped()
+                Text(invalidMessage)
+                    .font(.footnote)
+                    .foregroundColor(C.dangerRed)
+                    .frame(minHeight: 18)
+                    .opacity(valid ? 0 : 1)
+                    .accessibilityHidden(valid)
             }
-            DatePicker(title, selection: $draft, displayedComponents: includesTime ? [.date, .hourAndMinute] : .date)
-                .labelsHidden()
-                .datePickerStyle(.wheel)
-                .frame(maxWidth: .infinity)
-                .frame(height: 216)
-                .clipped()
-            Text(invalidMessage)
-                .font(.footnote)
-                .foregroundColor(C.dangerRed)
-                .frame(minHeight: 18)
-                .opacity(valid ? 0 : 1)
-                .accessibilityHidden(valid)
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 12)
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
         .environment(\.calendar, DateRangeBar.calendar)
         .environment(\.timeZone, DateRangeBar.zone)
         .environment(\.locale, Locale(identifier: "zh_CN"))

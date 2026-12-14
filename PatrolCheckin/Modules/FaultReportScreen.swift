@@ -56,8 +56,9 @@ struct FaultReportScreen: View {
 
     @State private var reviewPresentation: PhotoReviewPresentation?
     @State private var pendingBatchReview: [UploadPhotoDraft]?
-    @State private var photoSource: PhotoSource?
-    @State private var photoSheetDismissed = true
+    @State private var showCamera = false
+    @State private var showLibrary = false
+    @State private var photoPickerDismissed = true
     @State private var importingPhotoCount = 0
     @State private var uploadedPhotoIDs: Set<UUID> = []
     @State private var uploadProgressText: String?
@@ -103,6 +104,10 @@ struct FaultReportScreen: View {
         unitNameOverride.isEmpty ? app.unitName : unitNameOverride
     }
 
+    private var hasDraftInput: Bool {
+        !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !photos.isEmpty
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: "异常上报", back: {
@@ -116,6 +121,7 @@ struct FaultReportScreen: View {
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
         .interactiveDismissDisabled(busy)
+        .navigationPopGuard(disableEdgePop: busy || hasDraftInput)
         .push(isPresented: $showSectionPicker) {
             OptionPicker(title: "选择工艺段", options: sections, selectedID: sectionId) { o in
                 guard sectionId != o.id else { return }
@@ -125,6 +131,7 @@ struct FaultReportScreen: View {
         }
         .push(isPresented: $showEquPicker) {
             EquipmentSearchScreen(
+                unitOverride: targetUnit,
                 sectionId: sectionId,
                 sectionName: sections.first { $0.id == sectionId }?.name ?? "",
                 onSelect: { row in
@@ -144,59 +151,71 @@ struct FaultReportScreen: View {
             )
             .environmentObject(app)
         }
-        .sheet(item: $photoSource, onDismiss: {
-            photoSheetDismissed = true
-            presentPendingReviewIfReady()
-        }) { source in
-            if source == .library {
-                OrderedPhotoLibraryPicker(
-                    selectionLimit: 0,
-                    quality: 0.72,
-                    onStartImport: { count in importingPhotoCount = count },
-                    onComplete: { imported in
-                        importingPhotoCount = 0
-                        handleImportedBatch(imported)
-                    }
-                )
-            } else {
-                SingleCameraDraftPicker(
-                    quality: 0.72,
-                    onStartImport: { importingPhotoCount = 1 },
-                    onComplete: { draft in
-                        importingPhotoCount = 0
-                        if let draft { handleImportedBatch([draft]) }
-                    }
-                )
-            }
-        }
-        .fullScreenCover(item: $reviewPresentation) { presentation in
-            WeChatPhotoReviewSheet(
-                mode: presentation.mode,
-                drafts: presentation.drafts,
-                initialIndex: presentation.initialIndex,
-                lockedIDs: uploadedPhotoIDs,
-                confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
-                onUpdate: { updated in
-                    if presentation.mode == .browseExisting {
-                        photos = updated
-                    }
-                },
-                onConfirm: { finalDrafts in
-                    if presentation.mode == .confirmBatch {
-                        let deduped = UploadPhotoDraft.deduplicate(incoming: finalDrafts, existing: photos)
-                        if deduped.skipped > 0 {
-                            app.show("已自动跳过 \(deduped.skipped) 张重复照片")
+        .background {
+            Color.clear
+                .fullScreenCover(isPresented: $showCamera, onDismiss: {
+                    photoPickerDismissed = true
+                    presentPendingReviewIfReady()
+                }) {
+                    SingleCameraDraftPicker(
+                        quality: 0.72,
+                        onStartImport: { importingPhotoCount = 1 },
+                        onComplete: { draft in
+                            importingPhotoCount = 0
+                            if let draft { handleImportedBatch([draft]) }
                         }
-                        photos.append(contentsOf: deduped.accepted)
-                    } else {
-                        photos = finalDrafts
-                    }
-                    reviewPresentation = nil
-                },
-                onCancel: {
-                    reviewPresentation = nil
+                    )
+                    .ignoresSafeArea()
                 }
-            )
+        }
+        .background {
+            Color.clear
+                .sheet(isPresented: $showLibrary, onDismiss: {
+                    photoPickerDismissed = true
+                    presentPendingReviewIfReady()
+                }) {
+                    OrderedPhotoLibraryPicker(
+                        selectionLimit: 0,
+                        quality: 0.72,
+                        onStartImport: { count in importingPhotoCount = count },
+                        onComplete: { imported in
+                            importingPhotoCount = 0
+                            handleImportedBatch(imported)
+                        }
+                    )
+                }
+        }
+        .background {
+            Color.clear
+                .fullScreenCover(item: $reviewPresentation) { presentation in
+                    WeChatPhotoReviewSheet(
+                        mode: presentation.mode,
+                        drafts: presentation.drafts,
+                        initialIndex: presentation.initialIndex,
+                        lockedIDs: uploadedPhotoIDs,
+                        confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
+                        onUpdate: { updated in
+                            if presentation.mode == .browseExisting {
+                                photos = updated
+                            }
+                        },
+                        onConfirm: { finalDrafts in
+                            if presentation.mode == .confirmBatch {
+                                let deduped = UploadPhotoDraft.deduplicate(incoming: finalDrafts, existing: photos)
+                                if deduped.skipped > 0 {
+                                    app.show("已自动跳过 \(deduped.skipped) 张重复照片")
+                                }
+                                photos.append(contentsOf: deduped.accepted)
+                            } else {
+                                photos = finalDrafts
+                            }
+                            reviewPresentation = nil
+                        },
+                        onCancel: {
+                            reviewPresentation = nil
+                        }
+                    )
+                }
         }
         .onAppear {
             if sections.isEmpty, let cached = FaultReportSectionCache.shared.sections(for: targetUnit), !cached.isEmpty {
@@ -235,8 +254,9 @@ struct FaultReportScreen: View {
                                 .scaleEffect(0.75)
                                 .accessibilityLabel("正在读取工艺段")
                         } else {
-                            Text(chosenName ?? (initialSectionName.isEmpty ? "请选择" : initialSectionName))
-                                .foregroundColor(chosenName != nil || !initialSectionName.isEmpty ? C.text : C.sub)
+                            let fallbackName = !sectionId.isEmpty && !initialSectionName.isEmpty ? initialSectionName : nil
+                            Text(chosenName ?? fallbackName ?? "请选择")
+                                .foregroundColor((chosenName != nil || fallbackName != nil) ? C.text : C.sub)
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.tertiary)
@@ -245,11 +265,12 @@ struct FaultReportScreen: View {
                 }
                 .disabled(loadingSections || sections.isEmpty)
                 if let sectionsError {
-                    Text(sectionsError).font(.footnote).foregroundStyle(.red)
+                    Text(sectionsError).font(.footnote).foregroundColor(C.dangerRed)
                     Button("重新读取") { Task { await loadSections() } }
                 }
             }
             .disabled(busy || saved)
+            .listRowBackground(C.surface)
             Section("异常描述") {
                 ZStack(alignment: .topLeading) {
                     TextEditor(text: $description)
@@ -259,10 +280,12 @@ struct FaultReportScreen: View {
                     if description.isEmpty {
                         Text("填写异常描述").foregroundStyle(.secondary)
                             .padding(.top, 8).padding(.leading, 5).allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
                 }
             }
             .disabled(busy || saved)
+            .listRowBackground(C.surface)
             Section("故障设备") {
                 Button { showEquPicker = true } label: {
                     Label(equipmentId.isEmpty ? "选择故障设备" : "更换故障设备",
@@ -274,6 +297,7 @@ struct FaultReportScreen: View {
                 }
             }
             .disabled(busy || saved)
+            .listRowBackground(C.surface)
             Section(photos.isEmpty ? "附件" : "附件（已选 \(photos.count) 张，点图可编辑）") {
                 if importingPhotoCount > 0 {
                     HStack(spacing: 8) {
@@ -333,17 +357,18 @@ struct FaultReportScreen: View {
                                             }
                                         }
                                     }
-                                    if !isUploaded {
+                                    if !isUploaded && !busy {
                                         Button {
                                             Haptics.selection()
                                             photos.removeAll { $0.id == draft.id }
                                         } label: {
-                                            Image(systemName: "xmark.circle.fill")
-                                                .font(.system(size: 18))
-                                                .symbolRenderingMode(.palette)
-                                                .foregroundStyle(.white, Color.black.opacity(0.68))
-                                                .background(Circle().fill(Color.black.opacity(0.25)).padding(2))
-                                                .frame(width: 28, height: 28)
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 10, weight: .bold))
+                                                .foregroundColor(.white)
+                                                .frame(width: 22, height: 22)
+                                                .background(Color.black.opacity(0.75), in: Circle())
+                                                .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.8))
+                                                .frame(width: 36, height: 36, alignment: .topTrailing)
                                                 .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.borderless)
@@ -359,15 +384,15 @@ struct FaultReportScreen: View {
                 }
                 Menu {
                     Button {
-                        photoSheetDismissed = false
-                        photoSource = .library
+                        photoPickerDismissed = false
+                        showLibrary = true
                     } label: {
                         Label("从相册选择", systemImage: "photo.on.rectangle")
                     }
                     if UIImagePickerController.isSourceTypeAvailable(.camera) {
                         Button {
-                            photoSheetDismissed = false
-                            photoSource = .camera
+                            photoPickerDismissed = false
+                            showCamera = true
                         } label: { Label("拍照", systemImage: "camera") }
                     }
                 } label: {
@@ -376,26 +401,29 @@ struct FaultReportScreen: View {
                 }
                 .disabled(busy || importingPhotoCount > 0)
             }
+            .listRowBackground(C.surface)
         }
         .hideScrollBackground()
         .background(C.bg)
         .softScrollEdges(.bottom)
         .disabled(busy)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 4) {
-                if let message {
-                    Text(message)
-                        .font(.footnote)
-                        .foregroundStyle(C.dangerRed)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 6)
-                }
-                workOrderSubmit(uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : (saved ? "重试上传附件" : "提交上报")), busy: busy) {
-                    Task { await submit() }
-                }
-                .disabled(busy || importingPhotoCount > 0 || (!saved && (description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                               || sectionId.isEmpty)))
+            let trimmedDesc = description.trimmingCharacters(in: .whitespacesAndNewlines)
+            let missingHint: String? = {
+                if saved || busy || importingPhotoCount > 0 { return nil }
+                if sectionId.isEmpty { return "请先选择工艺段" }
+                if trimmedDesc.isEmpty { return "请填写异常描述" }
+                return nil
+            }()
+            WorkOrderSubmitBar(
+                title: uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : (saved ? "重试上传附件" : "提交上报")),
+                busy: busy || importingPhotoCount > 0,
+                busyTitle: uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : "提交中…"),
+                disabled: busy || importingPhotoCount > 0 || (!saved && (trimmedDesc.isEmpty || sectionId.isEmpty)),
+                notice: message ?? missingHint,
+                noticeIsError: message != nil
+            ) {
+                Task { await submit() }
             }
         }
     }
@@ -408,13 +436,13 @@ struct FaultReportScreen: View {
         }
         guard !deduped.accepted.isEmpty else { return }
         pendingBatchReview = deduped.accepted
-        if photoSource == nil && photoSheetDismissed {
+        if !showCamera && !showLibrary && photoPickerDismissed {
             presentPendingReviewIfReady()
         }
     }
 
     private func presentPendingReviewIfReady() {
-        guard photoSource == nil, photoSheetDismissed, reviewPresentation == nil,
+        guard !showCamera, !showLibrary, photoPickerDismissed, reviewPresentation == nil,
               let batch = pendingBatchReview, !batch.isEmpty else { return }
         pendingBatchReview = nil
         reviewPresentation = PhotoReviewPresentation(mode: .confirmBatch, drafts: batch, initialIndex: 0)
@@ -433,7 +461,7 @@ struct FaultReportScreen: View {
             let result = Net.dict(root["result"])
             let entries: Any = root["rows"] ?? result["rows"] ?? result["list"] ?? raw
             guard let records = Net.objectRows(entries) else {
-                throw APIError.message("后台未返回工艺段列表")
+                throw APIError.message("未获取到工艺段列表")
             }
             sections = records.compactMap {
                 let id = Net.str($0, "id"), name = Net.str($0, "name")
@@ -446,7 +474,7 @@ struct FaultReportScreen: View {
             reconcileSelectedSection()
             if sections.isEmpty { sectionsError = "当前厂区暂无可选工艺段" }
         } catch {
-            if !Task.isCancelled { sectionsError = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) { sectionsError = error.localizedDescription }
         }
     }
 
@@ -493,6 +521,7 @@ struct FaultReportScreen: View {
                 let returnedId = Net.str(response, "id")
                 if !returnedId.isEmpty { reportId = returnedId }
                 saved = true
+                app.faultListRevision += 1
             }
             let pending = photos.filter { !uploadedPhotoIDs.contains($0.id) }
             let total = photos.count
@@ -529,9 +558,10 @@ struct FaultReportScreen: View {
             uploadProgressText = nil
             app.faultListRevision += 1
             Haptics.success()
-            app.show("异常上报成功")
+            app.show("异常已上报", style: .success)
             dismiss()
         } catch {
+            Haptics.error()
             message = saved ? "工单已保存，附件上传失败。\(error.localizedDescription)" : error.localizedDescription
         }
     }
@@ -550,6 +580,7 @@ private struct OptionPicker: View {
             List {
                 ForEach(options) { option in
                     Button {
+                        Haptics.selection()
                         onPick(option)
                         dismiss()
                     } label: {
@@ -564,6 +595,7 @@ private struct OptionPicker: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .listRowBackground(C.surface)
                     .accessibilityAddTraits(option.id == selectedID ? .isSelected : [])
                 }
             }

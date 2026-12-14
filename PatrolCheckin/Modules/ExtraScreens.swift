@@ -53,10 +53,11 @@ struct ScheduleCreateScreen: View {
     @State private var selectedReviewer: String?
     @State private var type = ""
     @State private var level = "1"
-    @State private var start: Date?
-    @State private var end: Date?
+    @State private var start: Date? = Date()
+    @State private var end: Date? = Date()
     @State private var content = ""
     @State private var loadingOptions = false
+    @State private var loadedUnit = ""
     @State private var busy = false
     @State private var message: String?
 
@@ -67,89 +68,81 @@ struct ScheduleCreateScreen: View {
         return [account] + reviewers.filter { $0.id != account.id }
     }
 
+    private static let levelOptions: [FormOption] = [
+        FormOption(id: "1", name: "一级"),
+        FormOption(id: "2", name: "二级"),
+        FormOption(id: "3", name: "三级")
+    ]
+
+    private var hasDraftContent: Bool {
+        !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: "调度单申请", back: { if !busy { dismiss() } })
-            ScrollView {
-                VStack(spacing: 12) {
+            Form {
+                Section("基本设置") {
                     optionsRow("调度厂区", options: plants, selection: $plant)
-                        .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(C.cardHairline, lineWidth: 0.6)
-                        )
-                    VStack(spacing: 0) {
-                        optionsRow("调度类型", options: types, selection: $type)
-                        Divider().padding(.leading, 12)
-                        optionsRow("调度等级", options: (1...3).map {
-                            FormOption(id: String($0), name: "\($0)级")
-                        }, selection: $level)
-                        Divider().padding(.leading, 12)
-                        dateRow("开始日期", selection: $start)
-                        Divider().padding(.leading, 12)
-                        dateRow("结束日期", selection: $end)
-                        Divider().padding(.leading, 12)
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("调度内容：")
-                            ZStack(alignment: .topLeading) {
-                                TextEditor(text: $content)
-                                    .frame(minHeight: 92)
-                                    .hideScrollBackground()
-                                    .padding(4)
-                                    .background(
-                                        C.cardBg,
-                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(C.cardHairline, lineWidth: 0.6)
-                                    )
-                                    .accessibilityLabel("调度内容")
-                                if content.isEmpty {
-                                    Text("填写调度内容").foregroundColor(C.sub)
-                                        .padding(.leading, 10).padding(.top, 12)
-                                        .allowsHitTesting(false)
-                                }
-                            }
-                        }
-                        .padding(12)
-                        Divider().padding(.leading, 12)
-                        optionsRow("审核人", options: reviewerOptions, selection: Binding(
-                            get: { reviewer }, set: { selectedReviewer = $0 }
-                        ))
-                    }
-                    .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(C.cardHairline, lineWidth: 0.6)
-                    )
+                    optionsRow("调度类型", options: types, selection: $type)
+                    optionsRow("调度等级", options: Self.levelOptions, selection: $level)
                 }
-                .font(.system(size: 15))
-                .padding(12)
+                .listRowBackground(C.surface)
+
+                Section("执行日期") {
+                    dateRow("开始日期", selection: $start)
+                    dateRow("结束日期", selection: $end, invalidMessage: "结束日期不能早于开始日期", isValid: { chosen in
+                        guard let s = start else { return true }
+                        return DateRangeBar.calendar.startOfDay(for: chosen) >= DateRangeBar.calendar.startOfDay(for: s)
+                    })
+                }
+                .listRowBackground(C.surface)
+
+                Section("调度内容") {
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $content)
+                            .font(.body)
+                            .frame(minHeight: 100)
+                            .hideScrollBackground()
+                            .accessibilityLabel("调度内容")
+                        if content.isEmpty {
+                            Text("请填写调度要求或执行说明…")
+                                .font(.body)
+                                .foregroundColor(C.sub)
+                                .padding(.top, 8)
+                                .padding(.leading, 4)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
+                .listRowBackground(C.surface)
+
+                Section("审批人") {
+                    optionsRow("审核人", options: reviewerOptions, selection: Binding(
+                        get: { reviewer }, set: { selectedReviewer = $0 }
+                    ))
+                }
+                .listRowBackground(C.surface)
             }
+            .hideScrollBackground()
+            .background(C.bg)
             .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
+            .disabled(busy)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 6) {
-                    if let message = message {
-                        VStack(spacing: 6) {
-                            Text(message)
-                                .font(.footnote)
-                                .foregroundColor(C.dangerRed)
-                                .multilineTextAlignment(.center)
-                            if plants.isEmpty || types.isEmpty {
-                                Button("重新加载选项") { Task { await loadOptions() } }
-                                    .font(.footnote.weight(.medium))
-                                    .buttonStyle(.bordered)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 6)
-                    }
-                    workOrderSubmit(busy ? "提交中…" : (loadingOptions ? "正在读取选项…" : "提交申请"), busy: busy || loadingOptions) {
-                        Task { await submit() }
-                    }
-                    .disabled(busy || loadingOptions)
+                let needsReload = plants.isEmpty || types.isEmpty || reviewerOptions.isEmpty
+                WorkOrderSubmitBar(
+                    title: busy ? "提交中…" : (loadingOptions ? "正在读取选项…" : "提交申请"),
+                    busy: busy || loadingOptions,
+                    busyTitle: loadingOptions ? "正在读取选项…" : "提交中…",
+                    disabled: busy || loadingOptions,
+                    notice: message,
+                    noticeIsError: true,
+                    noticeActionTitle: needsReload && !loadingOptions ? "重试" : nil,
+                    noticeAction: needsReload && !loadingOptions ? { Task { await loadOptions() } } : nil
+                ) {
+                    Task { await submit() }
                 }
             }
         }
@@ -157,8 +150,27 @@ struct ScheduleCreateScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .interactiveDismissDisabled(busy)
+        .navigationPopGuard(disableEdgePop: busy || hasDraftContent)
+        .onChange(of: start) { newStart in
+            if let newStart, let curEnd = end,
+               DateRangeBar.calendar.startOfDay(for: curEnd) < DateRangeBar.calendar.startOfDay(for: newStart) {
+                end = newStart
+            }
+        }
+        .onChange(of: end) { newEnd in
+            if let curStart = start, let newEnd,
+               DateRangeBar.calendar.startOfDay(for: newEnd) < DateRangeBar.calendar.startOfDay(for: curStart) {
+                end = curStart
+            }
+        }
         .onAppear { applyCachedOptionsIfAvailable() }
         .task(id: app.unit) {
+            if loadedUnit == app.unit && !plants.isEmpty && !types.isEmpty { return }
+            if loadedUnit != app.unit {
+                plants = []
+                types = []
+                loadedUnit = ""
+            }
             if applyCachedOptionsIfAvailable() { return }
             await loadOptions()
         }
@@ -166,89 +178,135 @@ struct ScheduleCreateScreen: View {
 
     @discardableResult
     private func applyCachedOptionsIfAvailable() -> Bool {
-        guard plants.isEmpty || types.isEmpty,
-              let cached = ScheduleOptionsCache.shared.entry(for: app.unit) else {
-            return !plants.isEmpty && !types.isEmpty
+        let targetUnit = app.unit
+        guard (loadedUnit != targetUnit || plants.isEmpty || types.isEmpty),
+              let cached = ScheduleOptionsCache.shared.entry(for: targetUnit) else {
+            return loadedUnit == targetUnit && !plants.isEmpty && !types.isEmpty
         }
         plants = cached.plants
         reviewers = cached.reviewers
         types = cached.types
+        loadedUnit = targetUnit
+        if plant.isEmpty, plants.contains(where: { $0.id == targetUnit }) {
+            plant = targetUnit
+        }
         if type.isEmpty { type = types.first?.id ?? "" }
         loadingOptions = false
         return true
     }
 
     private func optionsRow(_ title: String, options: [FormOption], selection: Binding<String>) -> some View {
-        HStack {
-            Text(title + "：").frame(width: 104, alignment: .leading)
+        let selectedName = options.first { $0.id == selection.wrappedValue }?.name
+        return HStack(spacing: 8) {
+            Text(title)
+                .foregroundStyle(C.text)
+            Spacer(minLength: 8)
             Menu {
                 ForEach(options) { option in
-                    Button(option.name) { selection.wrappedValue = option.id }
+                    Button {
+                        Haptics.selection()
+                        selection.wrappedValue = option.id
+                    } label: {
+                        if selection.wrappedValue == option.id {
+                            Label(option.name, systemImage: "checkmark")
+                        } else {
+                            Text(option.name)
+                        }
+                    }
                 }
             } label: {
-                let selectedName = options.first { $0.id == selection.wrappedValue }?.name
-                HStack {
-                    Text(selectedName ?? "点击选择")
-                        .foregroundColor(selectedName == nil ? C.sub : C.text)
-                    Spacer()
-                    Image(systemName: "chevron.down").font(.system(size: 12)).foregroundColor(C.sub)
+                HStack(spacing: 4) {
+                    Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
+                        .foregroundColor(selectedName == nil ? C.sub : C.bar)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(C.sub)
+                        .accessibilityHidden(true)
                 }
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .disabled(options.isEmpty)
         }
-        .padding(.horizontal, 12)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title)
+        .accessibilityValue(selectedName ?? "未选择")
     }
 
-    private func dateRow(_ title: String, selection: Binding<Date?>) -> some View {
-        HStack {
-            Text(title + "：").frame(width: 104, alignment: .leading)
-            BusinessDateButton(title: title, date: selection.wrappedValue) {
+    private func dateRow(
+        _ title: String,
+        selection: Binding<Date?>,
+        invalidMessage: String = "请选择有效日期",
+        isValid: @escaping (Date) -> Bool = { _ in true }
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .foregroundStyle(C.text)
+            Spacer(minLength: 8)
+            BusinessDateButton(
+                title: title,
+                date: selection.wrappedValue,
+                invalidMessage: invalidMessage,
+                isValid: isValid
+            ) {
                 selection.wrappedValue = $0
             }
-            Spacer()
         }
-        .frame(minHeight: 44)
-        .padding(.horizontal, 12)
     }
 
     private func loadOptions() async {
         guard !loadingOptions else { return }
+        let targetUnit = app.unit
         loadingOptions = true
         message = nil
         defer { loadingOptions = false }
         do {
             async let plantData = Net.shared.getQuery("SIPAIIS_Base/user/getUnitForTree_Workshop.do", [:])
-            async let reviewerData = try? Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do", [:])
+            async let reviewerResult: Result<Any, Error> = {
+                do { return .success(try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do", [:])) }
+                catch { return .failure(error) }
+            }()
             async let typeData = Net.shared.query("SIPAIIS_Base/base/dict/data.do",
-                                                ["dictType": "Business_ProcessAdjustment", "unitId": app.unit])
-            plants = try FormOption.treeOptions(from: await plantData, users: false)
-            if let directory = await reviewerData {
-                reviewers = FormOption.treeOptions(from: directory, users: true)
-                for opt in reviewers {
-                    UserDirectoryCache.shared.learn(id: opt.id, name: opt.name)
-                }
-            }
-            types = try Net.array(await typeData, key: "result").compactMap { row in
+                                                ["dictType": "Business_ProcessAdjustment", "unitId": targetUnit])
+            let fetchedPlants = try FormOption.treeOptions(from: await plantData, users: false)
+            let revOutcome = await reviewerResult
+            let fetchedTypes = try Net.array(await typeData, key: "result").compactMap { row -> FormOption? in
                 let id = Net.str(row, "value")
                 let name = Net.str(row, "label")
                 guard !id.isEmpty, !name.isEmpty else { return nil }
                 return FormOption(id: id, name: name)
             }
             try Task.checkCancellation()
-            type = types.first?.id ?? ""
+            guard targetUnit == app.unit else { return }
+            plants = fetchedPlants
+            types = fetchedTypes
+            var reviewerErr: String?
+            switch revOutcome {
+            case .success(let directory):
+                reviewers = FormOption.treeOptions(from: directory, users: true)
+                UserDirectoryCache.shared.learn(pairs: reviewers.map { (id: $0.id, name: $0.name) })
+            case .failure(let err):
+                if !(err is CancellationError) {
+                    reviewerErr = err.localizedDescription
+                }
+            }
+            loadedUnit = targetUnit
+            if plant.isEmpty, plants.contains(where: { $0.id == targetUnit }) {
+                plant = targetUnit
+            }
+            if type.isEmpty { type = types.first?.id ?? "" }
             if !plants.isEmpty && !types.isEmpty && !reviewers.isEmpty {
                 ScheduleOptionsCache.shared.store(
                     .init(plants: plants, reviewers: reviewers, types: types),
-                    for: app.unit
+                    for: targetUnit
                 )
             }
             if plants.isEmpty || reviewerOptions.isEmpty || types.isEmpty {
-                message = "厂区、审核人或调度类型未返回，请重新打开申请页重试。"
+                message = reviewerErr ?? "部分选项未加载成功，请点击「重试」。"
             }
         } catch {
-            if !Task.isCancelled { message = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) { message = error.localizedDescription }
         }
     }
 
@@ -257,10 +315,12 @@ struct ScheduleCreateScreen: View {
         let description = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !plant.isEmpty, !reviewer.isEmpty, !type.isEmpty,
               let start = start, let end = end, !description.isEmpty else {
-            message = "请填写调度厂区、类型、日期、内容和审核人。"
+            Haptics.warning()
+            message = "请完善调度厂区、类型、日期、内容和审核人。"
             return
         }
         guard DateRangeBar.calendar.startOfDay(for: end) >= DateRangeBar.calendar.startOfDay(for: start) else {
+            Haptics.warning()
             message = "结束日期不能早于开始日期。"
             return
         }
@@ -276,14 +336,17 @@ struct ScheduleCreateScreen: View {
                  "eddt": DateRangeBar.display(end, includesTime: false) + " 00:00:00",
                  "contents": description, "targetuser": reviewer])
             guard Net.isOK(raw) else {
+                Haptics.error()
                 message = Net.message(raw)
                 return
             }
             Haptics.success()
-            app.show("调度已创建")
+            app.dispatchRevision += 1
+            app.show("调度单已提交", style: .success)
             onCreated()
             dismiss()
         } catch {
+            Haptics.error()
             message = error.localizedDescription
         }
     }
