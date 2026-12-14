@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct FaultLibraryPicker: View {
     let selectedID: String?
@@ -25,7 +26,7 @@ struct FaultLibraryPicker: View {
     }
 
     var body: some View {
-        StackNavigation {
+        StackNavigation(lightStatusBar: false) {
             VStack(spacing: 0) {
                 if !categories.isEmpty {
                     HStack(spacing: 8) {
@@ -53,7 +54,7 @@ struct FaultLibraryPicker: View {
                         }
                         Button("搜索") { triggerSearch() }
                             .font(.subheadline.weight(.medium))
-                            .foregroundColor(C.bar)
+                            .foregroundColor(C.barAccent)
                             .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 12)
@@ -129,7 +130,7 @@ struct FaultLibraryPicker: View {
                                         if isSelected {
                                             Image(systemName: "checkmark")
                                                 .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(C.bar)
+                                                .foregroundStyle(C.barAccent)
                                         }
                                     }
                                     if !entry.number.isEmpty {
@@ -149,7 +150,7 @@ struct FaultLibraryPicker: View {
                             }
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
                             .onAppear {
-                                if hasMore && !loading && index >= entries.count - 3 {
+                                if hasMore && !loading && error == nil && index >= entries.count - 3 {
                                     Task { await readEntries(category: categoryID, search: searchedKeyword, page: page + 1) }
                                 }
                             }
@@ -219,7 +220,11 @@ struct FaultLibraryPicker: View {
                 return id.isEmpty || name.isEmpty ? nil : FormOption(id: id, name: name)
             }
             if let first = categories.first?.id {
+                let unchanged = (categoryID == first)
                 categoryID = first
+                if unchanged {
+                    await readEntries(category: first, search: searchedKeyword, page: 1)
+                }
             } else {
                 categoryID = ""
                 loading = false

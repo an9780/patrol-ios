@@ -80,6 +80,8 @@ struct FaultDetailScreen: View {
                     workOrderValue("工艺段", sectionText)
                     workOrderValue("上报人", issuerInfo.person)
                     workOrderValue("上报时间", issuerInfo.time)
+                    let elapsed = WorkOrderIssuerInfo.elapsedDurationText(from: issuerInfo.time)
+                    if !elapsed.isEmpty { workOrderValue("已等待时长", elapsed) }
                     workOrderValue("故障设备", deviceText)
                     Text(report.title).textSelection(.enabled)
                     let remark = PlantReadingValue.clean(Net.str(report.raw, "remark"))
@@ -159,11 +161,22 @@ struct FaultDetailScreen: View {
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .solver:
-                UserPickerScreen(multiple: false, preselected: solver.map { [$0] } ?? []) { chosenSolver = $0.first }
+                UserPickerScreen(multiple: false, preselected: solver.map { [$0] } ?? [], unitOverride: reportUnitID) { chosenSolver = $0.first }
             case .fault:
                 FaultLibraryPicker(selectedID: fault?.id) { fault = $0 }
             }
         }
+    }
+
+    private var reportUnitID: String {
+        firstValue(
+            Net.str(Net.dict(report.raw["unit"]), "id"),
+            Net.str(Net.dict(report.raw["company"]), "id"),
+            Net.str(report.raw, "unitId"),
+            Net.str(report.raw, "companyid"),
+            app.unit,
+            Net.shared.bizid
+        )
     }
 
     private func createDefect() async {
@@ -178,14 +191,7 @@ struct FaultDetailScreen: View {
         busy = true
         message = nil
         defer { busy = false }
-        let company = firstValue(
-            Net.str(Net.dict(report.raw["unit"]), "id"),
-            Net.str(Net.dict(report.raw["company"]), "id"),
-            Net.str(report.raw, "unitId"),
-            Net.str(report.raw, "companyid"),
-            app.unit,
-            Net.shared.bizid
-        )
+        let company = reportUnitID
         do {
             let raw = try await Net.shared.post(
                 "SIPAIIS_DataCenter/maintenance/abnormity/doCreateDefectByAbnormal.do",
@@ -197,6 +203,7 @@ struct FaultDetailScreen: View {
                 throw APIError.message(Net.message(raw, fallback: "生成缺陷失败"))
             }
             Haptics.success()
+            app.faultListRevision += 1
             app.show("缺陷已生成")
             onChanged()
             dismiss()
@@ -265,6 +272,7 @@ struct FaultAuditScreen: View {
     let order: GenericRow
     let title: String
     let onChanged: () -> Void
+    var onClaimed: (() -> Void)? = nil
 
     @State private var detail: [String: Any] = [:]
     @State private var loading = true
@@ -357,6 +365,32 @@ struct FaultAuditScreen: View {
     private var routeRequest: String? { showsForm && mayEdit ? "\(passed)|\(isMine)" : nil }
     private var workflow: [String: Any] { Net.dict(detail[audit ? "businessUnitAudit" : "businessUnitHandle"]) }
     private var recordID: String { Net.str(Net.dict(detail["maintenanceDetail"]), "id") }
+    private var orderUnitID: String {
+        let record = Net.dict(detail["maintenanceDetail"])
+        let entity = Net.dict(order.raw["businessEntity"])
+        let candidates = [
+            Net.str(Net.dict(record["unit"]), "id"), Net.str(Net.dict(record["company"]), "id"),
+            Net.str(record, "unitId"), Net.str(record, "companyid"), Net.str(record, "companyId"),
+            Net.str(Net.dict(entity["unit"]), "id"), Net.str(Net.dict(entity["company"]), "id"),
+            Net.str(entity, "unitId"), Net.str(entity, "companyid"), Net.str(entity, "companyId"),
+            app.unit
+        ]
+        return candidates.first { !PlantReadingValue.clean($0).isEmpty } ?? app.unit
+    }
+    private var linkedAbnormalID: String {
+        let record = Net.dict(detail["maintenanceDetail"])
+        let entity = Net.dict(order.raw["businessEntity"])
+        let nestedAbnormal = Net.dict(record["abnormity"]).isEmpty
+            ? (Net.dict(detail["abnormity"]).isEmpty ? Net.dict(entity["abnormity"]) : Net.dict(detail["abnormity"]))
+            : Net.dict(record["abnormity"])
+        let candidates = [
+            Net.str(record, "abnormityId"), Net.str(record, "abnormalId"),
+            Net.str(detail, "abnormityId"), Net.str(detail, "abnormalId"),
+            Net.str(entity, "abnormityId"), Net.str(entity, "abnormalId"),
+            Net.str(nestedAbnormal, "id")
+        ]
+        return candidates.first { !PlantReadingValue.clean($0).isEmpty } ?? ""
+    }
     private var workflowFields: [[String: Any]] { Net.array(workflow, key: "details") }
     private var handler: FormOption? { selectedHandler ?? app.currentUserOption }
     private var availableRoutes: [[String: Any]] {
@@ -397,7 +431,10 @@ struct FaultAuditScreen: View {
                     }
                     .listRowBackground(C.surface)
                 }
-                WorkOrderAttachments(masterID: order.id, abnormal: false)
+                WorkOrderAttachments(masterID: order.id, abnormal: false, title: "当前工单附件")
+                if !linkedAbnormalID.isEmpty {
+                    WorkOrderAttachments(masterID: linkedAbnormalID, abnormal: true, title: "原异常上报附件")
+                }
                 if showsForm {
                     workflowForm.disabled(busy || !mayEdit)
                     if isMine && node == .commonHandle {
@@ -473,9 +510,9 @@ struct FaultAuditScreen: View {
             }) { sheet in
                 switch sheet {
                 case .transfer:
-                    UserPickerScreen(multiple: false) { pendingTransfer = $0.first }
+                    UserPickerScreen(multiple: false, unitOverride: orderUnitID) { pendingTransfer = $0.first }
                 case .handler:
-                    UserPickerScreen(multiple: false, preselected: handler.map { [$0] } ?? []) {
+                    UserPickerScreen(multiple: false, preselected: handler.map { [$0] } ?? [], unitOverride: orderUnitID) {
                         selectedHandler = $0.first
                     }
                 case .library:
@@ -504,6 +541,7 @@ struct FaultAuditScreen: View {
                         if let draft { handleImportedBatch([draft]) }
                     }
                 )
+                .ignoresSafeArea()
             }
         }
         .background {
@@ -538,7 +576,7 @@ struct FaultAuditScreen: View {
             }
         }
         .push(isPresented: $choosingParts) {
-            WorkOrderPartsScreen()
+            WorkOrderPartsScreen(unitOverride: orderUnitID)
         }
         .push(isPresented: $choosingRepairItems) {
             WorkOrderRepairItemsScreen(recordID: recordID)
@@ -852,13 +890,25 @@ struct FaultAuditScreen: View {
             flowEntries: flow.map { ($0.node, $0.user, $0.time) },
             userDirectory: userDirectory.namesByID
         )
+        let plannedDue = WorkOrderIssuerInfo.cleanTimestamp(Net.str(record, "plannedenddt"))
+        let taskCreatedAt = PlantReadingValue.clean(Net.str(task, "createTime"))
+        let elapsed = WorkOrderIssuerInfo.elapsedDurationText(from: taskCreatedAt.isEmpty ? issuerInfo.time : taskCreatedAt)
+        let overdueDays = WorkOrderIssuerInfo.overdueDays(deadlineRaw: plannedDue)
         return Section("工单详情") {
             workOrderValue("当前节点", Net.str(detail, "taskName").isEmpty ? order.status : Net.str(detail, "taskName"))
+            if !elapsed.isEmpty { workOrderValue("已耗时 / 待办", elapsed) }
+            if let overdueDays, overdueDays > 0 {
+                HStack {
+                    Text("时效状态").foregroundStyle(.secondary)
+                    Spacer()
+                    StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
+                }
+            }
             workOrderValue("下发 / 发起人", issuerInfo.person)
             workOrderValue("下发 / 发起时间", issuerInfo.time)
             workOrderValue("所属工艺段", Net.str(Net.dict(record["processSection"]), "name"))
             workOrderValue("设备名称", Net.str(record, "equipmentNames"))
-            workOrderValue("计划完成时间", WorkOrderIssuerInfo.cleanTimestamp(Net.str(record, "plannedenddt")))
+            workOrderValue("计划完成时间", plannedDue)
             workOrderValue("处理人", Net.str(detail, "targetUsersName"))
             let plan = Net.str(record, "planMoney")
             if !plan.isEmpty { workOrderValue("计划费用", "\(plan) 元") }
@@ -926,7 +976,9 @@ struct FaultAuditScreen: View {
         routeOptions = (next.isEmpty ? Net.array(detail, key: "workTasks") : next).filter {
             !Net.str($0, "routeNum").isEmpty && !routeName($0).isEmpty
         }
-        selectedRoute = availableRoutes.first.map { Net.str($0, "routeNum") } ?? ""
+        if !availableRoutes.contains(where: { Net.str($0, "routeNum") == selectedRoute }) {
+            selectedRoute = availableRoutes.first.map { Net.str($0, "routeNum") } ?? ""
+        }
         readingRoutes = availableRoutes.isEmpty
         guard readingRoutes else { return }
         defer { if requestID == routeRequestID { readingRoutes = false } }
@@ -945,7 +997,9 @@ struct FaultAuditScreen: View {
                 route.removeValue(forKey: "passFlag")
                 return route
             }
-            selectedRoute = availableRoutes.first.map { Net.str($0, "routeNum") } ?? ""
+            if !availableRoutes.contains(where: { Net.str($0, "routeNum") == selectedRoute }) {
+                selectedRoute = availableRoutes.first.map { Net.str($0, "routeNum") } ?? ""
+            }
         } catch {
             if !Task.isCancelled && !(error is CancellationError), requestID == routeRequestID, passed == decision { routeError = error.localizedDescription }
         }
@@ -995,7 +1049,7 @@ struct FaultAuditScreen: View {
         do {
             while let attachment = attachments.first {
                 try await Net.shared.uploadWorkOrderAttachment(attachment.url, identifier: attachment.id, taskID: taskID)
-                attachments.removeFirst()
+                attachments.removeAll { $0.id == attachment.id }
                 uploadedCount += 1
             }
             let pendingPhotos = photos.filter { !uploadedPhotoIDs.contains($0.id) }
@@ -1046,6 +1100,7 @@ struct FaultAuditScreen: View {
                 throw APIError.message(Net.message(raw, fallback: "提交未完成，请重试"))
             }
             Haptics.success()
+            app.faultListRevision += 1
             app.show(evaluating ? "维修评价已提交" : (audit ? "工单审核已提交" : "工单处理结果已提交"))
             onChanged()
             dismiss()
@@ -1058,7 +1113,10 @@ struct FaultAuditScreen: View {
     }
 
     private func jsonString(_ value: Any) throws -> String {
-        String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)
+        guard JSONSerialization.isValidJSONObject(value) else {
+            throw APIError.message("工单表单数据格式异常，请检查后重试")
+        }
+        return String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)
     }
 
     private func handleImportedBatch(_ imported: [UploadPhotoDraft]) {
@@ -1091,7 +1149,9 @@ struct FaultAuditScreen: View {
             image = first
         }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("工单照片-\(photo.id.uuidString).jpg")
-        try image.write(to: url, options: .atomic)
+        try await Task.detached(priority: .userInitiated) {
+            try image.write(to: url, options: .atomic)
+        }.value
         defer { try? FileManager.default.removeItem(at: url) }
         try await Net.shared.uploadWorkOrderAttachment(url, identifier: photo.id, taskID: taskID)
     }
@@ -1103,6 +1163,11 @@ struct FaultAuditScreen: View {
         if let receiver {
             let taskID = Net.str(workflow, "taskid")
             guard supportsHandoff, isMine, !taskID.isEmpty else { return }
+            if receiver.id == Net.shared.userid {
+                Haptics.warning()
+                actionError = "不能将工单转派给自己，请选择其他处理人。"
+                return
+            }
             action = "changeUser"
             fields = ["taskId": taskID, "userId": receiver.id]
         } else {
@@ -1125,12 +1190,14 @@ struct FaultAuditScreen: View {
                 Haptics.success()
                 app.show("工单已领取")
                 await load(quiet: true)
+                onClaimed?()
             } else {
                 Haptics.success()
+                app.faultListRevision += 1
                 app.show("工单已转派")
+                onChanged()
+                dismiss()
             }
-            onChanged()
-            if receiver != nil { dismiss() }
         } catch {
             Haptics.error()
             actionError = error.localizedDescription
@@ -1142,7 +1209,12 @@ struct WorkOrderAttachments: View {
     let masterID: String
     let abnormal: Bool
     var mayDelete = false
+    var title: String = "附件"
     @State private var files: [Attachment] = []
+    @State private var cachedImageAttachments: [Attachment] = []
+    @State private var cachedImageItems: [RemoteAttachmentItem] = []
+    @State private var cachedDocAttachments: [Attachment] = []
+    @State private var cachedDeletableKeys: Set<String> = []
     @State private var loading = true
     @State private var hasLoaded = false
     @State private var loadedMasterID = ""
@@ -1175,14 +1247,26 @@ struct WorkOrderAttachments: View {
         )
     }
 
-    var body: some View {
-        let imageAttachments = files.filter { RemoteAttachmentItem.isImageFile(filename: $0.file.filename, path: $0.file.filepath) }
-        let imageItems = imageAttachments.map { remoteItem(for: $0.file) }
-        let docAttachments = files.filter { !RemoteAttachmentItem.isImageFile(filename: $0.file.filename, path: $0.file.filepath) }
-        let canDeleteAny = abnormal && mayDelete && imageAttachments.contains { $0.serverKey != nil }
-        let prefetchKey = imageItems.map(\.cacheKey).joined(separator: ",")
+    private func rebuildCachedItems() {
+        let imgs = files.filter { RemoteAttachmentItem.isImageFile(filename: $0.file.filename, path: $0.file.filepath) }
+        cachedImageAttachments = imgs
+        cachedImageItems = imgs.map { remoteItem(for: $0.file) }
+        cachedDocAttachments = files.filter { !RemoteAttachmentItem.isImageFile(filename: $0.file.filename, path: $0.file.filepath) }
+        cachedDeletableKeys = Set(
+            imgs.filter { abnormal && mayDelete && $0.serverKey != nil }
+                .map { remoteItem(for: $0.file).cacheKey }
+        )
+    }
 
-        Section("附件") {
+    var body: some View {
+        let imageAttachments = cachedImageAttachments
+        let imageItems = cachedImageItems
+        let docAttachments = cachedDocAttachments
+        let canDeleteAny = abnormal && mayDelete && !cachedDeletableKeys.isEmpty
+        let prefetchKey = imageItems.map(\.cacheKey).joined(separator: ",")
+        let sectionTitle = files.isEmpty ? title : "\(title)（\(files.count)）"
+
+        Section(sectionTitle) {
             if loading {
                 ProgressView("正在读取附件")
             } else if let loadError {
@@ -1192,11 +1276,6 @@ struct WorkOrderAttachments: View {
                 Text("暂无附件").foregroundStyle(.secondary)
             }
             if !imageItems.isEmpty {
-                let deletableKeys = Set(
-                    imageAttachments
-                        .filter { abnormal && mayDelete && $0.serverKey != nil }
-                        .map { remoteItem(for: $0.file).cacheKey }
-                )
                 AttachmentThumbnailGrid(
                     items: imageItems,
                     onTap: { tapped in
@@ -1204,11 +1283,13 @@ struct WorkOrderAttachments: View {
                             ?? AttachmentGallerySession(items: imageItems, initialIndex: 0)
                     },
                     onDelete: canDeleteAny ? { target in
-                        if let matched = imageAttachments.first(where: { remoteItem(for: $0.file).cacheKey == target.cacheKey && $0.serverKey != nil }) {
-                            pendingDeletion = matched
+                        if let idx = imageItems.firstIndex(where: { $0.cacheKey == target.cacheKey }),
+                           idx < imageAttachments.count,
+                           imageAttachments[idx].serverKey != nil {
+                            pendingDeletion = imageAttachments[idx]
                         }
                     } : nil,
-                    canDelete: { deletableKeys.contains($0.cacheKey) },
+                    canDelete: { cachedDeletableKeys.contains($0.cacheKey) },
                     deleteDisabled: opening != nil || deleting
                 )
                 .padding(.vertical, 4)
@@ -1246,6 +1327,7 @@ struct WorkOrderAttachments: View {
             if hasLoaded && loadedMasterID == masterID && loadError == nil { return }
             await load()
         }
+        .onChange(of: mayDelete) { _ in rebuildCachedItems() }
         .task(id: prefetchKey) {
             if !imageItems.isEmpty {
                 AttachmentMediaCache.shared.prefetchImages(imageItems)
@@ -1257,7 +1339,7 @@ struct WorkOrderAttachments: View {
             }
         }
         .background {
-            Color.clear.fullScreenCover(item: $gallerySession) { session in
+            Color.clear.transparentFullScreenCover(item: $gallerySession) { session in
                 AttachmentGalleryViewer(items: session.items, initialIndex: session.initialIndex)
             }
         }
@@ -1286,7 +1368,8 @@ struct WorkOrderAttachments: View {
             try Task.checkCancellation()
             var seen: Set<String> = []
             files = rows.compactMap { row in
-                let path = Net.str(row, "filepath")
+                let rawPath = Net.str(row, "filepath")
+                let path = rawPath.isEmpty ? Net.str(row, "filePath") : rawPath
                 guard !path.isEmpty, seen.insert(path).inserted else { return nil }
                 let camel = Net.str(row, "fileName")
                 let name = camel.isEmpty ? Net.str(row, "filename") : camel
@@ -1295,6 +1378,7 @@ struct WorkOrderAttachments: View {
                 let key = Net.str(row, "id").trimmingCharacters(in: .whitespacesAndNewlines)
                 return Attachment(file: file, serverKey: key.isEmpty || key.lowercased() == "null" ? nil : key)
             }
+            rebuildCachedItems()
             hasLoaded = true
             loadedMasterID = masterID
         } catch {
@@ -1350,6 +1434,7 @@ struct WorkOrderAttachments: View {
                 throw APIError.message(Net.message(raw, fallback: "删除附件未完成，请重试"))
             }
             files.removeAll { $0.id == attachment.id }
+            rebuildCachedItems()
             Haptics.success()
         } catch {
             Haptics.error()
@@ -1571,24 +1656,32 @@ struct MaintainDetailScreen: View {
         MaintainOrderMeta(order: order, fallbackPlant: app.unitName, entries: entries, userDirectory: userDirectory.namesByID)
     }
 
+    private func isEntryDone(_ entry: GenericRow) -> Bool {
+        let st = PlantReadingValue.clean(Net.str(entry.raw, "status"))
+        return st == "1" || st == "2" || st == "3" || st.contains("完成")
+    }
+
     private var doneCount: Int {
-        entries.filter { Net.str($0.raw, "status") != "0" }.count
+        entries.filter { isEntryDone($0) }.count
     }
 
     private var pendingCount: Int {
-        entries.filter { Net.str($0.raw, "status") == "0" }.count
+        entries.count - doneCount
     }
 
     private var filteredEntries: [GenericRow] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         return entries.filter { entry in
-            let isPending = Net.str(entry.raw, "status") == "0"
+            let isPending = !isEntryDone(entry)
             if statusFilter == 1 && !isPending { return false }
             if statusFilter == 2 && isPending { return false }
             guard !q.isEmpty else { return true }
             let device = entryDeviceName(entry)
+            let code = Net.str(entry.raw, "equipmentCode")
             let content = Net.str(entry.raw, "problemcontent") + " " + Net.str(entry.raw, "problemresult")
-            return device.localizedCaseInsensitiveContains(q) || content.localizedCaseInsensitiveContains(q)
+            return device.localizedCaseInsensitiveContains(q)
+                || code.localizedCaseInsensitiveContains(q)
+                || content.localizedCaseInsensitiveContains(q)
         }
     }
 
@@ -1602,7 +1695,7 @@ struct MaintainDetailScreen: View {
     }
 
     private func entryChecklist(_ entry: GenericRow) -> (requirements: [String], result: [String]) {
-        let isPending = Net.str(entry.raw, "status") == "0"
+        let isPending = !isEntryDone(entry)
         let contentItems = MaintainOrderMeta.parseChecklist(
             MaintainOrderMeta.firstClean([
                 Net.str(entry.raw, "problemcontent"),
@@ -1638,13 +1731,22 @@ struct MaintainDetailScreen: View {
             PullRefreshScrollView(refresh: { await load() }) {
                 VStack(alignment: .leading, spacing: 12) {
                     // ── 工单总览卡片 ──
+                    let effectiveStatus: (text: String, color: Color) = {
+                        if !entries.isEmpty && pendingCount == 0 {
+                            return ("已完成", C.okGreen)
+                        }
+                        if !entries.isEmpty && doneCount > 0 && pendingCount > 0 {
+                            return ("处理中", C.warnOrange)
+                        }
+                        return (m.statusText, statusColor(m.statusCode))
+                    }()
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 8) {
                             Text(m.plantName)
                                 .font(.system(size: 17, weight: .semibold))
                                 .foregroundColor(C.text)
                             Spacer(minLength: 6)
-                            StatusPill(text: m.statusText, color: statusColor(m.statusCode))
+                            StatusPill(text: effectiveStatus.text, color: effectiveStatus.color)
                         }
 
                         if !entries.isEmpty {
@@ -1658,13 +1760,15 @@ struct MaintainDetailScreen: View {
                                     Text(pendingCount == 0 ? "全部 \(entries.count) 项已完成" : "已完成 \(doneCount) / \(entries.count) 项 · 待保养 \(pendingCount) 项")
                                         .font(.caption.weight(.semibold))
                                         .monospacedDigit()
-                                        .foregroundColor(pendingCount == 0 ? C.okGreen : C.bar)
+                                        .foregroundColor(pendingCount == 0 ? C.okGreen : C.barAccent)
                                 }
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(C.trackBg)
-                                    Capsule()
-                                        .fill(pendingCount == 0 ? C.okGreen : C.bar)
-                                        .scaleEffect(x: CGFloat(max(0, min(1, ratio))), y: 1, anchor: .leading)
+                                GeometryReader { barGeo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(C.trackBg)
+                                        Capsule()
+                                            .fill(pendingCount == 0 ? C.okGreen : C.bar)
+                                            .frame(width: max(ratio > 0 ? 5 : 0, barGeo.size.width * CGFloat(max(0, min(1, ratio)))))
+                                    }
                                 }
                                 .frame(height: 5)
                                 .accessibilityLabel("保养进度")
@@ -1682,6 +1786,23 @@ struct MaintainDetailScreen: View {
                             }
                             infoRow("下发人", m.issuer.isEmpty ? "系统下发" : m.issuer)
                             infoRow("下发时间", m.issuedAt.isEmpty ? "—" : m.issuedAt)
+                            if m.statusCode != "3" {
+                                let elapsed = WorkOrderIssuerInfo.elapsedDurationText(from: m.issuedAt)
+                                if !elapsed.isEmpty {
+                                    infoRow("待办时长", elapsed)
+                                }
+                                let rawDue = MaintainOrderMeta.firstClean([Net.str(order.raw, "plannedenddt"), Net.str(order.raw, "endDate"), Net.str(order.raw, "endTime")])
+                                if let overdue = WorkOrderIssuerInfo.overdueDays(deadlineRaw: rawDue), overdue > 0 {
+                                    HStack {
+                                        Text("时效状态")
+                                            .font(.footnote)
+                                            .foregroundColor(C.sub)
+                                            .frame(minWidth: 68, alignment: .leading)
+                                        StatusPill(text: "已超期 \(overdue) 天", color: C.dangerRed)
+                                        Spacer()
+                                    }
+                                }
+                            }
                             if !m.monthText.isEmpty {
                                 infoRow("保养月份", m.monthText)
                             }
@@ -1833,8 +1954,8 @@ struct MaintainDetailScreen: View {
                 } label: {
                     Image(systemName: "doc.on.doc")
                         .font(.caption)
-                        .foregroundColor(C.sub)
-                        .frame(width: 44, height: 44)
+                        .foregroundColor(C.barAccent)
+                        .frame(width: 32, height: 28)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1845,12 +1966,15 @@ struct MaintainDetailScreen: View {
 
     private func maintainEntryCard(_ entry: GenericRow) -> some View {
         let device = entryDeviceName(entry)
-        let isPending = Net.str(entry.raw, "status") == "0"
+        let isPending = !isEntryDone(entry)
         let parsed = entryChecklist(entry)
         let sectionName = MaintainOrderMeta.firstClean([
             Net.str(entry.raw, "processSectionName"),
-            Net.str(entry.raw, "pSectionName"),
-            Net.str(entry.raw, "equipmentCode")
+            Net.str(entry.raw, "pSectionName")
+        ])
+        let equipmentCode = MaintainOrderMeta.firstClean([
+            Net.str(entry.raw, "equipmentCode"),
+            Net.str(Net.dict(entry.raw["equipment"]), "equipmentcardid")
         ])
         let worker = MaintainOrderMeta.firstClean([
             Net.str(entry.raw, "maintenanceManName"),
@@ -1862,25 +1986,40 @@ struct MaintainDetailScreen: View {
             Net.str(entry.raw, "startDate")
         ])) ?? ""
         let due = MaintainOrderMeta.cleanStamp(Net.str(entry.raw, "plannedenddt")) ?? ""
+        let overdueDays = (isPending && !due.isEmpty) ? WorkOrderIssuerInfo.overdueDays(deadlineRaw: due) : nil
         let finished = MaintainOrderMeta.cleanStamp(MaintainOrderMeta.firstClean([
             Net.str(entry.raw, "solvetime"),
             Net.str(entry.raw, "actualFinishDate")
         ])) ?? ""
         let planMoney = PlantReadingValue.clean(Net.str(entry.raw, "planMoney"))
+        let actualMoney = PlantReadingValue.clean(Net.str(entry.raw, "actualMoney"))
+        let materialOpinion = PlantReadingValue.clean(Net.str(entry.raw, "materialOpinion"))
+        let hasValidPlanMoney = !planMoney.isEmpty && (Double(planMoney) ?? 0) > 0
+        let hasValidActualMoney = !actualMoney.isEmpty && (Double(actualMoney) ?? 0) > 0
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text(device.isEmpty ? "设备保养项" : device)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(C.text)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(device.isEmpty ? "设备保养项" : device)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(C.text)
+                    if !equipmentCode.isEmpty {
+                        Text("编号：\(equipmentCode)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(C.sub)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if let overdueDays, overdueDays > 0 {
+                    StatusPill(text: "超期 \(overdueDays) 天", color: C.dangerRed)
+                }
                 StatusPill(
                     text: isPending ? "待保养" : "已完成",
                     color: isPending ? C.warnOrange : C.okGreen
                 )
             }
 
-            if !sectionName.isEmpty || !worker.isEmpty || !issued.isEmpty || !due.isEmpty || (!planMoney.isEmpty && planMoney != "0") {
+            if !sectionName.isEmpty || !worker.isEmpty || !issued.isEmpty || !due.isEmpty || hasValidPlanMoney || hasValidActualMoney || !materialOpinion.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     if !sectionName.isEmpty || !worker.isEmpty {
                         HStack(spacing: 12) {
@@ -1895,22 +2034,38 @@ struct MaintainDetailScreen: View {
                         }
                     }
                     if !issued.isEmpty || !due.isEmpty {
-                        HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
                             if !issued.isEmpty {
-                                Label("下发 " + issued, systemImage: "clock")
+                                let wait = isPending ? WorkOrderIssuerInfo.elapsedDurationText(from: issued) : ""
+                                Label(wait.isEmpty ? "下发 \(issued)" : "下发 \(issued) · 已等 \(wait)", systemImage: "clock")
                                     .monospacedDigit()
                                     .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                             }
                             if !due.isEmpty {
                                 Label("截止 " + String(due.prefix(10)), systemImage: "calendar")
                                     .monospacedDigit()
+                                    .foregroundColor((overdueDays ?? 0) > 0 ? C.dangerRed : C.sub)
                                     .lineLimit(1)
                             }
                         }
                     }
-                    if !planMoney.isEmpty && planMoney != "0" {
-                        Label("计划费用 ¥" + planMoney, systemImage: "yensign.circle")
-                            .monospacedDigit()
+                    if hasValidPlanMoney || hasValidActualMoney {
+                        HStack(spacing: 12) {
+                            if hasValidPlanMoney {
+                                Label("计划 ¥" + planMoney, systemImage: "yensign.circle")
+                                    .monospacedDigit()
+                            }
+                            if hasValidActualMoney {
+                                Label("实际 ¥" + actualMoney, systemImage: "yensign.circle.fill")
+                                    .foregroundColor(C.barAccent)
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                    if !materialOpinion.isEmpty {
+                        Label("领料说明：" + materialOpinion, systemImage: "shippingbox")
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .font(.caption)
@@ -1926,7 +2081,7 @@ struct MaintainDetailScreen: View {
                         HStack(alignment: .top, spacing: 7) {
                             Text("\(idx + 1)")
                                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                                .foregroundColor(C.bar)
+                                .foregroundColor(C.barAccent)
                                 .frame(width: 18, height: 18)
                                 .background(C.bar.opacity(0.12), in: Circle())
                                 .padding(.top, 1)
@@ -2003,7 +2158,7 @@ struct MaintainDetailScreen: View {
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Equipment/maintenance/getListMaintenanceDetail.do",
-                ["maintenanceId": order.id, "page": "1", "rows": "100", "sort": "insdt", "order": "desc"])
+                ["maintenanceId": order.id, "page": "1", "rows": "200", "sort": "insdt", "order": "desc"])
             let payload = Net.dict(raw)
             guard let rows = Net.objectRows(payload["rows"] ?? Net.dict(payload["result"])["rows"]) else {
                 throw APIError.message(Net.message(raw, fallback: "未获取到保养明细"))
@@ -2065,7 +2220,8 @@ private struct MaintainResultScreen: View {
                 Section("完成情况") {
                     LabeledContentRow("完成时间") {
                         BusinessDateButton(title: "完成时间", date: completed, includesTime: true,
-                                           invalidMessage: "完成时间不能晚于现在", isValid: { $0 <= Date() }) { completed = $0 }
+                                           invalidMessage: "完成时间不能晚于现在",
+                                           isValid: { DateRangeBar.calendar.compare($0, to: Date(), toGranularity: .minute) != .orderedDescending }) { completed = $0 }
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -2076,7 +2232,7 @@ private struct MaintainResultScreen: View {
                                 } label: {
                                     Text(tpl.label)
                                         .font(.caption.weight(.medium))
-                                        .foregroundColor(C.bar)
+                                        .foregroundColor(C.barAccent)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 7)
                                         .background(C.bar.opacity(0.11), in: Capsule())
@@ -2385,10 +2541,10 @@ private struct StarRatingRowView: View {
     @Binding var rating: Int
 
     var body: some View {
-        if dynamicTypeSize.isAccessibilitySize {
+        if dynamicTypeSize >= .xLarge {
             VStack(alignment: .leading, spacing: 8) {
                 Text(title)
-                starsView(size: 44, spacing: 4)
+                starsView(size: 40, spacing: 4)
             }
             .padding(.vertical, 2)
         } else {

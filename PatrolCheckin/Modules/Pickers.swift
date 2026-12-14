@@ -10,6 +10,7 @@ struct UserPickerScreen: View {
     @Environment(\.dismiss) private var dismiss
 
     let multiple: Bool
+    let unitOverride: String
     let onPick: ([FormOption]) -> Void
     private let preselected: [FormOption]
 
@@ -19,16 +20,21 @@ struct UserPickerScreen: View {
     @State private var loading = false
     @State private var error: String?
 
-    init(multiple: Bool, preselected: [FormOption] = [], onPick: @escaping ([FormOption]) -> Void) {
+    init(multiple: Bool, preselected: [FormOption] = [], unitOverride: String = "", onPick: @escaping ([FormOption]) -> Void) {
         self.multiple = multiple
         self.preselected = preselected
+        self.unitOverride = unitOverride
         self.onPick = onPick
         _users = State(initialValue: preselected)
         _selected = State(initialValue: Set(preselected.map(\.id)))
     }
 
+    private var targetUnit: String {
+        unitOverride.isEmpty ? app.unit : unitOverride
+    }
+
     var body: some View {
-        StackNavigation {
+        StackNavigation(lightStatusBar: false) {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundColor(C.sub)
@@ -159,7 +165,7 @@ struct UserPickerScreen: View {
         defer { loading = false }
         do {
             let raw = try await Net.shared.query(
-                "SIPAIIS_Base/user/getUsers.do", ["unitId": app.unit])
+                "SIPAIIS_Base/user/getUsers.do", ["unitId": targetUnit])
             try Task.checkCancellation()
             let root = Net.dict(raw)
             let resolved: [[String: Any]]? = {
@@ -270,7 +276,7 @@ enum PatrolPhotoUploader {
     }
 }
 
-/// 120dp 高的图片网格（对应 GridView，支持微信风格选图预览与编辑）
+/// 120dp 高的图片网格（对应 GridView，支持微信风格选图预览、编辑、去重与稳定 ID）
 struct PhotoGrid: View {
     private struct ReviewPresentation: Identifiable {
         let id = UUID()
@@ -279,9 +285,11 @@ struct PhotoGrid: View {
         let initialIndex: Int
     }
 
-    @Binding var photos: [UIImage]
+    @Binding var photos: [UploadPhotoDraft]
     @State private var showCameraPicker = false
     @State private var showLibraryPicker = false
+    @State private var importingCount = 0
+    @State private var activeLibraryBatchCount = 0
     @State private var photoPickerDismissed = true
     @State private var pendingBatchReview: [UploadPhotoDraft]?
     @State private var reviewPresentation: ReviewPresentation?
@@ -289,17 +297,16 @@ struct PhotoGrid: View {
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(Array(photos.enumerated()), id: \.offset) { idx, img in
+                ForEach(Array(photos.enumerated()), id: \.element.id) { idx, draft in
                     ZStack(alignment: .topTrailing) {
                         Button {
-                            let existingDrafts = photos.map { UploadPhotoDraft(image: $0) }
                             reviewPresentation = ReviewPresentation(
                                 mode: .browseExisting,
-                                drafts: existingDrafts,
+                                drafts: photos,
                                 initialIndex: idx
                             )
                         } label: {
-                            Image(uiImage: img).resizable().scaledToFill()
+                            Image(uiImage: draft.displayThumbnail).resizable().scaledToFill()
                                 .frame(width: 100, height: 100)
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .overlay(
@@ -312,7 +319,7 @@ struct PhotoGrid: View {
 
                         Button {
                             Haptics.light()
-                            if photos.indices.contains(idx) { photos.remove(at: idx) }
+                            photos.removeAll { $0.id == draft.id }
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: 10, weight: .bold))
@@ -345,12 +352,19 @@ struct PhotoGrid: View {
                     }
                 } label: {
                     VStack(spacing: 6) {
-                        Image(systemName: "camera.fill")
-                            .font(.system(size: 22, weight: .medium))
-                            .foregroundColor(C.blue)
-                        Text("添加照片")
-                            .font(.caption2.weight(.medium))
-                            .foregroundColor(C.sub)
+                        if importingCount > 0 {
+                            ProgressView().scaleEffect(0.85)
+                            Text("导入中…")
+                                .font(.caption2.weight(.medium))
+                                .foregroundColor(C.sub)
+                        } else {
+                            Image(systemName: "camera.fill")
+                                .font(.system(size: 22, weight: .medium))
+                                .foregroundColor(C.blue)
+                            Text("添加照片")
+                                .font(.caption2.weight(.medium))
+                                .foregroundColor(C.sub)
+                        }
                     }
                     .frame(width: 100, height: 100)
                     .background(
@@ -362,6 +376,7 @@ struct PhotoGrid: View {
                             .strokeBorder(C.cardBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
                     )
                 }
+                .disabled(importingCount > 0)
                 .accessibilityLabel("添加照片")
             }
             .padding(.horizontal, 8)
@@ -372,9 +387,15 @@ struct PhotoGrid: View {
                     photoPickerDismissed = true
                     presentPendingReviewIfReady()
                 }) {
-                    SingleCameraDraftPicker(quality: 0.72) { draft in
-                        if let draft { queueReview([draft]) }
-                    }
+                    SingleCameraDraftPicker(
+                        quality: 0.72,
+                        onStartImport: { importingCount += 1 },
+                        onComplete: { draft in
+                            importingCount = max(0, importingCount - 1)
+                            if let draft { queueReview([draft]) }
+                        }
+                    )
+                    .ignoresSafeArea()
                 }
         )
         .background(
@@ -383,9 +404,19 @@ struct PhotoGrid: View {
                     photoPickerDismissed = true
                     presentPendingReviewIfReady()
                 }) {
-                    OrderedPhotoLibraryPicker(selectionLimit: 0, quality: 0.72) { imported in
-                        if !imported.isEmpty { queueReview(imported) }
-                    }
+                    OrderedPhotoLibraryPicker(
+                        selectionLimit: 18,
+                        quality: 0.72,
+                        onStartImport: { count in
+                            activeLibraryBatchCount += count
+                            importingCount += count
+                        },
+                        onComplete: { imported in
+                            importingCount = max(0, importingCount - activeLibraryBatchCount)
+                            activeLibraryBatchCount = 0
+                            if !imported.isEmpty { queueReview(imported) }
+                        }
+                    )
                 }
         )
         .fullScreenCover(item: $reviewPresentation) { presentation in
@@ -396,14 +427,15 @@ struct PhotoGrid: View {
                 confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
                 onUpdate: { updated in
                     if presentation.mode == .browseExisting {
-                        photos = updated.map(\.image)
+                        photos = updated
                     }
                 },
                 onConfirm: { finalDrafts in
                     if presentation.mode == .confirmBatch {
-                        photos.append(contentsOf: finalDrafts.map(\.image))
+                        let deduped = UploadPhotoDraft.deduplicate(incoming: finalDrafts, existing: photos)
+                        photos.append(contentsOf: deduped.accepted)
                     } else {
-                        photos = finalDrafts.map(\.image)
+                        photos = finalDrafts
                     }
                     reviewPresentation = nil
                 },
@@ -415,7 +447,9 @@ struct PhotoGrid: View {
     }
 
     private func queueReview(_ batch: [UploadPhotoDraft]) {
-        pendingBatchReview = batch
+        let deduped = UploadPhotoDraft.deduplicate(incoming: batch, existing: photos)
+        guard !deduped.accepted.isEmpty else { return }
+        pendingBatchReview = deduped.accepted
         if !showCameraPicker && !showLibraryPicker && photoPickerDismissed {
             presentPendingReviewIfReady()
         }

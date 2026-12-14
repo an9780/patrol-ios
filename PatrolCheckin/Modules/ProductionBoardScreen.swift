@@ -84,8 +84,16 @@ struct ProductionBoardGroup: Identifiable {
                 return Self(id: index, title: Net.str(row, "name"), rows: metrics)
             }
         case .flow:
-            if Net.objectRows(payload)?.isEmpty == true { return [] }
-            guard let row = payload as? [String: Any] else { break }
+            let row: [String: Any]
+            if let dict = payload as? [String: Any] {
+                row = dict
+            } else if let arr = Net.objectRows(payload) {
+                if arr.isEmpty { return [] }
+                guard arr.count == 1 else { break }
+                row = arr[0]
+            } else {
+                break
+            }
             let fields = [("instantaneousFlow", "瞬时流量"), ("yesterdayFlow", "昨日水量"), ("monFlow", "本月累计水量")]
             if row.isEmpty { return [] }
             guard fields.contains(where: { row[$0.0] != nil }) else { break }
@@ -195,11 +203,13 @@ struct ProductionBoardScreen: View {
         let id = UUID()
         let pointID: String
         let label: String
+        let unit: String
         let interval: DateInterval?
     }
 
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var limitStore = SCADALimitStore.shared
     @State private var kind = ProductionBoardKind.overview
     @State private var start = DateRangeBar.calendar.dateInterval(of: .month, for: Date())?.start ?? Date()
     @State private var end = Date()
@@ -210,6 +220,7 @@ struct ProductionBoardScreen: View {
     @State private var loadID = UUID()
     @State private var selectedHistory: HistoryTarget?
     @State private var lastLoadedKey = ""
+    @State private var lastLoadedRange = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -253,7 +264,7 @@ struct ProductionBoardScreen: View {
                                     if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
                                         Text(badge)
                                             .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(C.bar)
+                                            .foregroundStyle(C.barAccent)
                                             .lineLimit(1)
                                             .fixedSize(horizontal: true, vertical: false)
                                             .padding(.horizontal, 6)
@@ -310,64 +321,92 @@ struct ProductionBoardScreen: View {
                 ForEach(groups) { group in
                     Section(group.title) {
                         ForEach(group.rows) { row in
+                            let violation = limitStore.evaluate(
+                                valueText: row.value,
+                                digital: false,
+                                pointID: row.pointID ?? "",
+                                name: row.label
+                            )
+                            let extractedUnit = PlantReadingValue.splitNumberAndUnit(row.value).unit
                             if let pointID = row.pointID {
                                 Button {
                                     Haptics.selection()
                                     let iv = kind == .flow ? historyInterval : nil
                                     if embedded {
                                         app.pushRootView {
-                                            PointHistoryScreen(pointId: pointID, pointName: row.label, initialInterval: iv)
+                                            PointHistoryScreen(pointId: pointID, pointName: row.label, unit: extractedUnit, initialInterval: iv)
                                         }
                                     } else {
                                         selectedHistory = HistoryTarget(
                                             pointID: pointID,
                                             label: row.label,
+                                            unit: extractedUnit,
                                             interval: iv
                                         )
                                     }
                                 } label: {
                                     HStack(spacing: 9) {
-                                        PlantReadingIcon(name: row.label, size: 26)
-                                        Text(row.label)
-                                            .font(.system(size: 15, weight: .medium))
-                                            .foregroundStyle(C.text)
+                                        PlantReadingIcon(name: row.label, isWaterVolume: kind == .flow, size: 26).equatable()
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(row.label)
+                                                .font(.system(size: 15, weight: violation != nil ? .semibold : .medium))
+                                                .foregroundStyle(violation != nil ? C.dangerRed : C.text)
+                                            if let violation {
+                                                Text(violation.detailText)
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundColor(.white)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(C.dangerRedSolid, in: Capsule())
+                                            }
+                                        }
                                         Spacer(minLength: 10)
                                         PlantReadingValue(
                                             name: row.label,
                                             value: row.value,
                                             digital: false,
-                                            valueColor: C.text,
+                                            valueColor: violation != nil ? C.dangerRed : C.text,
                                             numberSize: 15.5,
                                             unitSize: 11.5,
-                                            numberWeight: .semibold
+                                            numberWeight: violation != nil ? .bold : .semibold
                                         )
                                         .fixedSize(horizontal: true, vertical: false)
                                         Image(systemName: "chevron.right")
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(.tertiary)
                                     }
-                                    .frame(minHeight: 38)
+                                    .frame(minHeight: 44)
                                     .contentShape(Rectangle())
                                 }
                             } else {
                                 HStack(spacing: 9) {
-                                    PlantReadingIcon(name: row.label, size: 26)
-                                    Text(row.label)
-                                        .font(.system(size: 15, weight: .medium))
-                                        .foregroundStyle(C.text)
+                                    PlantReadingIcon(name: row.label, isWaterVolume: kind == .flow, size: 26).equatable()
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(row.label)
+                                            .font(.system(size: 15, weight: violation != nil ? .semibold : .medium))
+                                            .foregroundStyle(violation != nil ? C.dangerRed : C.text)
+                                        if let violation {
+                                            Text(violation.detailText)
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundColor(.white)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(C.dangerRedSolid, in: Capsule())
+                                        }
+                                    }
                                     Spacer(minLength: 8)
                                     PlantReadingValue(
                                         name: row.label,
                                         value: row.value,
                                         digital: false,
-                                        valueColor: (row.value.isEmpty || row.value == "—") ? C.sub : C.text,
+                                        valueColor: violation != nil ? C.dangerRed : ((row.value.isEmpty || row.value == "—") ? C.sub : C.text),
                                         numberSize: 15.5,
                                         unitSize: 11.5,
-                                        numberWeight: .semibold
+                                        numberWeight: violation != nil ? .bold : .semibold
                                     )
                                     .fixedSize(horizontal: true, vertical: false)
                                 }
-                                .frame(minHeight: 38)
+                                .frame(minHeight: 40)
                                 .listRowSeparatorTint(Color(uiColor: .separator))
                             }
                         }
@@ -395,18 +434,21 @@ struct ProductionBoardScreen: View {
         .background {
             Color.clear
                 .push(item: $selectedHistory) { target in
-                    PointHistoryScreen(pointId: target.pointID, pointName: target.label, initialInterval: target.interval)
+                    PointHistoryScreen(pointId: target.pointID, pointName: target.label, unit: target.unit, initialInterval: target.interval)
                         .environmentObject(app)
                         .hideTabBar()
                 }
         }
         .task(id: [app.unit, kind.rawValue, fromDay, throughDay, String(app.foregroundRefresh)]) {
-            let key = "\(app.unit)|\(kind.rawValue)|\(fromDay)|\(throughDay)|\(app.foregroundRefresh)"
+            let rangeKey = "\(fromDay)|\(throughDay)"
+            let key = "\(app.unit)|\(kind.rawValue)|\(rangeKey)|\(app.foregroundRefresh)"
             if !groups.isEmpty && message == nil && lastLoadedKey == key { return }
-            let keepVisible = !groups.isEmpty && lastLoadedKey.hasPrefix("\(app.unit)|\(kind.rawValue)|")
-            await load(quiet: keepVisible)
-            if !Task.isCancelled && message == nil {
+            let rangeChanged = (kind == .flow && !lastLoadedRange.isEmpty && lastLoadedRange != rangeKey)
+            let keepVisible = !rangeChanged && !groups.isEmpty && lastLoadedKey.hasPrefix("\(app.unit)|\(kind.rawValue)|")
+            let ok = await load(quiet: keepVisible)
+            if ok && !Task.isCancelled && message == nil {
                 lastLoadedKey = key
+                lastLoadedRange = rangeKey
             }
         }
     }
@@ -454,10 +496,11 @@ struct ProductionBoardScreen: View {
         let rawEnd = nextDay.addingTimeInterval(-1)
         let now = Date()
         let clampedEnd = calendar.isDateInToday(end) ? min(now, rawEnd) : rawEnd
-        return DateInterval(start: first, end: max(first, clampedEnd))
+        return DateInterval(start: first, end: max(first.addingTimeInterval(60), clampedEnd))
     }
 
-    private func load(quiet: Bool = false) async {
+    @discardableResult
+    private func load(quiet: Bool = false) async -> Bool {
         let id = UUID()
         loadID = id
         if !quiet {
@@ -475,7 +518,7 @@ struct ProductionBoardScreen: View {
         guard validInput else {
             groups = []
             message = unit.isEmpty ? "请选择厂区" : "结束日期需等于或晚于开始日期"
-            return
+            return false
         }
         do {
             var qualityReadError: String?
@@ -488,8 +531,12 @@ struct ProductionBoardScreen: View {
                     qualityReadError = error.localizedDescription
                 }
                 try Task.checkCancellation()
-                guard loadID == id else { return }
-                if !groups.isEmpty && qualityReadError == nil { return }
+                guard loadID == id else { return false }
+                if !groups.isEmpty && qualityReadError == nil { return true }
+                if quiet && !groups.isEmpty && qualityReadError != nil {
+                    // 静默刷新失败时保留现有单厂水质，不回退到多厂接口覆盖当前厂区快照
+                    return false
+                }
             }
             if selectedKind == .flow {
                 async let plantReadingsTask: [HomePlantReadings.Category: [HomePlantReadings.Reading]]? = {
@@ -505,19 +552,19 @@ struct ProductionBoardScreen: View {
                 }
                 let plantReadings = await plantReadingsTask
                 try Task.checkCancellation()
-                guard loadID == id else { return }
+                guard loadID == id else { return false }
                 let flowReadings = plantReadings?[.flow] ?? []
                 if !visualGroups.isEmpty {
                     groups = ProductionBoardGroup.enrichFlowGroups(visualGroups, with: flowReadings)
                     snapshot = false
-                    return
+                    return true
                 }
                 if let readings = plantReadings {
                     let fallback = ProductionBoardGroup.snapshot(readings, kind: .flow)
                     if !fallback.isEmpty {
                         groups = fallback
                         snapshot = true
-                        return
+                        return true
                     }
                 }
                 if let visualError {
@@ -525,7 +572,7 @@ struct ProductionBoardScreen: View {
                 }
                 groups = []
                 snapshot = false
-                return
+                return true
             }
             let result: [ProductionBoardGroup]
             do {
@@ -534,11 +581,11 @@ struct ProductionBoardScreen: View {
                 if selectedKind != .quality && !aggregate {
                     try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
                 }
-                if loadID == id && groups.isEmpty { message = error.localizedDescription }
-                return
+                if loadID == id && groups.isEmpty { message = error.localizedDescription; return false }
+                return !groups.isEmpty
             }
             try Task.checkCancellation()
-            guard loadID == id else { return }
+            guard loadID == id else { return false }
             if result.isEmpty, selectedKind != .quality, !aggregate {
                 try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
             } else {
@@ -546,12 +593,14 @@ struct ProductionBoardScreen: View {
                 snapshot = false
                 if result.isEmpty { message = qualityReadError }
             }
+            return message == nil
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && loadID == id {
                 if !quiet || groups.isEmpty {
                     message = error.localizedDescription
                 }
             }
+            return false
         }
     }
 

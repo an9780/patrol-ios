@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - 主页
 
@@ -10,17 +11,30 @@ final class HomeStore: ObservableObject {
     @Published var submitted = 0
     @Published var currentTask = ""
     @Published var duration = ""
+    @Published var flowInstant = "—"
+    @Published var flowYesterday = "—"
+    @Published var flowMonth = "—"
+    @Published var activeAlarmCount: Int? = nil
+    @Published var pendingOrderCount: Int? = nil
     @Published private(set) var hasLoaded = false
-    private var loadedUnit = ""
-    private var loadedDate = ""
+    private(set) var loadedUnit = ""
+    private(set) var loadedDate = ""
     private var loadID = UUID()
 
-    private static let clockFormatter: DateFormatter = {
-        let clock = DateFormatter()
-        clock.locale = Locale(identifier: "en_US_POSIX")
-        clock.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        clock.dateFormat = "yyyy-MM-dd HH:mm"
-        return clock
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private static let alarmQueryFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
     }()
 
     private struct Snapshot: Codable {
@@ -29,22 +43,37 @@ final class HomeStore: ObservableObject {
         let submitted: Int
         let currentTask: String
         let duration: String
+        var flowInstant: String?
+        var flowYesterday: String?
+        var flowMonth: String?
+        var activeAlarmCount: Int?
+        var pendingOrderCount: Int?
     }
 
-    private static func cacheKey(unit: String, date: String) -> String {
-        "com.patrol.checkin.homeSummary.\(Net.server).\(Net.shared.userid).\(unit).\(date)"
+    private static func cacheKey(unit: String, date: String) -> String? {
+        let uid = Net.shared.userid
+        guard !uid.isEmpty, !unit.isEmpty, !date.isEmpty else { return nil }
+        return "com.patrol.checkin.homeSummary.\(Net.server).\(uid).\(unit).\(date)"
     }
 
     @discardableResult
     func restoreCached(unit: String, date: String) -> Bool {
-        guard !unit.isEmpty, !date.isEmpty,
-              let data = UserDefaults.standard.data(forKey: Self.cacheKey(unit: unit, date: date)),
+        guard let key = Self.cacheKey(unit: unit, date: date),
+              let data = UserDefaults.standard.data(forKey: key),
               let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return false }
         total = snap.total
         unsubmitted = snap.unsubmitted
         submitted = snap.submitted
         currentTask = snap.currentTask
         duration = snap.duration
+        if let fi = snap.flowInstant { flowInstant = fi }
+        if let fy = snap.flowYesterday { flowYesterday = fy }
+        if let fm = snap.flowMonth { flowMonth = fm }
+        activeAlarmCount = snap.activeAlarmCount
+        pendingOrderCount = snap.pendingOrderCount
+        loadedUnit = unit
+        loadedDate = date
+        hasLoaded = true
         return true
     }
 
@@ -53,20 +82,29 @@ final class HomeStore: ObservableObject {
         let reqID = UUID()
         loadID = reqID
         if loadedUnit != unit || loadedDate != date {
-            if restoreCached(unit: unit, date: date) {
-                hasLoaded = true
-            } else {
+            if !restoreCached(unit: unit, date: date) {
                 total = 0
                 unsubmitted = 0
                 submitted = 0
                 currentTask = ""
                 duration = ""
+                flowInstant = "—"
+                flowYesterday = "—"
+                flowMonth = "—"
+                activeAlarmCount = nil
+                pendingOrderCount = nil
                 hasLoaded = false
+                loadedUnit = unit
+                loadedDate = date
             }
             loadError = nil
-            loadedUnit = unit
-            loadedDate = date
         }
+
+        // 并行获取当日巡检任务 + 单厂水量概览 + 报警中条数 + 待办工单数（辅助指标失败不阻断首页）
+        async let flowTask = Self.fetchSinglePlantFlow(unit: unit)
+        async let alarmTask = Self.fetchActiveAlarmCount(unit: unit)
+        async let orderTask = Self.fetchPendingWorkOrderCount(unit: unit)
+
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Patrol/timeEfficiency/patrolRecord/getPatrolRecord4APP.do",
@@ -80,7 +118,7 @@ final class HomeStore: ObservableObject {
             } else if isAggregate {
                 arr = []
             } else {
-                throw APIError.message("服务未返回今日任务")
+                throw APIError.message(Net.message(raw, fallback: "服务未返回今日任务"))
             }
             total = arr.count
             var done = 0
@@ -94,13 +132,21 @@ final class HomeStore: ObservableObject {
             hasLoaded = true
             currentTask = ""
             duration = ""
-            let now = Self.clockFormatter.string(from: Date())
-            if let cur = arr.first(where: {
-                let start = Net.str($0, "startTime").replacingOccurrences(of: "T", with: " ")
-                let end = Net.str($0, "endTime").replacingOccurrences(of: "T", with: " ")
-                return start.count >= 16 && end.count >= 16
-                    && String(start.prefix(16)) <= now && now < String(end.prefix(16))
-            }) {
+            let nowDate = Date()
+            // 优先匹配进行中且尚未提交的班次，支持跨午夜班次（22:00—02:00 / 24:00:00）
+            func shiftInterval(_ row: [String: Any]) -> (Date, Date)? {
+                guard let s = Shift.parseTime(Net.str(row, "startTime")),
+                      let rawE = Shift.parseTime(Net.str(row, "endTime")) else { return nil }
+                let e = rawE <= s ? (DateRangeBar.calendar.date(byAdding: .day, value: 1, to: rawE) ?? rawE) : rawE
+                return (s, e)
+            }
+            let activeMatches = arr.filter { row in
+                guard let (s, e) = shiftInterval(row) else { return false }
+                return s <= nowDate && nowDate < e
+            }
+            let chosen = activeMatches.first(where: { let st = Net.str($0, "status"); return st != "3" && st != "4" })
+                ?? activeMatches.first
+            if let cur = chosen {
                 currentTask = Net.str(cur, "name")
                 let s = Net.str(cur, "startTime")
                 let e = Net.str(cur, "endTime")
@@ -108,12 +154,34 @@ final class HomeStore: ObservableObject {
                     duration = String(s.dropFirst(11).prefix(5)) + " — " + String(e.dropFirst(11).prefix(5))
                 }
             }
-            let snap = Snapshot(total: total, unsubmitted: unsubmitted, submitted: submitted,
-                                currentTask: currentTask, duration: duration)
-            let key = Self.cacheKey(unit: unit, date: date)
-            DispatchQueue.global(qos: .utility).async {
-                if let encoded = try? JSONEncoder().encode(snap) {
-                    UserDefaults.standard.set(encoded, forKey: key)
+            let (flowData, alarmCount, orderCount) = await (flowTask, alarmTask, orderTask)
+            guard !Task.isCancelled, loadID == reqID, loadedUnit == unit, loadedDate == date else { return }
+            if let flowData {
+                flowInstant = flowData.instant
+                flowYesterday = flowData.yesterday
+                flowMonth = flowData.month
+            }
+            if let alarmCount { activeAlarmCount = alarmCount }
+            if let orderCount { pendingOrderCount = orderCount }
+
+            if let key = Self.cacheKey(unit: unit, date: date) {
+                let snap = Snapshot(
+                    total: total, unsubmitted: unsubmitted, submitted: submitted,
+                    currentTask: currentTask, duration: duration,
+                    flowInstant: flowInstant, flowYesterday: flowYesterday, flowMonth: flowMonth,
+                    activeAlarmCount: activeAlarmCount, pendingOrderCount: pendingOrderCount
+                )
+                let todayPrefix = ".\(date)"
+                DefaultsCacheIO.queue.async {
+                    if let encoded = try? JSONEncoder().encode(snap) {
+                        UserDefaults.standard.set(encoded, forKey: key)
+                    }
+                    // 顺手清理过期历史日期快照，防止 UserDefaults 逐月膨胀
+                    let defaults = UserDefaults.standard
+                    for existingKey in defaults.dictionaryRepresentation().keys
+                    where existingKey.hasPrefix("com.patrol.checkin.homeSummary.") && !existingKey.hasSuffix(todayPrefix) {
+                        defaults.removeObject(forKey: existingKey)
+                    }
                 }
             }
         } catch {
@@ -122,22 +190,164 @@ final class HomeStore: ObservableObject {
             }
         }
     }
+
+    private static func fetchSinglePlantFlow(unit: String) async -> (instant: String, yesterday: String, month: String)? {
+        let now = Date()
+        let cal = DateRangeBar.calendar
+        let todayStr = dayFormatter.string(from: now)
+        let monthStart = String(todayStr.prefix(8)) + "01"
+        let monthEnd: String = {
+            if let range = cal.range(of: .day, in: .month, for: now) {
+                return String(todayStr.prefix(8)) + String(format: "%02d", range.count)
+            }
+            return todayStr
+        }()
+        do {
+            let raw = try await Net.shared.getQuery(
+                "SIPAIIS_DataCenter/zone/runInfo4Visual.do",
+                ["unitId": unit, "stdt": monthStart, "eddt": monthEnd]
+            )
+            let root = Net.dict(raw)
+            let payload = root["result"] ?? root["data"] ?? raw
+            let result = (payload as? [String: Any]) ?? Net.objectRows(payload)?.first ?? [:]
+            guard !result.isEmpty else { return nil }
+            let instVal = SCADALimitStore.parseNumericValue(Net.str(result, "instantaneousFlow"))
+            let yestVal = SCADALimitStore.parseNumericValue(Net.str(result, "yesterdayFlow"))
+            let monVal = SCADALimitStore.parseNumericValue(Net.str(result, "monFlow"))
+            let instStr = instVal.map { "\(Int($0.rounded())) m³/h" } ?? "—"
+            let yestStr: String = {
+                guard let v = yestVal else { return "—" }
+                return v >= 10_000 ? String(format: "%.2f 万吨", v / 10_000.0) : "\(Int(v.rounded())) m³"
+            }()
+            let monStr: String = {
+                guard let v = monVal else { return "—" }
+                return v >= 10_000 ? String(format: "%.2f 万吨", v / 10_000.0) : "\(Int(v.rounded())) m³"
+            }()
+            return (instStr, yestStr, monStr)
+        } catch {
+            return nil
+        }
+    }
+
+    private static func fetchActiveAlarmCount(unit: String) async -> Int? {
+        let now = Date()
+        let start = now.addingTimeInterval(-86_400)
+        do {
+            let raw = try await Net.shared.query(
+                "SIPAIIS_DataCenter/work/scadaAlarm/getAlarmListByCache.do",
+                [
+                    "unitId": unit, "page": "1", "rows": "50", "sort": "insdt", "order": "desc",
+                    "stdt": alarmQueryFormatter.string(from: start) + ":00",
+                    "eddt": alarmQueryFormatter.string(from: now) + ":59",
+                    "alarmLevel": "", "alarmType": "", "subscription": "", "describe": ""
+                ]
+            )
+            let root = Net.dict(raw)
+            let result = Net.dict(root["result"])
+            let rows = Net.objectRows(result["list"] ?? result["rows"] ?? root["rows"] ?? root["list"] ?? raw) ?? []
+            let hidden = AlarmHiddenStore.shared.hiddenKeys
+            return rows.filter { row in
+                Net.str(row, "status") == "0" && !hidden.contains(AlarmStore.alarmKey(row))
+            }.count
+        } catch {
+            return nil
+        }
+    }
+
+    private static func fetchPendingWorkOrderCount(unit: String) async -> Int? {
+        let tabs: [FaultTab] = [.repairTask, .maintainTask, .dispose, .dispatch]
+        var totalPending = 0
+        var anyOK = false
+        await withTaskGroup(of: Int?.self) { group in
+            for tab in tabs {
+                group.addTask {
+                    do {
+                        let raw = try await Net.shared.query(tab.path, tab.params(unit: unit, search: "", page: 1, pageSize: 1))
+                        let root = Net.dict(raw)
+                        let res = Net.dict(root["result"])
+                        let t = max(Net.int(root, "total"), Net.int(res, "total"))
+                        if t > 0 { return t }
+                        let rows = Net.objectRows(res["rows"] ?? root["rows"] ?? res["list"] ?? root["list"] ?? raw) ?? []
+                        return rows.count
+                    } catch {
+                        return nil
+                    }
+                }
+            }
+            for await count in group {
+                if let count {
+                    totalPending += count
+                    anyOK = true
+                }
+            }
+        }
+        return anyOK ? totalPending : nil
+    }
+
+    /// 整理当班水质水量纯文字快报（可直接粘贴到微信工作群）
+    nonisolated static func formatShiftBrief(
+        plantName: String,
+        date: String,
+        flowInstant: String,
+        flowYesterday: String,
+        flowMonth: String,
+        submitted: Int,
+        total: Int,
+        activeAlarmCount: Int?,
+        pendingOrderCount: Int?,
+        snapshot: HomePlantReadings.BriefSnapshot?
+    ) -> String {
+        let clock = DateRangeBar.display(Date(), includesTime: true)
+        var lines: [String] = ["【当班运行快报】\(plantName)（\(clock)）"]
+        if flowInstant != "—" || flowYesterday != "—" || flowMonth != "—" {
+            lines.append("水量：实时 \(flowInstant)｜昨日 \(flowYesterday)｜本月 \(flowMonth)")
+        }
+        if let snap = snapshot {
+            let outflow = snap.quality.filter { $0.name.hasPrefix("出水") && !$0.value.isEmpty && !$0.digital }
+            if !outflow.isEmpty {
+                let items = outflow.prefix(6).map {
+                    let shortName = $0.name.replacingOccurrences(of: "出水", with: "").trimmingCharacters(in: .whitespaces)
+                    return "\(shortName) \(PlantReadingValue.displayValue($0.value))"
+                }
+                lines.append("出水水质：" + items.joined(separator: "｜"))
+            }
+            if !snap.removalRates.isEmpty {
+                let rates = snap.removalRates.map { "\($0.label) \($0.percentText)" }
+                lines.append("去除率：" + rates.joined(separator: "｜"))
+            }
+            if !snap.alerts.isEmpty {
+                let alertNames = snap.alerts.prefix(4).map { "\($0.name)(\($0.violation.detailText))" }
+                lines.append("超警戒线（\(snap.alerts.count)项）：" + alertNames.joined(separator: "、"))
+            }
+        }
+        var opsParts: [String] = []
+        if total > 0 { opsParts.append("巡检 \(submitted)/\(total)") }
+        if let activeAlarmCount { opsParts.append("报警中 \(activeAlarmCount)") }
+        if let pendingOrderCount { opsParts.append("待办工单 \(pendingOrderCount)") }
+        if !opsParts.isEmpty {
+            lines.append("值班概况：" + opsParts.joined(separator: "｜"))
+        }
+        return lines.joined(separator: "\n")
+    }
 }
 
 struct HomeScreen: View {
     @EnvironmentObject var app: AppState
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @StateObject private var store = HomeStore()
     @State private var pullRefreshTick = 0
     @State private var lastLoadedHomeKey = ""
+    @State private var readingsSnapshot: HomePlantReadings.BriefSnapshot? = nil
 
     var body: some View {
+        let isCompactH = verticalSizeClass == .compact
         ZStack(alignment: .top) {
             if colorScheme == .dark {
                 C.bg.ignoresSafeArea()
                 VStack(spacing: 0) {
-                    C.headerTop.frame(height: 88)
+                    C.headerTop.frame(height: isCompactH ? 68 : 96)
                     LinearGradient(colors: [C.headerTop, C.bg], startPoint: .top, endPoint: .bottom)
                         .frame(height: 46)
                 }
@@ -145,42 +355,49 @@ struct HomeScreen: View {
                 .allowsHitTesting(false)
             } else {
                 C.bg.ignoresSafeArea(edges: .bottom)
+                VStack(spacing: 0) {
+                    C.headerTop.frame(height: 220)
+                    Spacer(minLength: 0)
+                }
+                .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
             }
 
-            PullRefreshScrollView(
-                softEdges: colorScheme == .dark ? .vertical : .bottom,
-                refresh: {
-                    pullRefreshTick += 1
-                    if !app.isAggregateUnit {
-                        await store.load(unit: app.unit, date: app.date, isAggregate: false)
-                    } else {
-                        try? await Task.sleep(nanoseconds: 350_000_000)
-                    }
-                }
-            ) {
-                VStack(spacing: 0) {
-                    if app.isAggregateUnit {
-                        aggregateHeaderAndModules
-                        HomeAggregateOverview(
-                            unit: app.unit,
-                            showsRunOverview: app.showsRunOverview,
-                            foregroundRefresh: app.foregroundRefresh,
-                            refreshTrigger: pullRefreshTick,
-                            selectablePlantIDs: Set(app.orgUnits.map(\.id))
-                        ) { plantID in
-                            Haptics.selection()
-                            app.unit = plantID
-                        }
-                    } else {
-                        let unsubmittedIcon: String = {
-                            if #available(iOS 16.0, *) { return "clock.badge.exclamationmark" }
-                            return "clock.fill"
-                        }()
-                        ZStack(alignment: .top) {
-                            VStack(spacing: 0) {
-                                plantHeader
-                                    .padding(.top, 4)
+            VStack(spacing: 0) {
+                // HIG: 固定顶部互动液态玻璃控件栏在 ScrollView 之外，避免滚动拖拽产生逐帧重采
+                plantHeader
+                    .padding(.top, isCompactH ? 2 : 4)
+                    .padding(.bottom, 4)
+                    .background(C.headerTop, ignoresSafeAreaEdges: .top)
 
+                PullRefreshScrollView(
+                    softEdges: .bottom,
+                    refresh: {
+                        pullRefreshTick += 1
+                        if !app.isAggregateUnit {
+                            await store.load(unit: app.unit, date: app.date, isAggregate: false)
+                        }
+                    }
+                ) {
+                    VStack(spacing: 0) {
+                        if app.isAggregateUnit {
+                            aggregateHeaderAndModules
+                            HomeAggregateOverview(
+                                unit: app.unit,
+                                showsRunOverview: app.showsRunOverview,
+                                foregroundRefresh: app.foregroundRefresh,
+                                refreshTrigger: pullRefreshTick,
+                                selectablePlantIDs: Set(app.orgUnits.map(\.id))
+                            ) { plantID in
+                                Haptics.selection()
+                                app.unit = plantID
+                            }
+                        } else {
+                            let unsubmittedIcon: String = {
+                                if #available(iOS 16.0, *) { return "clock.badge.exclamationmark" }
+                                return "clock.fill"
+                            }()
+                            ZStack(alignment: .top) {
                                 Button {
                                     app.pushRoot(.patrol)
                                 } label: {
@@ -194,69 +411,285 @@ struct HomeScreen: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.98))
-                                .padding(.top, 2)
-                                .padding(.bottom, 18)
+                                .padding(.top, 4)
+                                .padding(.bottom, 20)
                             }
+                            .frame(minHeight: isCompactH ? 66 : 78, alignment: .top)
+                            .background { HeaderArtwork(asset: "moudle_main_title_bg", bottomCornerRadius: 14) }
+
+                            VStack(spacing: 0) {
+                                if let alerts = readingsSnapshot?.alerts, !alerts.isEmpty {
+                                    SCADALimitAlarmBanner(alerts: alerts) { alert in
+                                        if !alert.pointID.isEmpty {
+                                            app.pushRoot(.pointHistory(id: alert.pointID, name: alert.name))
+                                        }
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.top, -10)
+                                    .padding(.bottom, 8)
+                                }
+
+                                currentTaskCard
+                                    .padding(.horizontal, 12)
+                                    .padding(.top, (readingsSnapshot?.alerts.isEmpty ?? true) ? -12 : 0)
+                                    .padding(.bottom, 10)
+
+                                moduleGrid
+                                    .padding(.vertical, 10)
+                                    .padding(.horizontal, 6)
+                                    .frame(maxWidth: .infinity)
+                                    .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                                    .padding(.horizontal, 12)
+                                    .padding(.bottom, 10)
+
+                                opsPulseCard
+                                    .padding(.horizontal, 12)
+                                    .padding(.bottom, 10)
+
+                                HomePlantReadings(
+                                    unit: app.unit,
+                                    refreshTrigger: pullRefreshTick,
+                                    showsInlineAlertBanner: false,
+                                    onSnapshotChange: { snapshot in
+                                        readingsSnapshot = snapshot
+                                    }
+                                ) { row in
+                                    let unitText = PlantReadingValue.splitNumberAndUnit(PlantReadingValue.displayValue(row.value)).unit
+                                    app.pushRoot(.pointHistory(id: row.pointId, name: row.name, unit: unitText))
+                                }
+                                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                                .padding(.horizontal, 12)
+                                .padding(.bottom, 12)
+                            }
+                            .background(colorScheme == .dark ? Color.clear : C.bg)
                         }
-                        .frame(minHeight: 118, alignment: .top)
-                        .background { HeaderArtwork(asset: "moudle_main_title_bg", bottomCornerRadius: 14) }
-
-                        currentTaskCard
-                            .padding(.horizontal, 12)
-                            .padding(.top, -12)
-                            .padding(.bottom, 10)
-
-                        moduleGrid
-                            .padding(.vertical, 10)
-                            .padding(.horizontal, 6)
-                            .frame(maxWidth: .infinity)
-                            .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 10)
-
-                        HomePlantReadings(unit: app.unit, refreshTrigger: pullRefreshTick) { row in
-                            app.pushRoot(.pointHistory(id: row.pointId, name: row.name))
-                        }
-                        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 12)
                     }
                 }
+                .dismissKeyboardOnDrag()
             }
-            .dismissKeyboardOnDrag()
         }
         .hideSystemNavBar()
-        .keyboardDoneToolbar()
-        .task(id: [app.unit, String(app.foregroundRefresh), String(app.patrolRevision), String(app.isAggregateUnit)]) {
+        .onAppear {
+            if !app.isAggregateUnit && !app.unit.isEmpty && store.loadedUnit != app.unit {
+                store.restoreCached(unit: app.unit, date: app.date)
+            }
+        }
+        .onChange(of: app.unit) { _ in
+            readingsSnapshot = nil
+        }
+        .task(id: [app.unit, String(app.foregroundRefresh), String(app.patrolRevision), String(app.faultListRevision), String(app.dispatchRevision), String(app.isAggregateUnit)]) {
             guard !app.isAggregateUnit else { return }
-            let key = "\(app.unit)|\(app.foregroundRefresh)|\(app.patrolRevision)|\(app.date)"
-            if lastLoadedHomeKey == key && store.hasLoaded && store.loadError == nil { return }
+            let key = "\(app.unit)|\(app.foregroundRefresh)|\(app.patrolRevision)|\(app.faultListRevision)|\(app.dispatchRevision)|\(app.date)"
+            if lastLoadedHomeKey == key && store.hasLoaded && store.loadError == nil
+                && store.loadedUnit == app.unit && store.loadedDate == app.date { return }
             await store.load(unit: app.unit, date: app.date, isAggregate: false)
-            if !Task.isCancelled && store.hasLoaded && store.loadError == nil {
+            if !Task.isCancelled && store.hasLoaded && store.loadError == nil
+                && store.loadedUnit == app.unit && store.loadedDate == app.date {
                 lastLoadedHomeKey = key
             }
         }
     }
 
+    private var opsPulseCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    app.pushRoot(.productionBoard)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "drop.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(C.barAccent)
+                            .accessibilityHidden(true)
+                        Text("水量与值班概览")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(C.text)
+                    }
+                }
+                .buttonStyle(.plain)
+                Spacer(minLength: 4)
+                Button {
+                    let brief = HomeStore.formatShiftBrief(
+                        plantName: app.unitName,
+                        date: app.date,
+                        flowInstant: store.flowInstant,
+                        flowYesterday: store.flowYesterday,
+                        flowMonth: store.flowMonth,
+                        submitted: store.submitted,
+                        total: store.total,
+                        activeAlarmCount: store.activeAlarmCount,
+                        pendingOrderCount: store.pendingOrderCount,
+                        snapshot: readingsSnapshot
+                    )
+                    UIPasteboard.general.string = brief
+                    Haptics.success()
+                    app.show("已复制当班水质水量快报", style: .success)
+                } label: {
+                    Label("复制快报", systemImage: "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(C.barAccent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(C.barAccent.opacity(0.12), in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+            }
+
+            if let snap = readingsSnapshot {
+                let alertCount = snap.alerts.count
+                let rates = snap.removalRates
+                HStack(spacing: 6) {
+                    Image(systemName: alertCount > 0 ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(alertCount > 0 ? C.dangerRed : C.okGreen)
+                    Text(alertCount > 0 ? "出水水质 \(alertCount) 项超限" : "水质达标速览：监测正常")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(alertCount > 0 ? C.dangerRed : C.okGreen)
+                        .lineLimit(1)
+                    if !rates.isEmpty {
+                        Spacer(minLength: 4)
+                        Text(rates.prefix(2).map { "\($0.label) \($0.formattedRate)" }.joined(separator: " · "))
+                            .font(.caption2.weight(.medium).monospacedDigit())
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    (alertCount > 0 ? C.dangerRed : C.okGreen).opacity(colorScheme == .dark ? 0.14 : 0.08),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+            }
+
+            let cols = Array(
+                repeating: GridItem(.flexible(), spacing: 6),
+                count: dynamicTypeSize >= .xxLarge ? 1 : 3
+            )
+            Button {
+                app.pushRoot(.productionBoard)
+            } label: {
+                LazyVGrid(columns: cols, spacing: 6) {
+                    pulseFlowCell(title: "实时流量", value: store.flowInstant, tint: C.barAccent)
+                    pulseFlowCell(title: "昨日水量", value: store.flowYesterday, tint: C.infoTeal)
+                    pulseFlowCell(title: "本月累计", value: store.flowMonth, tint: PlantReadingIcon.PaletteToken.violet.color)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("查看生产看板水量趋势")
+
+            HStack(spacing: 8) {
+                Button {
+                    app.pushRoot(.alarm)
+                } label: {
+                    let count = store.activeAlarmCount
+                    let hasAlarm = (count ?? 0) > 0
+                    HStack(spacing: 5) {
+                        Image(systemName: hasAlarm ? "bell.badge.fill" : "bell.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(hasAlarm ? C.dangerRed : C.sub)
+                            .accessibilityHidden(true)
+                        Text("报警中")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(C.sub)
+                        Text(count.map(String.init) ?? "—")
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(hasAlarm ? C.dangerRed : C.text)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(
+                        hasAlarm ? C.dangerRed.opacity(colorScheme == .dark ? 0.14 : 0.08) : C.cardBg,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+
+                Button {
+                    Haptics.selection()
+                    app.tab = 1
+                } label: {
+                    let count = store.pendingOrderCount
+                    let hasOrders = (count ?? 0) > 0
+                    HStack(spacing: 5) {
+                        Image(systemName: "wrench.and.screwdriver.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(hasOrders ? C.barAccent : C.sub)
+                            .accessibilityHidden(true)
+                        Text("待办工单")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(C.sub)
+                        Text(count.map(String.init) ?? "—")
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(hasOrders ? C.barAccent : C.text)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(
+                        hasOrders ? C.barAccent.opacity(colorScheme == .dark ? 0.14 : 0.08) : C.cardBg,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+            }
+        }
+        .padding(12)
+        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+    }
+
+    private func pulseFlowCell(title: String, value: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(C.sub)
+                .lineLimit(1)
+            Text(value)
+                .font(.footnote.weight(.bold).monospacedDigit())
+                .foregroundStyle(value == "—" ? C.sub : C.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.76)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(tint.opacity(colorScheme == .dark ? 0.12 : 0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
     private var aggregateHeaderAndModules: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
-                plantHeader
-                    .padding(.top, 8)
                 HStack(spacing: 6) {
                     Image(systemName: "sparkles")
                         .font(.caption2)
                         .accessibilityHidden(true)
                     Text("多厂区运营总览 · 点击下方厂区卡片进入单厂明细")
                         .font(.caption)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .foregroundStyle(.white.opacity(0.86))
+                .foregroundStyle(.white.opacity(0.88))
                 .padding(.horizontal, 12)
+                .padding(.top, 4)
                 .padding(.bottom, 22)
             }
-            .frame(minHeight: 106, alignment: .top)
+            .frame(maxWidth: .infinity, minHeight: 54, alignment: .topLeading)
             .background { HeaderArtwork(asset: "moudle_main_title_bg", bottomCornerRadius: 18) }
 
             moduleGrid
@@ -411,8 +844,9 @@ struct HomeScreen: View {
                         } else {
                             HStack(spacing: 6) {
                                 Circle()
-                                    .fill(C.bar)
+                                    .fill(C.barAccent)
                                     .frame(width: 7, height: 7)
+                                    .accessibilityHidden(true)
                                 Text(store.currentTask.isEmpty ? "当前巡检任务" : store.currentTask)
                                     .font(.system(size: 15.5, weight: .medium))
                                     .foregroundColor(C.text)
@@ -427,10 +861,13 @@ struct HomeScreen: View {
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+            .accessibilityElement(children: .combine)
+            .accessibilityHint("进入今日巡检任务列表")
 
             if let error = store.loadError {
                 Button {
@@ -438,8 +875,8 @@ struct HomeScreen: View {
                 } label: {
                     Label("任务读取失败，点击重试", systemImage: "arrow.clockwise")
                         .font(.footnote.weight(.medium))
-                        .foregroundColor(C.bar)
-                        .frame(minHeight: 36, alignment: .leading)
+                        .foregroundColor(C.barAccent)
+                        .frame(minHeight: 44, alignment: .leading)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -578,12 +1015,12 @@ private struct HomeAggregateOverview: View {
                     if !plants.isEmpty {
                         Text("\(plants.count) 座")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(C.bar)
+                            .foregroundStyle(C.barAccent)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
-                            .background(C.bar.opacity(0.10), in: Capsule())
+                            .background(C.barAccent.opacity(0.12), in: Capsule())
                     }
                     Spacer()
                     if plants.count > 1 {
@@ -604,22 +1041,47 @@ private struct HomeAggregateOverview: View {
                             HStack(spacing: 3) {
                                 Image(systemName: "arrow.up.arrow.down")
                                     .font(.caption2)
+                                    .accessibilityHidden(true)
                                 Text(sortOrder.rawValue)
                                     .font(.caption.weight(.medium))
                                     .lineLimit(1)
                             }
                             .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(C.bar)
+                            .foregroundStyle(C.barAccent)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .background(C.surface, in: Capsule())
                             .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.6))
-                            .frame(minHeight: 34)
+                            .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("排序方式")
+                        .accessibilityValue(sortOrder.rawValue)
                     }
                 }
                 .padding(.horizontal, 12)
+
+                if let error, !plants.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(C.warnOrange)
+                            .accessibilityHidden(true)
+                        Text("刷新失败，当前显示缓存数据")
+                            .font(.caption)
+                            .foregroundStyle(C.sub)
+                        Spacer()
+                        Button("重试") { Task { await load() } }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(C.barAccent)
+                            .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(C.warnOrange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(.horizontal, 12)
+                    .accessibilityHint(error)
+                }
 
                 if plants.count > 5 {
                     HStack(spacing: 6) {
@@ -635,7 +1097,7 @@ private struct HomeAggregateOverview: View {
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: 44, height: 44)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -715,7 +1177,7 @@ private struct HomeAggregateOverview: View {
             }
 
             LazyVGrid(
-                columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: dynamicTypeSize.isAccessibilitySize ? 1 : 3),
+                columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: dynamicTypeSize >= .xxLarge ? 1 : 3),
                 spacing: 10
             ) {
                 kpiTile(
@@ -723,7 +1185,7 @@ private struct HomeAggregateOverview: View {
                     value: runOverview?.currentFlow ?? "—",
                     title: "实时流量",
                     unit: "m³/h",
-                    accent: C.bar
+                    accent: C.barAccent
                 )
                 kpiTile(
                     icon: "chart.bar.fill",
@@ -751,10 +1213,12 @@ private struct HomeAggregateOverview: View {
                 Image(systemName: icon)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(accent)
+                    .accessibilityHidden(true)
                 Text(title)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
             Text(value)
                 .font(.system(size: 21, weight: .bold))
@@ -763,8 +1227,8 @@ private struct HomeAggregateOverview: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             Text(unit)
-                .font(.caption2)
-                .foregroundStyle(accent.opacity(0.9))
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(accent)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 8)
@@ -782,14 +1246,15 @@ private struct HomeAggregateOverview: View {
         let canOpen = !item.id.isEmpty && selectablePlantIDs.contains(item.id)
         let isOverload = item.loadRate > 100
         let isHighLoad = item.loadRate >= 90 && !isOverload
-        let rateColor: Color = isOverload ? C.dangerRed : (isHighLoad ? C.warnOrange : C.bar)
+        let isStopped = item.flowValue <= 0 && item.loadRate <= 0
+        let rateColor: Color = isOverload ? C.dangerRed : (isHighLoad ? C.warnOrange : (isStopped ? C.sub : C.barAccent))
         let rateGradient = LinearGradient(
             colors: isOverload
                 ? [Color(hex: 0xFF7043), C.dangerRed]
                 : (isHighLoad ? [Color(hex: 0xFFB74D), C.warnOrange] : [C.blue, C.bar]),
             startPoint: .leading, endPoint: .trailing
         )
-        let statusLabel = isOverload ? "超负荷" : (isHighLoad ? "高负荷" : "运行正常")
+        let statusLabel = isOverload ? "超负荷" : (isHighLoad ? "高负荷" : (isStopped ? "暂无流量" : "运行正常"))
 
         let content = HStack(spacing: 0) {
             RoundedRectangle(cornerRadius: 2)
@@ -797,31 +1262,34 @@ private struct HomeAggregateOverview: View {
                 .frame(width: 4)
                 .padding(.vertical, 12)
                 .padding(.leading, 6)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Text(item.name)
                         .font(.system(size: 16.5, weight: .semibold))
                         .foregroundStyle(C.text)
-                        .lineLimit(1)
+                        .lineLimit(2)
                     Spacer(minLength: 4)
                     HStack(spacing: 3) {
                         Image(systemName: "drop.fill")
                             .font(.system(size: 10))
+                            .accessibilityHidden(true)
                         Text(item.flow == "—" ? "—" : "\(item.flow) m³/h")
                             .font(.system(size: 13, weight: .semibold))
                             .monospacedDigit()
                             .lineLimit(1)
                     }
                     .fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(C.bar)
+                    .foregroundStyle(C.barAccent)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
-                    .background(C.bar.opacity(0.10), in: Capsule())
+                    .background(C.barAccent.opacity(0.12), in: Capsule())
                     if canOpen {
                         Image(systemName: "chevron.right")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
                     }
                 }
 
@@ -833,7 +1301,7 @@ private struct HomeAggregateOverview: View {
                         Spacer()
                         HStack(spacing: 3) {
                             if item.loadRateText != "—" {
-                                Image(systemName: isOverload ? "exclamationmark.triangle.fill" : (isHighLoad ? "exclamationmark.circle.fill" : "checkmark.circle.fill"))
+                                Image(systemName: isOverload ? "exclamationmark.triangle.fill" : (isHighLoad ? "exclamationmark.circle.fill" : (isStopped ? "pause.circle.fill" : "checkmark.circle.fill")))
                                     .font(.system(size: 10, weight: .semibold))
                                     .accessibilityHidden(true)
                             }
@@ -844,21 +1312,24 @@ private struct HomeAggregateOverview: View {
                         .foregroundStyle(item.loadRateText == "—" ? C.sub : rateColor)
                     }
                     let frac = CGFloat(min(max(item.loadRate, 0), 100) / 100.0)
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(C.trackBg)
-                        if frac > 0 {
-                            Capsule()
-                                .fill(rateGradient)
-                                .scaleEffect(x: max(0.03, frac), y: 1, anchor: .leading)
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(C.trackBg)
+                            if frac > 0 {
+                                Capsule()
+                                    .fill(rateGradient)
+                                    .frame(width: max(6, g.size.width * frac))
+                            }
                         }
                     }
                     .frame(height: 6)
-                    .clipShape(Capsule())
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("运行负荷")
+                    .accessibilityValue("\(Int(item.loadRate.rounded()))%")
                 }
 
                 Group {
-                    if dynamicTypeSize.isAccessibilitySize {
+                    if dynamicTypeSize >= .xxLarge {
                         VStack(alignment: .leading, spacing: 6) {
                             metricCell("昨日水量", value: item.yesterdayFlow == "—" ? "—" : "\(item.yesterdayFlow) m³")
                             Divider()
@@ -887,6 +1358,7 @@ private struct HomeAggregateOverview: View {
                     content.contentShape(Rectangle())
                 }
                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+                .accessibilityHint("进入该厂区运行明细")
             } else {
                 content
             }
@@ -957,9 +1429,11 @@ private struct HomeAggregateOverview: View {
             if let overview { runOverview = overview }
             let payload = CachePayload(runOverview: runOverview, plants: list)
             let key = Self.cacheKey(unit: requestedUnit)
-            DispatchQueue.global(qos: .utility).async {
-                if let data = try? JSONEncoder().encode(payload) {
-                    UserDefaults.standard.set(data, forKey: key)
+            if !Net.shared.userid.isEmpty {
+                DefaultsCacheIO.queue.async {
+                    if let data = try? JSONEncoder().encode(payload) {
+                        UserDefaults.standard.set(data, forKey: key)
+                    }
                 }
             }
         } catch {
@@ -970,7 +1444,7 @@ private struct HomeAggregateOverview: View {
     }
 
     private static func finiteDouble(_ raw: String) -> Double? {
-        guard let v = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)), v.isFinite else { return nil }
+        guard let v = SCADALimitStore.parseNumericValue(raw), v.isFinite else { return nil }
         return v
     }
 
@@ -988,17 +1462,20 @@ private struct HomeAggregateOverview: View {
         )
         let root = Net.dict(raw)
         let rows = Net.objectRows(root["result"] ?? root["data"] ?? raw) ?? []
+        var seen = Set<String>()
         return rows.enumerated().compactMap { index, row in
             let name = Net.str(row, "name")
             guard !name.isEmpty else { return nil }
             let id = Net.str(row, "id")
+            let resolvedID = id.isEmpty ? "\(index)-\(name)" : id
+            guard seen.insert(resolvedID).inserted else { return nil }
             let flowNum = Self.finiteDouble(Net.str(row, "flow"))
             let yestNum = Self.finiteDouble(Net.str(row, "yesterdayFlow"))
             let parsedRate = Self.finiteDouble(Net.str(row, "rate"))
             let rateNum = parsedRate ?? 0
             let dsnum = PlantReadingValue.clean(Net.str(row, "dsnum"))
             return PlantSummary(
-                id: id.isEmpty ? "\(index)-\(name)" : id,
+                id: resolvedID,
                 name: name,
                 flow: Self.roundedIntText(flowNum),
                 flowValue: flowNum ?? 0,
@@ -1013,16 +1490,23 @@ private struct HomeAggregateOverview: View {
     private func fetchRunOverview(for targetUnit: String) async -> RunOverview? {
         let now = Date()
         let formatter = Self.dayFormatter
+        let cal = DateRangeBar.calendar
         let todayStr = formatter.string(from: now)
         let monthStart = String(todayStr.prefix(8)) + "01"
-        let endDate = now.addingTimeInterval(20 * 86400)
-        let endStr = formatter.string(from: endDate)
+        let endStr: String = {
+            if let range = cal.range(of: .day, in: .month, for: now) {
+                return String(todayStr.prefix(8)) + String(format: "%02d", range.count)
+            }
+            return todayStr
+        }()
         do {
             let raw = try await Net.shared.getQuery(
                 "SIPAIIS_DataCenter/zone/runInfo4Visual.do",
                 ["unitId": targetUnit, "stdt": monthStart, "eddt": endStr]
             )
-            let result = Net.dict(Net.dict(raw)["result"])
+            let root = Net.dict(raw)
+            let payload = root["result"] ?? root["data"] ?? raw
+            let result = (payload as? [String: Any]) ?? Net.objectRows(payload)?.first ?? [:]
             guard !result.isEmpty else { return nil }
             let inst = Self.roundedIntText(Self.finiteDouble(Net.str(result, "instantaneousFlow")))
             let yest = Self.finiteDouble(Net.str(result, "yesterdayFlow")).map { String(format: "%.2f", $0 / 10000.0) } ?? "—"

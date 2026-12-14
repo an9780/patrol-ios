@@ -95,7 +95,6 @@ final class UserDirectoryCache: ObservableObject {
         loadedServer = ""
         loading = false
         namesByID = [:]
-        loadCachedIfAvailable()
     }
 
     func learn(from dicts: [[String: Any]]) {
@@ -140,7 +139,8 @@ final class UserDirectoryCache: ObservableObject {
     }
 
     private func cacheKey(for server: String) -> String {
-        storagePrefix + server
+        let uid = PlantReadingValue.clean(Net.shared.userid)
+        return uid.isEmpty ? (storagePrefix + server) : "\(storagePrefix)\(server).\(uid)"
     }
 
     private func loadCachedIfAvailable() {
@@ -335,6 +335,68 @@ struct WorkOrderIssuerInfo: Equatable {
 
         return WorkOrderIssuerInfo(person: resolvedPerson, time: resolvedTime)
     }
+
+    private static let shanghaiCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        return cal
+    }()
+
+    /// 计算两个时间字符串之间的人类可读耗时（如 `2时15分` / `3天4时`）
+    nonisolated static func elapsedDurationText(from startRaw: String, to endRaw: String = "", now: Date = Date()) -> String {
+        guard let startDate = parseFlexibleDate(startRaw) else { return "" }
+        let endDate = endRaw.isEmpty ? now : (parseFlexibleDate(endRaw) ?? now)
+        let seconds = endDate.timeIntervalSince(startDate)
+        guard seconds >= 0 else { return "" }
+        let totalMinutes = Int(seconds / 60)
+        if totalMinutes < 1 { return "刚刚" }
+        if totalMinutes < 60 { return "\(totalMinutes)分钟" }
+        let hours = totalMinutes / 60
+        let mins = totalMinutes % 60
+        if hours < 24 {
+            return mins > 0 ? "\(hours)时\(mins)分" : "\(hours)小时"
+        }
+        let days = hours / 24
+        let remHours = hours % 24
+        return remHours > 0 ? "\(days)天\(remHours)时" : "\(days)天"
+    }
+
+    /// 计算计划截止日期相对目标时间是否逾期，返回逾期天数（>0 表示已超期，0 表示当天/按期）
+    nonisolated static func overdueDays(deadlineRaw: String, comparedTo refDate: Date = Date()) -> Int? {
+        guard let deadline = parseFlexibleDate(deadlineRaw) else { return nil }
+        let cal = shanghaiCalendar
+        let dueDay = cal.startOfDay(for: deadline)
+        let refDay = cal.startOfDay(for: refDate)
+        let diff = cal.dateComponents([.day], from: dueDay, to: refDay).day ?? 0
+        return diff
+    }
+
+    private static let flexDateTimeFmt = LockedDateFormatter { f in
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    }
+    private static let flexMinuteFmt = LockedDateFormatter { f in
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+    }
+    private static let flexDayFmt = LockedDateFormatter { f in
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "yyyy-MM-dd"
+    }
+
+    nonisolated static func parseFlexibleDate(_ raw: String) -> Date? {
+        let t = PlantReadingValue.clean(raw)
+            .replacingOccurrences(of: "T", with: " ")
+            .replacingOccurrences(of: "/", with: "-")
+        guard !t.isEmpty, !t.hasPrefix("1900-"), !t.hasPrefix("0000-") else { return nil }
+        if t.count >= 19, let d = flexDateTimeFmt.date(from: String(t.prefix(19))) { return d }
+        if t.count >= 16, let d = flexMinuteFmt.date(from: String(t.prefix(16))) { return d }
+        if t.count >= 10, let d = flexDayFmt.date(from: String(t.prefix(10))) { return d }
+        return nil
+    }
 }
 
 /// 统一的工单卡片「下发人 / 精确时间」元信息行
@@ -500,9 +562,11 @@ struct WorkOrderFlowEntry: Identifiable {
         Net.array(response, key: "businessUnitRecords").enumerated().map { index, row in
             var paths = Set<String>()
             let files = Net.array(row, key: "files").compactMap { file -> FlowFileItem? in
-                let path = Net.str(file, "filepath")
+                let rawPath = Net.str(file, "filepath")
+                let path = rawPath.isEmpty ? Net.str(file, "filePath") : rawPath
                 guard !path.isEmpty, paths.insert(path).inserted else { return nil }
-                let name = Net.str(file, "filename")
+                let rawName = Net.str(file, "filename")
+                let name = rawName.isEmpty ? Net.str(file, "fileName") : rawName
                 return FlowFileItem(id: path, filename: name.isEmpty ? String(path.split(separator: "/").last ?? "附件") : name,
                                     filepath: path)
             }
@@ -628,7 +692,7 @@ struct WorkOrderFlowSection: View {
                         gallerySession = AttachmentGallerySession(items: allImages, initialIndex: 0)
                     }
                     .font(.caption.weight(.medium))
-                    .foregroundColor(C.bar)
+                    .foregroundColor(C.barAccent)
                     .textCase(nil)
                 }
             }
@@ -647,7 +711,7 @@ struct WorkOrderFlowSection: View {
         }
         .background {
             Color.clear
-                .fullScreenCover(item: $gallerySession) { session in
+                .transparentFullScreenCover(item: $gallerySession) { session in
                     AttachmentGalleryViewer(items: session.items, initialIndex: session.initialIndex)
                 }
         }
@@ -675,6 +739,7 @@ struct WorkOrderFlowSection: View {
         defer { openingFile = nil }
         do {
             let url = try await AttachmentMediaCache.shared.fetchFile(for: item, priority: URLSessionTask.highPriority)
+            if Task.isCancelled { return }
             guard QLPreviewController.canPreview(url as NSURL) else {
                 attachmentError = "当前设备暂不支持直接预览该格式附件"
                 return
@@ -730,18 +795,52 @@ struct HistoryDetailScreen: View {
             userDirectory: userDirectory.namesByID
         )
         let description = first(Net.str(record, "abnormityDescription"), Net.str(record, "problemcontent"),
-                                Net.str(detail, "problemcontent"))
+                                Net.str(detail, "problemcontent"), Net.str(record, "contents"), Net.str(detail, "contents"))
         let result = first(Net.str(detail, "problemresult"), Net.str(record, "problemresult"))
         let detailStatus = PlantReadingValue.clean(Net.str(detail, "status"))
         let recordStatus = PlantReadingValue.clean(Net.str(record, "status"))
         let status = abnormal ? recordStatus : (detailStatus.isEmpty ? recordStatus : detailStatus)
         let statusName = ["0": "工单处理中", "1": "已完成", "2": "待处理", "3": "已关闭", "4": "已退回"][status]
+        let wayRaw = first(Net.str(detail, "maintenanceWay"), Net.str(record, "maintenanceWay"))
+        let wayName: String = ["0": "内部处理", "1": "外包处理", "2": "联合处理"][wayRaw] ?? wayRaw
+        let plannedDue = stamp(first(Net.str(detail, "plannedenddt"), Net.str(record, "plannedenddt")))
+        let finish = stamp(first(Net.str(detail, "actualFinishDate"), Net.str(detail, "solvetime"),
+                                 Net.str(record, "actualFinishDate"), Net.str(record, "solvetime")))
+        let durationText = finish.isEmpty ? "" : WorkOrderIssuerInfo.elapsedDurationText(from: issuerInfo.time, to: finish)
+        let scheduleTag: (text: String, color: Color)? = {
+            guard !plannedDue.isEmpty else { return nil }
+            let refDate = WorkOrderIssuerInfo.parseFlexibleDate(finish) ?? Date()
+            guard let diff = WorkOrderIssuerInfo.overdueDays(deadlineRaw: plannedDue, comparedTo: refDate) else { return nil }
+            if diff > 0 { return ("逾期 \(diff) 天", C.dangerRed) }
+            if !finish.isEmpty { return ("按期完成", C.okGreen) }
+            return nil
+        }()
+        let planMoney = first(Net.str(detail, "planMoney"), Net.str(record, "planMoney"))
+        let actualMoney = first(Net.str(detail, "actualMoney"), Net.str(record, "actualMoney"))
+        let staffScore = Net.optionalInt(detail, "judgemaintainerstaff") ?? Net.optionalInt(record, "judgemaintainerstaff") ?? 0
+        let resultScore = Net.optionalInt(detail, "judgeresult") ?? Net.optionalInt(record, "judgeresult") ?? 0
+        let baseOpinion = first(Net.str(detail, "baseOpinion"), Net.str(record, "baseOpinion"))
+        let linkedAbnormalID = first(
+            Net.str(detail, "abnormityId"), Net.str(detail, "abnormalId"),
+            Net.str(Net.dict(detail["abnormity"]), "id"), Net.str(record, "abnormityId"), Net.str(record, "abnormalId")
+        )
+        let eqCode = first(Net.str(detail, "equipmentCode"), Net.str(record, "equipmentCode"),
+                           Net.str(Net.dict(detail["equipment"]), "equipmentcardid"))
         VStack(spacing: 0) {
             BlueHeader(title: abnormal ? "异常记录详情" : "缺陷记录详情", back: { dismiss() })
             Form {
                 Section("问题描述") {
                     Text(description.isEmpty ? "暂无描述" : description).textSelection(.enabled)
-                    if let statusName { workOrderValue("状态", statusName) }
+                    if let statusName {
+                        HStack {
+                            Text("状态")
+                            Spacer()
+                            if let scheduleTag {
+                                StatusPill(text: scheduleTag.text, color: scheduleTag.color)
+                            }
+                            StatusPill(text: statusName, color: (status == "1" || status == "3") ? C.okGreen : (status == "4" ? C.dangerRed : C.bar))
+                        }
+                    }
                 }
                 .listRowBackground(C.surface)
                 Section("上报信息") {
@@ -753,13 +852,16 @@ struct HistoryDetailScreen: View {
                     workOrderValue("涉及设备", first(Net.str(record, "equipmentNames"),
                                                     Net.str(record, "equipmentName"), Net.str(detail, "equipmentNames"),
                                                     Net.str(detail, "equipmentName")))
+                    if !eqCode.isEmpty { workOrderValue("设备编号", eqCode) }
                     workOrderValue(abnormal ? "上报人" : "下发 / 发起人", issuerInfo.person)
                     workOrderValue(abnormal ? "上报时间" : "下发 / 发起时间", issuerInfo.time)
                     let number = first(Net.str(detail, "detailNumber"), Net.str(record, "detailNumber"))
                     if !number.isEmpty { workOrderValue("工单编号", number) }
+                    if !wayName.isEmpty { workOrderValue("处理方式", wayName) }
+                    if !plannedDue.isEmpty { workOrderValue("计划完成", String(plannedDue.prefix(10))) }
                 }
                 .listRowBackground(C.surface)
-                Section("处理结果") {
+                Section("处理结果与费用") {
                     if loading { ProgressView("正在读取处理结果") }
                     if let error {
                         Text(error).foregroundColor(C.dangerRed)
@@ -770,18 +872,42 @@ struct HistoryDetailScreen: View {
                     } else if !loading && error == nil {
                         Text("暂无处理结果").foregroundStyle(.secondary)
                     }
-                    let finish = stamp(first(Net.str(detail, "actualFinishDate"), Net.str(detail, "solvetime"),
-                                             Net.str(record, "solvetime")))
-                    if !finish.isEmpty { workOrderValue("完成时间", finish) }
-                    let money = first(Net.str(detail, "actualMoney"), Net.str(record, "actualMoney"))
-                    if !money.isEmpty { workOrderValue("实际费用", money + " 元") }
+                    if !finish.isEmpty { workOrderValue("实际完成", finish) }
+                    if !durationText.isEmpty { workOrderValue("处理耗时", durationText) }
+                    if !planMoney.isEmpty || !actualMoney.isEmpty {
+                        if !planMoney.isEmpty && !actualMoney.isEmpty {
+                            workOrderValue("费用对比", "计划 ¥\(planMoney) / 实际 ¥\(actualMoney)")
+                        } else if !actualMoney.isEmpty {
+                            workOrderValue("实际费用", "¥\(actualMoney)")
+                        } else {
+                            workOrderValue("计划费用", "¥\(planMoney)")
+                        }
+                    }
                     let remark = first(Net.str(detail, "remark"), Net.str(record, "remark"))
                     if !remark.isEmpty { workOrderValue("备注", remark) }
                     let materials = first(Net.str(detail, "materialOpinion"), Net.str(record, "materialOpinion"))
                     if !materials.isEmpty { workOrderValue("材料使用", materials) }
                 }
                 .listRowBackground(C.surface)
-                if abnormal && !recordID.isEmpty { WorkOrderAttachments(masterID: recordID, abnormal: true) }
+                if staffScore > 0 || resultScore > 0 || !baseOpinion.isEmpty {
+                    Section("维修评价") {
+                        if staffScore > 0 {
+                            workOrderValue("维修人员评分", String(repeating: "★", count: min(5, staffScore)) + " (\(staffScore)分)")
+                        }
+                        if resultScore > 0 {
+                            workOrderValue("维修结果评分", String(repeating: "★", count: min(5, resultScore)) + " (\(resultScore)分)")
+                        }
+                        if !baseOpinion.isEmpty {
+                            Text(baseOpinion).textSelection(.enabled)
+                        }
+                    }
+                    .listRowBackground(C.surface)
+                }
+                if abnormal && !recordID.isEmpty {
+                    WorkOrderAttachments(masterID: recordID, abnormal: true, title: "原异常上报附件")
+                } else if !abnormal && !linkedAbnormalID.isEmpty {
+                    WorkOrderAttachments(masterID: linkedAbnormalID, abnormal: true, title: "原异常上报附件")
+                }
                 if (!abnormal && !loading && error == nil) || !flow.isEmpty { WorkOrderFlowSection(flow: flow) }
             }
             .hideScrollBackground()
@@ -827,8 +953,29 @@ struct HistoryDetailScreen: View {
             }
             let resolved = Self.detailResponse(raw)
             let maintenance = Net.dict(resolved["maintenanceDetail"])
-            detail = maintenance.isEmpty ? resolved : maintenance
-            flow = WorkOrderFlowEntry.decode(resolved)
+            var loadedDetail = maintenance.isEmpty ? resolved : maintenance
+            var loadedFlow = WorkOrderFlowEntry.decode(resolved)
+            // When viewing abnormal history that spawned a maintenance ticket, also fetch full flow & evaluation from showMaintenanceDetailView.do
+            let linkedDetailID = Net.str(loadedDetail, "id")
+            if abnormal && !linkedDetailID.isEmpty && loadedFlow.isEmpty {
+                if let viewRaw = try? await Net.shared.query("SIPAIIS_Equipment/maintenance/showMaintenanceDetailView.do", ["id": linkedDetailID]),
+                   !Task.isCancelled, loadRequestID == reqID {
+                    let viewResolved = Self.detailResponse(viewRaw)
+                    let viewMaint = Net.dict(viewResolved["maintenanceDetail"])
+                    if !viewMaint.isEmpty {
+                        loadedDetail = loadedDetail.merging(viewMaint) { current, incoming in
+                            if incoming is NSNull || (incoming as? String)?.isEmpty == true { return current }
+                            return incoming
+                        }
+                    }
+                    let viewFlow = WorkOrderFlowEntry.decode(viewResolved)
+                    if !viewFlow.isEmpty { loadedFlow = viewFlow }
+                    userDirectory.learn(from: Net.array(viewResolved, key: "businessUnitRecords"))
+                }
+            }
+            guard loadRequestID == reqID else { return }
+            detail = loadedDetail
+            flow = loadedFlow
             hasLoaded = true
             loadedRecordID = recordID
             userDirectory.learn(from: [record, detail] + Net.array(resolved, key: "businessUnitRecords"))

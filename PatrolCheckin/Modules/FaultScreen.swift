@@ -112,13 +112,13 @@ final class FaultStore: ObservableObject {
         }
     }
 
-    func load(tab: FaultTab, unit: String, search: String, nextPage: Bool = false) async {
+    func load(tab: FaultTab, unit: String, search: String, nextPage: Bool = false, force: Bool = false) async {
         let next = Filter(tab: tab, unit: unit, search: search)
         let sameFilter = filter == next
         if nextPage {
             guard sameFilter, !inFlight, hasMore else { return }
         } else {
-            guard !inFlight || !sameFilter else { return }
+            guard force || !inFlight || !sameFilter || loadingMore else { return }
         }
         if !sameFilter {
             prepareTabSwitch(tab: tab, unit: unit, search: search)
@@ -142,15 +142,18 @@ final class FaultStore: ObservableObject {
             let raw = try await Net.shared.query(tab.path, tab.params(unit: unit, search: search, page: requestedPage, pageSize: pageSize))
             try Task.checkCancellation()
             guard requestNumber == request else { return }
-            guard let decoded = FaultStore.rows(from: raw, tab: tab) else {
+            guard let parsed = FaultStore.decodedRows(from: raw, tab: tab) else {
                 throw APIError.message(Net.message(raw, fallback: "工单列表刷新失败"))
             }
+            let decoded = parsed.rows
             if nextPage {
                 var seen = Set(rows.map(\.id))
                 rows.append(contentsOf: decoded.filter { seen.insert($0.id).inserted })
             } else {
-                rows = decoded
-                cache[next] = decoded
+                var seen = Set<String>()
+                let unique = decoded.filter { seen.insert($0.id).inserted }
+                rows = unique
+                cache[next] = unique
                 let now = Date()
                 cacheDates[next] = now
                 updatedAt = now
@@ -160,7 +163,7 @@ final class FaultStore: ObservableObject {
             let root = Net.dict(raw)
             let result = Net.dict(root["result"])
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
-            hasMore = !decoded.isEmpty && (total > 0 ? page * pageSize < total : decoded.count == pageSize)
+            hasMore = parsed.rawCount > 0 && (total > 0 ? page * pageSize < total : parsed.rawCount == pageSize)
         } catch {
             if requestNumber == request && !Task.isCancelled && !(error is CancellationError) {
                 self.error = error.localizedDescription
@@ -170,6 +173,10 @@ final class FaultStore: ObservableObject {
     }
 
     static func rows(from raw: Any, tab: FaultTab) -> [GenericRow]? {
+        decodedRows(from: raw, tab: tab)?.rows
+    }
+
+    private static func decodedRows(from raw: Any, tab: FaultTab) -> (rows: [GenericRow], rawCount: Int)? {
         let root = Net.dict(raw)
         let records = Net.objectRows(raw) ?? ["content1", "result", "rows", "list", "data"].lazy
             .compactMap { key in Net.objectRows(root[key]) ?? Net.objectRows(Net.dict(root[key])["rows"]) }
@@ -191,21 +198,33 @@ final class FaultStore: ObservableObject {
             return GenericRow(id: taskId, title: title,
                               subtitle: Net.str(task, "createTime"), status: Net.str(task, "name"), raw: row)
         }
-        return arr.isEmpty || !decoded.isEmpty ? decoded : nil
+        return (arr.isEmpty || !decoded.isEmpty) ? (decoded, arr.count) : nil
     }
 }
 
 struct FaultScreen: View {
+    private enum OwnershipFilter: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case mine = "待我处理"
+        case unclaimed = "待认领"
+        var id: Self { self }
+    }
+
     @EnvironmentObject var app: AppState
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var store = FaultStore()
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @State private var tab: FaultTab = .abnormity
+    @State private var ownershipFilter: OwnershipFilter = .all
     @State private var visitedDispatch = false
     @State private var dispatchRefreshTrigger = 0
     @State private var search = ""
+    @State private var appliedSearch = ""
     @State private var lastLoadedKey = ""
     @State private var tabLoadTask: Task<Void, Never>?
+    @State private var crossTypeCounts: [FaultTab: Int] = [:]
+    @State private var crossTypeLoading = false
+    @State private var crossTypeReqID = UUID()
 
     private func openFaultReport() {
         Haptics.selection()
@@ -241,7 +260,7 @@ struct FaultScreen: View {
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 15.5, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 36, height: 36)
                         .liquidGlassVividHeader(in: Circle(), interactive: true, fillOpacity: 0.16)
                         .frame(width: 38, height: 44)
                         .contentShape(Rectangle())
@@ -274,7 +293,9 @@ struct FaultScreen: View {
                     .font(.system(size: 17.5, weight: .semibold))
                     .foregroundColor(.white)
                     .lineLimit(1)
-                    .padding(.horizontal, 108)
+                    .minimumScaleFactor(0.85)
+                    .padding(.horizontal, 112)
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                     .accessibilityAddTraits(.isHeader)
 
                 AdaptiveGlassContainer(spacing: 6) {
@@ -358,14 +379,20 @@ struct FaultScreen: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                TextField(tab == .abnormity ? "搜索异常记录" : "搜索\(tab.rawValue)", text: $search)
+                TextField("跨类搜索异常 / 检修 / 维修 / 处置 / 调度", text: $search)
                     .font(.system(size: 15))
                     .submitLabel(.search)
-                    .onSubmit { Task { await reload() } }
+                    .onSubmit {
+                        appliedSearch = search.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task { await reload(force: true) }
+                        Task { await refreshCrossTypeSummary() }
+                    }
                 if !search.isEmpty {
                     Button {
                         search = ""
-                        Task { await reload() }
+                        appliedSearch = ""
+                        Task { await reload(force: true) }
+                        Task { await refreshCrossTypeSummary() }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
@@ -384,6 +411,9 @@ struct FaultScreen: View {
             .padding(.top, 8)
             .padding(.bottom, 4)
 
+            // ── 跨类型全局统计与检索速览（Feature 【11】）──
+            crossTypeSummaryBar
+
             // ── 5 个页签：原生系统 UISegmentedControl（iOS 26/27 真正 120Hz 可拖动液态玻璃放大镜，无裁切）──
             Picker("工单分类", selection: $tab) {
                 ForEach(FaultTab.allCases) { item in
@@ -397,12 +427,17 @@ struct FaultScreen: View {
             .onChange(of: tab) { newTab in
                 Haptics.selection()
                 tabLoadTask?.cancel()
+                ownershipFilter = .all
                 if newTab == .dispatch {
                     visitedDispatch = true
                 } else {
-                    store.prepareTabSwitch(tab: newTab, unit: app.unit, search: search)
-                    tabLoadTask = Task { await reload() }
+                    store.prepareTabSwitch(tab: newTab, unit: app.unit, search: appliedSearch)
+                    tabLoadTask = Task { await reload(force: true) }
                 }
+            }
+
+            if tab != .abnormity && tab != .dispatch && !store.rows.isEmpty {
+                ownershipFilterBar
             }
 
             // ── 列表区：保留调度单实例避免切换重建卡顿 ──
@@ -426,39 +461,233 @@ struct FaultScreen: View {
         }
         .background(C.bg, ignoresSafeAreaEdges: .bottom)
         .hideSystemNavBar()
-        .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
         .onDisappear { tabLoadTask?.cancel() }
         .task(id: [app.unit, String(app.foregroundRefresh), String(app.faultListRevision)]) {
             Task { await userDirectory.ensureLoaded() }
+            Task { await refreshCrossTypeSummary() }
             guard tab != .dispatch else { return }
             let key = "\(app.unit)|\(app.foregroundRefresh)|\(app.faultListRevision)"
             if store.hasLoadedCurrent && store.error == nil && lastLoadedKey == key { return }
-            lastLoadedKey = key
-            await reload()
+            await reload(force: true)
+            if !Task.isCancelled && store.error == nil {
+                lastLoadedKey = key
+            }
         }
     }
 
+    private var crossTypeSummaryBar: some View {
+        let total = FaultTab.allCases.reduce(0) { $0 + (crossTypeCounts[$1] ?? 0) }
+        let overdueInCurrent = store.rows.filter { row in
+            let entity = Net.dict(row.raw["businessEntity"])
+            let due = PlantReadingValue.clean(Net.str(entity, "plannedenddt")).isEmpty
+                ? PlantReadingValue.clean(Net.str(row.raw, "plannedenddt"))
+                : PlantReadingValue.clean(Net.str(entity, "plannedenddt"))
+            return (WorkOrderIssuerInfo.overdueDays(deadlineRaw: due) ?? 0) > 0
+        }.count
+        let isSearching = !appliedSearch.isEmpty
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: isSearching ? "magnifyingglass" : "chart.bar.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(C.barAccent)
+                    Text(isSearching ? "跨类命中 \(total)" : "待办总计 \(total)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(C.text)
+                }
+                .padding(.horizontal, 9)
+                .frame(minHeight: 28)
+                .background(C.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.6))
+
+                if overdueInCurrent > 0 && tab != .dispatch {
+                    HStack(spacing: 3) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("本栏超期 \(overdueInCurrent)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                    }
+                    .foregroundStyle(C.dangerRed)
+                    .padding(.horizontal, 9)
+                    .frame(minHeight: 28)
+                    .background(C.dangerRed.opacity(0.11), in: Capsule())
+                }
+
+                ForEach(FaultTab.allCases) { item in
+                    let count = crossTypeCounts[item]
+                    let selected = tab == item
+                    Button {
+                        if tab != item {
+                            tab = item
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(item.shortTitle)
+                                .font(.caption2.weight(selected ? .semibold : .medium))
+                            Text(count.map(String.init) ?? (crossTypeLoading ? "…" : "0"))
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(selected ? .white : ((count ?? 0) > 0 ? C.barAccent : C.sub))
+                        }
+                        .foregroundStyle(selected ? .white : C.text)
+                        .padding(.horizontal, 9)
+                        .frame(minHeight: 28)
+                        .liquidGlassChip(selected: selected, tint: C.bar)
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 3)
+        }
+    }
+
+    private func refreshCrossTypeSummary() async {
+        let reqID = UUID()
+        crossTypeReqID = reqID
+        crossTypeLoading = true
+        defer { if crossTypeReqID == reqID { crossTypeLoading = false } }
+        let unit = app.unit
+        let kw = appliedSearch
+        let net = Net.shared
+        let results = await withTaskGroup(of: (FaultTab, Int?).self) { group -> [FaultTab: Int] in
+            for item in FaultTab.allCases {
+                let path = item.path
+                let pageSize = (item == .dispatch && !kw.isEmpty) ? 50 : 1
+                let params = item.params(unit: unit, search: kw, page: 1, pageSize: pageSize)
+                group.addTask {
+                    do {
+                        let raw = try await net.query(path, params)
+                        let root = Net.dict(raw)
+                        let nested = Net.dict(root["result"])
+                        if item == .dispatch && !kw.isEmpty {
+                            let rows = Net.objectRows(root["rows"]) ?? Net.objectRows(nested["rows"]) ?? Net.objectRows(raw) ?? []
+                            let matched = rows.filter { row in
+                                let entity = Net.dict(row["businessEntity"])
+                                let text = [
+                                    Net.str(entity, "contents"),
+                                    Net.str(entity, "typeName"),
+                                    Net.str(Net.dict(entity["targetCompany"]), "name"),
+                                    Net.str(Net.dict(row["task"]), "name")
+                                ].joined(separator: " ")
+                                return text.localizedCaseInsensitiveContains(kw)
+                            }.count
+                            return (item, matched)
+                        }
+                        let total = max(Net.int(root, "total"), Net.int(nested, "total"))
+                        if total > 0 { return (item, total) }
+                        let arr = Net.objectRows(root["rows"]) ?? Net.objectRows(nested["rows"]) ?? Net.objectRows(raw) ?? []
+                        return (item, arr.count)
+                    } catch {
+                        return (item, nil)
+                    }
+                }
+            }
+            var counts: [FaultTab: Int] = [:]
+            for await (item, val) in group {
+                if let val { counts[item] = val }
+            }
+            return counts
+        }
+        guard !Task.isCancelled, crossTypeReqID == reqID else { return }
+        for (k, v) in results {
+            crossTypeCounts[k] = v
+        }
+    }
+
+    private func rowAssigneeID(_ row: GenericRow) -> String {
+        let task = Net.dict(row.raw["task"])
+        let raw = Net.str(task, "assignee").trimmingCharacters(in: .whitespacesAndNewlines)
+        return ["null", "<null>"].contains(raw.lowercased()) ? "" : raw
+    }
+
+    private func rowSupportsClaim(_ row: GenericRow) -> Bool {
+        let task = Net.dict(row.raw["task"])
+        let node = WorkOrderNode.fromStatus(Net.str(task, "status"))
+        return node?.supportsClaim == true && rowAssigneeID(row).isEmpty
+    }
+
+    private var visibleFaultRows: [GenericRow] {
+        guard tab != .abnormity && tab != .dispatch else { return store.rows }
+        let uid = Net.shared.userid
+        switch ownershipFilter {
+        case .all:
+            return store.rows
+        case .mine:
+            return store.rows.filter { !uid.isEmpty && rowAssigneeID($0) == uid }
+        case .unclaimed:
+            return store.rows.filter { rowSupportsClaim($0) }
+        }
+    }
+
+    private var ownershipFilterBar: some View {
+        let uid = Net.shared.userid
+        let mineCount = uid.isEmpty ? 0 : store.rows.filter { rowAssigneeID($0) == uid }.count
+        let unclaimedCount = store.rows.filter { rowSupportsClaim($0) }.count
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                ownershipChip(.all, count: store.rows.count, tint: C.barAccent)
+                ownershipChip(.mine, count: mineCount, tint: C.blue)
+                ownershipChip(.unclaimed, count: unclaimedCount, tint: C.warnOrange)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 3)
+        }
+    }
+
+    private func ownershipChip(_ option: OwnershipFilter, count: Int, tint: Color) -> some View {
+        let selected = ownershipFilter == option
+        return Button {
+            Haptics.selection()
+            ownershipFilter = option
+        } label: {
+            HStack(spacing: 4) {
+                Text(option.rawValue)
+                    .font(.caption.weight(selected ? .semibold : .medium))
+                Text("\(count)")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(selected ? Color.white.opacity(0.24) : tint.opacity(0.14), in: Capsule())
+            }
+            .foregroundStyle(selected ? Color.white : C.text)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 30)
+            .background(selected ? C.bar : C.surface, in: Capsule())
+            .overlay(Capsule().strokeBorder(selected ? Color.clear : C.cardHairline, lineWidth: 0.7))
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
     private var faultList: some View {
+        let items = visibleFaultRows
         let showInitialLoading = store.loading && !store.hasLoadedCurrent && store.rows.isEmpty
         return PullRefreshScrollView(updatedAt: store.updatedAt,
-                                     centerShortContent: !showInitialLoading && store.rows.isEmpty,
-                                     refresh: { await reload() }) {
+                                     centerShortContent: !showInitialLoading && items.isEmpty,
+                                     refresh: { await reload(force: true) }) {
             if showInitialLoading {
                 WorkOrderSkeletonList()
-            } else if store.rows.isEmpty {
+            } else if items.isEmpty {
+                let emptyText: String = {
+                    if let err = store.error { return err }
+                    if ownershipFilter != .all && !store.rows.isEmpty {
+                        return "当前已加载工单中暂无「\(ownershipFilter.rawValue)」任务"
+                    }
+                    return appliedSearch.isEmpty ? "暂无工单" : "未找到匹配「\(appliedSearch)」的工单"
+                }()
                 EmptyHint(
-                    text: store.error ?? (search.isEmpty ? "暂无工单" : "未找到匹配「\(search)」的工单"),
-                    systemImage: store.error == nil && !search.isEmpty ? "magnifyingglass" : nil,
+                    text: emptyText,
+                    systemImage: store.error == nil && !appliedSearch.isEmpty ? "magnifyingglass" : nil,
                     isError: store.error != nil,
-                    actionTitle: store.error != nil ? "重新加载" : (search.isEmpty ? nil : "清除搜索"),
+                    actionTitle: store.error != nil ? "重新加载" : (ownershipFilter != .all ? "查看全部" : (appliedSearch.isEmpty ? nil : "清除搜索")),
                     action: store.error != nil
-                        ? { Task { await reload() } }
-                        : (search.isEmpty ? nil : { search = ""; Task { await reload() } })
+                        ? { Task { await reload(force: true) } }
+                        : (ownershipFilter != .all ? { ownershipFilter = .all } : (appliedSearch.isEmpty ? nil : { search = ""; appliedSearch = ""; Task { await reload(force: true) } }))
                 )
             } else {
                 LazyVStack(spacing: 10) {
-                    ForEach(store.rows) { row in
+                    ForEach(items) { row in
                         Button {
                             app.pushRootView {
                                 destination(for: row)
@@ -468,7 +697,7 @@ struct FaultScreen: View {
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         .onAppear {
-                            if store.hasMore && !store.loading && row.id == store.rows.last?.id {
+                            if store.hasMore && !store.loading && store.error == nil && row.id == items.last?.id {
                                 Task { await reload(nextPage: true) }
                             }
                         }
@@ -477,7 +706,7 @@ struct FaultScreen: View {
                         loadingMore: store.loadingMore,
                         hasMore: store.hasMore,
                         error: store.error,
-                        count: store.rows.count,
+                        count: items.count,
                         onLoadMore: { Task { await reload(nextPage: store.error == nil ? true : store.lastFailedWasNextPage) } }
                     )
                 }
@@ -487,6 +716,14 @@ struct FaultScreen: View {
             }
         }
         .background(C.bg)
+    }
+
+    private func firstNonEmpty(_ values: String...) -> String {
+        for v in values {
+            let cleaned = PlantReadingValue.clean(v)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        return ""
     }
 
     private func faultRow(_ r: GenericRow) -> some View {
@@ -500,7 +737,49 @@ struct FaultScreen: View {
         let displayTime = issuerInfo.time.isEmpty ? WorkOrderIssuerInfo.cleanTimestamp(r.subtitle) : issuerInfo.time
         let effectiveInfo = WorkOrderIssuerInfo(person: issuerInfo.person, time: displayTime)
         let issuerLabel = tab == .abnormity ? "上报" : "下发"
-        return VStack(alignment: .leading, spacing: 8) {
+
+        let sectionDict = Net.dict(tab == .abnormity ? r.raw["processSection"] : entity["processSection"])
+        let sectionName = firstNonEmpty(
+            Net.str(sectionDict, "sname"), Net.str(sectionDict, "name"),
+            Net.str(entity, "processSectionName"), Net.str(r.raw, "processSectionName")
+        )
+        let equipmentName = firstNonEmpty(
+            Net.str(entity, "equipmentNames"), Net.str(entity, "equipmentName"),
+            Net.str(r.raw, "equipmentNames"), Net.str(r.raw, "equipmentName")
+        )
+        let plantName: String = {
+            guard app.orgUnits.count > 1 || app.isAggregateUnit else { return "" }
+            return firstNonEmpty(
+                Net.str(Net.dict(entity["unit"]), "name"), Net.str(Net.dict(entity["company"]), "name"),
+                Net.str(Net.dict(r.raw["unit"]), "name"), Net.str(Net.dict(r.raw["company"]), "name"),
+                Net.str(entity, "unitName"), Net.str(r.raw, "unitName")
+            )
+        }()
+        let orderNo = firstNonEmpty(Net.str(entity, "detailNumber"), Net.str(r.raw, "detailNumber"))
+        let contextMeta = [plantName, sectionName, equipmentName].filter { !$0.isEmpty }.joined(separator: " · ")
+
+        let assigneeID = rowAssigneeID(r)
+        let isUnclaimed = tab != .abnormity && rowSupportsClaim(r)
+        let isMine = tab != .abnormity && !Net.shared.userid.isEmpty && assigneeID == Net.shared.userid
+        let assigneeName: String = {
+            guard tab != .abnormity, !assigneeID.isEmpty else { return "" }
+            if let mapped = userDirectory.namesByID[assigneeID], WorkOrderIssuerInfo.isReadableHumanName(mapped) { return mapped }
+            let targetUsers = firstNonEmpty(Net.str(r.raw, "targetUsersName"), Net.str(task, "assigneeName"))
+            if !targetUsers.isEmpty { return targetUsers }
+            return WorkOrderIssuerInfo.isReadableHumanName(assigneeID) ? assigneeID : ""
+        }()
+
+        let plannedDue = WorkOrderIssuerInfo.cleanTimestamp(firstNonEmpty(Net.str(entity, "plannedenddt"), Net.str(r.raw, "plannedenddt")))
+        let overdueDays = plannedDue.isEmpty ? nil : WorkOrderIssuerInfo.overdueDays(deadlineRaw: plannedDue)
+        let waitSource = firstNonEmpty(Net.str(task, "createTime"), displayTime)
+        let waitText = waitSource.isEmpty ? "" : WorkOrderIssuerInfo.elapsedDurationText(from: waitSource)
+        let attachmentCount: Int = {
+            if let c = Net.optionalInt(r.raw, "fileCount") ?? Net.optionalInt(entity, "fileCount"), c > 0 { return c }
+            let list = Net.array(r.raw, key: "files").count + Net.array(entity, key: "files").count
+            return list
+        }()
+
+        return VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .top, spacing: 8) {
                 Text(r.title)
                     .font(.system(size: 16, weight: .semibold))
@@ -517,6 +796,57 @@ struct FaultScreen: View {
                     .padding(.top, 3)
                     .accessibilityHidden(true)
             }
+
+            if !contextMeta.isEmpty || !orderNo.isEmpty {
+                HStack(spacing: 6) {
+                    if !contextMeta.isEmpty {
+                        Text(contextMeta)
+                            .font(.caption)
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if !orderNo.isEmpty {
+                        Text(orderNo)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
+                }
+            }
+
+            if isUnclaimed || isMine || !assigneeName.isEmpty || !plannedDue.isEmpty || !waitText.isEmpty || attachmentCount > 0 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if isUnclaimed {
+                            StatusPill(text: "待认领", color: C.warnOrange)
+                        } else if isMine {
+                            StatusPill(text: "我负责", color: C.okGreen)
+                        } else if !assigneeName.isEmpty {
+                            StatusPill(text: "处理人 \(assigneeName)", color: C.barAccent)
+                        }
+                        if let overdueDays, overdueDays > 0 {
+                            StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
+                        } else if !plannedDue.isEmpty {
+                            Text("截止 \(String(plannedDue.prefix(10)))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(C.sub)
+                        }
+                        if !waitText.isEmpty {
+                            Text("已等 \(waitText)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(C.sub)
+                        }
+                        if attachmentCount > 0 {
+                            Label("\(attachmentCount)", systemImage: "paperclip")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(C.barAccent)
+                        }
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+
             if !effectiveInfo.isEmpty {
                 WorkOrderIssuerLine(label: issuerLabel, info: effectiveInfo)
             }
@@ -541,24 +871,31 @@ struct FaultScreen: View {
         case .abnormity:
             FaultDetailScreen(report: r) {
                 store.removeRow(id: r.id)
-                Task { await reload() }
+                Task { await reload(force: true) }
             }
         case .dispose, .repairTask, .maintainTask:
-            FaultAuditScreen(order: r, title: tab.rawValue) {
-                store.removeRow(id: r.id)
-                Task { await reload() }
-            }
+            FaultAuditScreen(
+                order: r,
+                title: tab.rawValue,
+                onChanged: {
+                    store.removeRow(id: r.id)
+                    Task { await reload(force: true) }
+                },
+                onClaimed: {
+                    Task { await reload(force: true) }
+                }
+            )
         case .dispatch:
             EmptyView()
         }
     }
 
-    private func reload(nextPage: Bool = false) async {
+    private func reload(nextPage: Bool = false, force: Bool = false) async {
         guard tab != .dispatch else { return }
-        if !nextPage {
+        await store.load(tab: tab, unit: app.unit, search: appliedSearch, nextPage: nextPage, force: force)
+        if !nextPage && !Task.isCancelled && store.error == nil {
             lastLoadedKey = "\(app.unit)|\(app.foregroundRefresh)|\(app.faultListRevision)"
         }
-        await store.load(tab: tab, unit: app.unit, search: search, nextPage: nextPage)
         userDirectory.learn(from: store.rows.flatMap { row -> [[String: Any]] in
             [row.raw, Net.dict(row.raw["businessEntity"]), Net.dict(row.raw["task"])]
         })

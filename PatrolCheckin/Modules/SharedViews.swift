@@ -6,20 +6,42 @@ import UIKit
 struct ZoomableImageViewer: View {
     let image: UIImage
     let onClose: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showChrome = true
+    @State private var dismissDragProgress: CGFloat = 0
+    @State private var chromeWasVisibleBeforeDrag: Bool?
     @State private var saveHint: String?
     @State private var hintTask: Task<Void, Never>?
     @State private var saving = false
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Color.black
+                .opacity(max(0.0, 1.0 - dismissDragProgress * 0.92))
+                .ignoresSafeArea()
 
             ZoomableImageScrollView(
                 image: image,
                 onToggleChrome: {
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
                         showChrome.toggle()
+                    }
+                },
+                onDragDismissProgress: { progress in
+                    let clamped = max(0, min(1, progress))
+                    dismissDragProgress = clamped
+                    if clamped > 0.04 {
+                        if chromeWasVisibleBeforeDrag == nil {
+                            chromeWasVisibleBeforeDrag = showChrome
+                        }
+                        if showChrome { showChrome = false }
+                    } else if clamped <= 0.001, let restore = chromeWasVisibleBeforeDrag {
+                        chromeWasVisibleBeforeDrag = nil
+                        if showChrome != restore {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                                showChrome = restore
+                            }
+                        }
                     }
                 },
                 onDismiss: onClose
@@ -39,7 +61,7 @@ struct ZoomableImageViewer: View {
                                 }
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 14)
-                                .frame(minHeight: 42)
+                                .frame(minHeight: 44)
                                 .liquidGlassMedia(
                                     in: Capsule(),
                                     tint: Color.black.opacity(0.24),
@@ -67,7 +89,7 @@ struct ZoomableImageViewer: View {
                                 }
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 14)
-                                .frame(minHeight: 42)
+                                .frame(minHeight: 44)
                                 .liquidGlassMedia(
                                     in: Capsule(),
                                     tint: Color.black.opacity(0.24),
@@ -108,9 +130,10 @@ struct ZoomableImageViewer: View {
                 }
             }
         }
+        .background(ClearFullScreenBackgroundView())
         .preferredColorScheme(.dark)
         .statusBarHidden(!showChrome)
-        .animation(.easeInOut(duration: 0.18), value: saveHint)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: saveHint)
         .onDisappear {
             hintTask?.cancel()
             hintTask = nil
@@ -213,6 +236,7 @@ private final class FittedZoomScrollView: UIScrollView {
 private struct ZoomableImageScrollView: UIViewRepresentable {
     let image: UIImage
     let onToggleChrome: () -> Void
+    let onDragDismissProgress: (CGFloat) -> Void
     let onDismiss: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -275,18 +299,44 @@ private struct ZoomableImageScrollView: UIViewRepresentable {
 
         @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
             guard let scroll = scrollView else { return }
+            let animateSpring: (@escaping () -> Void) -> Void = { block in
+                if UIAccessibility.isReduceMotionEnabled {
+                    block()
+                } else {
+                    UIView.animate(
+                        withDuration: 0.32,
+                        delay: 0,
+                        usingSpringWithDamping: 0.86,
+                        initialSpringVelocity: 0.5,
+                        options: [.allowUserInteraction, .beginFromCurrentState],
+                        animations: block
+                    )
+                }
+            }
             if scroll.zoomScale > 1.05 {
-                scroll.setZoomScale(1.0, animated: true)
+                animateSpring {
+                    scroll.setZoomScale(1.0, animated: false)
+                    scroll.centerImageView()
+                }
             } else {
                 let imageView = scroll.imageView
                 let point = gesture.location(in: imageView)
-                let scale: CGFloat = 2.5
+                let fillShortAxisScale: CGFloat = {
+                    guard imageView.bounds.width > 1, imageView.bounds.height > 1 else { return 2.5 }
+                    let sx = scroll.bounds.width / imageView.bounds.width
+                    let sy = scroll.bounds.height / imageView.bounds.height
+                    return max(sx, sy)
+                }()
+                let scale = max(2.2, min(3.4, max(2.4, fillShortAxisScale)))
                 let width = scroll.bounds.width / scale
                 let height = scroll.bounds.height / scale
                 let x = max(0, min(point.x - width / 2, max(0, imageView.bounds.width - width)))
                 let y = max(0, min(point.y - height / 2, max(0, imageView.bounds.height - height)))
                 let rect = CGRect(x: x, y: y, width: width, height: height)
-                scroll.zoom(to: rect, animated: true)
+                animateSpring {
+                    scroll.zoom(to: rect, animated: false)
+                    scroll.centerImageView()
+                }
             }
         }
 
@@ -308,18 +358,29 @@ private struct ZoomableImageScrollView: UIViewRepresentable {
                 let scale = max(0.58, 1.0 - progress * 0.34)
                 scroll.transform = CGAffineTransform(translationX: t.x * 0.5, y: max(0, t.y))
                     .scaledBy(x: scale, y: scale)
+                parent.onDragDismissProgress(progress)
             case .ended:
                 if t.y > 95 || v.y > 680 {
                     parent.onDismiss()
                 } else {
-                    UIView.animate(withDuration: 0.24, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.4, options: [.allowUserInteraction]) {
+                    if UIAccessibility.isReduceMotionEnabled {
+                        scroll.transform = .identity
+                    } else {
+                        UIView.animate(withDuration: 0.24, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.4, options: [.allowUserInteraction]) {
+                            scroll.transform = .identity
+                        }
+                    }
+                    parent.onDragDismissProgress(0)
+                }
+            case .cancelled, .failed:
+                if UIAccessibility.isReduceMotionEnabled {
+                    scroll.transform = .identity
+                } else {
+                    UIView.animate(withDuration: 0.22, delay: 0, usingSpringWithDamping: 0.88, initialSpringVelocity: 0.3, options: [.allowUserInteraction]) {
                         scroll.transform = .identity
                     }
                 }
-            case .cancelled, .failed:
-                UIView.animate(withDuration: 0.22, delay: 0, usingSpringWithDamping: 0.88, initialSpringVelocity: 0.3, options: [.allowUserInteraction]) {
-                    scroll.transform = .identity
-                }
+                parent.onDragDismissProgress(0)
             default:
                 break
             }

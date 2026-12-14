@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct WorkOrderPartsScreen: View {
+    var unitOverride: String = ""
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var equipment: FormOption?
@@ -17,6 +18,10 @@ struct WorkOrderPartsScreen: View {
     @State private var confirmSave = false
     private enum Field: Hashable { case name, code, specification }
     @FocusState private var focusedField: Field?
+
+    private var targetUnit: String {
+        unitOverride.isEmpty ? app.unit : unitOverride
+    }
 
     private var canSave: Bool {
         equipment != nil && !saving
@@ -109,7 +114,7 @@ struct WorkOrderPartsScreen: View {
             Text("确认将备件登记到「\(equipment?.name ?? "")」？")
         }
         .push(isPresented: $choosingEquipment) {
-            EquipmentSearchScreen(onSelect: { row in
+            EquipmentSearchScreen(unitOverride: targetUnit, onSelect: { row in
                 let id = Net.str(row, "id")
                 guard !id.isEmpty else { return }
                 let changed = equipment?.id != id
@@ -137,7 +142,7 @@ struct WorkOrderPartsScreen: View {
         defer { if equipment?.id == id { loading = false } }
         do {
             let raw = try await Net.shared.getQuery("SIPAIIS_Equipment/equipment/equipmentParts/getList.do", [
-                "equipmentId": id, "unit_id": app.unit, "partsId": "", "search_name": "",
+                "equipmentId": id, "unit_id": targetUnit, "partsId": "", "search_name": "",
                 "rows": "50", "page": "1", "order": "asc", "sort": ""
             ])
             try Task.checkCancellation()
@@ -159,12 +164,12 @@ struct WorkOrderPartsScreen: View {
     private func save(for selected: FormOption) async {
         let partName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let partCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !saving, equipment?.id == selected.id, !app.unit.isEmpty, !partName.isEmpty, !partCode.isEmpty else { return }
+        guard !saving, equipment?.id == selected.id, !targetUnit.isEmpty, !partName.isEmpty, !partCode.isEmpty else { return }
         saving = true
         error = nil
         do {
             let raw = try await Net.shared.post("SIPAIIS_Equipment/equipment/equipmentParts/save.do", [
-                "equipmentId": selected.id, "unitId": app.unit, "partsName": partName,
+                "equipmentId": selected.id, "unitId": targetUnit, "partsName": partName,
                 "partsId": partCode, "partsSpecification": specification.trimmingCharacters(in: .whitespacesAndNewlines)
             ])
             guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "备件保存未完成，请重试")) }

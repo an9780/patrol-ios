@@ -16,6 +16,7 @@ struct WorkOrderRepairItemsScreen: View {
     @State private var messageIsError = true
     @State private var initialSnapshot = ""
     @State private var pendingSwitchDeviceID: String?
+    @State private var confirmDiscardBack = false
 
     private var currentDraftSnapshot: String {
         let faultSnap = faults.map { "\($0.id):\($0.selected ? 1 : 0):\($0.remark)" }.joined(separator: "|")
@@ -49,7 +50,10 @@ struct WorkOrderRepairItemsScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "故障部件登记", back: { if !saving { dismiss() } })
+            BlueHeader(title: "故障部件登记", back: {
+                guard !saving else { return }
+                if hasUnsavedChanges { confirmDiscardBack = true } else { dismiss() }
+            })
             Form {
                 if !devices.isEmpty {
                     Picker("设备", selection: Binding(
@@ -129,7 +133,7 @@ struct WorkOrderRepairItemsScreen: View {
 
                                     Button {
                                         Haptics.selection()
-                                        part.quantity = String(qty + 1)
+                                        part.quantity = String(min(9999, qty + 1))
                                     } label: {
                                         Image(systemName: "plus.circle.fill")
                                             .font(.system(size: 22))
@@ -169,6 +173,12 @@ struct WorkOrderRepairItemsScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .navigationPopGuard(disableEdgePop: saving || hasUnsavedChanges)
+        .alert("放弃未保存的修改？", isPresented: $confirmDiscardBack) {
+            Button("继续编辑", role: .cancel) {}
+            Button("放弃并返回", role: .destructive) { dismiss() }
+        } message: {
+            Text("当前故障部件登记尚未保存，返回后未保存的修改将丢失。")
+        }
         .alert("放弃未保存的修改？", isPresented: Binding(
             get: { pendingSwitchDeviceID != nil },
             set: { if !$0 { pendingSwitchDeviceID = nil } }
@@ -262,6 +272,9 @@ struct WorkOrderRepairItemsScreen: View {
                 let rawNum = Net.str(row, "num").trimmingCharacters(in: .whitespacesAndNewlines)
                 if let n = Int(rawNum), n > 0 {
                     quantities[id] = String(n)
+                } else if let d = Double(rawNum), d.isFinite, d > 0 {
+                    let rounded = Int(d.rounded())
+                    if rounded > 0 { quantities[id] = String(rounded) }
                 }
             }
             var faultIDs = Set<String>()

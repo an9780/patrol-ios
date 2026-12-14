@@ -4,6 +4,7 @@ import UIKit
 struct ScheduleAuditScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
     let taskId: String
     let businessId: String
@@ -27,13 +28,14 @@ struct ScheduleAuditScreen: View {
         let user: FormOption?
         let children: [OrganizationNode]?
 
-        static func decode(_ rows: [[String: Any]], parent: String = "") -> [Self] {
-            rows.enumerated().compactMap { index, row in
+        static func decode(_ rows: [[String: Any]], parent: String = "", depth: Int = 0) -> [Self] {
+            guard depth < 32 else { return [] }
+            return rows.enumerated().compactMap { index, row in
                 let path = "\(parent)/\(index)"
                 let id = Net.str(row, "id")
                 let label = Net.str(row, "label")
                 let name = label.isEmpty ? Net.str(row, "text") : label
-                let children = decode(Net.array(row, key: "children"), parent: path)
+                let children = decode(Net.array(row, key: "children"), parent: path, depth: depth + 1)
                 let user = Net.str(row, "type") == "U" && !id.isEmpty && !name.isEmpty
                     ? FormOption(id: id, name: name) : nil
                 guard user != nil || !children.isEmpty else { return nil }
@@ -374,7 +376,20 @@ struct ScheduleAuditScreen: View {
             flowEntries: flow.map { ($0.node, $0.user, $0.time) },
             userDirectory: userDirectory.namesByID
         )
+        let currentNode = PlantReadingValue.clean(Net.str(task, "name"))
+        let taskCreatedAt = PlantReadingValue.clean(Net.str(task, "createTime"))
+        let waitDuration = WorkOrderIssuerInfo.elapsedDurationText(from: taskCreatedAt.isEmpty ? issuerInfo.time : taskCreatedAt)
+        let overdueDays = WorkOrderIssuerInfo.overdueDays(deadlineRaw: end)
         return Section("调度详情") {
+            if !currentNode.isEmpty { detailRow("当前节点", currentNode) }
+            if !waitDuration.isEmpty { detailRow("待办时长", waitDuration) }
+            if let overdueDays, overdueDays > 0 {
+                HStack {
+                    Text("时效状态").foregroundStyle(.secondary)
+                    Spacer()
+                    StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
+                }
+            }
             detailRow("调度厂区", companyName.isEmpty ? Net.str(company, "sname") : companyName)
             detailRow("下发人", issuerInfo.person)
             detailRow("下发时间", issuerInfo.time)
@@ -399,12 +414,22 @@ struct ScheduleAuditScreen: View {
     }
 
     private func detailRow(_ label: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(label)
-            Spacer(minLength: 4)
-            Text(value.isEmpty ? "—" : value)
-                .multilineTextAlignment(.trailing)
-                .foregroundStyle(.secondary)
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(label)
+                    Text(value.isEmpty ? "—" : value)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(label)
+                    Spacer(minLength: 4)
+                    Text(value.isEmpty ? "—" : value)
+                        .multilineTextAlignment(.trailing)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
@@ -421,12 +446,21 @@ struct ScheduleAuditScreen: View {
             }
             .pickerStyle(.menu)
             if needsRecipient {
-                HStack(spacing: 8) {
-                    personRow("接收人", .recipients, recipients)
-                    Button("选本人") { selectedRecipients = nil }
-                        .buttonStyle(.borderless)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .disabled(ownRecipient.isEmpty)
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 6) {
+                        personRow("接收人", .recipients, recipients)
+                        Button("选本人") { selectedRecipients = nil }
+                            .buttonStyle(.borderless)
+                            .disabled(ownRecipient.isEmpty)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        personRow("接收人", .recipients, recipients)
+                        Button("选本人") { selectedRecipients = nil }
+                            .buttonStyle(.borderless)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .disabled(ownRecipient.isEmpty)
+                    }
                 }
             } else if !route.isEmpty {
                 detailRow("当前审核人", app.currentUserName)
@@ -564,31 +598,30 @@ struct ScheduleAuditScreen: View {
                 }
             }
             if allPhotosUploaded {
-                Label("附件已全部上传（\(photos.count) 张）", systemImage: "checkmark.circle.fill")
+                Label("已上传 \(photos.count) 张附件（可继续追加）", systemImage: "checkmark.circle.fill")
+                    .font(.footnote)
                     .foregroundStyle(C.okGreen)
-            } else {
-                if hasUploadedAnyPhoto {
-                    Text("已上传 \(uploadedPhotoIDs.count)/\(photos.count) 张，重试提交将自动续传剩余照片")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Menu {
+            } else if hasUploadedAnyPhoto {
+                Text("已上传 \(uploadedPhotoIDs.count)/\(photos.count) 张，重试提交将自动续传剩余照片")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Menu {
+                Button {
+                    photoPickerDismissed = false
+                    showLibrary = true
+                } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
                     Button {
                         photoPickerDismissed = false
-                        showLibrary = true
-                    } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
-                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                        Button {
-                            photoPickerDismissed = false
-                            showCamera = true
-                        } label: { Label("拍照", systemImage: "camera") }
-                    }
-                } label: {
-                    Label("添加附件", systemImage: "plus.circle")
-                        .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                        showCamera = true
+                    } label: { Label("拍照", systemImage: "camera") }
                 }
-                .disabled(importingPhotoCount > 0)
+            } label: {
+                Label(allPhotosUploaded ? "继续添加附件" : "添加附件", systemImage: "plus.circle")
+                    .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
             }
+            .disabled(importingPhotoCount > 0)
         }
         .listRowSeparatorTint(Color(uiColor: .separator))
         .listRowBackground(C.surface)
@@ -700,7 +733,7 @@ struct ScheduleAuditScreen: View {
                 if isSelected {
                     Image(systemName: "checkmark")
                         .font(.body.weight(.semibold))
-                        .foregroundStyle(C.bar)
+                        .foregroundStyle(C.barAccent)
                 }
             }
             .contentShape(Rectangle())
@@ -862,6 +895,7 @@ struct ScheduleAuditScreen: View {
                 throw APIError.message(Net.message(response))
             }
             Haptics.success()
+            app.dispatchRevision += 1
             app.show("调度审核已提交")
             onSubmitted()
             dismiss()

@@ -10,6 +10,150 @@ import Photos
 import SwiftUI
 import UIKit
 
+// MARK: - 0. 全局音视频会话协调器（静音混音不打断音乐 / 拔耳机自动静音 / 来电中断暂停与禁鸣警）
+
+extension Notification.Name {
+    static let cameraAudioInterruptionBegan = Notification.Name("com.patrol.checkin.cameraAudioInterruptionBegan")
+    static let cameraAudioInterruptionEnded = Notification.Name("com.patrol.checkin.cameraAudioInterruptionEnded")
+    static let cameraAudioRouteDisconnected = Notification.Name("com.patrol.checkin.cameraAudioRouteDisconnected")
+}
+
+final class CameraBackgroundTaskGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+
+    @MainActor
+    init(name: String) {
+        let id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            self?.end()
+        }
+        lock.lock()
+        taskID = id
+        lock.unlock()
+    }
+
+    nonisolated func end() {
+        lock.lock()
+        let id = taskID
+        taskID = .invalid
+        lock.unlock()
+        guard id != .invalid else { return }
+        Task { @MainActor in
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+}
+
+@MainActor
+final class CameraAudioSessionCoordinator {
+    static let shared = CameraAudioSessionCoordinator()
+
+    private var activeTokens: [UUID: Bool] = [:] // token -> wantsAudiblePlayback
+    private(set) var isInterrupted: Bool = false
+    private var currentMode: SessionMode = .inactive
+    private var observersInstalled = false
+
+    private enum SessionMode: Equatable {
+        case inactive
+        case ambientMix
+        case audiblePlayback
+    }
+
+    var shouldSuppressAlertChime: Bool {
+        isInterrupted
+    }
+
+    private init() {
+        installObserversIfNeeded()
+    }
+
+    private func installObserversIfNeeded() {
+        guard !observersInstalled else { return }
+        observersInstalled = true
+        let nc = NotificationCenter.default
+        nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { note in
+            let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+            Task { @MainActor [weak self] in
+                guard let self, let typeRaw, let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+                switch type {
+                case .began:
+                    self.isInterrupted = true
+                    NotificationCenter.default.post(name: .cameraAudioInterruptionBegan, object: nil)
+                case .ended:
+                    self.isInterrupted = false
+                    let shouldResume = optionsRaw.map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? false
+                    self.reconcileSession(force: true)
+                    NotificationCenter.default.post(
+                        name: .cameraAudioInterruptionEnded,
+                        object: nil,
+                        userInfo: ["shouldResume": shouldResume]
+                    )
+                @unknown default:
+                    break
+                }
+            }
+        }
+        nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { note in
+            let reasonRaw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            Task { @MainActor in
+                guard let reasonRaw, let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else { return }
+                if reason == .oldDeviceUnavailable {
+                    NotificationCenter.default.post(name: .cameraAudioRouteDisconnected, object: nil)
+                }
+            }
+        }
+    }
+
+    func register(token: UUID, wantsAudio: Bool) {
+        activeTokens[token] = wantsAudio
+        reconcileSession(force: false)
+    }
+
+    func unregister(token: UUID) {
+        guard activeTokens.removeValue(forKey: token) != nil else { return }
+        reconcileSession(force: false)
+    }
+
+    private func reconcileSession(force: Bool) {
+        let target: SessionMode
+        if activeTokens.isEmpty {
+            target = .inactive
+        } else if activeTokens.values.contains(true) {
+            target = .audiblePlayback
+        } else {
+            target = .ambientMix
+        }
+        guard force || target != currentMode else { return }
+        // Do not invoke setActive(false) mid-interruption (e.g. incoming call/Siri);
+        // iOS manages deactivation and `.ended` will reconcile with `force: true`.
+        if isInterrupted && target == .inactive {
+            currentMode = .inactive
+            return
+        }
+        currentMode = target
+        let session = AVAudioSession.sharedInstance()
+        switch target {
+        case .inactive:
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        case .ambientMix:
+            try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
+            try? session.setActive(true, options: [])
+        case .audiblePlayback:
+            try? session.setCategory(.playback, mode: .moviePlayback, options: [])
+            try? session.setActive(true, options: [])
+        }
+    }
+}
+
 // MARK: - 1. 本地零误报分块帧差动检引擎（自动屏蔽海康时间水印与全局曝光闪烁）
 
 enum MotionSensitivity: String, CaseIterable, Identifiable, Codable {
@@ -245,8 +389,11 @@ final class CameraMotionEventStore: ObservableObject {
     private let baseDir: URL?
     private let indexURL: URL?
     private let maxEvents = 120
+    private let maxDiskBytes: Int64 = 120 * 1024 * 1024
     private let thumbCache = NSCache<NSString, UIImage>()
     private var loadingThumbs: Set<String> = []
+    private var inFlightClipNames: Set<String> = []
+    private var sessionEpoch: UInt64 = 0
     private let ioQueue = DispatchQueue(label: "com.patrol.checkin.motion-events.io", qos: .utility)
 
     private init() {
@@ -316,6 +463,45 @@ final class CameraMotionEventStore: ObservableObject {
         return event
     }
 
+    func clearMemoryCache() {
+        thumbCache.removeAllObjects()
+    }
+
+    func resetForNewSession(clearDisk: Bool) {
+        sessionEpoch &+= 1
+        events = []
+        thumbCache.removeAllObjects()
+        loadingThumbs.removeAll()
+        inFlightClipNames.removeAll()
+        guard clearDisk, let dir = baseDir else { return }
+        ioQueue.async {
+            if let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+                for name in names {
+                    try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+                }
+            }
+        }
+    }
+
+    func clearAllAndWait() async {
+        sessionEpoch &+= 1
+        events = []
+        thumbCache.removeAllObjects()
+        loadingThumbs.removeAll()
+        inFlightClipNames.removeAll()
+        guard let dir = baseDir else { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            ioQueue.async {
+                if let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+                    for name in names {
+                        try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+                    }
+                }
+                cont.resume()
+            }
+        }
+    }
+
     func attachClip(eventID: String, sourceURL: URL, durationSeconds: Int, removeSource: Bool = false) {
         guard events.contains(where: { $0.id == eventID }), let dir = baseDir else {
             if removeSource { try? FileManager.default.removeItem(at: sourceURL) }
@@ -324,6 +510,8 @@ final class CameraMotionEventStore: ObservableObject {
         let clipName = "clip_\(eventID).mp4"
         let dest = dir.appendingPathComponent(clipName)
         let safeDuration = max(1, durationSeconds)
+        let expectedEpoch = sessionEpoch
+        inFlightClipNames.insert(clipName)
         ioQueue.async { [weak self] in
             var copied = false
             do {
@@ -346,15 +534,21 @@ final class CameraMotionEventStore: ObservableObject {
             } catch {
                 if removeSource { try? FileManager.default.removeItem(at: sourceURL) }
             }
-            guard copied else { return }
-            DispatchQueue.main.async {
-                guard let self, let idx = self.events.firstIndex(where: { $0.id == eventID }) else {
-                    // Event was deleted while copying clip — clean up orphaned file
-                    try? FileManager.default.removeItem(at: dest)
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    if copied { try? FileManager.default.removeItem(at: dest) }
+                    return
+                }
+                self.inFlightClipNames.remove(clipName)
+                guard copied,
+                      self.sessionEpoch == expectedEpoch,
+                      let idx = self.events.firstIndex(where: { $0.id == eventID }) else {
+                    if copied { try? FileManager.default.removeItem(at: dest) }
                     return
                 }
                 self.events[idx].clipFileName = clipName
                 self.events[idx].clipDurationSeconds = safeDuration
+                self.enforceDiskBudget()
                 self.saveIndex()
             }
         }
@@ -370,15 +564,17 @@ final class CameraMotionEventStore: ObservableObject {
         guard let dir = baseDir, !loadingThumbs.contains(event.imageFileName) else { return nil }
         let fileName = event.imageFileName
         let url = dir.appendingPathComponent(fileName)
+        let expectedEpoch = sessionEpoch
         loadingThumbs.insert(fileName)
         ioQueue.async { [weak self] in
             let decoded: UIImage? = {
                 guard let data = try? Data(contentsOf: url) else { return nil }
                 return UIImage(data: data)
             }()
-            DispatchQueue.main.async {
+            Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.loadingThumbs.remove(fileName)
+                guard self.sessionEpoch == expectedEpoch else { return }
                 if let decoded {
                     self.thumbCache.setObject(decoded, forKey: fileName as NSString, cost: Self.imageCost(decoded))
                     self.thumbnailRevision &+= 1
@@ -436,20 +632,66 @@ final class CameraMotionEventStore: ObservableObject {
     }
 
     private func pruneIfNeeded() {
-        guard events.count > maxEvents else { return }
-        let overflow = events.suffix(from: maxEvents)
-        for old in overflow { removeFiles(for: old) }
-        events = Array(events.prefix(maxEvents))
+        if events.count > maxEvents {
+            let overflow = events.suffix(from: maxEvents)
+            for old in overflow { removeFiles(for: old) }
+            events = Array(events.prefix(maxEvents))
+        }
+        enforceDiskBudget()
+    }
+
+    private func enforceDiskBudget() {
+        guard let dir = baseDir else { return }
+        let snapshot = events
+        let budget = maxDiskBytes
+        let expectedEpoch = sessionEpoch
+        ioQueue.async { [weak self] in
+            let fm = FileManager.default
+            var totalBytes: Int64 = 0
+            var perEventBytes: [(id: String, bytes: Int64)] = []
+            for evt in snapshot {
+                var sz: Int64 = 0
+                if let attrs = try? fm.attributesOfItem(atPath: dir.appendingPathComponent(evt.imageFileName).path),
+                   let n = attrs[.size] as? NSNumber {
+                    sz += n.int64Value
+                }
+                if let clip = evt.clipFileName,
+                   let attrs = try? fm.attributesOfItem(atPath: dir.appendingPathComponent(clip).path),
+                   let n = attrs[.size] as? NSNumber {
+                    sz += n.int64Value
+                }
+                totalBytes += sz
+                perEventBytes.append((evt.id, sz))
+            }
+            guard totalBytes > budget else { return }
+            var evictedIDs: Set<String> = []
+            for item in perEventBytes.reversed() {
+                guard totalBytes > budget else { break }
+                evictedIDs.insert(item.id)
+                totalBytes -= item.bytes
+            }
+            guard !evictedIDs.isEmpty else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.sessionEpoch == expectedEpoch else { return }
+                let doomed = self.events.filter { evictedIDs.contains($0.id) }
+                guard !doomed.isEmpty else { return }
+                self.events.removeAll { evictedIDs.contains($0.id) }
+                for old in doomed { self.removeFiles(for: old) }
+                self.saveIndex()
+            }
+        }
     }
 
     private func loadIndexAsync() {
         guard let url = indexURL else { return }
         let dir = baseDir
+        let expectedEpoch = sessionEpoch
         ioQueue.async { [weak self] in
             guard let data = try? Data(contentsOf: url),
                   var decoded = try? JSONDecoder().decode([CameraMotionEvent].self, from: data) else {
-                DispatchQueue.main.async { [weak self] in
-                    self?.reconcileOrphanFiles(keeping: [])
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionEpoch == expectedEpoch else { return }
+                    self.reconcileOrphanFiles(keeping: self.events)
                 }
                 return
             }
@@ -465,8 +707,8 @@ final class CameraMotionEventStore: ObservableObject {
                 }
             }
             let sorted = decoded.sorted { $0.timestamp > $1.timestamp }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.sessionEpoch == expectedEpoch else { return }
                 if self.events.isEmpty {
                     self.events = sorted
                 } else {
@@ -476,6 +718,7 @@ final class CameraMotionEventStore: ObservableObject {
                 }
                 if changed { self.saveIndex() }
                 self.reconcileOrphanFiles(keeping: self.events)
+                self.enforceDiskBudget()
             }
         }
     }
@@ -483,6 +726,7 @@ final class CameraMotionEventStore: ObservableObject {
     private func reconcileOrphanFiles(keeping activeEvents: [CameraMotionEvent]) {
         guard let dir = baseDir else { return }
         var validNames: Set<String> = ["events.json"]
+        validNames.formUnion(inFlightClipNames)
         for evt in activeEvents {
             validNames.insert(evt.imageFileName)
             if let clip = evt.clipFileName { validNames.insert(clip) }
@@ -524,7 +768,7 @@ struct RecordedCameraClip: Identifiable {
 /// - 0% HUD buttons / status bar / notifications in the recorded video
 /// - 0% black frames (validates complete PNG IEND chunk before encoding)
 /// - 0% main-thread stutter (100% offloaded to background serial queue)
-final class CameraMP4Recorder {
+final class CameraMP4Recorder: @unchecked Sendable {
     enum PhotoSaveResult: Equatable {
         case saved
         case permissionDenied
@@ -534,6 +778,7 @@ final class CameraMP4Recorder {
     private static let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
     private let writerQueue = DispatchQueue(label: "com.patrol.checkin.mp4-recorder", qos: .userInitiated)
     private let lock = NSLock()
+    var onEncoderFailure: (@MainActor @Sendable (Error) -> Void)?
 
     private var writer: AVAssetWriter?
     private var input: AVAssetWriterInput?
@@ -584,6 +829,16 @@ final class CameraMP4Recorder {
     func start(videoSize: CGSize) throws -> URL {
         lock.lock()
         defer { lock.unlock() }
+        guard !active && !isStopping else {
+            throw APIError.message("当前正在录制或导出上一条录像，请稍候")
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+        if let values = try? tmpDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
+            let avail = values.volumeAvailableCapacityForImportantUsage ?? Int64(values.volumeAvailableCapacity ?? Int.max)
+            if avail < 80 * 1024 * 1024 {
+                throw APIError.message("设备剩余存储空间不足（需至少 80 MB），无法开始录像")
+            }
+        }
         let validPair = videoSize.width.isFinite && videoSize.height.isFinite
             && videoSize.width > 64 && videoSize.height > 64
         let vw = validPair ? videoSize.width : 1280
@@ -682,14 +937,18 @@ final class CameraMP4Recorder {
             return
         }
         let size = outputSize
-        var started = sessionStarted
-        var startT = startHostTime
+        let started = sessionStarted
+        let startT = startHostTime
         let prevHostT = lastHostTime
         let prevPTS = lastPTS
         let captureThumb = (firstThumbnail == nil)
         lock.unlock()
 
         guard input.isReadyForMoreMediaData, let cgImage = image.cgImage else { return }
+        if writer.status == .failed {
+            handleEncoderFailure(writer.error ?? APIError.message("视频编码写入异常"))
+            return
+        }
         var effectiveStartT = startT
         let isFirstFrame = !started
         if isFirstFrame {
@@ -747,7 +1006,38 @@ final class CameraMP4Recorder {
                 frameCount += 1
                 if captureThumb { firstThumbnail = image }
                 lock.unlock()
+            } else if writer.status == .failed {
+                let err = writer.error ?? APIError.message("录像写入失败，请检查存储空间")
+                handleEncoderFailure(err)
             }
+        }
+    }
+
+    private func handleEncoderFailure(_ error: Error) {
+        lock.lock()
+        guard active, !isStopping else {
+            lock.unlock()
+            return
+        }
+        let failedWriter = writer
+        let failedURL = outputURL
+        let callback = onEncoderFailure
+        writer = nil
+        input = nil
+        adaptor = nil
+        outputURL = nil
+        active = false
+        isStopping = false
+        sessionStarted = false
+        lock.unlock()
+        if let failedWriter, failedWriter.status == .writing {
+            failedWriter.cancelWriting()
+        }
+        if let failedURL {
+            try? FileManager.default.removeItem(at: failedURL)
+        }
+        if let callback {
+            Task { @MainActor in callback(error) }
         }
     }
 
@@ -787,7 +1077,9 @@ final class CameraMP4Recorder {
             let url = self.outputURL
             let frames = self.frameCount
             let thumb = self.firstThumbnail
-            let ptsSeconds = self.lastPTS.isValid ? self.lastPTS.seconds : 0
+            let finalPTS = self.lastPTS
+            let rawSeconds = (finalPTS.isValid && finalPTS.isNumeric) ? finalPTS.seconds : 0
+            let ptsSeconds = rawSeconds.isFinite ? rawSeconds : 0
             let elapsed = max(1, Int(round(ptsSeconds > 0 ? ptsSeconds : 1)))
             let started = self.sessionStarted
             self.writer = nil
@@ -828,6 +1120,9 @@ final class CameraMP4Recorder {
                 return
             }
             input.markAsFinished()
+            if finalPTS.isValid && finalPTS.isNumeric && finalPTS.seconds.isFinite && finalPTS.seconds > 0 {
+                writer.endSession(atSourceTime: finalPTS)
+            }
             writer.finishWriting {
                 if writer.status == .completed {
                     Task { @MainActor in
@@ -846,21 +1141,39 @@ final class CameraMP4Recorder {
         }
     }
 
-    /// Sweeps abandoned temporary `patrol_rec_*.mp4` and orphaned VLC snapshot/thumb PNGs older than 30 minutes.
+    /// Sweeps abandoned temporary MP4s, VLC snapshots, attachment staging & QuickLook temp files older than `olderThanSeconds`.
     static func cleanupStaleTempFiles(olderThanSeconds: TimeInterval = 1800) {
         DispatchQueue.global(qos: .utility).async {
-            let tmp = FileManager.default.temporaryDirectory
-            guard let names = try? FileManager.default.contentsOfDirectory(atPath: tmp.path) else { return }
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory
+            guard let names = try? fm.contentsOfDirectory(atPath: tmp.path) else { return }
             let cutoff = Date().addingTimeInterval(-olderThanSeconds)
             let pngPrefixes = ["vlc-frame-", "camera-snap-", "camera-thumb-", "quad-thumb-"]
+            let managedDirs = ["PatrolVLCSnaps", "PatrolQuickLookTemp"]
             for name in names {
+                let url = tmp.appendingPathComponent(name)
+                if managedDirs.contains(name) {
+                    if let subNames = try? fm.contentsOfDirectory(atPath: url.path) {
+                        for sub in subNames {
+                            let subURL = url.appendingPathComponent(sub)
+                            if let attrs = try? fm.attributesOfItem(atPath: subURL.path),
+                               let mod = attrs[.modificationDate] as? Date, mod < cutoff {
+                                try? fm.removeItem(at: subURL)
+                            }
+                        }
+                    }
+                    continue
+                }
                 let isStaleMP4 = name.hasPrefix("patrol_rec_") && name.hasSuffix(".mp4")
                 let isStalePNG = name.hasSuffix(".png") && pngPrefixes.contains { name.hasPrefix($0) }
-                guard isStaleMP4 || isStalePNG else { continue }
-                let url = tmp.appendingPathComponent(name)
-                if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                let isStaleStage = name.hasPrefix("att-stage-")
+                    || name.hasPrefix("att-share-")
+                    || name.hasPrefix("pick-")
+                    || name.hasPrefix("工单照片-")
+                guard isStaleMP4 || isStalePNG || isStaleStage else { continue }
+                if let attrs = try? fm.attributesOfItem(atPath: url.path),
                    let mod = attrs[.modificationDate] as? Date, mod < cutoff {
-                    try? FileManager.default.removeItem(at: url)
+                    try? fm.removeItem(at: url)
                 }
             }
         }
@@ -914,6 +1227,8 @@ struct CameraClipPlayerSheet: UIViewControllerRepresentable {
 
     final class Coordinator {
         var loadedURL: URL?
+        let audioToken = UUID()
+        var muteObservation: NSKeyValueObservation?
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -921,7 +1236,15 @@ struct CameraClipPlayerSheet: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let vc = AVPlayerViewController()
         let player = AVPlayer(url: url)
+        player.isMuted = true
         context.coordinator.loadedURL = url
+        let token = context.coordinator.audioToken
+        context.coordinator.muteObservation = player.observe(\.isMuted, options: [.initial, .new]) { observed, _ in
+            let wantsAudio = !observed.isMuted
+            Task { @MainActor in
+                CameraAudioSessionCoordinator.shared.register(token: token, wantsAudio: wantsAudio)
+            }
+        }
         vc.player = player
         vc.showsPlaybackControls = true
         vc.allowsPictureInPicturePlayback = false
@@ -940,9 +1263,15 @@ struct CameraClipPlayerSheet: UIViewControllerRepresentable {
     }
 
     static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: Coordinator) {
+        coordinator.muteObservation?.invalidate()
+        coordinator.muteObservation = nil
         uiViewController.player?.pause()
         uiViewController.player?.replaceCurrentItem(with: nil)
         uiViewController.player = nil
+        let token = coordinator.audioToken
+        Task { @MainActor in
+            CameraAudioSessionCoordinator.shared.unregister(token: token)
+        }
     }
 }
 
@@ -980,12 +1309,14 @@ private struct MotionLiveMeterBar: View {
             Text("实时变动")
                 .font(.caption)
                 .foregroundStyle(C.sub)
-            ZStack(alignment: .leading) {
-                Capsule().fill(C.trackBg)
-                Capsule()
-                    .fill(level.color)
-                    .scaleEffect(x: max(0.02, score), y: 1, anchor: .leading)
-                    .animation(.easeOut(duration: 0.2), value: score)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(C.trackBg)
+                    Capsule()
+                        .fill(level.color)
+                        .frame(width: max(4, geo.size.width * CGFloat(score)))
+                        .animation(.easeOut(duration: 0.2), value: score)
+                }
             }
             .frame(height: 6)
             Text("\(pct)% \(level.text)")
@@ -1800,9 +2131,16 @@ enum RTSPStreamProber {
     ) async -> HopResult {
         guard let scheme = url.scheme?.lowercased(),
               scheme == "rtsp" || scheme == "rtsps",
-              let host = url.host, !host.isEmpty else {
+              let rawHost = url.host, !rawHost.isEmpty else {
             return .outcome(.offline)
         }
+        // Strip IPv6 bracket notation ("[::1]" -> "::1") for NWEndpoint.Host
+        let host: String = {
+            if rawHost.hasPrefix("[") && rawHost.hasSuffix("]") && rawHost.count > 2 {
+                return String(rawHost.dropFirst().dropLast())
+            }
+            return rawHost
+        }()
         let isTLS = (scheme == "rtsps")
         let portNum = url.port ?? (isTLS ? 322 : 554)
         guard let port = NWEndpoint.Port(rawValue: UInt16(clamping: portNum)) else {
@@ -1992,8 +2330,8 @@ enum RTSPStreamProber {
                 return await finishWithTeardown(.online)
             }
 
-            // 5. Wait up to 4.5s (minimum 3.5s floor after PLAY 200 OK) for the very first real video RTP packet
-            let mediaDeadline = max(min(overallDeadline, Date().addingTimeInterval(4.5)), Date().addingTimeInterval(3.5))
+            // 5. Wait up to 4.5s (bounded by overallDeadline) for the very first real video RTP packet
+            let mediaDeadline = min(overallDeadline, Date().addingTimeInterval(4.5))
             while Date() < mediaDeadline {
                 if Task.isCancelled { return await finishWithTeardown(.inconclusive) }
                 if let pkt = consumeInterleavedPacket(from: &client.buffer) {
@@ -2002,6 +2340,9 @@ enum RTSPStreamProber {
                     }
                     continue
                 }
+                if client.buffer.count > 256 * 1024 {
+                    return await finishWithTeardown(.inconclusive)
+                }
                 try await client.receiveMore(deadline: mediaDeadline)
             }
             return await finishWithTeardown(.offline)
@@ -2009,6 +2350,12 @@ enum RTSPStreamProber {
             return await finishWithTeardown(.inconclusive)
         } catch ProbeIOError.localNetworkBlocked {
             return await finishWithTeardown(.inconclusive)
+        } catch ProbeIOError.timeout {
+            // 仅在尚未建立 RTSP 会话时因蜂窝/弱网超时返回 inconclusive；已 PLAY 200 OK 后无 RTP 包仍判定离线
+            if sessionID == nil {
+                return await finishWithTeardown(.inconclusive)
+            }
+            return await finishWithTeardown(.offline)
         } catch {
             if Task.isCancelled { return await finishWithTeardown(.inconclusive) }
             return await finishWithTeardown(.offline)
@@ -2121,9 +2468,16 @@ enum RTSPStreamProber {
                     }
                 }
             }
-            let contentLength = max(0, Int(headers["content-length"] ?? "") ?? 0)
+            let rawContentLength = Int(headers["content-length"] ?? "") ?? 0
+            // 防恶意/异常超大 Content-Length 导致 Int 加法溢出崩溃
+            guard rawContentLength >= 0, rawContentLength <= 1_048_576 else {
+                buffer.removeAll(keepingCapacity: false)
+                return nil
+            }
+            let contentLength = rawContentLength
             let bodyStart = headerEndRange.upperBound
-            let totalNeeded = buffer.distance(from: buffer.startIndex, to: bodyStart) + contentLength
+            let headerBytes = buffer.distance(from: buffer.startIndex, to: bodyStart)
+            let totalNeeded = headerBytes + contentLength
             guard buffer.count >= totalNeeded else { return nil }
 
             let statusParts = statusLine.split(separator: " ")
@@ -2334,6 +2688,18 @@ enum RTSPStreamProber {
             self.connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
         }
 
+        private final class OnceFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            func tryFire() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !done else { return false }
+                done = true
+                return true
+            }
+        }
+
         private static func classify(_ error: NWError) -> Error {
             switch error {
             case .posix(let code):
@@ -2354,23 +2720,21 @@ enum RTSPStreamProber {
         func connect(timeout: TimeInterval) async throws {
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                    queue.async {
-                        guard !self.closed else {
+                    queue.async { [weak self] in
+                        guard let self, !self.closed else {
                             cont.resume(throwing: ProbeIOError.closed)
                             return
                         }
-                        var settled = false
+                        let once = OnceFlag()
                         let timer = DispatchWorkItem { [weak self] in
-                            guard !settled else { return }
-                            settled = true
+                            guard once.tryFire() else { return }
                             self?.connection.stateUpdateHandler = nil
                             self?.activeCancelHook = nil
                             self?.closeInternal()
                             cont.resume(throwing: ProbeIOError.timeout)
                         }
                         let finish: (Result<Void, Error>) -> Void = { [weak self] result in
-                            guard !settled else { return }
-                            settled = true
+                            guard once.tryFire() else { return }
                             timer.cancel()
                             self?.connection.stateUpdateHandler = nil
                             self?.activeCancelHook = nil
@@ -2415,22 +2779,20 @@ enum RTSPStreamProber {
             guard remaining > 0 else { throw ProbeIOError.timeout }
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                    queue.async {
-                        guard !self.closed else {
+                    queue.async { [weak self] in
+                        guard let self, !self.closed else {
                             cont.resume(throwing: ProbeIOError.closed)
                             return
                         }
-                        var settled = false
+                        let once = OnceFlag()
                         let timer = DispatchWorkItem { [weak self] in
-                            guard !settled else { return }
-                            settled = true
+                            guard once.tryFire() else { return }
                             self?.activeCancelHook = nil
                             self?.closeInternal()
                             cont.resume(throwing: ProbeIOError.timeout)
                         }
                         let finish: (Result<Void, Error>) -> Void = { [weak self] result in
-                            guard !settled else { return }
-                            settled = true
+                            guard once.tryFire() else { return }
                             timer.cancel()
                             self?.activeCancelHook = nil
                             switch result {
@@ -2456,21 +2818,19 @@ enum RTSPStreamProber {
 
         func sendBestEffort(_ data: Data, timeout: TimeInterval) async {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                queue.async {
-                    guard !self.closed else {
+                queue.async { [weak self] in
+                    guard let self, !self.closed else {
                         cont.resume()
                         return
                     }
-                    var settled = false
+                    let once = OnceFlag()
                     let timer = DispatchWorkItem {
-                        guard !settled else { return }
-                        settled = true
+                        guard once.tryFire() else { return }
                         cont.resume()
                     }
                     self.queue.asyncAfter(deadline: .now() + timeout, execute: timer)
                     self.connection.send(content: data, completion: .contentProcessed { _ in
-                        guard !settled else { return }
-                        settled = true
+                        guard once.tryFire() else { return }
                         timer.cancel()
                         cont.resume()
                     })
@@ -2483,22 +2843,20 @@ enum RTSPStreamProber {
             guard remaining > 0 else { throw ProbeIOError.timeout }
             let chunk: Data = try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
-                    queue.async {
-                        guard !self.closed else {
+                    queue.async { [weak self] in
+                        guard let self, !self.closed else {
                             cont.resume(throwing: ProbeIOError.closed)
                             return
                         }
-                        var settled = false
+                        let once = OnceFlag()
                         let timer = DispatchWorkItem { [weak self] in
-                            guard !settled else { return }
-                            settled = true
+                            guard once.tryFire() else { return }
                             self?.activeCancelHook = nil
                             self?.closeInternal()
                             cont.resume(throwing: ProbeIOError.timeout)
                         }
                         let finish: (Result<Data, Error>) -> Void = { [weak self] result in
-                            guard !settled else { return }
-                            settled = true
+                            guard once.tryFire() else { return }
                             timer.cancel()
                             self?.activeCancelHook = nil
                             switch result {

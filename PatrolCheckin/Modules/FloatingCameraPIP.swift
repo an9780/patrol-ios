@@ -1,4 +1,4 @@
-import MobileVLCKit
+@preconcurrency import MobileVLCKit
 import SwiftUI
 import UIKit
 
@@ -118,10 +118,19 @@ final class FloatingCameraPIPManager: ObservableObject {
     private static let widthFractionKey = "com.patrol.checkin.pip.widthFraction"
     private var reconnectTask: Task<Void, Never>?
     private var pendingOpenWork: DispatchWorkItem?
+    private var resolveToken = UUID()
+    private let audioToken = UUID()
+    private var midStreamReconnectCount = 0
 
     @Published var activeStream: ActiveStream? = nil
     @Published var returnTarget: ReturnTarget? = nil
-    @Published var isMuted: Bool = true
+    @Published var isMuted: Bool = true {
+        didSet {
+            if activeStream != nil {
+                CameraAudioSessionCoordinator.shared.register(token: audioToken, wantsAudio: !isMuted)
+            }
+        }
+    }
     @Published var widthFraction: CGFloat = {
         let saved = UserDefaults.standard.double(forKey: widthFractionKey)
         if saved >= 0.42 && saved <= 0.94 { return CGFloat(saved) }
@@ -135,7 +144,7 @@ final class FloatingCameraPIPManager: ObservableObject {
     @Published var isResolvingURL: Bool = false
     @Published var statusText: String = "连接中…"
     @Published var softwareDecode: Bool = true
-    private var hasTriedDecodeFallbackForCurrentStream: Bool = false
+    @Published private(set) var hasTriedDecodeFallbackForCurrentStream: Bool = false
 
     var sizePresetLabel: String {
         if widthFraction < 0.54 { return "小" }
@@ -157,7 +166,18 @@ final class FloatingCameraPIPManager: ObservableObject {
         min(0.94, max(0.42, value))
     }
 
-    private init() {}
+    private init() {
+        NotificationCenter.default.addObserver(
+            forName: .cameraAudioRouteDisconnected,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeStream != nil, !self.isMuted else { return }
+                self.isMuted = true
+            }
+        }
+    }
 
     func present(camera: GenericRow,
                  cameras: [GenericRow],
@@ -170,6 +190,8 @@ final class FloatingCameraPIPManager: ObservableObject {
         pendingOpenWork = nil
         reconnectTask?.cancel()
         reconnectTask = nil
+        resolveToken = UUID()
+        midStreamReconnectCount = 0
         CameraReachabilityStore.shared.pauseProbing()
         let code = Net.str(camera.raw, "cameraIndexCode").trimmingCharacters(in: .whitespacesAndNewlines)
         isMuted = true
@@ -177,6 +199,7 @@ final class FloatingCameraPIPManager: ObservableObject {
         hasTriedDecodeFallbackForCurrentStream = false
         softwareDecode = preferSoftwareDecode
         statusText = "正在连接…"
+        CameraAudioSessionCoordinator.shared.register(token: audioToken, wantsAudio: false)
         activeStream = ActiveStream(
             camera: camera,
             cameras: cameras.isEmpty ? [camera] : cameras,
@@ -229,7 +252,7 @@ final class FloatingCameraPIPManager: ObservableObject {
     }
 
     private func scheduleOpenReturnTarget(_ target: ReturnTarget, attemptsRemaining: Int, delay: TimeInterval) {
-        let work = DispatchWorkItem { [weak self] in
+        let work = DispatchWorkItem { @MainActor [weak self] in
             guard let self else { return }
             self.pendingOpenWork = nil
             if Self.hasActivePresentedModal() {
@@ -261,11 +284,14 @@ final class FloatingCameraPIPManager: ObservableObject {
         pendingOpenWork = nil
         reconnectTask?.cancel()
         reconnectTask = nil
+        resolveToken = UUID()
+        midStreamReconnectCount = 0
         activeStream = nil
         isPlaying = false
         isResolvingURL = false
         hasTriedDecodeFallbackForCurrentStream = false
         statusText = ""
+        CameraAudioSessionCoordinator.shared.unregister(token: audioToken)
     }
 
     /// Clears active PiP, any pending return transition, and any presented return player (e.g. on logout/session expiry).
@@ -274,12 +300,36 @@ final class FloatingCameraPIPManager: ObservableObject {
         returnTarget = nil
     }
 
+    func handleSceneDeactivated(enteredBackground: Bool) {
+        if enteredBackground {
+            CameraAudioSessionCoordinator.shared.unregister(token: audioToken)
+        }
+    }
+
     func handleForegroundResume() {
         guard let cur = activeStream else { return }
+        CameraAudioSessionCoordinator.shared.register(token: audioToken, wantsAudio: !isMuted)
         let code = Net.str(cur.camera.raw, "cameraIndexCode").trimmingCharacters(in: .whitespacesAndNewlines)
         if !code.isEmpty || Date().timeIntervalSince(cur.urlFetchedAt) > 15 {
             reconnectActiveStream(resetFallback: true)
         }
+    }
+
+    func requestMidStreamReconnect(for revision: UUID) {
+        guard let cur = activeStream, cur.revision == revision else { return }
+        guard midStreamReconnectCount < 1 else {
+            isPlaying = false
+            statusText = "视频流已断开"
+            return
+        }
+        midStreamReconnectCount += 1
+        statusText = "网络波动，正在自动重连…"
+        reconnectActiveStream(resetFallback: false)
+    }
+
+    func markPlaybackStable(for revision: UUID) {
+        guard activeStream?.revision == revision else { return }
+        midStreamReconnectCount = 0
     }
 
     func requestDecodeFallback(for revision: UUID) {
@@ -303,9 +353,12 @@ final class FloatingCameraPIPManager: ObservableObject {
     func reconnectActiveStream(resetFallback: Bool = true) {
         guard let cur = activeStream else { return }
         reconnectTask?.cancel()
+        let currentResolveToken = UUID()
+        resolveToken = currentResolveToken
         isPlaying = false
         if resetFallback {
             hasTriedDecodeFallbackForCurrentStream = false
+            midStreamReconnectCount = 0
             statusText = "正在重连…"
         }
         let code = Net.str(cur.camera.raw, "cameraIndexCode").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -350,7 +403,7 @@ final class FloatingCameraPIPManager: ObservableObject {
         reconnectTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                if self.activeStream?.cameraID == expectedCameraID {
+                if self.resolveToken == currentResolveToken {
                     self.isResolvingURL = false
                 }
             }
@@ -370,7 +423,10 @@ final class FloatingCameraPIPManager: ObservableObject {
             } catch {
                 resolvedURL = nil
             }
-            guard !Task.isCancelled, let latest = self.activeStream, latest.cameraID == expectedCameraID else { return }
+            guard !Task.isCancelled,
+                  self.resolveToken == currentResolveToken,
+                  let latest = self.activeStream,
+                  latest.cameraID == expectedCameraID else { return }
             guard let nextURL = resolvedURL else {
                 self.isPlaying = false
                 self.statusText = "视频流已断开"
@@ -428,6 +484,7 @@ struct FloatingCameraPIPReturnHost: View {
 
 struct FloatingCameraPIPOverlay: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var manager = FloatingCameraPIPManager.shared
 
     @State private var dockedRight = true
@@ -517,10 +574,16 @@ struct FloatingCameraPIPOverlay: View {
                                     let nextVFrac = clamp((finalY - minY) / (maxY - minY), min: 0, max: 1)
                                     let nextRight = predictedX >= geo.size.width * 0.5
                                     Haptics.selection()
-                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                                    if reduceMotion {
                                         dockedRight = nextRight
                                         verticalFraction = nextVFrac
                                         dragOffset = .zero
+                                    } else {
+                                        withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                                            dockedRight = nextRight
+                                            verticalFraction = nextVFrac
+                                            dragOffset = .zero
+                                        }
                                     }
                                     scheduleControlAutoHide()
                                 }
@@ -561,7 +624,7 @@ struct FloatingCameraPIPOverlay: View {
                     dragOffset = .zero
                     pinchScale = 1.0
                     isDragging = false
-                    wasBackgrounded = (scenePhase == .background)
+                    wasBackgrounded = (scenePhase != .active)
                     scheduleControlAutoHide()
                 }
                 .onDisappear {
@@ -575,17 +638,16 @@ struct FloatingCameraPIPOverlay: View {
                         isDragging = false
                         dragOffset = .zero
                         pinchScale = 1.0
-                    }
-                    if phase == .background {
                         wasBackgrounded = true
-                    } else if phase == .active && wasBackgrounded {
+                        manager.handleSceneDeactivated(enteredBackground: phase == .background)
+                    } else if wasBackgrounded {
                         manager.handleForegroundResume()
                         wasBackgrounded = false
                     }
                 }
             }
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: manager.activeStream != nil)
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: manager.activeStream != nil)
         .onChange(of: manager.activeStream?.revision) { rev in
             guard rev != nil else { return }
             showControls = true
@@ -609,10 +671,11 @@ struct FloatingCameraPIPOverlay: View {
                     FloatingPIPVLCView(
                         url: streamURL,
                         revision: stream.revision,
-                        isActive: scenePhase != .background && !wasBackgrounded && !manager.isResolvingURL,
-                        isPausedForBackground: scenePhase == .background || wasBackgrounded,
+                        isActive: scenePhase == .active && !wasBackgrounded && !manager.isResolvingURL,
+                        isPausedForBackground: scenePhase != .active || wasBackgrounded,
                         softwareDecode: manager.softwareDecode,
-                        muted: manager.isMuted,
+                        hasTriedFallback: manager.hasTriedDecodeFallbackForCurrentStream,
+                        muted: manager.isMuted || scenePhase != .active,
                         onStateChange: { playing, text in
                             guard manager.activeStream?.revision == expectedRevision else { return }
                             if manager.isPlaying != playing { manager.isPlaying = playing }
@@ -620,6 +683,12 @@ struct FloatingCameraPIPOverlay: View {
                         },
                         onRequestDecodeFallback: {
                             manager.requestDecodeFallback(for: expectedRevision)
+                        },
+                        onRequestMidStreamReconnect: {
+                            manager.requestMidStreamReconnect(for: expectedRevision)
+                        },
+                        onPlaybackStable: {
+                            manager.markPlaybackStable(for: expectedRevision)
                         }
                     )
                 }
@@ -852,7 +921,7 @@ struct FloatingCameraPIPOverlay: View {
                 manager.openPlayer(fullscreen: true)
             }
             .onTapGesture {
-                withAnimation(.easeInOut(duration: 0.16)) {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
                     showControls.toggle()
                 }
                 if showControls { scheduleControlAutoHide() }
@@ -867,7 +936,7 @@ struct FloatingCameraPIPOverlay: View {
         hideControlsTask = Task {
             try? await Task.sleep(nanoseconds: 4_200_000_000)
             guard !Task.isCancelled, !UIAccessibility.isVoiceOverRunning else { return }
-            withAnimation(.easeOut(duration: 0.2)) { showControls = false }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { showControls = false }
         }
     }
 
@@ -902,9 +971,12 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
     let isActive: Bool
     var isPausedForBackground: Bool = false
     let softwareDecode: Bool
+    let hasTriedFallback: Bool
     let muted: Bool
     let onStateChange: @MainActor (Bool, String) -> Void
     let onRequestDecodeFallback: @MainActor () -> Void
+    let onRequestMidStreamReconnect: @MainActor () -> Void
+    let onPlaybackStable: @MainActor () -> Void
 
     fileprivate final class PIPVideoHostView: UIView {
         weak var renderView: UIView?
@@ -955,7 +1027,9 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onStateChange: onStateChange,
-            onRequestDecodeFallback: onRequestDecodeFallback
+            onRequestDecodeFallback: onRequestDecodeFallback,
+            onRequestMidStreamReconnect: onRequestMidStreamReconnect,
+            onPlaybackStable: onPlaybackStable
         )
     }
 
@@ -964,20 +1038,23 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
         container.backgroundColor = .black
         container.clipsToBounds = true
         context.coordinator.attach(to: container)
-        context.coordinator.configure(url: url, revision: revision, isActive: isActive, isPausedForBackground: isPausedForBackground, softwareDecode: softwareDecode, muted: muted)
+        context.coordinator.configure(url: url, revision: revision, isActive: isActive, isPausedForBackground: isPausedForBackground, softwareDecode: softwareDecode, hasTriedFallback: hasTriedFallback, muted: muted)
         return container
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.onStateChange = onStateChange
         context.coordinator.onRequestDecodeFallback = onRequestDecodeFallback
-        context.coordinator.configure(url: url, revision: revision, isActive: isActive, isPausedForBackground: isPausedForBackground, softwareDecode: softwareDecode, muted: muted)
+        context.coordinator.onRequestMidStreamReconnect = onRequestMidStreamReconnect
+        context.coordinator.onPlaybackStable = onPlaybackStable
+        context.coordinator.configure(url: url, revision: revision, isActive: isActive, isPausedForBackground: isPausedForBackground, softwareDecode: softwareDecode, hasTriedFallback: hasTriedFallback, muted: muted)
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
         coordinator.teardown()
     }
 
+    @MainActor
     final class Coordinator: NSObject, VLCMediaPlayerDelegate {
         private static let setupQueue = DispatchQueue(label: "com.patrol.checkin.pip.vlc.setup", qos: .userInitiated)
         private static let stopQueue = DispatchQueue(label: "com.patrol.checkin.pip.vlc.stop", qos: .utility, attributes: .concurrent)
@@ -991,6 +1068,8 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
 
         var onStateChange: @MainActor (Bool, String) -> Void
         var onRequestDecodeFallback: @MainActor () -> Void
+        var onRequestMidStreamReconnect: @MainActor () -> Void
+        var onPlaybackStable: @MainActor () -> Void
 
         private weak var containerView: PIPVideoHostView?
         private var activeRenderView: UIView?
@@ -1004,6 +1083,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
         private var didFallback = false
         private var stopFlag = StopFlag()
         private var hasReceivedPicture = false
+        private var stableTicks = 0
         private var lastWatchdogFrames = 0
         private var lastWatchdogBytes = 0
         private var stallTicks = 0
@@ -1011,26 +1091,28 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
 
         init(
             onStateChange: @escaping @MainActor (Bool, String) -> Void,
-            onRequestDecodeFallback: @escaping @MainActor () -> Void
+            onRequestDecodeFallback: @escaping @MainActor () -> Void,
+            onRequestMidStreamReconnect: @escaping @MainActor () -> Void,
+            onPlaybackStable: @escaping @MainActor () -> Void
         ) {
             self.onStateChange = onStateChange
             self.onRequestDecodeFallback = onRequestDecodeFallback
+            self.onRequestMidStreamReconnect = onRequestMidStreamReconnect
+            self.onPlaybackStable = onPlaybackStable
         }
 
         func attach(to view: PIPVideoHostView) {
             containerView = view
         }
 
-        func configure(url: URL, revision: UUID, isActive: Bool, isPausedForBackground: Bool, softwareDecode: Bool, muted: Bool) {
+        func configure(url: URL, revision: UUID, isActive: Bool, isPausedForBackground: Bool, softwareDecode: Bool, hasTriedFallback: Bool, muted: Bool) {
             if !isActive {
                 currentMuted = muted
                 if currentActive || player != nil {
                     currentActive = false
                     teardownPlayerOnly()
                     if isPausedForBackground {
-                        Task { @MainActor [weak self] in
-                            self?.onStateChange(false, "已暂停")
-                        }
+                        onStateChange(false, "已暂停")
                     }
                 }
                 return
@@ -1049,9 +1131,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                 }
                 return
             }
-            if currentURL != url || currentRevision != revision || !currentActive {
-                didFallback = false
-            }
+            didFallback = hasTriedFallback
             currentActive = true
             start(url: url, revision: revision, softwareDecode: softwareDecode, muted: muted)
         }
@@ -1064,6 +1144,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             currentSoftware = softwareDecode
             currentMuted = muted
             hasReceivedPicture = false
+            stableTicks = 0
             lastWatchdogFrames = 0
             lastWatchdogBytes = 0
             stallTicks = 0
@@ -1082,12 +1163,10 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             let queue = DispatchQueue(label: "com.patrol.checkin.pip.run.\(revision.uuidString.prefix(8))", qos: .userInitiated)
             activeQueue = queue
 
-            Task { @MainActor [weak self] in
-                guard let self, !flag.isCancelled else { return }
-                self.onStateChange(false, softwareDecode ? "连接中…" : "硬解连接中…")
-            }
+            onStateChange(false, softwareDecode ? "连接中…" : "硬解连接中…")
 
             Self.setupQueue.async { [weak self] in
+                guard !flag.isCancelled else { return }
                 let p = VLCMediaPlayer()
                 let media = VLCMedia(url: url)
                 // 与主播放器一致的高稳低卡顿 RTSP 参数：充足帧缓冲 + 关闭时钟抢占 + 禁用激进跳帧
@@ -1104,7 +1183,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                     media.addOption(":avcodec-threads=2")
                     media.addOption(":avcodec-fast")
                 }
-                DispatchQueue.main.async { [weak self] in
+                Task { @MainActor [weak self] in
                     guard let self, self.currentRevision == revision, !flag.isCancelled else {
                         NotificationCenter.default.removeObserver(p)
                         queue.async { withExtendedLifetime(p) {} }
@@ -1129,25 +1208,19 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             }
 
             if !didFallback {
-                let timer = DispatchWorkItem { [weak self] in
+                let timer = DispatchWorkItem { @MainActor [weak self] in
                     guard let self, self.currentRevision == revision, !flag.isCancelled, !self.hasReceivedPicture, !self.didFallback else { return }
                     self.didFallback = true
                     self.teardownPlayerOnly()
-                    Task { @MainActor [weak self] in
-                        guard let self, self.currentRevision == revision else { return }
-                        self.onRequestDecodeFallback()
-                    }
+                    self.onRequestDecodeFallback()
                 }
                 fallbackTimer = timer
                 DispatchQueue.main.asyncAfter(deadline: .now() + 7.5, execute: timer)
             } else {
-                let timer = DispatchWorkItem { [weak self] in
+                let timer = DispatchWorkItem { @MainActor [weak self] in
                     guard let self, self.currentRevision == revision, !flag.isCancelled, !self.hasReceivedPicture else { return }
                     self.teardownPlayerOnly()
-                    Task { @MainActor [weak self] in
-                        guard let self, self.currentRevision == revision else { return }
-                        self.onStateChange(false, "视频流已断开")
-                    }
+                    self.onStateChange(false, "视频流已断开")
                 }
                 fallbackTimer = timer
                 DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: timer)
@@ -1170,9 +1243,8 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                 let hasVideoOut = player.hasVideoOut
                 let videoSize = hasVideoOut ? player.videoSize : .zero
                 let ready = displayed || (hasVideoOut && videoSize.width > 0 && videoSize.height > 0 && decoded > 0)
-                DispatchQueue.main.async { [weak self] in
+                Task { @MainActor [weak self] in
                     guard let self, self.currentRevision == revision, !flag.isCancelled else { return }
-                    // Reconcile mute against LIVE `self.currentMuted` (never stale pre-interval capture)
                     if let actualMuted, actualMuted != self.currentMuted {
                         let liveMuted = self.currentMuted
                         queue.async {
@@ -1188,25 +1260,27 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                             self.lastWatchdogFrames = decoded
                             self.lastWatchdogBytes = received
                             self.stallTicks = 0
+                            self.stableTicks = 0
                             self.markPictureReady()
                         }
                         self.scheduleReadyPoll(player: player, media: media, queue: queue, flag: flag, revision: revision)
                     } else {
-                        // Mid-playback stall watchdog (~10s with zero new decoded frames & zero new bytes -> disconnected)
+                        // Mid-playback stall watchdog (~10s with zero new decoded frames & zero new bytes -> 1 auto-reconnect)
                         let progressed = (decoded > self.lastWatchdogFrames) || (received > self.lastWatchdogBytes)
                         if progressed {
                             self.lastWatchdogFrames = decoded
                             self.lastWatchdogBytes = received
                             self.stallTicks = 0
+                            self.stableTicks += 1
+                            if self.stableTicks == 6 {
+                                self.onPlaybackStable()
+                            }
                             self.scheduleReadyPoll(player: player, media: media, queue: queue, flag: flag, revision: revision)
                         } else {
                             self.stallTicks += 1
                             if self.stallTicks >= 4 {
                                 self.teardownPlayerOnly()
-                                Task { @MainActor [weak self] in
-                                    guard let self, self.currentRevision == revision else { return }
-                                    self.onStateChange(false, "视频流已断开")
-                                }
+                                self.onRequestMidStreamReconnect()
                             } else {
                                 self.scheduleReadyPoll(player: player, media: media, queue: queue, flag: flag, revision: revision)
                             }
@@ -1216,12 +1290,12 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             }
         }
 
-        func mediaPlayerStateChanged(_ aNotification: Notification) {
+        nonisolated func mediaPlayerStateChanged(_ aNotification: Notification) {
             guard let changed = aNotification.object as? VLCMediaPlayer else { return }
             let pid = ObjectIdentifier(changed)
             // Never read `changed.state` synchronously on main thread before verifying active ownership,
             // preventing libvlc AB-BA mutex deadlocks during teardown!
-            DispatchQueue.main.async { [weak self] in
+            Task { @MainActor [weak self] in
                 guard let self, let p = self.player, ObjectIdentifier(p) == pid,
                       let queue = self.activeQueue, !self.stopFlag.isCancelled else { return }
                 let flag = self.stopFlag
@@ -1229,7 +1303,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                 queue.async { [weak self] in
                     guard !flag.isCancelled else { return }
                     let state = p.state
-                    DispatchQueue.main.async { [weak self] in
+                    Task { @MainActor [weak self] in
                         guard let self, self.currentRevision == revision, !flag.isCancelled else { return }
                         switch state {
                         case .esAdded, .playing:
@@ -1242,16 +1316,13 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                             if !self.hasReceivedPicture && !self.didFallback {
                                 self.didFallback = true
                                 self.teardownPlayerOnly()
-                                Task { @MainActor [weak self] in
-                                    guard let self, self.currentRevision == revision else { return }
-                                    self.onRequestDecodeFallback()
-                                }
+                                self.onRequestDecodeFallback()
+                            } else if self.hasReceivedPicture {
+                                self.teardownPlayerOnly()
+                                self.onRequestMidStreamReconnect()
                             } else {
                                 self.teardownPlayerOnly()
-                                Task { @MainActor [weak self] in
-                                    guard let self, self.currentRevision == revision else { return }
-                                    self.onStateChange(false, "视频流已断开")
-                                }
+                                self.onStateChange(false, "视频流已断开")
                             }
                         default:
                             break
@@ -1275,10 +1346,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                 }
             }
             containerView?.applyLayout()
-            Task { @MainActor [weak self] in
-                guard let self, !flag.isCancelled else { return }
-                self.onStateChange(true, "实时播放")
-            }
+            onStateChange(true, "实时播放")
         }
 
         private static func removeObserversRecursively(from view: UIView) {
@@ -1309,11 +1377,17 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                 oldView.removeFromSuperview()
             }
             if let old {
+                let bgGuard = CameraBackgroundTaskGuard(name: "PatrolPIPStopVLC")
                 queue.async {
+                    // 立即静音再异步 stop，防止死亡 VLC 播放器吐尾音；清 drawable/media 避免后台 OpenGL ES 崩溃
+                    old.audio?.isMuted = true
                     old.stop()
+                    old.drawable = nil
+                    old.media = nil
                     withExtendedLifetime(old) {}
+                    bgGuard.end()
                     if let oldView {
-                        DispatchQueue.main.async { withExtendedLifetime(oldView) {} }
+                        Task { @MainActor in withExtendedLifetime(oldView) {} }
                     }
                 }
             }

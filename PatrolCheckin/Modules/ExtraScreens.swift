@@ -24,7 +24,7 @@ final class ScheduleOptionsCache {
     private var entries: [String: Entry] = [:]
 
     private func key(for unit: String) -> String {
-        "\(Net.server)|\(unit)"
+        "\(Net.server)|\(Net.shared.userid)|\(unit)"
     }
 
     func entry(for unit: String) -> Entry? {
@@ -217,7 +217,7 @@ struct ScheduleCreateScreen: View {
             } label: {
                 HStack(spacing: 4) {
                     Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
-                        .foregroundColor(selectedName == nil ? C.sub : C.bar)
+                        .foregroundColor(selectedName == nil ? C.sub : C.barAccent)
                         .lineLimit(1)
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.caption2.weight(.semibold))

@@ -6,11 +6,13 @@ struct MyScreen: View {
     @EnvironmentObject var app: AppState
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @AppStorage("alarmSoundEnabled") private var voiceOn = true
     @AppStorage("appAppearanceMode") private var appearanceModeRaw = 0
     @State private var activeAlert: ActiveAlert?
     @State private var clearingCache = false
     @State private var cacheSizeText = "计算中…"
+    @State private var cacheSizeTask: Task<Void, Never>?
 
     private enum ActiveAlert: Identifiable {
         case clearCache
@@ -29,11 +31,12 @@ struct MyScreen: View {
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
+        let isCompactH = verticalSizeClass == .compact
+        return ZStack(alignment: .top) {
             if colorScheme == .dark {
                 C.bg.ignoresSafeArea()
                 VStack(spacing: 0) {
-                    C.headerTop.frame(height: 86)
+                    C.headerTop.frame(height: isCompactH ? 60 : 86)
                     LinearGradient(colors: [C.headerTop, C.bg], startPoint: .top, endPoint: .bottom)
                         .frame(height: 46)
                 }
@@ -42,7 +45,7 @@ struct MyScreen: View {
             } else {
                 C.bg.ignoresSafeArea(.container, edges: .bottom)
                 VStack(spacing: 0) {
-                    C.headerTop.frame(height: 88)
+                    C.headerTop.frame(height: 220)
                     Spacer(minLength: 0)
                 }
                 .ignoresSafeArea(edges: .top)
@@ -53,9 +56,9 @@ struct MyScreen: View {
                     ZStack(alignment: .topLeading) {
                         monogramAvatar
                             .padding(.leading, 16)
-                            .padding(.top, 14)
+                            .padding(.top, isCompactH ? 8 : 14)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 84, alignment: .topLeading)
+                    .frame(maxWidth: .infinity, minHeight: isCompactH ? 62 : 84, alignment: .topLeading)
                     .background { HeaderArtwork(asset: "moudle_fifth_fg_bg") }
 
                     VStack(spacing: 12) {
@@ -112,12 +115,16 @@ struct MyScreen: View {
         }
         .hideSystemNavBar()
         .onAppear { refreshCacheSize() }
+        .onDisappear {
+            cacheSizeTask?.cancel()
+            cacheSizeTask = nil
+        }
         .alert(item: $activeAlert) { alert in
             switch alert {
             case .clearCache:
                 return Alert(
                     title: Text("清理缓存"),
-                    message: Text("将清理本地临时缓存与下载附件，不会退出登录或清除监控收藏。"),
+                    message: Text("将清理本地临时缓存、下载附件与动检录像缓存，不会退出登录或清除监控收藏。"),
                     primaryButton: .destructive(Text("立即清理")) { clearLocalCache() },
                     secondaryButton: .cancel(Text("取消"))
                 )
@@ -160,54 +167,80 @@ struct MyScreen: View {
         .accessibilityHidden(true)
     }
 
+    private var formattedLastLogin: String {
+        let cleaned = app.lastLogin
+            .replacingOccurrences(of: "T", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned.hasPrefix("1900-") || cleaned.hasPrefix("0000-") { return "—" }
+        return cleaned.count > 19 ? String(cleaned.prefix(19)) : cleaned
+    }
+
+    private var profileBadges: some View {
+        HStack(spacing: 6) {
+            if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
+                StatusPill(text: badge, color: C.barAccent)
+            }
+            if app.plants.count > 1 {
+                Text("管辖 \(app.plants.count) 厂")
+                    .font(.caption2.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(C.sub)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(C.cardBg, in: Capsule())
+            }
+        }
+    }
+
     private var profileCard: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text(displayName)
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundColor(C.text)
-                if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
-                    StatusPill(text: badge, color: C.bar)
+            if dynamicTypeSize >= .xxLarge {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(displayName)
+                        .font(.title3.weight(.bold))
+                        .foregroundColor(C.text)
+                    profileBadges
                 }
-                if app.plants.count > 1 {
-                    Text("管辖 \(app.plants.count) 厂")
-                        .font(.caption2.weight(.medium))
-                        .monospacedDigit()
-                        .foregroundStyle(C.sub)
+            } else {
+                HStack(spacing: 8) {
+                    Text(displayName)
+                        .font(.title3.weight(.bold))
+                        .foregroundColor(C.text)
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(C.cardBg, in: Capsule())
+                        .minimumScaleFactor(0.85)
+                    profileBadges
                 }
             }
             if !app.unitName.isEmpty {
                 Label(app.unitName, systemImage: app.isAggregateUnit ? "building.2" : "building")
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(C.barAccent)
             }
             Divider().padding(.vertical, 2)
-            HStack(spacing: 12) {
-                Text("登录时长")
-                    .font(.caption)
-                    .foregroundStyle(C.sub)
-                Text(app.totalLoginHours.isEmpty ? "—" : "\(app.totalLoginHours) 小时")
-                    .font(.system(size: 13).monospacedDigit())
-                    .foregroundStyle(C.bodyText)
-            }
-            HStack(spacing: 12) {
-                Text("上次登录")
-                    .font(.caption)
-                    .foregroundStyle(C.sub)
-                Text(app.lastLogin.isEmpty ? "—" : app.lastLogin)
-                    .font(.system(size: 13).monospacedDigit())
-                    .foregroundStyle(C.bodyText)
-            }
+            profileStatRow(label: "登录时长", value: app.totalLoginHours.isEmpty ? "—" : "\(app.totalLoginHours) 小时")
+            profileStatRow(label: "上次登录", value: formattedLastLogin)
         }
         .padding(.vertical, 14)
         .padding(.horizontal, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+    }
+
+    @ViewBuilder
+    private func profileStatRow(label: String, value: String) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label).font(.caption).foregroundStyle(C.sub)
+                Text(value).font(.footnote.monospacedDigit()).foregroundStyle(C.bodyText)
+            }
+        } else {
+            HStack(spacing: 12) {
+                Text(label).font(.caption).foregroundStyle(C.sub)
+                Text(value).font(.footnote.monospacedDigit()).foregroundStyle(C.bodyText)
+            }
+        }
     }
 
     @ViewBuilder
@@ -221,7 +254,7 @@ struct MyScreen: View {
         .labelsHidden()
         .onChange(of: appearanceModeRaw) { _ in Haptics.selection() }
 
-        if dynamicTypeSize.isAccessibilitySize {
+        if dynamicTypeSize >= .xxLarge {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 12) {
                     AdaptiveIconBadge(content: .symbol("circle.lefthalf.filled"), accent: C.bar, size: 28)
@@ -241,7 +274,7 @@ struct MyScreen: View {
                     .foregroundColor(C.text)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 pickerControl
-                    .frame(width: 152)
+                    .frame(minWidth: 156, maxWidth: 184)
             }
             .padding(.horizontal, 14)
             .frame(minHeight: 52)
@@ -285,6 +318,7 @@ struct MyScreen: View {
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, 14)
@@ -312,6 +346,7 @@ struct MyScreen: View {
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, 14)
@@ -323,7 +358,8 @@ struct MyScreen: View {
 
     private func refreshCacheSize() {
         guard !clearingCache else { return }
-        Task {
+        cacheSizeTask?.cancel()
+        cacheSizeTask = Task {
             let text = await Task.detached(priority: .utility) {
                 let fm = FileManager.default
                 var bytes = Self.directoryByteSize(fm.temporaryDirectory)
@@ -331,10 +367,14 @@ struct MyScreen: View {
                 if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
                     let thumbs = caches.appendingPathComponent("PatrolCameraThumbs", isDirectory: true)
                     let attachments = caches.appendingPathComponent(AttachmentMediaCache.diskFolderName, isDirectory: true)
-                    bytes += Self.directoryByteSize(thumbs) + Self.directoryByteSize(attachments)
+                    let motionEvents = caches.appendingPathComponent("PatrolMotionEvents", isDirectory: true)
+                    bytes += Self.directoryByteSize(thumbs)
+                        + Self.directoryByteSize(attachments)
+                        + Self.directoryByteSize(motionEvents)
                 }
                 return Self.formatByteSize(bytes)
             }.value
+            guard !Task.isCancelled else { return }
             if !clearingCache {
                 cacheSizeText = text
             }
@@ -344,10 +384,15 @@ struct MyScreen: View {
     private func clearLocalCache() {
         guard !clearingCache else { return }
         clearingCache = true
+        cacheSizeTask?.cancel()
         cacheSizeText = "清理中…"
         Task {
             await VideoCatalogScreen.clearThumbnailCacheAndWait()
             await AttachmentMediaCache.shared.clearAllCacheAndWait()
+            await CameraMotionEventStore.shared.clearAllAndWait()
+            MaintainStore.clearCache()
+            FaultReportSectionCache.shared.clear()
+            ScheduleOptionsCache.shared.clear()
             await Task.detached(priority: .utility) {
                 let fm = FileManager.default
                 let tmp = fm.temporaryDirectory
@@ -357,9 +402,9 @@ struct MyScreen: View {
                     includingPropertiesForKeys: [.contentModificationDateKey]
                 ) {
                     for url in entries {
-                        // 跳过 5 秒内刚刚写入的临时文件，避免误删进行中的导入/分享文件
+                        // 跳过 60 秒内刚刚写入的临时文件，避免误删进行中的录屏/上传/分享文件
                         if let mod = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-                           abs(now.timeIntervalSince(mod)) < 5 {
+                           abs(now.timeIntervalSince(mod)) < 60 {
                             continue
                         }
                         try? fm.removeItem(at: url)
@@ -370,7 +415,9 @@ struct MyScreen: View {
                 for key in defaults.dictionaryRepresentation().keys {
                     if key.hasPrefix("com.patrol.checkin.homeSummary.")
                         || key.hasPrefix("com.patrol.checkin.homeReadings.")
-                        || key.hasPrefix("com.patrol.checkin.aggregateOverview.") {
+                        || key.hasPrefix("com.patrol.checkin.aggregateOverview.")
+                        || key.hasPrefix("com.patrol.checkin.userDirectory.v1.")
+                        || key.hasPrefix("com.patrol.checkin.kb.") {
                         defaults.removeObject(forKey: key)
                     }
                 }
@@ -406,7 +453,9 @@ struct MyScreen: View {
         if bytes < 1024 { return "\(max(0, bytes)) B" }
         let kb = Double(bytes) / 1024.0
         if kb < 1024 { return String(format: "%.0f KB", kb) }
-        return String(format: "%.1f MB", kb / 1024.0)
+        let mb = kb / 1024.0
+        if mb < 1024 { return String(format: "%.1f MB", mb) }
+        return String(format: "%.2f GB", mb / 1024.0)
     }
 }
 

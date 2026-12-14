@@ -1,6 +1,10 @@
 import XCTest
 
 final class PatrolUITests: XCTestCase {
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+    }
+
     func testCameraCanExitAndRetryWhenStreamIsUnavailable() {
         let app = XCUIApplication()
         app.launchArguments.append("--camera-playback-test")

@@ -168,8 +168,12 @@ final class DispatchStore: ObservableObject {
             let newOrders = filteredPage.filter { identifiers.insert($0.id).inserted }
             orders = nextPage ? orders + newOrders : newOrders
             listPage = page
-            let total = Net.str(result, "total").isEmpty ? Net.str(root, "total") : Net.str(result, "total")
-            hasMore = !newOrders.isEmpty && (Int(total).map { page * pageSize < $0 } ?? (records.count == pageSize))
+            let count = Net.optionalInt(result, "total") ?? Net.optionalInt(root, "total")
+            if let count, count > 0 {
+                hasMore = !records.isEmpty && page * pageSize < count
+            } else {
+                hasMore = records.count == pageSize
+            }
             if !nextPage { updatedAt = Date() }
         } catch {
             if listGeneration == generation && !Task.isCancelled && !(error is CancellationError) {
@@ -281,9 +285,11 @@ final class DispatchStore: ObservableObject {
 
 struct DispatchScreen: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var store = DispatchStore()
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @State private var lastLoadedUnit = ""
+    @State private var ignoredDispatchRevision = -1
     @State private var activeAlert: ActiveAlert?
     @State private var deletingOrderID: String?
     let keyword: String
@@ -372,7 +378,7 @@ struct DispatchScreen: View {
                             }
                         }
                         .onAppear {
-                            if store.hasMore && !store.loading && order.id == items.last?.id {
+                            if store.hasMore && !store.loading && store.listError == nil && order.id == items.last?.id {
                                 Task { await store.loadList(nextPage: true) }
                             }
                         }
@@ -401,7 +407,8 @@ struct DispatchScreen: View {
         .onChange(of: app.foregroundRefresh) { _ in
             Task { await store.loadList() }
         }
-        .onChange(of: app.dispatchRevision) { _ in
+        .onChange(of: app.dispatchRevision) { nextRev in
+            if nextRev == ignoredDispatchRevision { return }
             Task { await store.loadList() }
         }
         .onChange(of: refreshTrigger) { _ in
@@ -436,9 +443,14 @@ struct DispatchScreen: View {
         do {
             try await DispatchStore.deleteOrder(id: order.businessId)
             Haptics.success()
-            withAnimation(.easeOut(duration: 0.2)) {
+            if reduceMotion {
                 store.removeOrder(businessId: order.businessId)
+            } else {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    store.removeOrder(businessId: order.businessId)
+                }
             }
+            ignoredDispatchRevision = app.dispatchRevision + 1
             app.dispatchRevision += 1
             app.show("调度单已同步删除", style: .success)
         } catch {
@@ -447,8 +459,30 @@ struct DispatchScreen: View {
         }
     }
 
+    private func levelBadge(_ rawLevel: String) -> (text: String, color: Color)? {
+        switch rawLevel {
+        case "1": return ("一级", C.dangerRed)
+        case "2": return ("二级", C.warnOrange)
+        case "3": return ("三级", C.barAccent)
+        default: return rawLevel.isEmpty ? nil : ("\(rawLevel)级", C.barAccent)
+        }
+    }
+
     private func card(_ order: DispatchOrder, isDeleting: Bool) -> some View {
         let issuer = order.issuerInfo(userDirectory: userDirectory.namesByID)
+        let typeName = PlantReadingValue.clean(Net.str(order.previewOrder, "typeName"))
+        let levelInfo = levelBadge(PlantReadingValue.clean(Net.str(order.previewOrder, "adjustmentLevel")))
+        let startDay = String(PlantReadingValue.clean(Net.str(order.previewOrder, "stdt")).prefix(10))
+        let endDay = String(PlantReadingValue.clean(Net.str(order.previewOrder, "eddt")).prefix(10))
+        let dateRange: String = {
+            if !startDay.isEmpty && !endDay.isEmpty && startDay != endDay { return "\(startDay) 至 \(endDay)" }
+            return !startDay.isEmpty ? startDay : endDay
+        }()
+        let taskTime = PlantReadingValue.clean(Net.str(Net.dict(order.rawRow["task"]), "createTime"))
+        let waitText = WorkOrderIssuerInfo.elapsedDurationText(from: taskTime.isEmpty ? issuer.time : taskTime)
+        let overdueDays = WorkOrderIssuerInfo.overdueDays(deadlineRaw: endDay)
+        let fileCount = Net.optionalInt(order.previewOrder, "fileCount") ?? Net.array(order.previewOrder, key: "files").count
+
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 AdaptiveIconBadge(content: .symbol("arrow.triangle.branch"), accent: C.bar, size: 24)
@@ -456,17 +490,61 @@ struct DispatchScreen: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(C.text)
                     .lineLimit(1)
-                Spacer(minLength: 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if isDeleting {
                     ProgressView().scaleEffect(0.75)
                 } else {
-                    if !order.company.isEmpty {
-                        StatusPill(text: order.company, color: C.barAccent)
+                    if let overdueDays, overdueDays > 0 {
+                        StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
+                    }
+                    if let levelInfo {
+                        StatusPill(text: levelInfo.text, color: levelInfo.color)
                     }
                     Image(systemName: "chevron.right")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.tertiary)
                         .accessibilityHidden(true)
+                }
+            }
+            if !order.company.isEmpty || !typeName.isEmpty || !dateRange.isEmpty || !waitText.isEmpty || fileCount > 0 {
+                VStack(alignment: .leading, spacing: 4) {
+                    if !order.company.isEmpty || !typeName.isEmpty {
+                        HStack(spacing: 6) {
+                            if !order.company.isEmpty {
+                                Text(order.company)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(C.barAccent)
+                                    .lineLimit(1)
+                            }
+                            if !typeName.isEmpty {
+                                Text("· \(typeName)")
+                                    .font(.caption)
+                                    .foregroundStyle(C.sub)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    if !dateRange.isEmpty || !waitText.isEmpty || fileCount > 0 {
+                        HStack(spacing: 8) {
+                            if !dateRange.isEmpty {
+                                Text("执行 \(dateRange)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(C.sub)
+                                    .lineLimit(1)
+                            }
+                            if !waitText.isEmpty {
+                                Text("已等 \(waitText)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(C.sub)
+                                    .lineLimit(1)
+                            }
+                            if fileCount > 0 {
+                                Label("\(fileCount)", systemImage: "paperclip")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(C.barAccent)
+                            }
+                        }
+                    }
                 }
             }
             Text(order.contents)
@@ -594,7 +672,7 @@ struct DispatchDetailScreen: View {
         }
         .background {
             Color.clear
-                .fullScreenCover(item: $gallerySession) { session in
+                .transparentFullScreenCover(item: $gallerySession) { session in
                     AttachmentGalleryViewer(items: session.items, initialIndex: session.initialIndex)
                 }
         }
@@ -761,7 +839,7 @@ struct DispatchDetailScreen: View {
                             Text("全部 \(allImages.count) 张图")
                                 .font(.caption.weight(.medium))
                         }
-                        .foregroundColor(C.bar)
+                        .foregroundColor(C.barAccent)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
                         .background(C.bar.opacity(0.11), in: Capsule())
@@ -854,7 +932,7 @@ struct DispatchDetailScreen: View {
                 }
             }
             .font(.footnote)
-            .foregroundColor(hasPath ? C.bar : C.sub)
+            .foregroundColor(hasPath ? C.barAccent : C.sub)
             .padding(.horizontal, 10)
             .frame(minHeight: 44)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(C.cardBg))
@@ -975,8 +1053,9 @@ extension UIImage {
         let pixelW = size.width * scale
         let pixelH = size.height * scale
         let m = max(pixelW, pixelH)
-        guard m > maxSide, m > 0 else { return self }
-        let ratio = maxSide / m
+        guard m > 0 else { return self }
+        if m <= maxSide && imageOrientation == .up { return self }
+        let ratio = min(1.0, maxSide / m)
         let newSize = CGSize(width: max(1, (pixelW * ratio).rounded()), height: max(1, (pixelH * ratio).rounded()))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1

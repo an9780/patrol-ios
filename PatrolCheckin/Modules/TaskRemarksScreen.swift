@@ -1,21 +1,48 @@
 import SwiftUI
+import UIKit
 
 // MARK: - 任务备注（照原版任务详情弹窗样式还原）
 
 enum TaskRemarksScreen {
+    private static let keyLock = NSLock()
+    private static var keyCache: [String: String] = [:]
+
     static func draft(userID: String, unit: String, recordID: String) -> String {
-        UserDefaults.standard.string(forKey: key(userID: userID, unit: unit, recordID: recordID)) ?? ""
+        guard !recordID.isEmpty else { return "" }
+        return UserDefaults.standard.string(forKey: key(userID: userID, unit: unit, recordID: recordID)) ?? ""
     }
 
     static func saveDraft(_ text: String, userID: String, unit: String, recordID: String) {
         guard !recordID.isEmpty else { return }
-        UserDefaults.standard.set(text, forKey: key(userID: userID, unit: unit, recordID: recordID))
+        let storageKey = key(userID: userID, unit: unit, recordID: recordID)
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            UserDefaults.standard.removeObject(forKey: storageKey)
+        } else {
+            UserDefaults.standard.set(text, forKey: storageKey)
+        }
+    }
+
+    static func clearDraft(userID: String, unit: String, recordID: String) {
+        guard !recordID.isEmpty else { return }
+        UserDefaults.standard.removeObject(forKey: key(userID: userID, unit: unit, recordID: recordID))
     }
 
     private static func key(userID: String, unit: String, recordID: String) -> String {
+        let lookup = "\(userID)\u{1F}\(unit)\u{1F}\(recordID)"
+        keyLock.lock()
+        if let cached = keyCache[lookup] {
+            keyLock.unlock()
+            return cached
+        }
+        keyLock.unlock()
         let identity = [userID, unit, recordID]
         let data = (try? JSONEncoder().encode(identity)) ?? Data()
-        return "taskRemark." + data.base64EncodedString()
+        let encoded = "taskRemark." + data.base64EncodedString()
+        keyLock.lock()
+        if keyCache.count > 256 { keyCache.removeAll(keepingCapacity: true) }
+        keyCache[lookup] = encoded
+        keyLock.unlock()
+        return encoded
     }
 }
 
@@ -23,7 +50,9 @@ struct TaskRemarksDialog: View {
     @EnvironmentObject var app: AppState
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let recordId: String
+    var unitOverride: String = ""
     @Binding var isPresented: Bool
     var onSaved: () -> Void = {}
 
@@ -32,29 +61,25 @@ struct TaskRemarksDialog: View {
     @State private var confirmDiscard = false
     @FocusState private var editorFocused: Bool
 
+    private var effectiveUnit: String {
+        unitOverride.isEmpty ? app.unit : unitOverride
+    }
+
     var body: some View {
         ZStack {
             Color.black.opacity(0.45)
                 .ignoresSafeArea()
                 .onTapGesture { handleBackdropTap() }
 
-            GeometryReader { geo in
-                ScrollView(showsIndicators: false) {
-                    VStack {
-                        Spacer(minLength: 16)
-                        dialogBody
-                            .padding(.horizontal, 24)
-                            .frame(maxWidth: 380)
-                        Spacer(minLength: 16)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: geo.size.height)
-                    .background(
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .onTapGesture { handleBackdropTap() }
-                    )
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack {
+                    Spacer(minLength: 16)
+                    dialogBody
+                        .padding(.horizontal, 24)
+                        .frame(maxWidth: 380)
+                    Spacer(minLength: 16)
                 }
-                .dismissKeyboardOnDrag()
+                .frame(maxWidth: .infinity, minHeight: 260)
             }
         }
         .accessibilityAddTraits(.isModal)
@@ -63,7 +88,7 @@ struct TaskRemarksDialog: View {
         }
         .keyboardDoneToolbar()
         .onAppear {
-            let loaded = TaskRemarksScreen.draft(userID: Net.shared.userid, unit: app.unit, recordID: recordId)
+            let loaded = TaskRemarksScreen.draft(userID: Net.shared.userid, unit: effectiveUnit, recordID: recordId)
             remarks = loaded
             initialRemarks = loaded
         }
@@ -100,7 +125,7 @@ struct TaskRemarksDialog: View {
                 if remarks.isEmpty {
                     Text("填写任务备注或未巡检说明…")
                         .font(.system(size: 15))
-                        .foregroundStyle(.tertiary)
+                        .foregroundColor(C.sub.opacity(0.8))
                         .padding(.horizontal, 15)
                         .padding(.vertical, 16)
                         .allowsHitTesting(false)
@@ -222,8 +247,12 @@ struct TaskRemarksDialog: View {
     private func dismissDialog() {
         editorFocused = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        withAnimation(.easeInOut(duration: 0.18)) {
+        if reduceMotion {
             isPresented = false
+        } else {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                isPresented = false
+            }
         }
     }
 
@@ -237,12 +266,16 @@ struct TaskRemarksDialog: View {
         let isCleared = remarks.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let textToSave = isCleared ? "" : remarks
         remarks = textToSave
-        TaskRemarksScreen.saveDraft(textToSave, userID: Net.shared.userid, unit: app.unit, recordID: recordId)
+        TaskRemarksScreen.saveDraft(textToSave, userID: Net.shared.userid, unit: effectiveUnit, recordID: recordId)
         Haptics.success()
         onSaved()
         app.show(isCleared ? "备注已清空" : "备注已保存", style: .success)
-        withAnimation(.easeInOut(duration: 0.18)) {
+        if reduceMotion {
             isPresented = false
+        } else {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                isPresented = false
+            }
         }
     }
 }

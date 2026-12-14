@@ -9,7 +9,7 @@ final class FaultReportSectionCache {
     private var sectionsByKey: [String: [FormOption]] = [:]
 
     private func cacheKey(for unit: String) -> String {
-        "\(Net.server)|\(unit)"
+        "\(Net.server)|\(Net.shared.userid)|\(unit)"
     }
 
     func sections(for unit: String) -> [FormOption]? {
@@ -71,6 +71,7 @@ struct FaultReportScreen: View {
     @State private var message: String?
     @State private var showSectionPicker = false
     @State private var showEquPicker = false
+    @State private var confirmLeaveWithPendingPhotos = false
 
     init(
         patrolRecordID: String = "",
@@ -93,7 +94,11 @@ struct FaultReportScreen: View {
         _equipmentName = State(initialValue: initialEquipmentName)
         _equipmentCode = State(initialValue: initialEquipmentCode)
         _description = State(initialValue: initialDescription)
-        _photos = State(initialValue: initialPhotos.map { UploadPhotoDraft(image: $0) })
+        _photos = State(initialValue: initialPhotos.map { UploadPhotoDraft(image: $0.normalizedUpForEditing(maxSide: 1600)) })
+    }
+
+    private var hasPendingUploadsAfterSave: Bool {
+        saved && photos.contains { !uploadedPhotoIDs.contains($0.id) }
     }
 
     private var targetUnit: String {
@@ -111,7 +116,12 @@ struct FaultReportScreen: View {
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: "异常上报", back: {
-                if !busy { dismiss() }
+                guard !busy else { return }
+                if hasPendingUploadsAfterSave {
+                    confirmLeaveWithPendingPhotos = true
+                } else {
+                    dismiss()
+                }
             })
 
             reportForm
@@ -120,8 +130,14 @@ struct FaultReportScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
-        .interactiveDismissDisabled(busy)
-        .navigationPopGuard(disableEdgePop: busy || hasDraftInput)
+        .interactiveDismissDisabled(busy || hasPendingUploadsAfterSave)
+        .navigationPopGuard(disableEdgePop: busy || hasDraftInput || hasPendingUploadsAfterSave)
+        .alert("尚有附件未上传", isPresented: $confirmLeaveWithPendingPhotos) {
+            Button("留在此页继续上传", role: .cancel) {}
+            Button("直接离开", role: .destructive) { dismiss() }
+        } message: {
+            Text("异常工单已保存，但仍有未上传成功的附件。离开后将无法在本页续传这些照片。")
+        }
         .push(isPresented: $showSectionPicker) {
             OptionPicker(title: "选择工艺段", options: sections, selectedID: sectionId) { o in
                 guard sectionId != o.id else { return }
@@ -479,6 +495,7 @@ struct FaultReportScreen: View {
     }
 
     private func reconcileSelectedSection() {
+        guard !sections.isEmpty else { return }
         if !sections.contains(where: { $0.id == sectionId }) {
             if !initialSectionName.isEmpty,
                let byName = sections.first(where: { $0.name == initialSectionName }) {
@@ -506,6 +523,7 @@ struct FaultReportScreen: View {
             uploadProgressText = nil
         }
         do {
+            var bumpedRevision = false
             if !saved {
                 let raw = try await Net.shared.post(
                     "SIPAIIS_DataCenter/maintenance/abnormity/dosave.do",
@@ -522,6 +540,7 @@ struct FaultReportScreen: View {
                 if !returnedId.isEmpty { reportId = returnedId }
                 saved = true
                 app.faultListRevision += 1
+                bumpedRevision = true
             }
             let pending = photos.filter { !uploadedPhotoIDs.contains($0.id) }
             let total = photos.count
@@ -556,7 +575,9 @@ struct FaultReportScreen: View {
                 uploadedPhotoIDs.insert(draft.id)
             }
             uploadProgressText = nil
-            app.faultListRevision += 1
+            if !bumpedRevision {
+                app.faultListRevision += 1
+            }
             Haptics.success()
             app.show("异常已上报", style: .success)
             dismiss()
@@ -588,7 +609,7 @@ private struct OptionPicker: View {
                             Text(option.name).foregroundColor(C.text)
                             Spacer()
                             if option.id == selectedID {
-                                Image(systemName: "checkmark").foregroundColor(C.bar)
+                                Image(systemName: "checkmark").foregroundColor(C.barAccent)
                             }
                         }
                         .frame(minHeight: 38)

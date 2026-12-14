@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct PipelineEditableAsset: Identifiable {
     enum Kind: String, CaseIterable, Identifiable {
@@ -255,7 +256,6 @@ struct PipelineEditorScreen: View {
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
-        .keyboardDoneToolbar()
         .push(item: $editingAsset) { asset in
             PipelineAssetForm(plant: plant, asset: asset, onSaved: {
                 saved.insert(asset.id)
@@ -362,6 +362,7 @@ struct PipelineAssetForm: View {
                 }
                 .listRowBackground(C.surface)
 
+                let lastKey = allFieldKeys.last
                 ForEach(asset.kind.fieldGroups) { group in
                     Section(group.title) {
                         ForEach(group.fields.indices, id: \.self) { index in
@@ -369,6 +370,7 @@ struct PipelineAssetForm: View {
                             let original = PlantReadingValue.clean(Net.str(asset.attributes, field.key))
                             let changed = currentEdits[field.key] != nil
                             let kind = Self.inputKind(for: field.key)
+                            let isLastField = field.key == lastKey
                             let textField = TextField("未填写", text: Binding(
                                 get: { drafts[field.key] ?? original },
                                 set: { value in
@@ -380,8 +382,11 @@ struct PipelineAssetForm: View {
                                 .keyboardType(Self.keyboardType(for: kind))
                                 .focused($focusedFieldKey, equals: field.key)
                                 .multilineTextAlignment(dynamicTypeSize.isAccessibilitySize ? .leading : .trailing)
-                                .submitLabel(.next)
-                                .onSubmit { stepFocus(delta: 1) }
+                                .submitLabel(isLastField ? .done : .next)
+                                .onSubmit {
+                                    if isLastField { focusedFieldKey = nil }
+                                    else { stepFocus(delta: 1) }
+                                }
                                 .accessibilityLabel(field.label)
 
                             Group {
@@ -390,7 +395,7 @@ struct PipelineAssetForm: View {
                                         HStack(spacing: 6) {
                                             Text(field.label)
                                                 .font(.subheadline.weight(changed ? .semibold : .regular))
-                                                .foregroundColor(changed ? C.bar : C.sub)
+                                                .foregroundColor(changed ? C.barAccent : C.sub)
                                             if changed {
                                                 changedTag(for: field.key)
                                             }
@@ -402,7 +407,7 @@ struct PipelineAssetForm: View {
                                         HStack(spacing: 4) {
                                             Text(field.label)
                                                 .font(.subheadline.weight(changed ? .semibold : .regular))
-                                                .foregroundColor(changed ? C.bar : C.sub)
+                                                .foregroundColor(changed ? C.barAccent : C.sub)
                                             if changed {
                                                 changedTag(for: field.key)
                                             }
@@ -499,7 +504,7 @@ struct PipelineAssetForm: View {
                 Image(systemName: "arrow.uturn.backward")
                     .font(.system(size: 9, weight: .bold))
             }
-            .foregroundColor(C.bar)
+            .foregroundColor(C.barAccent)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(C.bar.opacity(0.12), in: Capsule())
@@ -510,6 +515,8 @@ struct PipelineAssetForm: View {
 
     private func validate(_ edits: [String: String]) -> Bool {
         let labelByKey = Dictionary(asset.kind.fields.map { ($0.key, $0.label) }, uniquingKeysWith: { first, _ in first })
+        let longitudeKeys: Set<String> = ["LGTD", "SP_LGTD", "EP_LGTD"]
+        let latitudeKeys: Set<String> = ["LTTD", "SP_LTTD", "EP_LTTD"]
         for (key, value) in edits {
             guard !value.isEmpty else { continue }
             let kind = Self.inputKind(for: key)
@@ -532,12 +539,48 @@ struct PipelineAssetForm: View {
                     return false
                 }
             case .signedDecimal:
-                guard NumericInputParser.parseSignedBound(value) != nil else {
+                guard let parsed = NumericInputParser.parseSignedBound(value), parsed.isFinite else {
                     Haptics.warning()
                     error = "「\(label)」请输入有效的数字"
                     focusedFieldKey = key
                     return false
                 }
+                if longitudeKeys.contains(key), !(-180.0...180.0).contains(parsed) {
+                    Haptics.warning()
+                    error = "「\(label)」经度需在 -180° 至 180° 之间"
+                    focusedFieldKey = key
+                    return false
+                }
+                if latitudeKeys.contains(key), !(-90.0...90.0).contains(parsed) {
+                    Haptics.warning()
+                    error = "「\(label)」纬度需在 -90° 至 90° 之间（请检查是否与经度填反）"
+                    focusedFieldKey = key
+                    return false
+                }
+            }
+        }
+        // 成对校验经纬度：拦截 (0, 0) 及中国区常见经纬度填反
+        let coordinatePairs: [(lonKey: String, latKey: String, prefix: String)] = asset.kind == .line
+            ? [("SP_LGTD", "SP_LTTD", "起点"), ("EP_LGTD", "EP_LTTD", "终点")]
+            : [("LGTD", "LTTD", "")]
+        for pair in coordinatePairs {
+            guard edits[pair.lonKey] != nil || edits[pair.latKey] != nil else { continue }
+            let lonText = edits[pair.lonKey] ?? PlantReadingValue.clean(Net.str(asset.attributes, pair.lonKey))
+            let latText = edits[pair.latKey] ?? PlantReadingValue.clean(Net.str(asset.attributes, pair.latKey))
+            guard !lonText.isEmpty, !latText.isEmpty,
+                  let lon = NumericInputParser.parseSignedBound(lonText),
+                  let lat = NumericInputParser.parseSignedBound(latText) else { continue }
+            if abs(lon) < 1e-6 && abs(lat) < 1e-6 {
+                Haptics.warning()
+                error = "\(pair.prefix)经纬度不能同时为 0"
+                focusedFieldKey = pair.lonKey
+                return false
+            }
+            if (3.0...55.0).contains(lon) && (72.0...138.0).contains(lat) {
+                Haptics.warning()
+                error = "\(pair.prefix)经度与纬度可能填反（经度约 72°–138°，纬度约 3°–55°）"
+                focusedFieldKey = pair.lonKey
+                return false
             }
         }
         error = nil
@@ -577,7 +620,7 @@ struct PipelineAssetForm: View {
                 throw APIError.message(Net.message(result, fallback: "管网资料保存未完成，请重试"))
             }
             Haptics.success()
-            app.show("管网资料已保存 ✓")
+            app.show("管网资料已保存", style: .success)
             var merged = asset.attributes
             for (key, value) in normalizedEdits {
                 merged[key] = value

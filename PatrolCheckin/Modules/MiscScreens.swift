@@ -7,7 +7,7 @@ struct ChangePasswordScreen: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
 
-    private enum Field { case old, new, confirm }
+    private enum Field: Hashable { case old, new, confirm, oldPlain, newPlain, confirmPlain }
 
     @State private var oldPwd = ""
     @State private var newPwd = ""
@@ -51,7 +51,14 @@ struct ChangePasswordScreen: View {
                             let previousFocus = focused
                             showPasswords.toggle()
                             if let previousFocus {
-                                DispatchQueue.main.async { focused = previousFocus }
+                                let mapped: Field = {
+                                    switch previousFocus {
+                                    case .old, .oldPlain: return showPasswords ? .oldPlain : .old
+                                    case .new, .newPlain: return showPasswords ? .newPlain : .new
+                                    case .confirm, .confirmPlain: return showPasswords ? .confirmPlain : .confirm
+                                    }
+                                }()
+                                DispatchQueue.main.async { focused = mapped }
                             }
                         } label: {
                             Image(systemName: showPasswords ? "eye.slash" : "eye")
@@ -125,6 +132,14 @@ struct ChangePasswordScreen: View {
         .navigationPopGuard(disableEdgePop: busy || !oldPwd.isEmpty || !newPwd.isEmpty || !confirmPwd.isEmpty)
     }
 
+    private func plainField(for field: Field) -> Field {
+        switch field {
+        case .old, .oldPlain: return .oldPlain
+        case .new, .newPlain: return .newPlain
+        case .confirm, .confirmPlain: return .confirmPlain
+        }
+    }
+
     @ViewBuilder
     private func passwordField(_ placeholder: String,
                                text: Binding<String>,
@@ -132,24 +147,30 @@ struct ChangePasswordScreen: View {
                                contentType: UITextContentType,
                                submit: SubmitLabel,
                                onSubmit: @escaping () -> Void) -> some View {
-        if showPasswords {
+        ZStack(alignment: .leading) {
             TextField(placeholder, text: text)
                 .textContentType(contentType)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .focused($focused, equals: field)
+                .focused($focused, equals: plainField(for: field))
                 .submitLabel(submit)
                 .onSubmit(onSubmit)
-        } else {
+                .opacity(showPasswords ? 1 : 0)
+                .allowsHitTesting(showPasswords)
+                .accessibilityHidden(!showPasswords)
+
             SecureField(placeholder, text: text)
                 .textContentType(contentType)
                 .focused($focused, equals: field)
                 .submitLabel(submit)
                 .onSubmit(onSubmit)
+                .opacity(showPasswords ? 0 : 1)
+                .allowsHitTesting(!showPasswords)
+                .accessibilityHidden(showPasswords)
         }
     }
 
-    static func isValidPassword(_ password: String) -> Bool {
+    nonisolated static func isValidPassword(_ password: String) -> Bool {
         guard (8...20).contains(password.count) else { return false }
         var hasUpper = false
         var hasLower = false
@@ -191,7 +212,7 @@ struct ChangePasswordScreen: View {
                 }
             }
         }
-        guard status == kCCSuccess else { return nil }
+        guard status == kCCSuccess, numBytesEncrypted <= buffer.count else { return nil }
         buffer.removeSubrange(numBytesEncrypted..<buffer.count)
         return buffer.base64EncodedString()
     }
@@ -425,14 +446,165 @@ struct AboutScreen: View {
     }
 }
 
-// MARK: - 知识库分类树
+// MARK: - 知识库离线元数据缓存（断网时也可浏览已缓存分类、文档列表与已下载 PDF/文档）
 
-struct KnowledgeTreeScreen: View {
-    private struct CategoryNode: Identifiable {
+@MainActor
+enum KnowledgeOfflineCache {
+    struct CachedCategory: Codable, Identifiable, Equatable {
         let id: String
         let name: String
         let depth: Int
+        let childCount: Int
     }
+
+    struct CachedDoc: Codable, Identifiable, Equatable {
+        let id: String
+        let title: String
+        let subtitle: String
+        let status: String
+        let version: String
+        let updatedAt: String
+        let categoryName: String
+        let fileCount: Int
+    }
+
+    struct CachedAttachment: Codable, Identifiable, Equatable {
+        let id: Int
+        let name: String
+        let path: String
+        let sizeBytes: Int64
+    }
+
+    struct CachedDocDetail: Codable, Equatable {
+        let summary: String
+        let version: String
+        let updatedAt: String
+        let attachments: [CachedAttachment]
+    }
+
+    private static var namespace: String {
+        let uid = PlantReadingValue.clean(Net.shared.userid)
+        return "\(Net.server)|\(uid)"
+    }
+
+    private static func treeKey(ns: String? = nil) -> String { "com.patrol.checkin.kb.tree.v1.\(ns ?? namespace)" }
+    private static func docsKey(typeId: String, ns: String? = nil) -> String { "com.patrol.checkin.kb.docs.v1.\(ns ?? namespace).\(typeId.isEmpty ? "_all" : typeId)" }
+    private static func detailKey(docId: String, ns: String? = nil) -> String { "com.patrol.checkin.kb.detail.v1.\(ns ?? namespace).\(docId)" }
+    private static func detailIndexKey(ns: String? = nil) -> String { "com.patrol.checkin.kb.detailIndex.v1.\(ns ?? namespace)" }
+    private static func favoritesKey(ns: String? = nil) -> String { "com.patrol.checkin.kb.favorites.v1.\(ns ?? namespace)" }
+
+    static func saveCategories(_ categories: [CachedCategory], defaults: UserDefaults = .standard) {
+        guard !categories.isEmpty, let data = try? JSONEncoder().encode(categories) else { return }
+        defaults.set(data, forKey: treeKey())
+    }
+
+    static func loadCategories(defaults: UserDefaults = .standard) -> [CachedCategory] {
+        guard let data = defaults.data(forKey: treeKey()),
+              let decoded = try? JSONDecoder().decode([CachedCategory].self, from: data) else { return [] }
+        return decoded
+    }
+
+    static func saveDocs(_ docs: [CachedDoc], forTypeId typeId: String, defaults: UserDefaults = .standard) {
+        guard let data = try? JSONEncoder().encode(docs) else { return }
+        defaults.set(data, forKey: docsKey(typeId: typeId))
+    }
+
+    static func loadDocs(forTypeId typeId: String, defaults: UserDefaults = .standard) -> [CachedDoc] {
+        guard let data = defaults.data(forKey: docsKey(typeId: typeId)),
+              let decoded = try? JSONDecoder().decode([CachedDoc].self, from: data) else { return [] }
+        return decoded
+    }
+
+    static func saveDetail(_ detail: CachedDocDetail, forDocId docId: String, defaults: UserDefaults = .standard) {
+        guard !docId.isEmpty, let data = try? JSONEncoder().encode(detail) else { return }
+        defaults.set(data, forKey: detailKey(docId: docId))
+        var order = defaults.stringArray(forKey: detailIndexKey()) ?? []
+        order.removeAll { $0 == docId }
+        order.append(docId)
+        let favs = favoriteDocIDs(defaults: defaults)
+        // Bound detail entries in UserDefaults (max 40 non-favorited docs) so UserDefaults never bloats
+        while order.count > 40 {
+            guard let evictIdx = order.firstIndex(where: { !favs.contains($0) && $0 != docId }) else { break }
+            let evicted = order.remove(at: evictIdx)
+            defaults.removeObject(forKey: detailKey(docId: evicted))
+        }
+        defaults.set(order, forKey: detailIndexKey())
+    }
+
+    static func loadDetail(forDocId docId: String, defaults: UserDefaults = .standard) -> CachedDocDetail? {
+        guard !docId.isEmpty,
+              let data = defaults.data(forKey: detailKey(docId: docId)),
+              let decoded = try? JSONDecoder().decode(CachedDocDetail.self, from: data) else { return nil }
+        return decoded
+    }
+
+    static func favoriteDocs(defaults: UserDefaults = .standard) -> [CachedDoc] {
+        guard let data = defaults.data(forKey: favoritesKey()),
+              let decoded = try? JSONDecoder().decode([CachedDoc].self, from: data) else { return [] }
+        return decoded
+    }
+
+    static func favoriteDocIDs(defaults: UserDefaults = .standard) -> Set<String> {
+        Set(favoriteDocs(defaults: defaults).map(\.id))
+    }
+
+    static func isFavorite(docId: String, defaults: UserDefaults = .standard) -> Bool {
+        guard !docId.isEmpty else { return false }
+        return favoriteDocIDs(defaults: defaults).contains(docId)
+    }
+
+    @discardableResult
+    static func toggleFavorite(_ doc: CachedDoc, defaults: UserDefaults = .standard) -> Bool {
+        guard !doc.id.isEmpty else { return false }
+        var list = favoriteDocs(defaults: defaults)
+        let nowFavorite: Bool
+        if let idx = list.firstIndex(where: { $0.id == doc.id }) {
+            list.remove(at: idx)
+            nowFavorite = false
+            if let detail = loadDetail(forDocId: doc.id, defaults: defaults) {
+                for att in detail.attachments {
+                    let item = RemoteAttachmentItem(source: .knowledge(path: att.path), filename: att.name, subtitle: doc.title)
+                    AttachmentMediaCache.shared.unpinKey(item.cacheKey)
+                }
+            }
+        } else {
+            list.insert(doc, at: 0)
+            nowFavorite = true
+            if let detail = loadDetail(forDocId: doc.id, defaults: defaults) {
+                for att in detail.attachments {
+                    let item = RemoteAttachmentItem(source: .knowledge(path: att.path), filename: att.name, subtitle: doc.title)
+                    AttachmentMediaCache.shared.pinKey(item.cacheKey)
+                }
+            }
+        }
+        if let data = try? JSONEncoder().encode(list) {
+            defaults.set(data, forKey: favoritesKey())
+        }
+        return nowFavorite
+    }
+
+    static func clear(forServer server: String, userID: String, defaults: UserDefaults = .standard) {
+        let uid = PlantReadingValue.clean(userID)
+        let ns = "\(server)|\(uid)"
+        let prefixes = [
+            "com.patrol.checkin.kb.tree.v1.\(ns)",
+            "com.patrol.checkin.kb.docs.v1.\(ns).",
+            "com.patrol.checkin.kb.detail.v1.\(ns).",
+            "com.patrol.checkin.kb.detailIndex.v1.\(ns)",
+            "com.patrol.checkin.kb.favorites.v1.\(ns)"
+        ]
+        for key in defaults.dictionaryRepresentation().keys {
+            if prefixes.contains(where: { key == $0 || key.hasPrefix($0) }) {
+                defaults.removeObject(forKey: key)
+            }
+        }
+    }
+}
+
+// MARK: - 知识库分类树
+
+struct KnowledgeTreeScreen: View {
+    private typealias CategoryNode = KnowledgeOfflineCache.CachedCategory
 
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
@@ -440,6 +612,7 @@ struct KnowledgeTreeScreen: View {
     @State private var selectedType: CategoryNode?
     @State private var loading = false
     @State private var hasLoaded = false
+    @State private var showingOfflineCache = false
     @State private var loadRequestID = UUID()
     @State private var error: String?
 
@@ -448,7 +621,7 @@ struct KnowledgeTreeScreen: View {
             BlueHeader(title: "知识库", back: { dismiss() })
             Group {
                 if loading && !hasLoaded && types.isEmpty {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ProgressView("正在读取知识分类…").font(.footnote).frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if types.isEmpty && (!hasLoaded || error != nil) {
                     EmptyHint(
                         text: error ?? "暂无知识分类",
@@ -463,18 +636,20 @@ struct KnowledgeTreeScreen: View {
                         if let error {
                             Section {
                                 HStack(spacing: 8) {
-                                    Text(error).font(.footnote).foregroundColor(C.dangerRed)
+                                    Text(showingOfflineCache ? "离线模式：正在展示上次缓存的知识分类" : error)
+                                        .font(.footnote)
+                                        .foregroundColor(showingOfflineCache ? C.warnOrange : C.dangerRed)
                                     Spacer()
                                     Button("重试") { Task { await load(quiet: true) } }
                                         .font(.footnote.weight(.medium))
-                                        .foregroundColor(C.bar)
+                                        .foregroundColor(C.barAccent)
                                 }
                             }
                             .listRowBackground(C.surface)
                         }
                         Section {
                             Button {
-                                selectedType = CategoryNode(id: "", name: "全部文档", depth: 0)
+                                selectedType = CategoryNode(id: "", name: "全部文档", depth: 0, childCount: 0)
                             } label: {
                                 HStack {
                                     Label("全部文档", systemImage: "doc.text.magnifyingglass")
@@ -502,10 +677,18 @@ struct KnowledgeTreeScreen: View {
                                     HStack(spacing: 10) {
                                         Image(systemName: t.depth == 0 ? "folder.fill" : "folder")
                                             .font(.subheadline)
-                                            .foregroundStyle(t.depth == 0 ? C.bar : C.sub)
+                                            .foregroundStyle(t.depth == 0 ? C.barAccent : C.sub)
                                         Text(t.name)
                                             .foregroundStyle(.primary)
                                         Spacer()
+                                        if t.childCount > 0 {
+                                            Text("\(t.childCount) 子类")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundColor(C.sub)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(C.cardBg, in: Capsule())
+                                        }
                                         Image(systemName: "chevron.right")
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(.tertiary)
@@ -530,35 +713,45 @@ struct KnowledgeTreeScreen: View {
         .push(item: $selectedType) { t in
             KnowledgeDocScreen(typeId: t.id, typeName: t.name)
         }
+        .onAppear {
+            if types.isEmpty {
+                let cached = KnowledgeOfflineCache.loadCategories()
+                if !cached.isEmpty {
+                    types = cached
+                }
+            }
+        }
         .task {
-            if !hasLoaded { await load() }
+            if !hasLoaded { await load(quiet: !types.isEmpty) }
         }
     }
 
     private func load(quiet: Bool = false) async {
         let reqID = UUID()
         loadRequestID = reqID
-        if !quiet || !hasLoaded { loading = true }
+        if !quiet || (!hasLoaded && types.isEmpty) { loading = true }
         error = nil
+        showingOfflineCache = false
         defer { if loadRequestID == reqID { loading = false } }
         do {
             let raw = try await Net.shared.getQuery(
                 "SIPAIIS_LIBRARY/knowledgeType/tree", ["type": "active"])
             try Task.checkCancellation()
             guard loadRequestID == reqID else { return }
-            let roots = Self.extractNodes(raw)
+            let roots = Self.extractNodes(raw, depth: 0)
             var flattened: [CategoryNode] = []
             var seen = Set<String>()
             func walk(_ nodes: [[String: Any]], depth: Int) {
+                guard depth < 32 else { return }
                 for node in nodes {
                     let id = Net.str(node, "id")
                     let rawName = Net.str(node, "name")
                     let label = rawName.isEmpty ? Net.str(node, "label") : rawName
                     let text = label.isEmpty ? Net.str(node, "text") : label
+                    let children = Self.extractNodes(node["children"] as Any, depth: 0)
                     if !id.isEmpty && seen.insert(id).inserted {
-                        flattened.append(CategoryNode(id: id, name: text.isEmpty ? id : text, depth: depth))
+                        flattened.append(CategoryNode(id: id, name: text.isEmpty ? id : text, depth: depth, childCount: children.count))
                     }
-                    let children = Self.extractNodes(node["children"] as Any)
                     if !children.isEmpty {
                         walk(children, depth: depth + 1)
                     }
@@ -569,25 +762,32 @@ struct KnowledgeTreeScreen: View {
                 throw APIError.message(Net.message(raw, fallback: "读取知识分类失败"))
             }
             types = flattened
+            KnowledgeOfflineCache.saveCategories(flattened)
             hasLoaded = true
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && loadRequestID == reqID {
+                let cached = KnowledgeOfflineCache.loadCategories()
+                if types.isEmpty && !cached.isEmpty {
+                    types = cached
+                }
+                showingOfflineCache = !types.isEmpty
                 self.error = error.localizedDescription
             }
         }
     }
 
-    private static func extractNodes(_ value: Any) -> [[String: Any]] {
-        if let arr = value as? [[String: Any]] { return arr }
+    private static func extractNodes(_ value: Any, depth: Int) -> [[String: Any]] {
+        guard depth < 32 else { return [] }
+        if let arr = Net.objectRows(value) { return arr }
         if let str = value as? String,
            let data = str.data(using: .utf8),
            let decoded = try? JSONSerialization.jsonObject(with: data) {
-            return extractNodes(decoded)
+            return extractNodes(decoded, depth: depth + 1)
         }
         if let dict = value as? [String: Any] {
             for key in ["result", "rows", "data", "list"] {
                 if let nested = dict[key] {
-                    let parsed = extractNodes(nested)
+                    let parsed = extractNodes(nested, depth: depth + 1)
                     if !parsed.isEmpty { return parsed }
                 }
             }
@@ -600,32 +800,61 @@ struct KnowledgeTreeScreen: View {
 // MARK: - 知识库文档
 
 struct KnowledgeDocScreen: View {
+    private typealias CachedDoc = KnowledgeOfflineCache.CachedDoc
+
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
     let typeId: String
     let typeName: String
 
-    @State private var rows: [GenericRow] = []
-    @State private var selectedDoc: GenericRow?
+    @State private var docs: [CachedDoc] = []
+    @State private var selectedDoc: CachedDoc?
     @State private var query = ""
+    @State private var appliedQuery = ""
+    @State private var page = 0
+    @State private var hasMore = false
     @State private var loading = false
+    @State private var loadingMore = false
     @State private var hasLoaded = false
+    @State private var showingOfflineCache = false
     @State private var updatedAt: Date?
     @State private var loadRequestID = UUID()
     @State private var error: String?
+    @State private var lastFailedWasNextPage = false
+    @State private var favoritesOnly = false
+    @State private var favoriteIDs: Set<String> = []
+    private let pageSize = 50
+
+    private var visibleDocs: [CachedDoc] {
+        let base: [CachedDoc] = favoritesOnly
+            ? KnowledgeOfflineCache.favoriteDocs()
+            : docs
+        let q = appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (showingOfflineCache || favoritesOnly), !q.isEmpty else { return base }
+        return base.filter {
+            $0.title.localizedCaseInsensitiveContains(q)
+                || $0.subtitle.localizedCaseInsensitiveContains(q)
+                || $0.categoryName.localizedCaseInsensitiveContains(q)
+        }
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let displayed = visibleDocs
+        return VStack(spacing: 0) {
             BlueHeader(title: typeName, back: { dismiss() })
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("搜索文档", text: $query)
                     .submitLabel(.search)
                     .disableAutocorrection(true)
-                    .onSubmit { Task { await load() } }
+                    .onSubmit {
+                        appliedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task { await load() }
+                    }
                 if !query.isEmpty {
                     Button {
                         query = ""
+                        appliedQuery = ""
                         Task { await load() }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -642,26 +871,67 @@ struct KnowledgeDocScreen: View {
             .frame(minHeight: 38)
             .adaptiveSearchField()
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+
+            HStack(spacing: 8) {
+                Button {
+                    Haptics.selection()
+                    favoritesOnly = false
+                } label: {
+                    Text("全部文档")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(!favoritesOnly ? .white : C.text)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 34)
+                        .liquidGlassChip(selected: !favoritesOnly, tint: C.bar)
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+
+                Button {
+                    Haptics.selection()
+                    favoriteIDs = KnowledgeOfflineCache.favoriteDocIDs()
+                    favoritesOnly = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: favoritesOnly ? "star.fill" : "star")
+                            .font(.caption2.weight(.semibold))
+                        Text(favoriteIDs.isEmpty ? "离线收藏" : "离线收藏(\(favoriteIDs.count))")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                    }
+                    .foregroundStyle(favoritesOnly ? .white : C.partialText)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 34)
+                    .liquidGlassChip(selected: favoritesOnly, tint: C.warnOrangeSolid)
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 6)
+            .onAppear {
+                favoriteIDs = KnowledgeOfflineCache.favoriteDocIDs()
+            }
+
             PullRefreshScrollView(
                 updatedAt: updatedAt,
-                centerShortContent: !(loading && rows.isEmpty) && rows.isEmpty,
+                centerShortContent: !(loading && displayed.isEmpty) && displayed.isEmpty,
                 refresh: { await load(quiet: true) }
             ) {
-                if loading && rows.isEmpty {
+                if loading && displayed.isEmpty {
                     WorkOrderSkeletonList(count: 4)
-                } else if rows.isEmpty {
+                } else if displayed.isEmpty {
                     VStack(spacing: 10) {
                         EmptyHint(
-                            text: error ?? (trimmedQuery.isEmpty ? "该分类下暂无文档" : "未找到包含「\(trimmedQuery)」的文档")
+                            text: error ?? (appliedQuery.isEmpty ? "该分类下暂无文档" : "未找到包含「\(appliedQuery)」的文档")
                         )
                         if error != nil {
                             Button("重试") { Task { await load() } }
                                 .buttonStyle(.bordered)
-                        } else if !trimmedQuery.isEmpty {
+                        } else if !appliedQuery.isEmpty {
                             Button("清除搜索") {
                                 query = ""
+                                appliedQuery = ""
                                 Task { await load() }
                             }
                             .buttonStyle(.bordered)
@@ -671,7 +941,9 @@ struct KnowledgeDocScreen: View {
                     LazyVStack(spacing: 10) {
                         if let error {
                             HStack(spacing: 8) {
-                                Text(error).font(.footnote).foregroundColor(C.dangerRed)
+                                Text(showingOfflineCache ? "离线模式：正在展示上次缓存的文档（已下载附件可直接查看）" : error)
+                                    .font(.footnote)
+                                    .foregroundColor(showingOfflineCache ? C.warnOrange : C.dangerRed)
                                 Spacer(minLength: 4)
                                 Button("重试") { Task { await load(quiet: true) } }
                                     .font(.caption.weight(.semibold))
@@ -679,45 +951,110 @@ struct KnowledgeDocScreen: View {
                             }
                             .padding(.horizontal, 4)
                         }
-                        ForEach(rows) { r in
-                            Button {
-                                selectedDoc = r
-                            } label: {
-                                HStack(alignment: .center, spacing: 10) {
-                                    AdaptiveIconBadge(
-                                        content: .symbol("doc.text.fill"),
-                                        accent: C.bar,
-                                        size: 32
-                                    )
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack(spacing: 6) {
-                                            Text(r.title)
-                                                .font(.system(size: 15.5, weight: .medium)).foregroundColor(C.text)
-                                                .lineLimit(2)
-                                                .multilineTextAlignment(.leading)
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                            if !r.status.isEmpty && r.status != "1" {
-                                                let statusLabel = r.status == "0" ? "草稿" : r.status
-                                                StatusPill(text: statusLabel, color: C.sub)
+                        ForEach(Array(displayed.enumerated()), id: \.element.id) { index, r in
+                            HStack(alignment: .center, spacing: 6) {
+                                Button {
+                                    selectedDoc = r
+                                } label: {
+                                    HStack(alignment: .center, spacing: 10) {
+                                        AdaptiveIconBadge(
+                                            content: .symbol("doc.text.fill"),
+                                            accent: C.bar,
+                                            size: 32
+                                        )
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack(spacing: 6) {
+                                                Text(r.title)
+                                                    .font(.system(size: 15.5, weight: .medium)).foregroundColor(C.text)
+                                                    .lineLimit(2)
+                                                    .multilineTextAlignment(.leading)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                if !r.version.isEmpty {
+                                                    Text(r.version.lowercased().hasPrefix("v") ? r.version : "v\(r.version)")
+                                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                                        .foregroundColor(C.barAccent)
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .background(C.bar.opacity(0.11), in: Capsule())
+                                                }
+                                                if !r.status.isEmpty && r.status != "1" {
+                                                    let statusLabel = r.status == "0" ? "草稿" : r.status
+                                                    StatusPill(text: statusLabel, color: C.sub)
+                                                }
+                                            }
+                                            if !r.subtitle.isEmpty {
+                                                Text(r.subtitle)
+                                                    .font(.system(size: 13)).foregroundColor(C.sub)
+                                                    .lineLimit(2)
+                                                    .multilineTextAlignment(.leading)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                            }
+                                            if !r.categoryName.isEmpty || !r.updatedAt.isEmpty || r.fileCount > 0 {
+                                                HStack(spacing: 8) {
+                                                    if !r.categoryName.isEmpty && r.categoryName != typeName {
+                                                        Text(r.categoryName)
+                                                            .font(.caption2)
+                                                            .foregroundStyle(C.barAccent)
+                                                            .lineLimit(1)
+                                                    }
+                                                    if !r.updatedAt.isEmpty {
+                                                        Text(r.updatedAt)
+                                                            .font(.caption2.monospacedDigit())
+                                                            .foregroundStyle(C.sub)
+                                                    }
+                                                    if r.fileCount > 0 {
+                                                        Label("\(r.fileCount) 附件", systemImage: "paperclip")
+                                                            .font(.caption2.monospacedDigit())
+                                                            .foregroundStyle(C.sub)
+                                                    }
+                                                }
                                             }
                                         }
-                                        if !r.subtitle.isEmpty {
-                                            Text(r.subtitle)
-                                                .font(.system(size: 13)).foregroundColor(C.sub)
-                                                .lineLimit(2)
-                                                .multilineTextAlignment(.leading)
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                        }
                                     }
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.tertiary)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(12)
-                                .elevatedCard(cornerRadius: 14, shadowRadius: 5)
+                                .buttonStyle(.plain)
+                                .disabled(r.id.isEmpty)
+
+                                Button {
+                                    Haptics.selection()
+                                    let starred = KnowledgeOfflineCache.toggleFavorite(r)
+                                    favoriteIDs = KnowledgeOfflineCache.favoriteDocIDs()
+                                    app.show(starred ? "已加入离线收藏" : "已取消离线收藏", style: starred ? .success : .info)
+                                } label: {
+                                    Image(systemName: favoriteIDs.contains(r.id) ? "star.fill" : "star")
+                                        .font(.subheadline)
+                                        .foregroundStyle(favoriteIDs.contains(r.id) ? C.warnOrange : C.mutedIcon)
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(favoriteIDs.contains(r.id) ? "取消收藏 \(r.title)" : "离线收藏 \(r.title)")
+
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                                    .accessibilityHidden(true)
                             }
-                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
-                            .disabled(Net.str(r.raw, "id").isEmpty)
+                            .padding(.leading, 12)
+                            .padding(.trailing, 10)
+                            .padding(.vertical, 10)
+                            .elevatedCard(cornerRadius: 14, shadowRadius: 5)
+                            .onAppear {
+                                if !showingOfflineCache && !favoritesOnly && hasMore && !loading && error == nil && index >= displayed.count - 3 {
+                                    Task { await load(nextPage: true) }
+                                }
+                            }
+                        }
+                        if !showingOfflineCache {
+                            ListPaginationFooter(
+                                loadingMore: loadingMore,
+                                hasMore: hasMore,
+                                error: lastFailedWasNextPage ? error : nil,
+                                count: displayed.count,
+                                itemUnit: "份文档",
+                                onLoadMore: { Task { await load(nextPage: true) } }
+                            )
                         }
                     }
                     .padding(.horizontal, 12)
@@ -731,60 +1068,132 @@ struct KnowledgeDocScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .push(item: $selectedDoc) { doc in
-            KnowledgeAttachmentScreen(documentID: Net.str(doc.raw, "id"), title: doc.title)
+            KnowledgeAttachmentScreen(
+                documentID: doc.id,
+                title: doc.title,
+                initialSummary: doc.subtitle,
+                initialVersion: doc.version,
+                initialUpdatedAt: doc.updatedAt
+            )
+        }
+        .onAppear {
+            if docs.isEmpty {
+                let cached = KnowledgeOfflineCache.loadDocs(forTypeId: typeId)
+                if !cached.isEmpty { docs = cached }
+            }
         }
         .task {
-            if !hasLoaded { await load() }
+            if !hasLoaded { await load(quiet: !docs.isEmpty) }
         }
     }
 
-    private func load(quiet: Bool = false) async {
+    private func decodeDoc(_ item: [String: Any], index: Int) -> CachedDoc {
+        let generic = GenericRow.from(item, index: index)
+        let id = Net.str(item, "id")
+        let version = PlantReadingValue.clean(Net.str(item, "version").isEmpty ? Net.str(item, "versionNum") : Net.str(item, "version"))
+        let updatedRaw = [Net.str(item, "updt"), Net.str(item, "updateTime"), Net.str(item, "updatedt"), Net.str(item, "insdt")]
+            .map { WorkOrderIssuerInfo.cleanTimestamp($0) }
+            .first { !$0.isEmpty } ?? ""
+        let updatedDate = updatedRaw.isEmpty ? "" : String(updatedRaw.prefix(10))
+        let catName = PlantReadingValue.clean(
+            Net.str(item, "typeName").isEmpty
+                ? Net.str(Net.dict(item["knowledgeType"]), "name")
+                : Net.str(item, "typeName")
+        )
+        let fileCount = Net.optionalInt(item, "fileCount")
+            ?? Net.optionalInt(item, "attachmentCount")
+            ?? (Net.array(item, key: "_files").count > 0 ? Net.array(item, key: "_files").count : Net.array(item, key: "files").count)
+        let summary = [Net.str(item, "comment"), Net.str(item, "summary"), Net.str(item, "remark"), generic.subtitle]
+            .map { PlantReadingValue.clean($0) }
+            .first { !$0.isEmpty && $0 != generic.title } ?? ""
+        return CachedDoc(
+            id: id.isEmpty ? generic.id : id,
+            title: generic.title,
+            subtitle: summary,
+            status: generic.status,
+            version: version,
+            updatedAt: updatedDate,
+            categoryName: catName,
+            fileCount: fileCount
+        )
+    }
+
+    private func load(quiet: Bool = false, nextPage: Bool = false) async {
+        if nextPage && (loading || !hasMore) { return }
         let reqID = UUID()
         loadRequestID = reqID
-        if !quiet || !hasLoaded { loading = true }
+        let requestedPage = nextPage ? page + 1 : 1
+        if !quiet || (!hasLoaded && docs.isEmpty) || nextPage { loading = true }
+        loadingMore = nextPage
         error = nil
-        if !quiet { rows = [] }
+        lastFailedWasNextPage = false
+        showingOfflineCache = false
         defer {
-            if loadRequestID == reqID { loading = false }
+            if loadRequestID == reqID {
+                loading = false
+                loadingMore = false
+            }
         }
         do {
-            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             let raw = try await Net.shared.getQuery(
                 "SIPAIIS_LIBRARY/knowledge/searchDocument",
-                ["typeId": typeId, "page": "1", "rows": "100", "status": "1",
+                ["typeId": typeId, "page": String(requestedPage), "rows": String(pageSize), "status": "1",
                  "roleIds": Net.shared.roleIDs.joined(separator: ","),
                  "versiontag": "latest", "comment": trimmed, "sort": "insdt", "isAsc": "false"])
             try Task.checkCancellation()
             guard loadRequestID == reqID else { return }
-            let arr = Self.extractRows(raw)
+            let arr = Self.extractRows(raw, depth: 0)
             if arr.isEmpty && !Net.isOK(raw) && !(raw is [Any]) {
                 throw APIError.message(Net.message(raw, fallback: "读取文档列表失败"))
             }
-            var seen = Set<String>()
-            rows = arr.enumerated().compactMap { idx, item in
-                let row = GenericRow.from(item, index: idx)
-                return seen.insert(row.id).inserted ? row : nil
+            let baseOffset = (requestedPage - 1) * pageSize
+            let incoming = arr.enumerated().map { decodeDoc($0.element, index: baseOffset + $0.offset) }
+            if nextPage {
+                var seen = Set(docs.map(\.id))
+                docs.append(contentsOf: incoming.filter { seen.insert($0.id).inserted })
+            } else {
+                var seen = Set<String>()
+                let unique = incoming.filter { seen.insert($0.id).inserted }
+                docs = unique
+                if trimmed.isEmpty {
+                    KnowledgeOfflineCache.saveDocs(unique, forTypeId: typeId)
+                }
+                updatedAt = Date()
             }
+            page = requestedPage
+            let root = Net.dict(raw)
+            let result = Net.dict(root["result"])
+            let total = max(Net.int(root, "total"), Net.int(result, "total"))
+            hasMore = !arr.isEmpty && (total > 0 ? page * pageSize < total : arr.count == pageSize)
             hasLoaded = true
-            updatedAt = Date()
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && loadRequestID == reqID {
+                if !nextPage && docs.isEmpty {
+                    let cached = KnowledgeOfflineCache.loadDocs(forTypeId: typeId)
+                    if !cached.isEmpty {
+                        docs = cached
+                    }
+                }
+                showingOfflineCache = !nextPage && !docs.isEmpty
                 self.error = error.localizedDescription
+                self.lastFailedWasNextPage = nextPage
             }
         }
     }
 
-    private static func extractRows(_ value: Any) -> [[String: Any]] {
-        if let arr = value as? [[String: Any]] { return arr }
+    private static func extractRows(_ value: Any, depth: Int) -> [[String: Any]] {
+        guard depth < 32 else { return [] }
+        if let arr = Net.objectRows(value) { return arr }
         if let str = value as? String,
            let data = str.data(using: .utf8),
            let decoded = try? JSONSerialization.jsonObject(with: data) {
-            return extractRows(decoded)
+            return extractRows(decoded, depth: depth + 1)
         }
         if let d = value as? [String: Any] {
             for k in ["rows", "result", "list", "data"] {
                 if let nested = d[k] {
-                    let parsed = extractRows(nested)
+                    let parsed = extractRows(nested, depth: depth + 1)
                     if !parsed.isEmpty { return parsed }
                 }
             }
@@ -807,6 +1216,7 @@ struct EquipmentSearchScreen: View {
     @State private var equipmentClass = ""
     @State private var classes: [FormOption] = []
     @State private var rows: [[String: Any]] = []
+    @State private var totalCount = 0
     @State private var page = 0
     @State private var hasMore = false
     @State private var activeKeyword = ""
@@ -909,10 +1319,10 @@ struct EquipmentSearchScreen: View {
                             Image(systemName: "chevron.down")
                                 .font(.caption2.weight(.semibold))
                         }
-                        .foregroundStyle(C.bar)
+                        .foregroundStyle(C.barAccent)
                         .padding(.horizontal, 12)
                         .frame(maxWidth: 132, minHeight: 40)
-                        .liquidGlassChip(selected: false)
+                        .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
                     }
                 }
             }
@@ -959,6 +1369,15 @@ struct EquipmentSearchScreen: View {
                 } else {
                     let items = indexedRows
                     LazyVStack(spacing: 10) {
+                        if totalCount > 0 {
+                            HStack {
+                                Text("共 \(totalCount) 台设备")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(C.sub)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 2)
+                        }
                         ForEach(items) { item in
                             let row = item.data
                             let name = Net.str(row, "equipmentname")
@@ -976,7 +1395,7 @@ struct EquipmentSearchScreen: View {
                             }
                             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                             .onAppear {
-                                if hasMore && !loading && item.index >= items.count - 3 {
+                                if hasMore && !loading && error == nil && item.index >= items.count - 3 {
                                     Task { await search(nextPage: true) }
                                 }
                             }
@@ -1010,9 +1429,13 @@ struct EquipmentSearchScreen: View {
             let key = "\(effectiveUnit)|\(app.foregroundRefresh)"
             if updatedAt != nil && error == nil && lastLoadedKey == key { return }
             async let list: Void = search(quiet: updatedAt != nil && activeUnit == effectiveUnit)
-            async let filters: Void = loadClasses()
-            _ = await (list, filters)
-            if error == nil {
+            if classes.isEmpty {
+                async let filters: Void = loadClasses()
+                _ = await (list, filters)
+            } else {
+                await list
+            }
+            if !Task.isCancelled && error == nil {
                 lastLoadedKey = key
             }
         }
@@ -1031,6 +1454,22 @@ struct EquipmentSearchScreen: View {
         let section = Net.str(Net.dict(row["processSection"]), "name")
         let statuses = ["0": "停用", "1": "在用", "2": "封存", "3": "报废待处理"]
         let status = statuses[Net.str(row, "equipmentstatus")] ?? "未知"
+        let runCode = PlantReadingValue.clean(Net.str(row, "runningStatus"))
+        let runMap: [String: (text: String, color: Color)] = [
+            "0": ("停止", C.sub),
+            "1": ("运行中", C.okGreen),
+            "2": ("故障", C.dangerRed),
+            "3": ("检修", C.warnOrange)
+        ]
+        let runBadge = runMap[runCode]
+        let plantOrPos: (label: String, val: String) = {
+            let pos = PlantReadingValue.clean(Net.str(row, "installposition").isEmpty ? Net.str(row, "installationposition") : Net.str(row, "installposition"))
+            let plant = PlantReadingValue.clean(Net.str(Net.dict(row["unit"]), "name").isEmpty ? Net.str(row, "unitName") : Net.str(Net.dict(row["unit"]), "name"))
+            if (app.isAggregateUnit || app.orgUnits.count > 1) && !plant.isEmpty {
+                return ("所属厂区", plant)
+            }
+            return ("安装位置", pos.isEmpty ? plant : pos)
+        }()
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Text(name)
@@ -1039,8 +1478,9 @@ struct EquipmentSearchScreen: View {
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                 Spacer(minLength: 6)
-                if !level.isEmpty { StatusPill(text: level, color: C.bar) }
-                StatusPill(text: status, color: status == "在用" ? C.okGreen : .secondary)
+                if let runBadge { StatusPill(text: runBadge.text, color: runBadge.color) }
+                if !level.isEmpty { StatusPill(text: level, color: C.barAccent) }
+                StatusPill(text: status, color: status == "在用" ? C.infoTeal : .secondary)
             }
             .padding(12)
             Divider()
@@ -1054,6 +1494,7 @@ struct EquipmentSearchScreen: View {
                 VStack(alignment: .leading, spacing: 10) {
                     equipmentField("设备类型", type)
                     equipmentField("规格型号", Net.str(row, "equipmentmodelname"))
+                    equipmentField(plantOrPos.label, plantOrPos.val)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -1146,6 +1587,7 @@ struct EquipmentSearchScreen: View {
             activeUnit = targetUnit
             if !requestedNextPage { updatedAt = Date() }
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
+            totalCount = total > 0 ? total : current.count
             hasMore = !received.isEmpty && (total > 0 ? page * pageSize < total : received.count == pageSize)
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && searchRequestID == reqID {

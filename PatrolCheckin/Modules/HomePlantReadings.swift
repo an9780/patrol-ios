@@ -1,20 +1,54 @@
 import SwiftUI
+import UIKit
+
+/// Serial queue for lightweight UserDefaults JSON cache persistence (prevents concurrent out-of-order overwrites).
+enum DefaultsCacheIO {
+    static let queue = DispatchQueue(label: "com.patrol.checkin.defaults-cache", qos: .utility)
+}
 
 struct HomePlantReadings: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject private var limitStore = SCADALimitStore.shared
     let unit: String
     var refreshTrigger: Int = 0
+    var showsInlineAlertBanner: Bool = true
+    var onSnapshotChange: ((BriefSnapshot) -> Void)? = nil
     var onSelectReading: ((Reading) -> Void)? = nil
 
-    struct Reading: Identifiable, Codable {
+    struct Reading: Identifiable, Codable, Equatable {
         var id: String { pointId + "/" + name }
         let pointId: String
         let name: String
         let value: String
         let digital: Bool
+    }
+
+    struct RemovalRateItem: Identifiable, Equatable {
+        let id: String
+        let label: String
+        let percent: Double
+        let inflowText: String
+        let outflowText: String
+
+        var percentText: String {
+            String(format: "%.1f%%", locale: Locale(identifier: "en_US_POSIX"), percent)
+        }
+    }
+
+    struct BriefSnapshot: Equatable {
+        let quality: [Reading]
+        let flow: [Reading]
+        let removalRates: [RemovalRateItem]
+        let alerts: [SCADALimitAlarmBanner.AlertItem]
+        let updatedAt: Date?
+    }
+
+    private struct CachedEnvelope: Codable {
+        let readings: [String: [Reading]]
+        let savedAt: Date
     }
 
     enum Category: String, CaseIterable, Codable {
@@ -37,6 +71,7 @@ struct HomePlantReadings: View {
     @State private var displayedUnit = ""
     @State private var lastLoadedKey = ""
     @State private var updatedAt: Date?
+    @State private var isFromCache = false
     @State private var loadID = UUID()
 
     private static let updateClock: DateFormatter = {
@@ -46,6 +81,10 @@ struct HomePlantReadings: View {
         f.dateFormat = "HH:mm"
         return f
     }()
+
+    private var selectedCategory: Category {
+        Category.allCases.indices.contains(selection) ? Category.allCases[selection] : .quality
+    }
 
     private var allReadingsList: [Reading] {
         var seen = Set<String>()
@@ -74,18 +113,74 @@ struct HomePlantReadings: View {
         }
     }
 
+    /// 根据首页已拉取的进水/出水实测值自动计算 COD、氨氮、TN、TP 去除率（%）
+    nonisolated static func computeRemovalRates(from qualityRows: [Reading]) -> [RemovalRateItem] {
+        let specs: [(id: String, label: String, tokens: [String])] = [
+            ("cod", "COD", ["cod"]),
+            ("nh3", "氨氮", ["氨氮", "nh3", "nh4"]),
+            ("tn", "TN", ["总氮", "tn"]),
+            ("tp", "TP", ["总磷", "tp"])
+        ]
+        var result: [RemovalRateItem] = []
+        for spec in specs {
+            func findValue(direction: String) -> (Double, String)? {
+                for row in qualityRows where !row.digital && !row.value.isEmpty {
+                    let norm = row.name.replacingOccurrences(of: "入水", with: "进水")
+                    guard norm.contains(direction) else { continue }
+                    let lower = norm.lowercased()
+                    guard spec.tokens.contains(where: { lower.contains($0) }) else { continue }
+                    if let val = SCADALimitStore.parseNumericValue(row.value), val.isFinite {
+                        return (val, PlantReadingValue.displayValue(row.value))
+                    }
+                }
+                return nil
+            }
+            guard let inflow = findValue(direction: "进水"),
+                  let outflow = findValue(direction: "出水"),
+                  inflow.0 > 0, outflow.0 >= 0 else { continue }
+            let rate = ((inflow.0 - outflow.0) / inflow.0) * 100.0
+            guard rate.isFinite else { continue }
+            result.append(RemovalRateItem(
+                id: spec.id,
+                label: spec.label,
+                percent: rate,
+                inflowText: inflow.1,
+                outflowText: outflow.1
+            ))
+        }
+        return result
+    }
+
     private var autoRefreshEnabled: Bool {
-        scenePhase == .active && !unit.isEmpty && (Category.allCases[selection] == .flow || !limitStore.limits.isEmpty)
+        scenePhase == .active && !unit.isEmpty
+    }
+
+    private func publishSnapshot() {
+        guard displayedUnit == unit else { return }
+        let quality = readings[.quality] ?? []
+        let flow = readings[.flow] ?? []
+        let rates = Self.computeRemovalRates(from: quality)
+        let alerts = activeThresholdAlerts
+        onSnapshotChange?(BriefSnapshot(
+            quality: quality,
+            flow: flow,
+            removalRates: rates,
+            alerts: alerts,
+            updatedAt: updatedAt
+        ))
     }
 
     var body: some View {
         let alerts = displayedUnit == unit ? activeThresholdAlerts : []
         let waitingInitial = loading || (displayedUnit != unit && error == nil && !unit.isEmpty)
+        let currentCategory = selectedCategory
+        let removalRates = currentCategory == .quality ? Self.computeRemovalRates(from: readings[.quality] ?? []) : []
+
         VStack(alignment: .leading, spacing: 0) {
             MonitoringTabs(titles: Category.allCases.map(\.title), selection: $selection, horizontalPadding: 0)
                 .padding(.horizontal, 12)
                 .padding(.top, 3)
-            if !alerts.isEmpty {
+            if showsInlineAlertBanner && !alerts.isEmpty {
                 SCADALimitAlarmBanner(alerts: alerts) { alert in
                     if let matched = allReadingsList.first(where: { $0.id == alert.id }) {
                         onSelectReading?(matched)
@@ -102,9 +197,9 @@ struct HomePlantReadings: View {
                 VStack(spacing: 10) {
                     ForEach(0..<4, id: \.self) { idx in
                         HStack(spacing: 10) {
-                            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
                                 .fill(Color.primary.opacity(placeholderAlpha))
-                                .frame(width: 28, height: 28)
+                                .frame(width: 30, height: 30)
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
                                 .fill(Color.primary.opacity(placeholderAlpha))
                                 .frame(width: idx % 2 == 0 ? 128 : 104, height: 13)
@@ -113,8 +208,8 @@ struct HomePlantReadings: View {
                                 .fill(Color.primary.opacity(placeholderAlpha))
                                 .frame(width: 56, height: 13)
                         }
-                        .frame(minHeight: 40)
-                        if idx < 3 { Divider().padding(.leading, 38) }
+                        .frame(minHeight: 46)
+                        if idx < 3 { Divider().padding(.leading, 40) }
                     }
                 }
                 .padding(.horizontal, 12)
@@ -128,17 +223,22 @@ struct HomePlantReadings: View {
                         .multilineTextAlignment(.center)
                     Button("重试") { Task { await load() } }
                         .buttonStyle(.bordered)
+                        .frame(minHeight: 44)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 20)
                 .padding(.horizontal, 16)
-            } else if let rows = readings[Category.allCases[selection]], !rows.isEmpty {
-                let isEquipmentTab = Category.allCases[selection] == .equipment
+            } else if let rows = readings[currentCategory], !rows.isEmpty {
+                if !removalRates.isEmpty {
+                    removalRateStrip(removalRates)
+                }
+                let isEquipmentTab = currentCategory == .equipment
                 let eqSummary: (running: Int, stopped: Int, fault: Int)? = {
                     guard isEquipmentTab else { return nil }
                     var running = 0, stopped = 0, fault = 0
                     for r in rows where r.digital {
-                        let code = Double(r.value)
+                        let parsed = Double(r.value.trimmingCharacters(in: .whitespacesAndNewlines))
+                        let code: Double? = (parsed?.isFinite == true) ? parsed : nil
                         if PlantReadingIcon.isFaultChannel(r.name) {
                             if code == 1 { fault += 1 }
                         } else if let code {
@@ -149,44 +249,7 @@ struct HomePlantReadings: View {
                     return (running + stopped + fault > 0) ? (running, stopped, fault) : nil
                 }()
                 if let s = eqSummary {
-                    HStack(spacing: 12) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "play.circle.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(C.okGreen)
-                                .accessibilityHidden(true)
-                            Text("运行 \(s.running)")
-                                .font(.caption.weight(.medium).monospacedDigit())
-                                .foregroundStyle(C.bodyText)
-                        }
-                        HStack(spacing: 4) {
-                            Image(systemName: "stop.circle.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(C.dangerRed)
-                                .accessibilityHidden(true)
-                            Text("停止 \(s.stopped)")
-                                .font(.caption.weight(.medium).monospacedDigit())
-                                .foregroundStyle(C.sub)
-                        }
-                        if s.fault > 0 {
-                            HStack(spacing: 4) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 10.5, weight: .bold))
-                                    .foregroundStyle(C.dangerRed)
-                                    .accessibilityHidden(true)
-                                Text("故障 \(s.fault)")
-                                    .font(.caption.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(C.dangerRed)
-                            }
-                        }
-                        Spacer()
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(C.cardBg.opacity(0.75), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .padding(.horizontal, 12)
-                    .padding(.top, 4)
-                    .padding(.bottom, 2)
+                    equipmentSummaryBar(running: s.running, stopped: s.stopped, fault: s.fault)
                 }
                 let hasLimits = !limitStore.limits.isEmpty
                 LazyVStack(spacing: 0) {
@@ -196,68 +259,23 @@ struct HomePlantReadings: View {
                         Button {
                             onSelectReading?(row)
                         } label: {
-                            HStack(spacing: 10) {
-                                PlantReadingIcon(name: row.name, isWaterVolume: Category.allCases[selection] == .flow, size: 30)
-                                VStack(alignment: .leading, spacing: 2.5) {
-                                    Text(row.name)
-                                        .font(.system(size: 15, weight: violation != nil ? .semibold : .regular))
-                                        .foregroundColor(violation != nil ? C.dangerRed : C.bodyText)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    if let violation {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "exclamationmark.triangle.fill")
-                                                .font(.system(size: 9.5, weight: .bold))
-                                                .accessibilityHidden(true)
-                                            Text(violation.detailText)
-                                                .font(.system(size: 10.5, weight: .semibold))
-                                                .lineLimit(1)
-                                        }
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        .foregroundColor(.white)
-                                        .padding(.horizontal, 6.5)
-                                        .padding(.vertical, 2)
-                                        .background(C.dangerRedSolid, in: Capsule())
-                                    } else if let configuredLimit {
-                                        Text("警戒 \(configuredLimit.compactRangeText)")
-                                            .font(.caption2)
-                                            .foregroundColor(C.sub)
-                                    }
-                                }
-                                Spacer(minLength: 8)
-                                PlantReadingValue(
-                                    name: row.name,
-                                    value: row.value,
-                                    digital: row.digital,
-                                    valueColor: violation != nil ? C.dangerRed : C.bodyText,
-                                    numberSize: 15.5,
-                                    unitSize: 11.5,
-                                    numberWeight: violation != nil ? .bold : .medium
-                                )
-                                .multilineTextAlignment(.trailing)
-                                .frame(minWidth: 64, alignment: .trailing)
-                                if !row.pointId.isEmpty {
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundStyle(.tertiary)
-                                        .accessibilityHidden(true)
-                                }
-                            }
-                            .frame(minHeight: 46)
-                            .padding(.vertical, 2)
-                            .padding(.horizontal, 12)
-                            .background(
-                                violation != nil ? C.dangerRed.opacity(colorScheme == .dark ? 0.14 : 0.08) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            readingRowContent(
+                                row: row,
+                                isWaterVolume: currentCategory == .flow,
+                                violation: violation,
+                                configuredLimit: configuredLimit
                             )
-                            .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         .disabled(row.pointId.isEmpty)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityHint(row.pointId.isEmpty ? "" : "查看历史曲线")
                         .contextMenu {
                             if !row.digital && !row.value.isEmpty {
                                 Button {
                                     UIPasteboard.general.string = "\(row.name)：\(PlantReadingValue.displayValue(row.value))"
                                     Haptics.success()
+                                    app.show("已复制 \(row.name)", style: .success)
                                 } label: {
                                     Label("复制测点数值", systemImage: "doc.on.doc")
                                 }
@@ -276,15 +294,30 @@ struct HomePlantReadings: View {
                     }
                 }
                 .transaction { $0.animation = nil }
-                if let updatedAt {
-                    HStack {
+                if updatedAt != nil || error != nil {
+                    HStack(spacing: 8) {
+                        if let error, !error.isEmpty {
+                            Button {
+                                Task { await load() }
+                            } label: {
+                                Label("刷新失败，点击重试", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(C.warnOrange)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityHint(error)
+                        }
                         Spacer()
-                        Text("\(Self.updateClock.string(from: updatedAt)) 更新")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(C.sub)
+                        if let updatedAt {
+                            Text(isFromCache
+                                 ? "缓存于 \(Self.updateClock.string(from: updatedAt))"
+                                 : "\(Self.updateClock.string(from: updatedAt)) 更新")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(isFromCache ? C.warnOrange : C.sub)
+                        }
                     }
                     .padding(.horizontal, 12)
-                    .padding(.top, 2)
+                    .padding(.top, 4)
                     .padding(.bottom, 8)
                 }
             } else {
@@ -295,7 +328,6 @@ struct HomePlantReadings: View {
                     .padding(.vertical, 24)
             }
         }
-        .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .background(
             TabScopedPoller(
                 tabRouter: app.tabRouter,
@@ -310,15 +342,20 @@ struct HomePlantReadings: View {
         )
         .onAppear {
             if displayedUnit != unit, !unit.isEmpty, let cached = Self.loadCachedReadings(unit: unit) {
-                readings = cached
+                readings = cached.readings
                 displayedUnit = unit
-                updatedAt = nil
+                updatedAt = cached.savedAt
+                isFromCache = true
                 error = nil
             }
+            publishSnapshot()
+        }
+        .onChange(of: limitStore.limits) { _ in
+            publishSnapshot()
         }
         .task(id: [unit, String(app.foregroundRefresh), String(refreshTrigger)]) {
             let key = "\(unit)|\(app.foregroundRefresh)|\(refreshTrigger)"
-            if displayedUnit == unit && lastLoadedKey == key && error == nil { return }
+            if displayedUnit == unit && lastLoadedKey == key && error == nil && !isFromCache { return }
             let ok = await load(quiet: displayedUnit == unit && !readings.isEmpty)
             if ok && !Task.isCancelled && error == nil && displayedUnit == unit {
                 lastLoadedKey = key
@@ -326,30 +363,221 @@ struct HomePlantReadings: View {
         }
     }
 
-    private static func readingsCacheKey(unit: String) -> String {
-        "com.patrol.checkin.homeReadings.\(Net.server).\(Net.shared.userid).\(unit)"
+    @ViewBuilder
+    private func removalRateStrip(_ items: [RemovalRateItem]) -> some View {
+        let cols = Array(
+            repeating: GridItem(.flexible(), spacing: 6),
+            count: dynamicTypeSize.isAccessibilitySize ? 2 : min(4, items.count)
+        )
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.down.right.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(C.okGreen)
+                    .accessibilityHidden(true)
+                Text("实时去除率")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(C.sub)
+                Spacer()
+                Text("进出水自动计算")
+                    .font(.caption2)
+                    .foregroundStyle(C.sub)
+            }
+            LazyVGrid(columns: cols, spacing: 6) {
+                ForEach(items) { item in
+                    let color: Color = item.percent < 0 ? C.dangerRed
+                        : (item.percent < 60 ? C.warnOrange
+                           : (item.percent < 80 ? C.barAccent : C.okGreen))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.label)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                        Text(item.percentText)
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(color)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(color.opacity(colorScheme == .dark ? 0.14 : 0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("\(item.label) 去除率 \(item.percentText)，进水 \(item.inflowText)，出水 \(item.outflowText)")
+                }
+            }
+        }
+        .padding(10)
+        .background(C.cardBg.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 4)
     }
 
-    static func loadCachedReadings(unit: String) -> [Category: [Reading]]? {
-        guard !unit.isEmpty,
-              let data = UserDefaults.standard.data(forKey: readingsCacheKey(unit: unit)),
-              let raw = try? JSONDecoder().decode([String: [Reading]].self, from: data) else {
+    @ViewBuilder
+    private func equipmentSummaryBar(running: Int, stopped: Int, fault: Int) -> some View {
+        let items = Group {
+            HStack(spacing: 4) {
+                Image(systemName: "play.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(C.okGreen)
+                    .accessibilityHidden(true)
+                Text("运行 \(running)")
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .foregroundStyle(C.bodyText)
+            }
+            HStack(spacing: 4) {
+                Image(systemName: "stop.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(C.dangerRed)
+                    .accessibilityHidden(true)
+                Text("停止 \(stopped)")
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .foregroundStyle(C.sub)
+            }
+            if fault > 0 {
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(C.dangerRed)
+                        .accessibilityHidden(true)
+                    Text("故障 \(fault)")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(C.dangerRed)
+                }
+            }
+        }
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 6) { items }
+            } else {
+                HStack(spacing: 12) { items; Spacer() }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(C.cardBg.opacity(0.75), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 2)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func readingRowContent(
+        row: Reading,
+        isWaterVolume: Bool,
+        violation: SCADALimitViolation?,
+        configuredLimit: SCADALimitRange?
+    ) -> some View {
+        HStack(spacing: 10) {
+            PlantReadingIcon(name: row.name, isWaterVolume: isWaterVolume, size: 30).equatable()
+            VStack(alignment: .leading, spacing: 3) {
+                Text(row.name)
+                    .font(.system(size: 15, weight: violation != nil ? .semibold : .regular))
+                    .foregroundColor(violation != nil ? C.dangerRed : C.bodyText)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let violation {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .accessibilityHidden(true)
+                        Text(violation.detailText)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(C.dangerRedSolid, in: Capsule())
+                } else if let configuredLimit {
+                    Text("警戒 \(configuredLimit.compactRangeText)")
+                        .font(.caption2)
+                        .foregroundColor(C.sub)
+                }
+                if dynamicTypeSize.isAccessibilitySize {
+                    PlantReadingValue(
+                        name: row.name,
+                        value: row.value,
+                        digital: row.digital,
+                        valueColor: violation != nil ? C.dangerRed : C.bodyText,
+                        numberSize: 15.5,
+                        unitSize: 11.5,
+                        numberWeight: violation != nil ? .bold : .medium
+                    )
+                }
+            }
+            Spacer(minLength: 8)
+            if !dynamicTypeSize.isAccessibilitySize {
+                PlantReadingValue(
+                    name: row.name,
+                    value: row.value,
+                    digital: row.digital,
+                    valueColor: violation != nil ? C.dangerRed : C.bodyText,
+                    numberSize: 15.5,
+                    unitSize: 11.5,
+                    numberWeight: violation != nil ? .bold : .medium
+                )
+                .multilineTextAlignment(.trailing)
+                .frame(minWidth: 64, alignment: .trailing)
+            }
+            if !row.pointId.isEmpty {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(minHeight: 46)
+        .padding(.vertical, 3)
+        .padding(.horizontal, 12)
+        .background(
+            violation != nil ? C.dangerRed.opacity(colorScheme == .dark ? 0.14 : 0.08) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .contentShape(Rectangle())
+    }
+
+    @MainActor
+    private static func readingsCacheKey(unit: String) -> String? {
+        let uid = Net.shared.userid
+        guard !uid.isEmpty, !unit.isEmpty else { return nil }
+        return "com.patrol.checkin.homeReadings.\(Net.server).\(uid).\(unit)"
+    }
+
+    @MainActor
+    static func loadCachedReadings(unit: String) -> (readings: [Category: [Reading]], savedAt: Date?)? {
+        guard let key = readingsCacheKey(unit: unit),
+              let data = UserDefaults.standard.data(forKey: key) else {
             return nil
         }
-        var mapped: [Category: [Reading]] = [:]
-        for (k, v) in raw {
-            if let cat = Category(rawValue: k) { mapped[cat] = v }
+        if let env = try? JSONDecoder().decode(CachedEnvelope.self, from: data) {
+            var mapped: [Category: [Reading]] = [:]
+            for (k, v) in env.readings {
+                if let cat = Category(rawValue: k) { mapped[cat] = v }
+            }
+            return mapped.isEmpty ? nil : (mapped, env.savedAt)
         }
-        return mapped.isEmpty ? nil : mapped
+        if let raw = try? JSONDecoder().decode([String: [Reading]].self, from: data) {
+            var mapped: [Category: [Reading]] = [:]
+            for (k, v) in raw {
+                if let cat = Category(rawValue: k) { mapped[cat] = v }
+            }
+            return mapped.isEmpty ? nil : (mapped, nil)
+        }
+        return nil
     }
 
-    private static func saveCachedReadings(_ map: [Category: [Reading]], unit: String) {
-        guard !unit.isEmpty, !map.isEmpty else { return }
-        let key = readingsCacheKey(unit: unit)
-        DispatchQueue.global(qos: .utility).async {
+    @MainActor
+    private static func saveCachedReadings(_ map: [Category: [Reading]], unit: String, savedAt: Date) {
+        guard !map.isEmpty, let key = readingsCacheKey(unit: unit) else { return }
+        DefaultsCacheIO.queue.async {
             var raw: [String: [Reading]] = [:]
             for (k, v) in map { raw[k.rawValue] = v }
-            if let data = try? JSONEncoder().encode(raw) {
+            let env = CachedEnvelope(readings: raw, savedAt: savedAt)
+            if let data = try? JSONEncoder().encode(env) {
                 UserDefaults.standard.set(data, forKey: key)
             }
         }
@@ -357,19 +585,23 @@ struct HomePlantReadings: View {
 
     @discardableResult
     private func load(quiet: Bool = false) async -> Bool {
-        guard !unit.isEmpty else { return false }
+        guard !unit.isEmpty, unit == app.unit else { return false }
         var effectiveQuiet = quiet
         if displayedUnit != unit {
             updatedAt = nil
+            isFromCache = false
             error = nil
             if let cached = Self.loadCachedReadings(unit: unit) {
-                readings = cached
+                readings = cached.readings
+                updatedAt = cached.savedAt
+                isFromCache = true
                 effectiveQuiet = true
             } else {
                 readings = [:]
                 effectiveQuiet = false
             }
             displayedUnit = unit
+            publishSnapshot()
         }
         let id = UUID()
         loadID = id
@@ -381,24 +613,30 @@ struct HomePlantReadings: View {
         do {
             let next = try await Self.fetch(unit: unit)
             try Task.checkCancellation()
-            guard loadID == id else { return false }
+            guard loadID == id, unit == app.unit else { return false }
+            let now = Date()
+            let changed = readings != next
             readings = next
             displayedUnit = unit
-            updatedAt = Date()
+            updatedAt = now
+            isFromCache = false
             error = nil
-            Self.saveCachedReadings(next, unit: unit)
+            if changed {
+                Self.saveCachedReadings(next, unit: unit, savedAt: now)
+            }
+            publishSnapshot()
             let flat = next.values.flatMap { $0 }.map { (pointID: $0.pointId, name: $0.name, valueText: $0.value, digital: $0.digital) }
             limitStore.notifyIfNewlyExceeded(flat)
             return true
         } catch {
-            if !Task.isCancelled && !(error is CancellationError) && loadID == id && (!effectiveQuiet || readings.isEmpty) {
+            if !Task.isCancelled && !(error is CancellationError) && loadID == id && unit == app.unit {
                 self.error = error.localizedDescription
             }
             return false
         }
     }
 
-    static func fetch(unit: String) async throws -> [Category: [Reading]] {
+    nonisolated static func fetch(unit: String) async throws -> [Category: [Reading]] {
         let raw = try await Net.shared.query(
             "SIPAIIS_DataCenter/zone/getBizWaterDataByFile4GY.do",
             ["unitId": unit, "ng": ""])
@@ -406,8 +644,11 @@ struct HomePlantReadings: View {
         let payload = root["result"] ?? root["data"] ?? raw
         let decoded = Net.objectRows(payload)
         let candidate = decoded?.first ?? Net.dict(payload)
-        guard decoded?.isEmpty == true || Category.allCases.contains(where: { candidate[$0.rawValue] != nil }) else {
-            throw APIError.message("服务器未返回厂区指标配置")
+        guard decoded?.isEmpty == true || Category.allCases.contains(where: {
+            if let v = candidate[$0.rawValue], !(v is NSNull) { return true }
+            return false
+        }) else {
+            throw APIError.message(Net.message(raw, fallback: "服务器未返回厂区指标配置"))
         }
         var next: [Category: [Reading]] = [:]
         for category in Category.allCases {
@@ -448,7 +689,7 @@ struct HomePlantReadings: View {
         return next
     }
 
-    private static func reading(_ item: [String: Any], group: String = "") -> Reading? {
+    nonisolated private static func reading(_ item: [String: Any], group: String = "") -> Reading? {
         let name = PlantReadingValue.clean(Net.str(item, "name"))
         guard !name.isEmpty else { return nil }
         let groupName = PlantReadingValue.clean(group).replacingOccurrences(of: "入水", with: "进水")
@@ -459,7 +700,8 @@ struct HomePlantReadings: View {
         let title = prefix.isEmpty || nameWithDirection.hasPrefix(prefix) || hasDirection
             ? nameWithDirection : prefix + nameWithDirection
         let raw = PlantReadingValue.clean(Net.str(item, "value"))
-        let signal = Net.str(item, "signaltype").uppercased()
+        let signalRaw = Net.str(item, "signaltype")
+        let signal = (signalRaw.isEmpty ? Net.str(item, "signalType") : signalRaw).uppercased()
         let digital = signal == "DI" || signal == "DO"
         let unit = PlantReadingValue.clean(Net.str(item, "unit"))
         let value = digital || raw.isEmpty ? raw : PlantReadingValue.withUnit(raw, unit: unit)
@@ -469,6 +711,7 @@ struct HomePlantReadings: View {
 }
 
 struct PlantReadingValue: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let name: String
     let value: String
     let digital: Bool
@@ -477,7 +720,10 @@ struct PlantReadingValue: View {
     var unitSize: CGFloat = 11.5
     var numberWeight: Font.Weight = .medium
 
-    private static let missingTokens: Set<String> = ["", "-", "--", "—", "null", "<null>", "nan", "n/a"]
+    nonisolated private static let missingTokens: Set<String> = [
+        "", "-", "--", "—", "null", "<null>", "nan", "+nan", "-nan",
+        "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "n/a"
+    ]
 
     nonisolated static func clean(_ value: String) -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -519,10 +765,10 @@ struct PlantReadingValue: View {
         return normalizedValue + " " + normalizedUnit
     }
 
-    private static let numberRegex = try? NSRegularExpression(
+    nonisolated(unsafe) private static let numberRegex = try? NSRegularExpression(
         pattern: #"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"#
     )
-    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+    nonisolated private static let posixLocale = Locale(identifier: "en_US_POSIX")
 
     nonisolated private static func leadingNumberRange(in text: String) -> Range<String.Index>? {
         guard let regex = numberRegex else { return nil }
@@ -541,6 +787,9 @@ struct PlantReadingValue: View {
         guard var decimal = Decimal(string: number, locale: posixLocale), !decimal.isNaN else { return value }
         var rounded = Decimal()
         NSDecimalRound(&rounded, &decimal, 4, .plain)
+        if rounded == 0 && decimal == 0 {
+            return "0" + suffix
+        }
         if rounded == 0, decimal != 0, let tiny = Double(number), tiny.isFinite, tiny != 0 {
             return String(format: "%.4g", locale: posixLocale, tiny) + suffix
         }
@@ -551,7 +800,8 @@ struct PlantReadingValue: View {
     /// Shares `PlantReadingIcon.isFaultChannel` so fault/overheat/e-stop channels NEVER invert polarity.
     nonisolated static func digitalStatus(name: String, value: String) -> (color: Color, active: Bool, label: String) {
         let isFault = PlantReadingIcon.isFaultChannel(name)
-        let code = Double(value)
+        let parsed = Double(value.trimmingCharacters(in: .whitespacesAndNewlines))
+        let code: Double? = (parsed?.isFinite == true) ? parsed : nil
         if isFault {
             if code == 1 {
                 let mild = name.contains("警告") || name.contains("需维护") || name.contains("超时")
@@ -568,7 +818,7 @@ struct PlantReadingValue: View {
         return (C.okGreen, true, "运行")
     }
 
-    private static func splitNumberAndUnit(_ formatted: String) -> (number: String, unit: String) {
+    nonisolated static func splitNumberAndUnit(_ formatted: String) -> (number: String, unit: String) {
         guard let range = leadingNumberRange(in: formatted) else {
             return (formatted, "")
         }
@@ -733,6 +983,10 @@ struct PlantReadingIcon: View, Equatable {
     var isWaterVolume = false
     var size: CGFloat = 30
 
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.name == rhs.name && lhs.isWaterVolume == rhs.isWaterVolume && lhs.size == rhs.size
+    }
+
     enum Kind: String, Equatable {
         case cod, bod, ph, nh3, tn, tp, doValue, ss, chlorine, orp, conductivity
         case waterVolume, flowRate
@@ -761,18 +1015,18 @@ struct PlantReadingIcon: View, Equatable {
             })
         }
 
-        private static let amberColor = makeColor(light: 0xB45309, dark: 0xFF9F0A)
-        private static let tealColor = makeColor(light: 0x0F766E, dark: 0x2DD4BF)
+        private static let amberColor = makeColor(light: 0x9A4B00, dark: 0xFF9F0A)
+        private static let tealColor = makeColor(light: 0x0D605A, dark: 0x2DD4BF)
         private static let skyColor = makeColor(light: 0x0369A1, dark: 0x38BDF8)
         private static let indigoColor = makeColor(light: 0x4338CA, dark: 0x818CF8)
         private static let violetColor = makeColor(light: 0x6D28D9, dark: 0xC084FC)
-        private static let aquaColor = makeColor(light: 0x0E7490, dark: 0x22D3EE)
-        private static let ochreColor = makeColor(light: 0x92400E, dark: 0xFBBF24)
-        private static let emeraldColor = makeColor(light: 0x047857, dark: 0x34D399)
+        private static let aquaColor = makeColor(light: 0x0C5F78, dark: 0x22D3EE)
+        private static let ochreColor = makeColor(light: 0x8A3C0B, dark: 0xFBBF24)
+        private static let emeraldColor = makeColor(light: 0x046548, dark: 0x34D399)
         private static let roseColor = makeColor(light: 0xBE185D, dark: 0xF472B6)
         private static let oceanColor = makeColor(light: 0x1D4ED8, dark: 0x60A5FA)
-        private static let coralColor = makeColor(light: 0xC2410C, dark: 0xFB923C)
-        private static let goldColor = makeColor(light: 0xA16207, dark: 0xFACC15)
+        private static let coralColor = makeColor(light: 0xA8320A, dark: 0xFB923C)
+        private static let goldColor = makeColor(light: 0x854D0E, dark: 0xFACC15)
         private static let slateColor = makeColor(light: 0x475569, dark: 0x94A3B8)
 
         var color: Color {
@@ -794,13 +1048,13 @@ struct PlantReadingIcon: View, Equatable {
         }
     }
 
-    private static let faultKeywords = [
+    nonisolated private static let faultKeywords = [
         "故障", "报警", "告警", "过载", "急停", "保护", "缺相", "断相",
         "漏水", "渗漏", "浸水", "超温", "过热", "过流", "过压", "欠压",
         "失电", "卡阻", "警告", "需维护", "超时", "跳闸", "堵转", "异常"
     ]
 
-    private static let roomPrefixes = [
+    nonisolated private static let roomPrefixes = [
         "进水泵房", "提升泵房", "回流泵房", "污泥泵房", "鼓风机房", "风机房",
         "曝气沉砂池", "曝气池", "脱水机房", "加药间", "配电房", "在线仪表房"
     ]

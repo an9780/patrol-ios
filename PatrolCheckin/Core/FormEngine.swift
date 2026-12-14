@@ -32,8 +32,9 @@ struct FormOption: Identifiable, Hashable {
     static func treeOptions(from data: Any, users: Bool) -> [FormOption] {
         let roots = Net.array(data, key: "result")
         var found = Set<String>()
-        func walk(_ nodes: [[String: Any]]) -> [FormOption] {
-            nodes.flatMap { node -> [FormOption] in
+        func walk(_ nodes: [[String: Any]], depth: Int) -> [FormOption] {
+            guard depth < 32 else { return [] }
+            return nodes.flatMap { node -> [FormOption] in
                 let children = Net.array(node, key: "children")
                 let id = Net.str(node, "id")
                 let name = Net.str(node, "label")
@@ -41,10 +42,10 @@ struct FormOption: Identifiable, Hashable {
                 if selectable && !id.isEmpty && !name.isEmpty && found.insert(id).inserted {
                     return [FormOption(id: id, name: name)]
                 }
-                return walk(children)
+                return walk(children, depth: depth + 1)
             }
         }
-        return walk(roots.isEmpty ? Net.array(data) : roots)
+        return walk(roots.isEmpty ? Net.array(data) : roots, depth: 0)
     }
 }
 
@@ -102,6 +103,7 @@ struct OrgUnit: Identifiable, Hashable, Codable {
         var result: [OrgUnit] = []
 
         func walk(_ nodes: [[String: Any]], depth: Int) {
+            guard depth < 32 else { return }
             for node in nodes {
                 let children = Net.array(node, key: "children")
                 let id = Net.str(node, "id").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -135,7 +137,7 @@ struct OrgUnit: Identifiable, Hashable, Codable {
 @MainActor
 final class FormStore: ObservableObject {
     @Published var values: [String: String] = [:]
-    @Published var photos: [UIImage] = []
+    @Published var photos: [UploadPhotoDraft] = []
     @Published var options: [String: [FormOption]] = [:]
     @Published var loadedOptionFields: Set<String> = []
     @Published var failedOptionFields: Set<String> = []
@@ -144,7 +146,7 @@ final class FormStore: ObservableObject {
     @Published var error: String?
     @Published var done = false
 
-    /// 加载某个 picker 字段的选项
+    /// 加载某个 picker 字段的选项（兼容 NSArray/NSDictionary 与自动去重）
     func loadOptions(field: String, path: String, params: [String: String],
                      idKey: String = "id", nameKey: String = "name") async {
         failedOptionFields.remove(field)
@@ -152,20 +154,27 @@ final class FormStore: ObservableObject {
             let raw = try await Net.shared.query(path, params)
             try Task.checkCancellation()
             var arr: [[String: Any]] = []
-            if let d = raw as? [String: Any] {
+            if let direct = Net.objectRows(raw) {
+                arr = direct
+            } else {
+                let d = Net.dict(raw)
                 for k in ["rows", "result", "content1", "list", "data"] {
-                    if let a = d[k] as? [[String: Any]] { arr = a; break }
-                    if let sub = d[k] as? [String: Any], let a = sub["rows"] as? [[String: Any]] {
+                    if let a = Net.objectRows(d[k]) { arr = a; break }
+                    if let sub = d[k] as? [String: Any], let a = Net.objectRows(sub["rows"]) {
                         arr = a; break
                     }
                 }
             }
-            options[field] = arr.compactMap { d in
+            var seenIDs = Set<String>()
+            var parsed: [FormOption] = []
+            parsed.reserveCapacity(arr.count)
+            for d in arr {
                 let id = Net.str(d, idKey)
                 let name = Net.str(d, nameKey)
-                guard !id.isEmpty else { return nil }
-                return FormOption(id: id, name: name.isEmpty ? id : name)
+                guard !id.isEmpty, seenIDs.insert(id).inserted else { continue }
+                parsed.append(FormOption(id: id, name: name.isEmpty ? id : name))
             }
+            options[field] = parsed
             loadedOptionFields.insert(field)
         } catch {
             if !Task.isCancelled && !(error is CancellationError) {
@@ -207,6 +216,8 @@ struct FormView: View {
 
     @State private var showCamera = false
     @State private var showLibrary = false
+    @State private var importingPhotoCount = 0
+    @State private var activeLibraryBatchCount = 0
     @State private var photoPickerDismissed = true
     @State private var pendingBatchReview: [UploadPhotoDraft]?
     @State private var reviewPresentation: PhotoReviewPresentation?
@@ -232,7 +243,7 @@ struct FormView: View {
         .softScrollEdges(.vertical)
         .dismissKeyboardOnDrag()
         .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .navigationPopGuard(disableEdgePop: store.submitting || hasDraftInput)
+        .navigationPopGuard(disableEdgePop: store.submitting || importingPhotoCount > 0 || hasDraftInput)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             WorkOrderSubmitBar(
                 title: submitTitle,
@@ -266,9 +277,14 @@ struct FormView: View {
                     photoPickerDismissed = true
                     presentPendingReviewIfReady()
                 }) {
-                    SingleCameraDraftPicker(quality: 0.75) { draft in
-                        if let draft { queueReview([draft]) }
-                    }
+                    SingleCameraDraftPicker(
+                        quality: 0.75,
+                        onStartImport: { importingPhotoCount += 1 },
+                        onComplete: { draft in
+                            importingPhotoCount = max(0, importingPhotoCount - 1)
+                            if let draft { queueReview([draft]) }
+                        }
+                    )
                     .ignoresSafeArea()
                 }
         }
@@ -278,9 +294,19 @@ struct FormView: View {
                     photoPickerDismissed = true
                     presentPendingReviewIfReady()
                 }) {
-                    OrderedPhotoLibraryPicker(selectionLimit: 0, quality: 0.75) { imported in
-                        if !imported.isEmpty { queueReview(imported) }
-                    }
+                    OrderedPhotoLibraryPicker(
+                        selectionLimit: 18,
+                        quality: 0.75,
+                        onStartImport: { count in
+                            activeLibraryBatchCount += count
+                            importingPhotoCount += count
+                        },
+                        onComplete: { imported in
+                            importingPhotoCount = max(0, importingPhotoCount - activeLibraryBatchCount)
+                            activeLibraryBatchCount = 0
+                            if !imported.isEmpty { queueReview(imported) }
+                        }
+                    )
                 }
         }
         .background {
@@ -293,14 +319,15 @@ struct FormView: View {
                         confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
                         onUpdate: { updated in
                             if presentation.mode == .browseExisting {
-                                store.photos = updated.map(\.image)
+                                store.photos = updated
                             }
                         },
                         onConfirm: { finalDrafts in
                             if presentation.mode == .confirmBatch {
-                                store.photos.append(contentsOf: finalDrafts.map(\.image))
+                                let deduped = UploadPhotoDraft.deduplicate(incoming: finalDrafts, existing: store.photos)
+                                store.photos.append(contentsOf: deduped.accepted)
                             } else {
-                                store.photos = finalDrafts.map(\.image)
+                                store.photos = finalDrafts
                             }
                             reviewPresentation = nil
                         },
@@ -313,7 +340,9 @@ struct FormView: View {
     }
 
     private func queueReview(_ batch: [UploadPhotoDraft]) {
-        pendingBatchReview = batch
+        let deduped = UploadPhotoDraft.deduplicate(incoming: batch, existing: store.photos)
+        guard !deduped.accepted.isEmpty else { return }
+        pendingBatchReview = deduped.accepted
         if !showCamera && !showLibrary && photoPickerDismissed {
             presentPendingReviewIfReady()
         }
@@ -509,17 +538,16 @@ struct FormView: View {
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(Array(store.photos.enumerated()), id: \.offset) { idx, img in
+                        ForEach(Array(store.photos.enumerated()), id: \.element.id) { idx, draft in
                             ZStack(alignment: .topTrailing) {
                                 Button {
-                                    let drafts = store.photos.map { UploadPhotoDraft(image: $0) }
                                     reviewPresentation = PhotoReviewPresentation(
                                         mode: .browseExisting,
-                                        drafts: drafts,
+                                        drafts: store.photos,
                                         initialIndex: idx
                                     )
                                 } label: {
-                                    Image(uiImage: img).resizable().scaledToFill()
+                                    Image(uiImage: draft.displayThumbnail).resizable().scaledToFill()
                                         .frame(width: 84, height: 84)
                                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                         .overlay(
@@ -532,7 +560,7 @@ struct FormView: View {
 
                                 Button {
                                     Haptics.light()
-                                    if store.photos.indices.contains(idx) { store.photos.remove(at: idx) }
+                                    store.photos.removeAll { $0.id == draft.id }
                                 } label: {
                                     Image(systemName: "xmark")
                                         .font(.system(size: 10, weight: .bold))
@@ -560,15 +588,22 @@ struct FormView: View {
                                 showLibrary = true
                             } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
                         } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 22, weight: .semibold)).foregroundColor(C.bar)
-                                .frame(width: 84, height: 84)
-                                .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(C.controlBorder, lineWidth: 0.8)
-                                )
+                            Group {
+                                if importingPhotoCount > 0 {
+                                    ProgressView()
+                                } else {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 22, weight: .semibold)).foregroundColor(C.bar)
+                                }
+                            }
+                            .frame(width: 84, height: 84)
+                            .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(C.controlBorder, lineWidth: 0.8)
+                            )
                         }
+                        .disabled(importingPhotoCount > 0)
                         .accessibilityLabel("添加照片")
                     }
                 }

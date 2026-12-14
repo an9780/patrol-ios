@@ -17,7 +17,65 @@ struct Shift: Identifiable, Codable {
     var issuer: String? = nil
     var issuerID: String? = nil
     var issuedAt: String? = nil
-    var points: [Point] = []
+    var points: [Point] = [] {
+        didSet { _doneCount = points.reduce(0) { $0 + ($1.isDone ? 1 : 0) } }
+    }
+
+    private let cachedStartDate: Date?
+    private let cachedEndDate: Date?
+    private var _doneCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, start, end, resultId, serverStatus, isTemporary, content
+        case patrolType, workResult, issuer, issuerID, issuedAt, points
+    }
+
+    init(id: String, name: String, start: String, end: String, resultId: String,
+         serverStatus: String = "", isTemporary: Bool = false, content: String = "",
+         patrolType: String = "P", workResult: String = "",
+         issuer: String? = nil, issuerID: String? = nil, issuedAt: String? = nil,
+         points: [Point] = []) {
+        self.id = id
+        self.name = name
+        self.start = start
+        self.end = end
+        self.resultId = resultId
+        self.serverStatus = serverStatus
+        self.isTemporary = isTemporary
+        self.content = content
+        self.patrolType = patrolType
+        self.workResult = workResult
+        self.issuer = issuer
+        self.issuerID = issuerID
+        self.issuedAt = issuedAt
+        self.points = points
+        self._doneCount = points.reduce(0) { $0 + ($1.isDone ? 1 : 0) }
+        let parsedStart = Self.parseTime(start)
+        self.cachedStartDate = parsedStart
+        self.cachedEndDate = Self.resolveEndDate(start: parsedStart, endText: end)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(String.self, forKey: .id)
+        let name = try c.decode(String.self, forKey: .name)
+        let start = try c.decode(String.self, forKey: .start)
+        let end = try c.decode(String.self, forKey: .end)
+        let resultId = try c.decode(String.self, forKey: .resultId)
+        let serverStatus = try c.decodeIfPresent(String.self, forKey: .serverStatus) ?? ""
+        let isTemporary = try c.decodeIfPresent(Bool.self, forKey: .isTemporary) ?? false
+        let content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        let patrolType = try c.decodeIfPresent(String.self, forKey: .patrolType) ?? "P"
+        let workResult = try c.decodeIfPresent(String.self, forKey: .workResult) ?? ""
+        let issuer = try c.decodeIfPresent(String.self, forKey: .issuer)
+        let issuerID = try c.decodeIfPresent(String.self, forKey: .issuerID)
+        let issuedAt = try c.decodeIfPresent(String.self, forKey: .issuedAt)
+        let points = try c.decodeIfPresent([Point].self, forKey: .points) ?? []
+        self.init(id: id, name: name, start: start, end: end, resultId: resultId,
+                  serverStatus: serverStatus, isTemporary: isTemporary, content: content,
+                  patrolType: patrolType, workResult: workResult,
+                  issuer: issuer, issuerID: issuerID, issuedAt: issuedAt, points: points)
+    }
 
     var rangeText: String {
         let s = start.count >= 16 ? String(start.dropFirst(5).prefix(11)) : start
@@ -25,8 +83,8 @@ struct Shift: Identifiable, Codable {
         return "\(s) — \(e)"
     }
     var isSubmitted: Bool { serverStatus == "3" || serverStatus == "4" }
-    var allPointsDone: Bool { !points.isEmpty && doneCount == points.count }
-    var doneCount: Int { points.filter(\.isDone).count }
+    var allPointsDone: Bool { !points.isEmpty && _doneCount == points.count }
+    var doneCount: Int { _doneCount }
 
     enum Phase: String {
         case upcoming = "任务未开始"
@@ -38,31 +96,71 @@ struct Shift: Identifiable, Codable {
         case unknown = "状态待确认"
     }
 
-    private static let clock: DateFormatter = {
-        let formatter = DateFormatter()
+    private static let clock = LockedDateFormatter { formatter in
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return formatter
-    }()
-
-    private static let isoClock = ISO8601DateFormatter()
-
-    private static func parseTime(_ value: String) -> Date? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.contains("T"), let instant = isoClock.date(from: trimmed) {
-            return instant
-        }
-        let time = trimmed
-            .replacingOccurrences(of: "T", with: " ")
-            .replacingOccurrences(of: "/", with: "-")
-        return clock.date(from: time.count == 16 ? time + ":00" : String(time.prefix(19)))
     }
 
-    var startDate: Date? { Self.parseTime(start) }
+    private static let isoLock = NSLock()
+    private static let isoClock: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    private static let isoFractionalClock: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    nonisolated static func parseTime(_ value: String) -> Date? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("1900-01-01"),
+              !trimmed.hasPrefix("1970-01-01") else { return nil }
+        if trimmed.contains("T") {
+            let hasZone = trimmed.hasSuffix("Z") || trimmed.hasSuffix("z")
+                || trimmed.range(of: #"[+-]\d{2}:?\d{2}$"#, options: .regularExpression) != nil
+            if hasZone {
+                isoLock.lock()
+                let parsed = isoFractionalClock.date(from: trimmed) ?? isoClock.date(from: trimmed)
+                isoLock.unlock()
+                if let parsed { return parsed }
+            }
+        }
+        var normalized = trimmed
+            .replacingOccurrences(of: "T", with: " ")
+            .replacingOccurrences(of: "/", with: "-")
+        // 处理 "yyyy-MM-dd 24:00" / "yyyy-MM-dd 24:00:00" 跨零点结束时间
+        if normalized.count >= 16 {
+            let dayPart = String(normalized.prefix(10))
+            let timePart = String(normalized.dropFirst(11))
+            if timePart == "24:00" || timePart.hasPrefix("24:00:00") {
+                if let midnight = clock.date(from: dayPart + " 00:00:00") {
+                    return midnight.addingTimeInterval(86_400)
+                }
+            }
+        }
+        if normalized.count > 19 {
+            normalized = String(normalized.prefix(19))
+        }
+        return clock.date(from: normalized.count == 16 ? normalized + ":00" : normalized)
+    }
+
+    private nonisolated static func resolveEndDate(start: Date?, endText: String) -> Date? {
+        guard let rawEnd = parseTime(endText) else { return nil }
+        if let start, rawEnd <= start {
+            return rawEnd.addingTimeInterval(86_400)
+        }
+        return rawEnd
+    }
+
+    var startDate: Date? { cachedStartDate }
+    var endDate: Date? { cachedEndDate }
 
     func canAutomaticallySubmit(at now: Date) -> Bool {
-        guard let beginning = startDate, let ending = Self.parseTime(end) else { return false }
+        guard let beginning = startDate, let ending = endDate else { return false }
         return allPointsDone && beginning <= now && now < ending && phase(at: now) == .active
     }
 
@@ -70,7 +168,7 @@ struct Shift: Identifiable, Codable {
         if serverStatus == "3" { return .done }
         if serverStatus == "4" { return .partial }
         if serverStatus == "5" { return .unavailable }
-        if let ending = Self.parseTime(end), now >= ending { return .expired }
+        if let ending = endDate, now >= ending { return .expired }
         if let startDate { return now < startDate ? .upcoming : .active }
         return serverStatus == "2" || doneCount > 0 ? .active : .unknown
     }
@@ -95,7 +193,10 @@ struct Point: Identifiable, Codable {
     var finish: String
     var kind: String? = nil
 
-    var isDone: Bool { status == "3" }
+    var isDone: Bool {
+        let s = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s == "3" || s == "已巡检" || s == "已完成"
+    }
     var supportsTapCheckIn: Bool {
         kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "point" && !recordId.isEmpty
     }
@@ -103,13 +204,19 @@ struct Point: Identifiable, Codable {
         kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "equipment"
     }
     var timeText: String {
-        finish.count >= 16 ? String(finish.dropFirst(11).prefix(5)) : ""
+        let f = finish.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard f.count >= 16,
+              !f.hasPrefix("1900-01-01"),
+              !f.hasPrefix("1970-01-01") else { return "" }
+        let normalized = f.replacingOccurrences(of: "T", with: " ")
+        return String(normalized.dropFirst(11).prefix(5))
     }
     /// 已完成显示「时间 姓名」，未完成显示「暂未巡检」
     var dateLine: String {
         if isDone {
             let t = timeText
-            return t.isEmpty ? (worker.isEmpty ? "已巡检" : worker) : "\(t)  \(worker)"
+            if t.isEmpty { return worker.isEmpty ? "已巡检" : worker }
+            return worker.isEmpty ? t : "\(t)  \(worker)"
         }
         return "暂未巡检"
     }
@@ -171,9 +278,10 @@ final class PatrolStore: ObservableObject {
             UserDirectoryCache.shared.learn(from: taskRows)
             let userMap = UserDirectoryCache.shared.namesByID
             var out: [Shift] = []
+            var seenShiftIDs = Set<String>()
             for t in taskRows {
                 let rid = Net.str(t, "id")
-                guard !rid.isEmpty else { continue }
+                guard !rid.isEmpty, seenShiftIDs.insert(rid).inserted else { continue }
                 var s = Shift(id: rid,
                               name: Net.str(t, "name"),
                               start: Net.str(t, "startTime"),
@@ -214,15 +322,33 @@ final class PatrolStore: ObservableObject {
         guard let records = Net.objectRows(Net.dict(raw)["result"]) else {
             throw APIError.message("服务未返回点位列表")
         }
-        return records.map { d in
+        UserDirectoryCache.shared.learn(from: records)
+        let userMap = UserDirectoryCache.shared.namesByID
+        var seenPointIDs = Set<String>()
+        return records.compactMap { d in
+            let pid = Net.str(d, "id")
+            guard !pid.isEmpty, seenPointIDs.insert(pid).inserted else { return nil }
             let section = Net.str(d, "processSectionName")
             let record = Net.str(d, "recordId").trimmingCharacters(in: .whitespacesAndNewlines)
-            return Point(id: Net.str(d, "id"),
+            let rawWorkerName = PlantReadingValue.clean(Net.str(d, "workerName"))
+            let rawWorkerCaption = PlantReadingValue.clean(Net.str(d, "workerCaption"))
+            let rawWorkerID = PlantReadingValue.clean(Net.str(d, "workerId"))
+            let resolvedWorker: String = {
+                if !rawWorkerName.isEmpty { return rawWorkerName }
+                if !rawWorkerCaption.isEmpty { return rawWorkerCaption }
+                if let mapped = userMap[rawWorkerID], !mapped.isEmpty { return mapped }
+                if rawWorkerID == Net.shared.userid, !Net.shared.username.isEmpty { return Net.shared.username }
+                // 避免原始 32 位 UUID 直接裸露在点位卡片上
+                let stripped = rawWorkerID.replacingOccurrences(of: "-", with: "")
+                if stripped.count >= 24 && stripped.allSatisfy({ $0.isHexDigit }) { return "" }
+                return rawWorkerID
+            }()
+            return Point(id: pid,
                          recordId: ["null", "<null>"].contains(record.lowercased()) ? "" : record,
                          name: Net.str(d, "name"),
                          area: section.isEmpty ? Net.str(Net.dict(d["processSection"]), "name") : section,
                          status: Net.str(d, "status"),
-                         worker: Net.str(d, "workerId"),
+                         worker: resolvedWorker,
                          finish: Net.str(d, "finishDt"), kind: Net.str(d, "type"))
         }
     }
@@ -432,6 +558,7 @@ struct PatrolScreen: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var store: PatrolStore
     init(demonstration: Bool = false) {
         _store = StateObject(wrappedValue: PatrolStore(demonstration: demonstration))
@@ -644,10 +771,17 @@ struct PatrolScreen: View {
                           abs(value.translation.width) > abs(value.translation.height) else { return }
                     let projected = baseOffset + value.predictedEndTranslation.width * 0.45
                     let next = projected >= halfWidth * 0.5 ? 1 : 0
-                    withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
+                    if reduceMotion {
                         if tabIndex != next {
                             Haptics.selection()
                             tabIndex = next
+                        }
+                    } else {
+                        withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
+                            if tabIndex != next {
+                                Haptics.selection()
+                                tabIndex = next
+                            }
                         }
                     }
                 }
@@ -683,8 +817,8 @@ struct PatrolScreen: View {
                 .padding(inset)
             }
             .simultaneousGesture(dragSwitch)
-            .animation(.interactiveSpring(response: 0.24, dampingFraction: 0.86), value: tabIndex)
-            .animation(.interactiveSpring(response: 0.24, dampingFraction: 0.86), value: tabDragOffset == 0)
+            .animation(reduceMotion ? nil : .interactiveSpring(response: 0.24, dampingFraction: 0.86), value: tabIndex)
+            .animation(reduceMotion ? nil : .interactiveSpring(response: 0.24, dampingFraction: 0.86), value: tabDragOffset == 0)
         }
         .frame(height: 38)
     }
@@ -775,7 +909,7 @@ struct PatrolScreen: View {
         case .done: return C.doneText
         case .partial: return C.partialText
         case .expired: return C.expiredText
-        case .active: return colorScheme == .dark ? Color(hex: 0x6EA0FF) : C.bar
+        case .active: return C.barAccent
         default: return C.sub
         }
     }
@@ -787,13 +921,16 @@ struct PatrolDetailScreen: View {
     @EnvironmentObject var app: AppState
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var store: PatrolStore
     let shiftId: String
     @Environment(\.dismiss) private var dismiss
     @State private var showReport = false
     @State private var detailsError: String?
     @State private var loadingDetails = false
+    @State private var confirmLeaveWithFailedPhotos = false
 
     private struct PhotoReviewBatch: Identifiable {
         let id = UUID()
@@ -838,19 +975,25 @@ struct PatrolDetailScreen: View {
     var body: some View {
         let s = shift
         let displayedRemarks = (s?.workResult.isEmpty == false ? s?.workResult : nil) ?? draftRemarksPreview
+        let isLandscapeCompact = verticalSizeClass == .compact
         VStack(spacing: 0) {
-            // 蓝色渐变头部
+            // 蓝色渐变头部（横屏时将任务详情摘要移入滚动区，保证点位网格拥有充足可视高度）
             VStack(alignment: .leading, spacing: 0) {
                 AdaptiveGlassContainer(spacing: 8) {
                     HStack(spacing: 0) {
                         HeaderGlassCircleButton(systemName: "chevron.left", accessibilityLabel: "返回任务列表", fontSize: 16) {
-                            dismiss()
+                            if !failedUploadPhotos.isEmpty {
+                                confirmLeaveWithFailedPhotos = true
+                            } else {
+                                dismiss()
+                            }
                         }
                         .padding(.leading, 6)
                         .disabled(submittingShift || uploadingPhotos || importingPhotoCount > 0)
                         Spacer()
-                        Text("任务详情")
+                        Text(isLandscapeCompact ? (s?.name ?? "任务详情") : "任务详情")
                             .font(.system(size: 17.5, weight: .semibold)).foregroundColor(.white)
+                            .lineLimit(1)
                             .frame(minHeight: BlueHeader.standardHeight)
                             .accessibilityAddTraits(.isHeader)
                         Spacer()
@@ -858,61 +1001,10 @@ struct PatrolDetailScreen: View {
                     }
                 }
 
-                Text(s?.name ?? "")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(.white)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 20)
-                    .frame(minHeight: 26, alignment: .leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                Text("任务时间：" + (s?.rangeText ?? ""))
-                    .font(.system(size: 13).monospacedDigit())
-                    .foregroundColor(.white.opacity(0.84))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 20)
-                    .frame(minHeight: 20, alignment: .leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 3)
-
-                Text("内容：" + (s?.content.isEmpty == false ? (s?.content ?? "") : "生产巡检"))
-                    .font(.system(size: 14))
-                    .foregroundColor(.white.opacity(0.95))
-                    .padding(.horizontal, 20)
-                    .padding(.top, 2)
-                    .padding(.bottom, s == nil ? 20 : 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                if let s {
-                    HStack(spacing: 10) {
-                        TimelineView(.everyMinute) { clock in
-                            Text(s.phase(at: clock.date).rawValue)
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .liquidGlassVividHeader(in: Capsule(), interactive: false, fillOpacity: 0.18)
-                        }
-                        if !s.points.isEmpty {
-                            Text("已完成 \(s.doneCount) / \(s.points.count) 点位")
-                                .font(.caption.weight(.medium))
-                                .monospacedDigit()
-                                .foregroundColor(.white.opacity(0.92))
-                        }
-                        Spacer()
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 6)
-
-                    if !displayedRemarks.isEmpty {
-                        Text("备注：" + displayedRemarks)
-                            .font(.footnote)
-                            .foregroundColor(.white.opacity(0.92))
-                            .lineLimit(2)
-                            .padding(.horizontal, 20)
-                    }
-                    Spacer(minLength: 0).frame(height: 22)
+                if !isLandscapeCompact {
+                    shiftHeaderMetadata(shift: s, displayedRemarks: displayedRemarks)
+                } else {
+                    Spacer(minLength: 0).frame(height: 16)
                 }
             }
             .background(
@@ -921,25 +1013,48 @@ struct PatrolDetailScreen: View {
             )
 
             // 点位区（顶部圆角 14，深色/浅色自适应）
-            PullRefreshScrollView(refresh: { await loadDetails(quiet: !(s?.points.isEmpty ?? true)) }) {
+            PullRefreshScrollView(softEdges: .none, refresh: { await loadDetails(quiet: !(s?.points.isEmpty ?? true)) }) {
+                if isLandscapeCompact, let s {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            TimelineView(.everyMinute) { clock in
+                                StatusPill(text: s.phase(at: clock.date).rawValue, color: C.barAccent)
+                            }
+                            Text("任务时间：" + s.rangeText)
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(C.sub)
+                                .lineLimit(1)
+                        }
+                        if !displayedRemarks.isEmpty {
+                            Text("备注：" + displayedRemarks)
+                                .font(.caption)
+                                .foregroundColor(C.bodyText)
+                                .lineLimit(2)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                }
                 if let s, !s.points.isEmpty {
-                    let remaining = max(0, s.points.count - s.doneCount)
-                    let ratio = Double(s.doneCount) / Double(max(1, s.points.count))
+                    let doneCount = s.doneCount
+                    let remaining = max(0, s.points.count - doneCount)
+                    let ratio = Double(doneCount) / Double(max(1, s.points.count))
                     VStack(spacing: 6) {
                         HStack(spacing: 8) {
-                            Text(remaining == 0 ? "全部 \(s.points.count) 个点位已巡检完成" : "已完成 \(s.doneCount)/\(s.points.count) · 待检 \(remaining) 个")
+                            Text(remaining == 0 ? "全部 \(s.points.count) 个点位已巡检完成" : "已完成 \(doneCount)/\(s.points.count) · 待检 \(remaining) 个")
                                 .font(.caption.weight(.medium))
                                 .monospacedDigit()
                                 .foregroundStyle(remaining == 0 ? C.okGreen : C.sub)
                             Spacer()
-                            if (remaining > 0 && s.doneCount > 0) || showUncheckedOnly {
+                            if (remaining > 0 && doneCount > 0) || showUncheckedOnly {
                                 Button {
                                     Haptics.selection()
                                     showUncheckedOnly.toggle()
                                 } label: {
                                     Text(showUncheckedOnly ? "显示全部" : "仅看未检")
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(showUncheckedOnly ? .white : C.bar)
+                                        .foregroundStyle(showUncheckedOnly ? .white : C.barAccent)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 4)
                                         .liquidGlassChip(selected: showUncheckedOnly)
@@ -947,11 +1062,13 @@ struct PatrolDetailScreen: View {
                                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                             }
                         }
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(C.trackBg)
-                            Capsule()
-                                .fill(remaining == 0 ? C.okGreen : C.bar)
-                                .scaleEffect(x: CGFloat(max(0, min(1, ratio))), y: 1, anchor: .leading)
+                        GeometryReader { barGeo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(C.trackBg)
+                                Capsule()
+                                    .fill(remaining == 0 ? C.okGreen : C.bar)
+                                    .frame(width: max(ratio > 0 ? 6 : 0, barGeo.size.width * CGFloat(max(0, min(1, ratio)))))
+                            }
                         }
                         .frame(height: 4)
                         .accessibilityLabel("巡检进度")
@@ -962,7 +1079,10 @@ struct PatrolDetailScreen: View {
                     .padding(.bottom, 2)
                 }
                 if loadingDetails && (s?.points.isEmpty != false) {
-                    ProgressView().padding(.vertical, 28)
+                    ProgressView("正在读取巡检点…")
+                        .font(.footnote)
+                        .foregroundColor(C.sub)
+                        .padding(.vertical, 28)
                 } else if let error = detailsError {
                     EmptyHint(
                         text: "点位加载失败：\(error)",
@@ -1009,12 +1129,16 @@ struct PatrolDetailScreen: View {
         }
         .background(C.bg, ignoresSafeAreaEdges: .bottom)
         .hideSystemNavBar()
-        .navigationPopGuard(disableEdgePop: submittingShift || uploadingPhotos || importingPhotoCount > 0 || showRemarks)
+        .navigationPopGuard(disableEdgePop: submittingShift || uploadingPhotos || importingPhotoCount > 0 || showRemarks || !failedUploadPhotos.isEmpty)
         .onAppear {
             isVisible = true
             draftRemarksPreview = currentRemarks
         }
         .onDisappear { isVisible = false }
+        .onChange(of: app.foregroundRefresh) { _ in
+            guard isVisible, !store.demonstration else { return }
+            Task { await loadDetails(quiet: !(shift?.points.isEmpty ?? true)) }
+        }
         .task(id: shiftId) {
             draftRemarksPreview = currentRemarks
             if shift?.points.isEmpty != false {
@@ -1025,6 +1149,18 @@ struct PatrolDetailScreen: View {
         }
         .onChange(of: shift?.allPointsDone ?? false) { allDone in
             if allDone && showUncheckedOnly { showUncheckedOnly = false }
+        }
+        .background {
+            Color.clear.alert("仍有未上传的现场照片", isPresented: $confirmLeaveWithFailedPhotos) {
+                Button("留在此页", role: .cancel) { }
+                Button("仍要返回", role: .destructive) {
+                    failedUploadPhotos = []
+                    photoUploadError = nil
+                    dismiss()
+                }
+            } message: {
+                Text("当前还有 \(failedUploadPhotos.count) 张照片等待续传，现在返回将丢弃这些待传照片。")
+            }
         }
         .background {
             Color.clear.alert("确认提交巡检任务", isPresented: $confirmSubmission) {
@@ -1071,7 +1207,7 @@ struct PatrolDetailScreen: View {
                 presentPendingPhotoReviewIfReady()
             }) {
                 OrderedPhotoLibraryPicker(
-                    selectionLimit: 0,
+                    selectionLimit: 18,
                     quality: 0.72,
                     onStartImport: { count in importingPhotoCount = count },
                     onComplete: { picked in
@@ -1118,7 +1254,66 @@ struct PatrolDetailScreen: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.96)))
             }
         }
-        .animation(.easeInOut(duration: 0.18), value: showRemarks)
+    }
+
+    @ViewBuilder
+    private func shiftHeaderMetadata(shift s: Shift?, displayedRemarks: String) -> some View {
+        Text(s?.name ?? "")
+            .font(.system(size: 17, weight: .semibold))
+            .foregroundColor(.white)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 20)
+            .frame(minHeight: 26, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+        Text("任务时间：" + (s?.rangeText ?? ""))
+            .font(.system(size: 13).monospacedDigit())
+            .foregroundColor(.white.opacity(0.84))
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 20)
+            .frame(minHeight: 20, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 3)
+
+        Text("内容：" + (s?.content.isEmpty == false ? (s?.content ?? "") : "生产巡检"))
+            .font(.system(size: 14))
+            .foregroundColor(.white.opacity(0.95))
+            .padding(.horizontal, 20)
+            .padding(.top, 2)
+            .padding(.bottom, s == nil ? 20 : 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+        if let s {
+            HStack(spacing: 10) {
+                TimelineView(.everyMinute) { clock in
+                    Text(s.phase(at: clock.date).rawValue)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .liquidGlassVividHeader(in: Capsule(), interactive: false, fillOpacity: 0.18)
+                }
+                if !s.points.isEmpty {
+                    Text("已完成 \(s.doneCount) / \(s.points.count) 点位")
+                        .font(.caption.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundColor(.white.opacity(0.92))
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 6)
+
+            if !displayedRemarks.isEmpty {
+                Text("备注：" + displayedRemarks)
+                    .font(.footnote)
+                    .foregroundColor(.white.opacity(0.92))
+                    .lineLimit(2)
+                    .padding(.horizontal, 20)
+            }
+            Spacer(minLength: 0).frame(height: 22)
+        }
     }
 
     private func loadDetails(quiet: Bool = false) async {
@@ -1126,6 +1321,7 @@ struct PatrolDetailScreen: View {
             loadingDetails = true
         }
         detailsError = nil
+        pointErrors = [:]
         defer { loadingDetails = false }
         do { try await store.loadDetail(shiftId) }
         catch {
@@ -1182,6 +1378,8 @@ struct PatrolDetailScreen: View {
         do {
             try await store.submit(shiftID: shiftId, remarks: remarks, location: PatrolSubmissionLocation(),
                                    automatic: automatic)
+            TaskRemarksScreen.clearDraft(userID: Net.shared.userid, unit: app.unit, recordID: shiftId)
+            draftRemarksPreview = ""
             Haptics.success()
             app.patrolRevision += 1
             submissionMessage = "巡检任务提交成功"
@@ -1226,7 +1424,7 @@ struct PatrolDetailScreen: View {
                     if p.isDone {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(C.bar)
+                            .foregroundColor(C.barAccent)
                     } else if p.isEquipmentPoint {
                         Image(systemName: "wrench.and.screwdriver")
                             .font(.system(size: 12, weight: .semibold))
@@ -1263,7 +1461,7 @@ struct PatrolDetailScreen: View {
                     Text(submitting ? "正在打卡…" : (p.isDone ? doneFooter : (canCheckIn ? "待巡检" : pointStatus)))
                         .font(.system(size: 12, weight: p.isDone ? .medium : .regular))
                         .monospacedDigit()
-                        .foregroundColor(p.isDone ? C.bar : (p.isEquipmentPoint ? C.infoTeal : C.pointArea))
+                        .foregroundColor(p.isDone ? C.barAccent : (p.isEquipmentPoint ? C.infoTeal : C.pointArea))
                         .lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, minHeight: 22)
@@ -1357,7 +1555,7 @@ struct PatrolDetailScreen: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundColor(C.sub)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1424,8 +1622,12 @@ struct PatrolDetailScreen: View {
         let uploadedIDs = Set(result.uploadedDrafts.map(\.id))
         var mergedFailed = failedUploadPhotos.filter { !uploadedIDs.contains($0.id) }
         var existingFailedIDs = Set(mergedFailed.map(\.id))
-        for item in result.remaining where existingFailedIDs.insert(item.id).inserted {
-            mergedFailed.append(item.compactedForRetryQueue())
+        let newRemaining = result.remaining.filter { existingFailedIDs.insert($0.id).inserted }
+        if !newRemaining.isEmpty {
+            let compacted = await Task.detached(priority: .utility) {
+                newRemaining.map { $0.compactedForRetryQueue() }
+            }.value
+            mergedFailed.append(contentsOf: compacted)
         }
         failedUploadPhotos = mergedFailed
 
@@ -1435,12 +1637,12 @@ struct PatrolDetailScreen: View {
             if doneCount > 0 {
                 app.show("已上传 \(doneCount) 张，剩余 \(mergedFailed.count) 张可一键续传")
             } else {
-                app.show("照片上传失败，可一键重试")
+                app.show("照片上传失败，可一键重试", style: .error)
             }
         } else {
             photoUploadError = mergedFailed.isEmpty ? nil : previousUploadError
             Haptics.success()
-            app.show("已补充 \(result.uploadedDrafts.count) 张现场照片 ✓")
+            app.show("已补充 \(result.uploadedDrafts.count) 张现场照片", style: .success)
         }
     }
 
@@ -1466,8 +1668,7 @@ struct PatrolDetailScreen: View {
                                 patrolActionTools
                             }
                             .padding(.horizontal, 6)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 46)
+                            .frame(maxWidth: .infinity, minHeight: 46)
                             .liquidGlassChrome(in: Capsule(), interactive: false, shadowOpacity: 0.12)
 
                             AdaptiveSubmitButton(
@@ -1491,6 +1692,7 @@ struct PatrolDetailScreen: View {
                 .padding(.top, 4)
                 .padding(.bottom, 6)
             }
+            .floatingBottomFadeScrim()
         } else {
             // iOS 15–25: 经典全宽贴底磨砂工具栏（顶部 0.5pt 细分隔线 + 右侧圆角主按钮）
             VStack(spacing: 0) {
@@ -1532,19 +1734,11 @@ struct PatrolDetailScreen: View {
                     .accessibilityIdentifier("submit-patrol")
                 }
                 .padding(.horizontal, 12)
-                .frame(height: 58)
+                .padding(.vertical, 6)
+                .frame(minHeight: 58)
             }
-            .background {
-                if reduceTransparency {
-                    C.surface.ignoresSafeArea(edges: .bottom)
-                } else {
-                    ZStack {
-                        Rectangle().fill(.regularMaterial)
-                        Rectangle().fill(C.surface.opacity(colorScheme == .dark ? 0.68 : 0.50))
-                    }
-                    .ignoresSafeArea(edges: .bottom)
-                }
-            }
+            .legacyFrostedChromeSurface(in: Rectangle(), tintOpacity: colorScheme == .dark ? 0.68 : 0.50)
+            .ignoresSafeArea(edges: .bottom)
         }
     }
 
@@ -1608,7 +1802,10 @@ struct PatrolDetailScreen: View {
         let remarksSaved = !((shift?.workResult.isEmpty == false ? shift?.workResult : nil) ?? draftRemarksPreview)
             .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let shiftSubmitted = shift?.isSubmitted == true
-        Button { showRemarks = true } label: {
+        Button {
+            if reduceMotion { showRemarks = true }
+            else { withAnimation(.easeInOut(duration: 0.18)) { showRemarks = true } }
+        } label: {
             bottomItem(
                 remarksSaved ? "已有备注" : "填写备注",
                 systemName: remarksSaved ? "checkmark.square" : "square.and.pencil",
@@ -1620,8 +1817,8 @@ struct PatrolDetailScreen: View {
     }
 
     private func bottomItem(_ title: String, systemName: String, highlight: Bool = false, accentColor: Color? = nil) -> some View {
-        let iconColor = accentColor ?? (highlight ? C.bar : C.bodyText)
-        let textColor = accentColor ?? (highlight ? C.bar : C.sub)
+        let iconColor = accentColor ?? (highlight ? C.barAccent : C.bodyText)
+        let textColor = accentColor ?? (highlight ? C.barAccent : C.sub)
         return VStack(spacing: 2) {
             Image(systemName: systemName)
                 .font(.system(size: 16.5, weight: (highlight || accentColor != nil) ? .semibold : .medium))
@@ -1633,7 +1830,7 @@ struct PatrolDetailScreen: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, minHeight: 44)
         .contentShape(Capsule())
     }
 }

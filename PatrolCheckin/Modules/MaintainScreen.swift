@@ -117,15 +117,17 @@ final class MaintainStore: ObservableObject {
                 var seen = Set(rows.map(\.id))
                 rows.append(contentsOf: incoming.filter { seen.insert($0.id).inserted })
             } else {
+                var seen = Set<String>()
+                let unique = incoming.filter { seen.insert($0.id).inserted }
                 let now = Date()
-                rows = incoming
+                rows = unique
                 updatedAt = now
                 if Self.sharedCache.count >= 24 {
                     if let oldest = Self.sharedCache.min(by: { $0.value.updatedAt < $1.value.updatedAt })?.key {
                         Self.sharedCache.removeValue(forKey: oldest)
                     }
                 }
-                Self.sharedCache[Self.cacheKey(for: filterKey)] = CacheEntry(rows: incoming, updatedAt: now)
+                Self.sharedCache[Self.cacheKey(for: filterKey)] = CacheEntry(rows: unique, updatedAt: now)
             }
             page = requestedPage
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
@@ -215,7 +217,7 @@ struct MaintainScreen: View {
                     Spacer()
                     Button("重试") { Task { await reload(nextPage: store.lastFailedWasNextPage) } }
                         .font(.footnote.weight(.medium))
-                        .foregroundColor(C.bar)
+                        .foregroundColor(C.barAccent)
                 }
                 .padding(.horizontal, 14)
                 .padding(.bottom, 4)
@@ -244,7 +246,7 @@ struct MaintainScreen: View {
                             }
                             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                             .onAppear {
-                                if store.hasMore && !store.loading && r.id == store.rows.last?.id {
+                                if store.hasMore && !store.loading && store.error == nil && r.id == store.rows.last?.id {
                                     Task { await reload(nextPage: true) }
                                 }
                             }
@@ -275,8 +277,10 @@ struct MaintainScreen: View {
             Task { await userDirectory.ensureLoaded() }
             let key = "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)|\(app.maintainRevision)"
             if store.updatedAt != nil && store.error == nil && lastLoadedTaskKey == key { return }
-            lastLoadedTaskKey = key
             await reload()
+            if !Task.isCancelled && store.error == nil {
+                lastLoadedTaskKey = key
+            }
         }
     }
 
@@ -286,6 +290,9 @@ struct MaintainScreen: View {
         let issuerInfo = WorkOrderIssuerInfo(person: meta.issuer, time: meta.issuedAt)
         let primaryTitle = meta.orderTitle.isEmpty ? meta.plantName : meta.orderTitle
         let showPlantSubtitle = !meta.plantName.isEmpty && meta.plantName != primaryTitle && (app.orgUnits.count > 1 || app.isAggregateUnit)
+        let rawDue = MaintainOrderMeta.firstClean([Net.str(row.raw, "plannedenddt"), Net.str(row.raw, "endDate"), Net.str(row.raw, "endTime")])
+        let overdueDays: Int? = (meta.statusCode != "3" && !rawDue.isEmpty) ? WorkOrderIssuerInfo.overdueDays(deadlineRaw: rawDue) : nil
+        let waitDuration: String = (meta.statusCode != "3" && !meta.issuedAt.isEmpty) ? WorkOrderIssuerInfo.elapsedDurationText(from: meta.issuedAt) : ""
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
                 Text(primaryTitle)
@@ -301,14 +308,46 @@ struct MaintainScreen: View {
                     .padding(.top, 3)
                     .accessibilityHidden(true)
             }
-            if !meta.monthText.isEmpty || showPlantSubtitle {
+            if !meta.monthText.isEmpty || showPlantSubtitle || (overdueDays ?? 0) > 0 || !waitDuration.isEmpty {
                 HStack(spacing: 6) {
                     if !meta.monthText.isEmpty {
                         StatusPill(text: meta.monthText, color: C.barAccent)
                     }
+                    if let overdueDays, overdueDays > 0 {
+                        StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
+                    }
+                    if !waitDuration.isEmpty {
+                        Text("已等 \(waitDuration)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
                     if showPlantSubtitle {
                         Text(meta.plantName)
                             .font(.caption)
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            if !meta.planWindow.isEmpty || !meta.assignee.isEmpty || !meta.orderNo.isEmpty {
+                HStack(spacing: 8) {
+                    if !meta.planWindow.isEmpty {
+                        Text(meta.planWindow)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
+                    if !meta.assignee.isEmpty {
+                        Text("负责：\(meta.assignee)")
+                            .font(.caption2)
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if !meta.orderNo.isEmpty {
+                        Text(meta.orderNo)
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(C.sub)
                             .lineLimit(1)
                     }

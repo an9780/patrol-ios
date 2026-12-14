@@ -19,13 +19,13 @@ enum C {
         })
     }
 
-    static let bar = adaptive(light: 0x2748F1, dark: 0x3D6EF7)
+    static let bar = adaptive(light: 0x2748F1, dark: 0x2E5CE6)
     static let headerTop = adaptive(light: 0x2F56F6, dark: 0x19191B)
     static let headerBottom = adaptive(light: 0x2748F1, dark: 0x111111)
     static var headerGradient: LinearGradient {
         LinearGradient(colors: [headerTop, headerBottom], startPoint: .top, endPoint: .bottom)
     }
-    static let blue = adaptive(light: 0x419DE4, dark: 0x58B4F8)
+    static let blue = adaptive(light: 0x1668B8, dark: 0x58B4F8)
     static let gradStart = adaptive(light: 0x4C76F8, dark: 0x1E2026)
     static let gradEnd = adaptive(light: 0x2541EF, dark: 0x111111)
     static let bgUIColor = UIColor { traits in
@@ -37,12 +37,12 @@ enum C {
     static let pointUncom = surface
     static let pointCom = adaptive(light: 0xE2EDFB, dark: 0x1E2E48)
     static let pointArea = Color(uiColor: .secondaryLabel)
-    static let errorYellow = Color(hex: 0xFF8400)
-    static let grayText = Color(uiColor: .tertiaryLabel)
+    static let errorYellow = warnOrange
+    static let grayText = sub
     static let tabSel = bar
     static let tabUnsel = Color(uiColor: .secondaryLabel)
     static let doingBg = adaptive(light: 0xE5F0FF, dark: 0x1D2E4C)
-    static let tabTextGray = Color(uiColor: .tertiaryLabel)
+    static let tabTextGray = sub
     static let line = Color(uiColor: .separator)
     static let text = adaptive(light: 0x303133, dark: 0xE5E5EA)
     static let bodyText = adaptive(light: 0x454A54, dark: 0xD1D1D6)
@@ -56,19 +56,19 @@ enum C {
     static let cardHairline = adaptive(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.075, darkAlpha: 0.10)
     static let controlBorder = adaptive(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.13, darkAlpha: 0.16)
     static let trackBg = adaptive(light: 0xE5E5EA, dark: 0x2C2C2E)
-    static let mutedIcon = adaptive(light: 0x8E95A0, dark: 0x7A7A82)
+    static let mutedIcon = adaptive(light: 0x6B7280, dark: 0x909098)
     static let barAccent = adaptive(light: 0x2748F1, dark: 0x60A5FA)
     static let blueDark = headerBottom
-    // Semantic status accents (WCAG AA compliant in both sunlit Light & OLED Dark Mode)
-    static let okGreen = adaptive(light: 0x0B7A42, dark: 0x32D74B)
-    static let infoTeal = adaptive(light: 0x00776B, dark: 0x40C8E0)
-    static let warnOrange = adaptive(light: 0xB85D00, dark: 0xFF9F0A)
-    static let dangerRed = adaptive(light: 0xD92D20, dark: 0xFF453A)
+    // Semantic status accents (WCAG AA >= 4.5:1 on both C.surface & C.cardBg in Light and OLED Dark Mode)
+    static let okGreen = adaptive(light: 0x086837, dark: 0x32D74B)
+    static let infoTeal = adaptive(light: 0x00635A, dark: 0x40C8E0)
+    static let warnOrange = adaptive(light: 0x944700, dark: 0xFF9F0A)
+    static let dangerRed = adaptive(light: 0xB91C1C, dark: 0xFF746B)
     // Solid-badge fills guaranteed >= 4.9:1 with pure white foreground text in BOTH Light & Dark Mode
     static let okGreenSolid = adaptive(light: 0x0A703B, dark: 0x1E7E3E)
     static let warnOrangeSolid = adaptive(light: 0xB45309, dark: 0xA85507)
     static let dangerRedSolid = adaptive(light: 0xC02218, dark: 0xB82924)
-    static let doneText = adaptive(light: 0x247A8C, dark: 0x64D2FF)
+    static let doneText = adaptive(light: 0x166375, dark: 0x64D2FF)
     static let partialText = adaptive(light: 0x9A4B09, dark: 0xFFB340)
     static let expiredText = adaptive(light: 0xBB3947, dark: 0xFF6961)
     static let errorText = adaptive(light: 0xA82D3A, dark: 0xFF6961)
@@ -100,7 +100,7 @@ enum RootDestination: Identifiable {
     case pipelineLocation
     case video
     case productionBoard
-    case pointHistory(id: String, name: String, interval: DateInterval? = nil)
+    case pointHistory(id: String, name: String, interval: DateInterval? = nil, unit: String = "")
     case about
     case knowledge
     case changePwd
@@ -119,7 +119,7 @@ enum RootDestination: Identifiable {
         case .pipelineLocation: return "pipelineLocation"
         case .video: return "video"
         case .productionBoard: return "productionBoard"
-        case let .pointHistory(id, name, _): return "pointHistory:\(id):\(name)"
+        case let .pointHistory(id, name, _, _): return "pointHistory:\(id):\(name)"
         case .about: return "about"
         case .knowledge: return "knowledge"
         case .changePwd: return "changePwd"
@@ -162,8 +162,12 @@ struct TabScopedPoller<Key: Equatable>: View {
                     await action()
                 }
                 while !Task.isCancelled {
-                    do { try await Task.sleep(nanoseconds: intervalSeconds * 1_000_000_000) } catch { return }
+                    let info = ProcessInfo.processInfo
+                    let throttle = info.isLowPowerModeEnabled || info.thermalState == .serious || info.thermalState == .critical
+                    let effectiveInterval = throttle ? max(intervalSeconds * 3, 90) : intervalSeconds
+                    do { try await Task.sleep(nanoseconds: effectiveInterval * 1_000_000_000) } catch { return }
                     guard !Task.isCancelled else { return }
+                    if FloatingCameraPIPManager.shared.returnTarget != nil { continue }
                     await action()
                 }
             }
@@ -196,9 +200,9 @@ final class ToastCenter: ObservableObject {
         static func infer(from text: String) -> Style {
             let errorKeys = ["失败", "错误", "无法", "超时", "无效", "过期", "失效", "不能", "超出", "拒绝"]
             if errorKeys.contains(where: { text.contains($0) }) { return .error }
-            let warnKeys = ["请先", "请填写", "请选择", "请输入", "尚未", "暂无", "未找到", "不可"]
+            let warnKeys = ["请先", "请填写", "请选择", "请输入", "尚未", "暂无", "未找到", "不可", "未能", "权限已关闭", "未开启", "请前往设置"]
             if warnKeys.contains(where: { text.contains($0) }) { return .warning }
-            let successKeys = ["成功", "已完成", "已保存", "已复制", "已清理", "已提交", "已删除", "已确认", "已上报", "已发送", "已更新", "已关闭", "已开启", "已收藏", "已取消"]
+            let successKeys = ["成功", "已完成", "已保存", "已复制", "已清理", "已提交", "已删除", "已确认", "已上报", "已发送", "已更新", "已关闭", "已开启", "已收藏", "已取消", "已恢复", "已补充", "已生成", "已领取", "已转派", "已修改", "已添加"]
             if successKeys.contains(where: { text.contains($0) }) { return .success }
             return .info
         }
@@ -246,12 +250,16 @@ final class AppState: ObservableObject {
     }
 
     func pushRoot(_ destination: RootDestination) {
+        if tabRouter.rootDestination?.id == destination.id { return }
         tabRouter.rootDestination = destination
     }
 
     func pushRootView<V: View>(@ViewBuilder _ content: @escaping () -> V) {
         tabRouter.rootDestination = .custom(id: UUID(), build: { AnyView(content()) })
     }
+
+    @Published private(set) var sessionNonce = UUID()
+    private(set) var hasFreshPlantsInSession = false
 
     @Published var loggedIn = false
     @Published var caption = ""
@@ -316,6 +324,7 @@ final class AppState: ObservableObject {
             || ProcessInfo.processInfo.arguments.contains("--camera-playback-test")
         if !isUITest, let saved = PersistedSession.load() {
             Net.shared.restorePersistedSession(saved)
+            AlarmHiddenStore.shared.syncNamespaceIfNeeded()
             user = saved.user
             unit = saved.unit
             caption = saved.caption
@@ -336,21 +345,63 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func handleExpiredSession() {
+    private func resetSession(sendServerLogout: Bool, expiredMessage: String?) {
+        let previousUserID = Net.shared.userid
         attemptedAutoLogin = true
+        hasFreshPlantsInSession = false
         loadPlantsTask?.cancel()
         loadPlantsTask = nil
         loadPlantsRequestID = UUID()
         loadingPlants = false
+
+        // 1. 先停媒体、释放常亮与横屏锁定
+        UIApplication.shared.isIdleTimerDisabled = false
         FloatingCameraPIPManager.shared.clearAll()
-        VideoCatalogScreen.clearSessionCaches()
         AppOrientationDelegate.returnToPortrait()
+
+        // 2. 先清空认证态（确保 Net.shared.userid/token 先置空，再清各类用户隔离缓存）
+        if sendServerLogout {
+            setAutoLogin(false)
+            if !previousUserID.isEmpty {
+                UserDefaults.standard.removeObject(forKey: Self.orgUnitsCacheKey(userid: previousUserID))
+            }
+            toastCenter.item = nil
+        }
+        PersistedSession.clear()
+        if sendServerLogout {
+            Net.shared.endSession()
+        } else {
+            Net.shared.clear()
+        }
+
+        // 3. 彻底清空所有跨账号单例缓存、磁盘附件与动检事件
+        VideoCatalogScreen.clearSessionCaches()
+        CameraMotionEventStore.shared.resetForNewSession(clearDisk: sendServerLogout)
+        AttachmentMediaCache.shared.clearAllCache()
         UserDirectoryCache.shared.resetForNewSession()
+        SCADALimitStore.shared.resetForNewSession()
+        AlarmHiddenStore.shared.syncNamespaceIfNeeded()
         FaultReportSectionCache.shared.clear()
         ScheduleOptionsCache.shared.clear()
-        PersistedSession.clear()
-        Net.shared.clear()
-        AlarmHiddenStore.shared.syncNamespaceIfNeeded()
+        MaintainStore.clearCache()
+        if sendServerLogout {
+            KnowledgeOfflineCache.clear(forServer: Net.server, userID: previousUserID)
+            if !previousUserID.isEmpty {
+                let homePrefixes = [
+                    "com.patrol.checkin.homeSummary.",
+                    "com.patrol.checkin.homeReadings.",
+                    "com.patrol.checkin.aggregateOverview."
+                ]
+                let defaults = UserDefaults.standard
+                for key in defaults.dictionaryRepresentation().keys {
+                    if homePrefixes.contains(where: { key.hasPrefix($0) }) && key.contains(previousUserID) {
+                        defaults.removeObject(forKey: key)
+                    }
+                }
+            }
+        }
+
+        // 4. 重置导航与全局状态
         tabRouter.rootDestination = nil
         tab = 0
         unit = ""
@@ -360,8 +411,13 @@ final class AppState: ObservableObject {
         plantError = nil
         totalLoginHours = ""
         lastLogin = ""
+        sessionNonce = UUID()
+        sessionExpiredMessage = expiredMessage
         loggedIn = false
-        sessionExpiredMessage = "登录会话已过期，请重新登录"
+    }
+
+    private func handleExpiredSession() {
+        resetSession(sendServerLogout: false, expiredMessage: "登录会话已过期，请重新登录")
         Haptics.warning()
         show("登录会话已过期，请重新登录", style: .warning)
     }
@@ -428,6 +484,7 @@ final class AppState: ObservableObject {
         rememberPassword = hasSaved
         UserDefaults.standard.set(hasSaved, forKey: "rememberPassword")
         user = account
+        sessionExpiredMessage = nil
         setAutoLogin(false)
     }
 
@@ -439,13 +496,18 @@ final class AppState: ObservableObject {
     }
 
     func passwordDidChange(_ password: String) {
-        Net.shared.updateSessionPassword(password, for: user)
-        PersistedSession.updatePassword(password, for: user)
-        if rememberPassword && !RememberedLogin.save(user: user, password: password) {
-            RememberedLogin.clear(user: user)
-            setAutoLogin(false)
-            show("新密码未能保存到钥匙串。")
+        let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        Net.shared.updateSessionPassword(password, for: trimmed)
+        if rememberPassword {
+            if !RememberedLogin.save(user: trimmed, password: password) {
+                RememberedLogin.clear(user: trimmed)
+                setAutoLogin(false)
+                show("新密码未能保存到钥匙串。", style: .warning)
+            }
+        } else {
+            RememberedLogin.clear(user: trimmed)
         }
+        Task { await Net.shared.refreshSessionAfterPasswordChange() }
     }
 
     func loginOnLaunch(password: String) async {
@@ -470,15 +532,23 @@ final class AppState: ObservableObject {
         plantError = nil
         do {
             let r = try await Net.shared.login(user: account, password: password)
+            UserDirectoryCache.shared.resetForNewSession()
+            SCADALimitStore.shared.resetForNewSession()
             AlarmHiddenStore.shared.syncNamespaceIfNeeded()
             await loadPlants(force: true)
+            try Task.checkCancellation()
+            guard !Net.shared.token.isEmpty, Net.shared.userid == r.userid else { return }
             let initialUnitID = OrgUnit.defaultUnit(in: orgUnits, bizid: r.bizid)?.id
                 ?? plants.first(where: { $0.id == r.bizid })?.id
                 ?? plants.first?.id
                 ?? (r.bizid.isEmpty ? nil : r.bizid)
             guard let initialUnitID else {
-                Net.shared.clear()
-                throw APIError.message("账号未返回所属单位，请联系管理员核对角色。")
+                let reason = plantError ?? "账号未返回所属单位，请联系管理员核对角色。"
+                orgUnits = []
+                plants = []
+                Net.shared.endSession()
+                AlarmHiddenStore.shared.syncNamespaceIfNeeded()
+                throw APIError.message(reason)
             }
             unit = initialUnitID
             date = AppState.today()
@@ -489,7 +559,7 @@ final class AppState: ObservableObject {
                 if !RememberedLogin.save(user: account, password: password) {
                     RememberedLogin.clear(user: account)
                     setAutoLogin(false)
-                    show("登录成功，密码未能保存到钥匙串。")
+                    show("登录成功，密码未能保存到钥匙串。", style: .warning)
                 }
             } else {
                 RememberedLogin.clear(user: account)
@@ -502,7 +572,7 @@ final class AppState: ObservableObject {
             PersistedSession.save(PersistedSession(
                 server: Net.server,
                 user: account,
-                password: password,
+                password: "",
                 token: r.token,
                 userid: r.userid,
                 caption: r.caption,
@@ -512,6 +582,7 @@ final class AppState: ObservableObject {
                 totalLoginHours: r.totalLoginHours,
                 lastLogin: r.lastLogin
             ))
+            sessionNonce = UUID()
             Haptics.success()
             loggedIn = true
         } catch {
@@ -557,6 +628,7 @@ final class AppState: ObservableObject {
                     if !unitStillValid, let fallback = OrgUnit.defaultUnit(in: parsedTree, bizid: Net.shared.bizid) {
                         self.unit = fallback.id
                     }
+                    self.hasFreshPlantsInSession = true
                 }
                 if self.orgUnits.isEmpty && self.plants.isEmpty { self.plantError = "暂无可选厂区" }
             } catch {
@@ -570,51 +642,30 @@ final class AppState: ObservableObject {
     }
 
     func logout() {
-        attemptedAutoLogin = true
-        loadPlantsTask?.cancel()
-        loadPlantsTask = nil
-        loadPlantsRequestID = UUID()
-        loadingPlants = false
-        setAutoLogin(false)
-        FloatingCameraPIPManager.shared.clearAll()
-        VideoCatalogScreen.clearSessionCaches()
-        AppOrientationDelegate.returnToPortrait()
-        UserDirectoryCache.shared.resetForNewSession()
-        FaultReportSectionCache.shared.clear()
-        ScheduleOptionsCache.shared.clear()
-        if !Net.shared.userid.isEmpty {
-            UserDefaults.standard.removeObject(forKey: Self.orgUnitsCacheKey(userid: Net.shared.userid))
-        }
-        PersistedSession.clear()
-        tabRouter.rootDestination = nil
-        tab = 0
-        unit = ""
-        caption = ""
-        orgUnits = []
-        plants = []
-        plantError = nil
-        totalLoginHours = ""
-        lastLogin = ""
-        Net.shared.endSession()
-        AlarmHiddenStore.shared.syncNamespaceIfNeeded()
-        sessionExpiredMessage = nil
-        loggedIn = false
+        resetSession(sendServerLogout: true, expiredMessage: nil)
     }
 }
 
 // MARK: - 屏幕方向控制（默认全 App 竖屏，仅监控全屏允许横屏）
 
+@MainActor
 final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
     static var orientationMask: UIInterfaceOrientationMask = .portrait
-    private static var landscapeWidenWork: DispatchWorkItem?
-    private static var geometryRetryWork: DispatchWorkItem?
+    private static var landscapeWidenTask: Task<Void, Never>?
+    private static var geometryRetryTask: Task<Void, Never>?
 
     func application(_ application: UIApplication,
                      supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         Self.orientationMask
     }
 
-    @MainActor
+    func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
+        AttachmentMediaCache.shared.clearMemoryCache()
+        VideoCatalogScreen.clearMemoryCaches()
+        CameraMotionEventStore.shared.clearMemoryCache()
+        URLCache.shared.removeAllCachedResponses()
+    }
+
     static var isAnySceneLandscape: Bool {
         for scene in UIApplication.shared.connectedScenes {
             if let windowScene = scene as? UIWindowScene {
@@ -628,34 +679,30 @@ final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
         return false
     }
 
-    @MainActor
     static func enterLandscape() {
-        landscapeWidenWork?.cancel()
+        landscapeWidenTask?.cancel()
         // Respect physical device hold side: UIDevice.landscapeRight corresponds to UIInterfaceOrientation.landscapeLeft.
         let preferLeft = UIDevice.current.orientation == .landscapeRight
         let initialMask: UIInterfaceOrientationMask = preferLeft ? .landscapeLeft : .landscapeRight
         let initialTarget: UIInterfaceOrientation = preferLeft ? .landscapeLeft : .landscapeRight
         setOrientation(initialMask, rotateTo: initialTarget)
-        // Rotate deterministically first, then allow either landscape side so the Home Indicator
-        // always sits naturally at the bottom edge of the landscape screen.
-        let work = DispatchWorkItem {
-            guard orientationMask == initialMask else { return }
+        landscapeWidenTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 420_000_000)
+            guard !Task.isCancelled, orientationMask == initialMask else { return }
             orientationMask = [.landscapeLeft, .landscapeRight]
             refreshSupportedOrientations()
         }
-        landscapeWidenWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: work)
     }
 
-    @MainActor
     static func returnToPortrait() {
-        landscapeWidenWork?.cancel()
-        landscapeWidenWork = nil
+        landscapeWidenTask?.cancel()
+        landscapeWidenTask = nil
+        geometryRetryTask?.cancel()
+        geometryRetryTask = nil
         guard orientationMask != .portrait || isAnySceneLandscape else { return }
         setOrientation(.portrait, rotateTo: .portrait)
     }
 
-    @MainActor
     private static func refreshSupportedOrientations() {
         if #available(iOS 16.0, *) {
             for scene in UIApplication.shared.connectedScenes {
@@ -672,29 +719,25 @@ final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
         }
     }
 
-    @MainActor
-    static func setOrientation(_ mask: UIInterfaceOrientationMask, rotateTo target: UIInterfaceOrientation, allowRetry: Bool = true) {
-        geometryRetryWork?.cancel()
-        geometryRetryWork = nil
+    static func setOrientation(_ mask: UIInterfaceOrientationMask, rotateTo target: UIInterfaceOrientation, retriesRemaining: Int = 3) {
+        geometryRetryTask?.cancel()
+        geometryRetryTask = nil
         orientationMask = mask
         if #available(iOS 16.0, *) {
             refreshSupportedOrientations()
             for scene in UIApplication.shared.connectedScenes {
                 if let windowScene = scene as? UIWindowScene {
-                    windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
-                        guard allowRetry else { return }
-                        // Mid-transition modal presentations can briefly reject geometry updates; retry once after settle.
-                        DispatchQueue.main.async {
+                    windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in
+                        guard retriesRemaining > 0 else { return }
+                        Task { @MainActor in
                             guard Self.orientationMask == mask else { return }
-                            let retry = DispatchWorkItem {
-                                guard Self.orientationMask == mask else { return }
-                                Self.setOrientation(mask, rotateTo: target, allowRetry: false)
+                            Self.geometryRetryTask?.cancel()
+                            Self.geometryRetryTask = Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 250_000_000)
+                                guard !Task.isCancelled, Self.orientationMask == mask else { return }
+                                Self.setOrientation(mask, rotateTo: target, retriesRemaining: retriesRemaining - 1)
                             }
-                            Self.geometryRetryWork?.cancel()
-                            Self.geometryRetryWork = retry
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: retry)
                         }
-                        _ = error
                     }
                 }
             }
@@ -705,7 +748,7 @@ final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
-// MARK: - 全局 ProMotion 120Hz 高刷引擎（交互/滚动/动画自动锁 120Hz，静止自动降频省电）
+// MARK: - 全局 ProMotion 120Hz 高刷引擎（仅滑动/拖拽期间短时锁定 120Hz，低电量/发热/静止立即降频省电）
 
 private final class ProMotionTouchObserverGesture: UIGestureRecognizer, UIGestureRecognizerDelegate {
     override init(target: Any?, action: Selector?) {
@@ -717,17 +760,11 @@ private final class ProMotionTouchObserverGesture: UIGestureRecognizer, UIGestur
         delegate = self
     }
 
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        // Keep state `.possible` during active touch so UIKit continues delivering touchesMoved & touchesEnded!
-        ProMotion120Hz.shared.boost(duration: 1.3)
-    }
-
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        ProMotion120Hz.shared.boost(duration: 1.3)
+        ProMotion120Hz.shared.boost(duration: 0.45)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        ProMotion120Hz.shared.boost(duration: 1.0)
         let allFinished = event.allTouches?.allSatisfy { $0.phase == .ended || $0.phase == .cancelled } ?? true
         if allFinished {
             state = .failed
@@ -774,6 +811,11 @@ final class ProMotion120Hz: NSObject {
         super.init()
     }
 
+    private var shouldThrottleForPowerOrThermal: Bool {
+        let info = ProcessInfo.processInfo
+        return info.isLowPowerModeEnabled || info.thermalState == .serious || info.thermalState == .critical
+    }
+
     private func refreshHardwareMaxFPS() {
         var best = 60
         for scene in UIApplication.shared.connectedScenes {
@@ -791,24 +833,20 @@ final class ProMotion120Hz: NSObject {
             return
         }
         installed = true
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleWindowDidBecomeKey),
-            name: UIWindow.didBecomeKeyNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleDidEnterBackground),
-            name: UIApplication.didEnterBackgroundNotification,
-            object: nil
-        )
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(handleWindowDidBecomeKey), name: UIWindow.didBecomeKeyNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handlePauseNotification), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handlePauseNotification), name: UIApplication.willResignActiveNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handlePowerOrThermalChange), name: .NSProcessInfoPowerStateDidChange, object: nil)
+        nc.addObserver(self, selector: #selector(handlePowerOrThermalChange), name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
         attachToCurrentWindows()
-        boost(duration: 1.2)
     }
 
-    func boost(duration: TimeInterval = 1.2) {
-        guard cachedMaxFPS > 60 else { return }
+    func boost(duration: TimeInterval = 0.6) {
+        guard cachedMaxFPS > 60, !shouldThrottleForPowerOrThermal else {
+            pauseNow()
+            return
+        }
         ensureDisplayLink()
         let target = CACurrentMediaTime() + max(0.25, duration)
         if target > boostUntil { boostUntil = target }
@@ -824,7 +862,7 @@ final class ProMotion120Hz: NSObject {
         guard displayLink == nil, cachedMaxFPS > 60 else { return }
         let link = CADisplayLink(target: self, selector: #selector(handleTick(_:)))
         let maxFPS = Float(cachedMaxFPS)
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(80, maxFPS), maximum: maxFPS, preferred: maxFPS)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maxFPS), maximum: maxFPS, preferred: maxFPS)
         link.isPaused = true
         link.add(to: .main, forMode: .common)
         displayLink = link
@@ -847,12 +885,18 @@ final class ProMotion120Hz: NSObject {
         attachToCurrentWindows()
     }
 
-    @objc private func handleDidEnterBackground() {
+    @objc private func handlePauseNotification() {
         pauseNow()
     }
 
+    @objc private func handlePowerOrThermalChange() {
+        if shouldThrottleForPowerOrThermal {
+            pauseNow()
+        }
+    }
+
     @objc private func handleTick(_ link: CADisplayLink) {
-        if CACurrentMediaTime() >= boostUntil {
+        if CACurrentMediaTime() >= boostUntil || shouldThrottleForPowerOrThermal {
             link.isPaused = true
         }
     }
@@ -866,9 +910,11 @@ struct PatrolCheckinApp: App {
 
     init() {
         // iOS 15 lacks `.scrollDismissesKeyboard(.interactively)` and `.scrollContentBackground(.hidden)`.
-        // Configure UIKit appearances once at launch so iOS 15 users get native drag-to-dismiss and clean editors.
+        // Configure UIKit appearances once at launch, keeping `UITextView.keyboardDismissMode = .none` so
+        // scrolling inside multi-line TextEditors never dismisses the keyboard!
         if #unavailable(iOS 16.0) {
             UIScrollView.appearance().keyboardDismissMode = .onDrag
+            UITextView.appearance().keyboardDismissMode = .none
             UITextView.appearance().backgroundColor = .clear
             UITableView.appearance().backgroundColor = .clear
         }
@@ -888,7 +934,7 @@ struct PatrolCheckinApp: App {
             UITabBar.appearance().scrollEdgeAppearance = tabAppearance
             UITabBar.appearance().tintColor = UIColor { traits in
                 traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 0x3D/255, green: 0x6E/255, blue: 0xF7/255, alpha: 1)
+                    ? UIColor(red: 0x60/255, green: 0xA5/255, blue: 0xFA/255, alpha: 1)
                     : UIColor(red: 0x27/255, green: 0x48/255, blue: 0xF1/255, alpha: 1)
             }
         }
@@ -964,6 +1010,7 @@ struct RootView: View {
         ZStack {
             if app.loggedIn {
                 MainTabView(tabRouter: app.tabRouter)
+                    .id(app.sessionNonce)
                     .environmentObject(app)
                     .preferredColorScheme(preferredAppearance)
                     .transition(.opacity)
@@ -975,8 +1022,12 @@ struct RootView: View {
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: app.loggedIn)
         .overlay(alignment: .bottom) {
-            ToastOverlay(toastCenter: app.toastCenter, loggedIn: app.loggedIn)
-                .preferredColorScheme(app.loggedIn ? preferredAppearance : .dark)
+            if app.loggedIn {
+                ToastOverlay(toastCenter: app.toastCenter, loggedIn: true)
+            } else {
+                ToastOverlay(toastCenter: app.toastCenter, loggedIn: false)
+                    .environment(\.colorScheme, .dark)
+            }
         }
         .onAppear {
             ProMotion120Hz.shared.installIfNeeded()
@@ -985,14 +1036,27 @@ struct RootView: View {
         .onChange(of: appearanceModeRaw) { _ in
             applyWindowAppearance()
         }
-        .onChange(of: app.loggedIn) { _ in
+        .onChange(of: app.loggedIn) { isLoggedIn in
+            if !isLoggedIn {
+                foregroundResumeTask?.cancel()
+                foregroundResumeTask = nil
+            }
             applyWindowAppearance()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            let today = AppState.today()
+            if app.date != today {
+                app.date = today
+                if app.loggedIn { app.refreshAfterReturningToForeground() }
+            }
         }
         .onChange(of: scenePhase) { phase in
             if phase == .background {
                 backgroundedAt = Date()
                 foregroundResumeTask?.cancel()
                 ProMotion120Hz.shared.pauseNow()
+                VideoCatalogScreen.clearPrefetchedStreamURLs()
+                CameraMP4Recorder.cleanupStaleTempFiles(olderThanSeconds: 900)
             } else if phase == .active {
                 ProMotion120Hz.shared.installIfNeeded()
                 if let bgAt = backgroundedAt {
@@ -1005,8 +1069,8 @@ struct RootView: View {
                         foregroundResumeTask = Task { @MainActor in
                             try? await Task.sleep(nanoseconds: 250_000_000)
                             guard !Task.isCancelled else { return }
-                            if elapsed >= 600 && app.loggedIn {
-                                await Net.shared.ensureSessionFreshAfterIdle()
+                            if elapsed >= 300 && app.loggedIn {
+                                await Net.shared.ensureSessionFreshAfterIdle(minIdleSeconds: 300)
                             }
                             guard !Task.isCancelled else { return }
                             app.refreshAfterReturningToForeground()
@@ -1022,6 +1086,7 @@ private struct ToastOverlay: View {
     @ObservedObject var toastCenter: ToastCenter
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     let loggedIn: Bool
 
     var body: some View {
@@ -1038,6 +1103,7 @@ private struct ToastOverlay: View {
     }
 
     private var toastBottomPadding: CGFloat {
+        if verticalSizeClass == .compact { return 18 }
         if #available(iOS 26.0, *) {
             return loggedIn ? 94 : 42
         } else {
@@ -1068,19 +1134,13 @@ private struct ToastOverlay: View {
         } else {
             row
                 .foregroundStyle(.white)
-                .background {
-                    if reduceTransparency {
-                        shape.fill(Color(white: 0.16))
-                            .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
-                    } else {
-                        ZStack {
-                            shape.fill(.ultraThinMaterial).environment(\.colorScheme, .dark)
-                            shape.fill(Color.black.opacity(0.68))
-                        }
-                        .shadow(color: .black.opacity(0.20), radius: 12, y: 4)
-                    }
-                }
-                .overlay(shape.strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6))
+                .liquidGlassMedia(
+                    in: shape,
+                    tint: Color.black.opacity(reduceTransparency ? 0.88 : 0.68),
+                    interactive: false,
+                    fallbackFill: Color(white: 0.16)
+                )
+                .shadow(color: .black.opacity(0.20), radius: 12, y: 4)
         }
     }
 }
@@ -1091,6 +1151,7 @@ struct LoginView: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var password = ""
     @State private var passwordFromKeychain = false
     @State private var showPassword = false
@@ -1169,8 +1230,12 @@ struct LoginView: View {
                 .dismissKeyboardOnDrag()
                 .onChange(of: focusedField) { field in
                     if field != nil {
-                        withAnimation(.easeOut(duration: 0.2)) {
+                        if reduceMotion {
                             proxy.scrollTo("login-form-anchor", anchor: .center)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo("login-form-anchor", anchor: .center)
+                            }
                         }
                     }
                 }
@@ -1178,10 +1243,15 @@ struct LoginView: View {
         }
         .keyboardDoneToolbar()
         .overlay(alignment: .topTrailing) {
-            HeaderGlassCircleButton(systemName: "gearshape", accessibilityLabel: "设置", fontSize: 16) {
+            HeaderGlassCircleButton(
+                systemName: "gearshape",
+                accessibilityLabel: "设置",
+                fontSize: 16,
+                forceVividBackdrop: true
+            ) {
                 showSettings = true
             }
-            .padding(.top, 8)
+            .padding(.top, isCompactHeight ? 2 : 8)
             .padding(.trailing, 12)
         }
         .background {
@@ -1223,7 +1293,7 @@ struct LoginView: View {
 
     @ViewBuilder
     private var settingsSheetContent: some View {
-        let baseSheet = StackNavigation {
+        let baseSheet = StackNavigation(lightStatusBar: false) {
             List {
                 Section(
                     header: Text("服务器环境"),
@@ -1243,6 +1313,7 @@ struct LoginView: View {
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
                         }
                     }
                     .listRowBackground(C.surface)
@@ -1387,23 +1458,25 @@ struct LoginView: View {
                     Task { await app.login(password: password) }
                 }
 
-                Button {
-                    let wasFocused = focusedField == .password
-                    showPassword.toggle()
-                    if wasFocused {
-                        DispatchQueue.main.async { focusedField = .password }
+                if !passwordFromKeychain {
+                    Button {
+                        let wasFocused = focusedField == .password
+                        showPassword.toggle()
+                        if wasFocused {
+                            DispatchQueue.main.async { focusedField = .password }
+                        }
+                    } label: {
+                        Image(systemName: showPassword ? "eye.slash" : "eye")
+                            .foregroundStyle(.white.opacity(0.85))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
-                } label: {
-                    Image(systemName: showPassword ? "eye.slash" : "eye")
-                        .foregroundStyle(.white.opacity(0.85))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(showPassword ? "隐藏密码" : "显示密码")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(showPassword ? "隐藏密码" : "显示密码")
             }
 
-            if dynamicTypeSize.isAccessibilitySize {
+            if dynamicTypeSize >= .xxLarge {
                 VStack(alignment: .leading, spacing: 0) {
                     rememberPasswordOption
                     autoLoginOption
@@ -1478,8 +1551,8 @@ struct LoginView: View {
     private func loginOption(_ title: String, checked: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: checked ? "checkmark.square.fill" : "square")
-                .font(.system(size: 14))
-                .foregroundColor(.white.opacity(checked ? 1 : 0.85))
+                .font(.subheadline)
+                .foregroundColor(.white.opacity(checked ? 1 : 0.88))
                 .frame(minHeight: 44)
         }
         .buttonStyle(.plain)
@@ -1489,17 +1562,28 @@ struct LoginView: View {
 }
 
 private struct LabeledContentRowView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let label: String
     let value: String
     var body: some View {
-        HStack(spacing: 8) {
-            Text(label).foregroundStyle(C.text)
-            Spacer(minLength: 8)
-            Text(value)
-                .font(.subheadline.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(label).foregroundStyle(C.text)
+                Text(value)
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            HStack(spacing: 8) {
+                Text(label).foregroundStyle(C.text)
+                Spacer(minLength: 8)
+                Text(value)
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
         }
     }
 }
@@ -1524,16 +1608,16 @@ struct MainTabView: View {
                                                  to: nil, from: nil, for: nil)
             }
             .task {
-                CameraMP4Recorder.cleanupStaleTempFiles()
+                CameraMP4Recorder.cleanupStaleTempFiles(olderThanSeconds: 60)
                 if app.orgUnits.isEmpty || app.plants.isEmpty {
                     await app.loadPlants()
-                } else {
+                } else if !app.hasFreshPlantsInSession {
                     Task { await app.loadPlants() }
                 }
-                Task { await UserDirectoryCache.shared.ensureLoaded() }
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                // 延迟 800ms 预热人员目录，把冷启动首屏网络与主线程让给首页实时数据
+                try? await Task.sleep(nanoseconds: 800_000_000)
                 guard !Task.isCancelled else { return }
-                VideoCatalogScreen.prewarmPlayer()
+                await UserDirectoryCache.shared.ensureLoaded()
             }
     }
 
@@ -1660,8 +1744,8 @@ struct MainTabView: View {
             VideoCatalogScreen().environmentObject(app)
         case .productionBoard:
             ProductionBoardScreen().environmentObject(app)
-        case let .pointHistory(id, name, interval):
-            PointHistoryScreen(pointId: id, pointName: name, initialInterval: interval).environmentObject(app)
+        case let .pointHistory(id, name, interval, unit):
+            PointHistoryScreen(pointId: id, pointName: name, initialInterval: interval, unit: unit).environmentObject(app)
         case .about:
             AboutScreen()
         case .knowledge:
@@ -1675,17 +1759,35 @@ struct MainTabView: View {
 }
 
 private struct NavigationTransitionBackground: UIViewRepresentable {
-    func makeUIView(context: Context) -> Probe { Probe() }
+    var lightStatusBar: Bool = true
+
+    func makeUIView(context: Context) -> Probe {
+        let p = Probe()
+        p.lightStatusBar = lightStatusBar
+        return p
+    }
     func updateUIView(_ view: Probe, context: Context) {
+        view.lightStatusBar = lightStatusBar
         view.attachIfNeeded()
     }
 
+    static func dismantleUIView(_ uiView: Probe, coordinator: ()) {
+        uiView.detachDelegateIfOwned()
+    }
+
     final class Probe: UIView, UIGestureRecognizerDelegate {
+        var lightStatusBar = true
         private weak var attachedNavigation: UINavigationController?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
             attachIfNeeded()
+        }
+
+        func detachDelegateIfOwned() {
+            if let edgePop = attachedNavigation?.interactivePopGestureRecognizer, edgePop.delegate === self {
+                edgePop.delegate = nil
+            }
         }
 
         func attachIfNeeded() {
@@ -1706,33 +1808,23 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
             if navigation.view.backgroundColor != C.bgUIColor {
                 navigation.view.backgroundColor = C.bgUIColor
             }
-            if navigation.navigationBar.barStyle != .black {
-                navigation.navigationBar.barStyle = .black
+            let targetStyle: UIBarStyle = lightStatusBar ? .black : .default
+            if navigation.navigationBar.barStyle != targetStyle {
+                navigation.navigationBar.barStyle = targetStyle
                 navigation.setNeedsStatusBarAppearanceUpdate()
             }
-            let canSelfHealPop = navigation.viewControllers.count <= 1
-                && AppOrientationDelegate.orientationMask == .portrait
-                && !AppOrientationDelegate.isAnySceneLandscape
             if let edgePop = navigation.interactivePopGestureRecognizer {
-                if canSelfHealPop && !edgePop.isEnabled {
-                    edgePop.isEnabled = true
-                }
                 if edgePop.delegate !== self { edgePop.delegate = self }
             }
-            if #available(iOS 26.0, *), canSelfHealPop {
-                let contentPop: UIGestureRecognizer? = navigation.interactiveContentPopGestureRecognizer
-                if let contentPop, !contentPop.isEnabled {
-                    contentPop.isEnabled = true
-                }
-            }
+            NavigationPopGuardRegistry.reconcile(navigation)
         }
 
         private func hasActiveModalPresentation(in nav: UINavigationController) -> Bool {
-            if nav.presentedViewController != nil { return true }
             if nav.topViewController?.presentedViewController != nil { return true }
-            if let rootPresented = nav.view.window?.rootViewController?.presentedViewController,
-               rootPresented !== nav {
-                return true
+            var current: UIViewController? = nav
+            while let vc = current {
+                if vc.presentedViewController != nil { return true }
+                current = vc.parent
             }
             return false
         }
@@ -1745,6 +1837,7 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
             return nav.viewControllers.count > 1
                 && nav.transitionCoordinator == nil
                 && !hasActiveModalPresentation(in: nav)
+                && !NavigationPopGuardRegistry.policy(for: nav.topViewController).disableEdge
                 && AppOrientationDelegate.orientationMask == .portrait
                 && !AppOrientationDelegate.isAnySceneLandscape
         }
@@ -1756,6 +1849,7 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
             guard nav.viewControllers.count > 1,
                   nav.transitionCoordinator == nil,
                   !hasActiveModalPresentation(in: nav),
+                  !NavigationPopGuardRegistry.policy(for: nav.topViewController).disableEdge,
                   AppOrientationDelegate.orientationMask == .portrait,
                   !AppOrientationDelegate.isAnySceneLandscape else {
                 return false
@@ -1813,18 +1907,19 @@ enum Haptics {
 }
 
 struct StackNavigation<Content: View>: View {
+    var lightStatusBar: Bool = true
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         if #available(iOS 16.0, *) {
             NavigationStack {
                 content()
-                    .background(NavigationTransitionBackground().allowsHitTesting(false))
+                    .background(NavigationTransitionBackground(lightStatusBar: lightStatusBar).allowsHitTesting(false))
             }
         } else {
             NavigationView {
                 content()
-                    .background(NavigationTransitionBackground().allowsHitTesting(false))
+                    .background(NavigationTransitionBackground(lightStatusBar: lightStatusBar).allowsHitTesting(false))
             }
             .navigationViewStyle(.stack)
         }
@@ -1921,13 +2016,20 @@ private struct NavigationDestinationItemModifier<Item, Destination: View>: ViewM
                 .hideTabBar()
                 .hideSystemNavBar()
             }
+            .onAppear {
+                if let current = item { lastItem = current }
+            }
+            .onDisappear {
+                clearWork?.cancel()
+                clearWork = nil
+            }
             .onChange(of: item != nil) { active in
                 clearWork?.cancel()
                 clearWork = nil
                 if active {
                     lastItem = item
                 } else {
-                    let work = DispatchWorkItem {
+                    let work = DispatchWorkItem { @MainActor in
                         if item == nil { lastItem = nil }
                     }
                     clearWork = work
@@ -1956,13 +2058,20 @@ private struct RetainedNavigationLink<Item, Destination: View>: View {
             }
         } label: { EmptyView() }
         .accessibilityHidden(true)
+        .onAppear {
+            if let current = item { lastItem = current }
+        }
+        .onDisappear {
+            clearWork?.cancel()
+            clearWork = nil
+        }
         .onChange(of: isActive) { active in
             clearWork?.cancel()
             clearWork = nil
             if active {
                 lastItem = item
             } else {
-                let work = DispatchWorkItem {
+                let work = DispatchWorkItem { @MainActor in
                     if item == nil { lastItem = nil }
                 }
                 clearWork = work
@@ -2008,8 +2117,20 @@ struct HeaderArtwork: View {
     }
 }
 
+private struct HeaderLeadingWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+private struct HeaderTrailingWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
 struct BlueHeader: View {
     @Environment(\.colorScheme) private var colorScheme
+    @State private var leadingW: CGFloat = 0
+    @State private var trailingW: CGFloat = 0
     let title: String
     var subtitle: String? = nil
     var leading: AnyView? = nil
@@ -2024,40 +2145,46 @@ struct BlueHeader: View {
     var body: some View {
         let hasLeading = back != nil || leading != nil
         let hasTrailing = trailing != nil
-        let titleHPad: CGFloat = (hasLeading && hasTrailing) ? 98 : ((hasLeading || hasTrailing) ? 62 : 20)
-        ZStack {
-            VStack(spacing: 1) {
-                Text(title)
-                    .font(.system(size: 17.5, weight: .semibold)).foregroundColor(.white)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.76)
-                    .accessibilityAddTraits(.isHeader)
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.80))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-            }
-            .padding(.horizontal, titleHPad)
-            AdaptiveGlassContainer(spacing: 8) {
-                HStack(spacing: 0) {
-                    if let back = back {
-                        HeaderGlassCircleButton(systemName: "chevron.left", accessibilityLabel: "返回", fontSize: 16, action: back)
-                            .padding(.leading, 6)
-                    } else if let leading {
-                        leading
-                            .padding(.leading, 10)
+        let fallbackPad: CGFloat = (hasLeading && hasTrailing) ? 98 : ((hasLeading || hasTrailing) ? 62 : 20)
+        let measuredSideMax = max(leadingW, trailingW)
+        // 当左右控件总宽偏大（如 375pt iPhone SE 上厂区切换 + 刷新）时自动切换为非重叠横向布局，彻底杜绝标题重叠
+        let useInlineStack = (leadingW + trailingW) > 196
+
+        Group {
+            if useInlineStack {
+                AdaptiveGlassContainer(spacing: 6) {
+                    HStack(spacing: 6) {
+                        leadingView
+                        titleBlock
+                            .frame(maxWidth: .infinity, alignment: .center)
+                        trailingView
                     }
-                    Spacer()
-                    if let t = trailing {
-                        t
+                    .padding(.trailing, 10)
+                }
+            } else {
+                ZStack {
+                    titleBlock
+                        .padding(.horizontal, measuredSideMax > 0 ? (measuredSideMax + 10) : fallbackPad)
+                    AdaptiveGlassContainer(spacing: 8) {
+                        HStack(spacing: 0) {
+                            leadingView
+                                .background(GeometryReader { g in
+                                    Color.clear.preference(key: HeaderLeadingWidthKey.self, value: g.size.width)
+                                })
+                                .onPreferenceChange(HeaderLeadingWidthKey.self) { leadingW = $0 }
+                            Spacer(minLength: 4)
+                            trailingView
+                                .background(GeometryReader { g in
+                                    Color.clear.preference(key: HeaderTrailingWidthKey.self, value: g.size.width)
+                                })
+                                .onPreferenceChange(HeaderTrailingWidthKey.self) { trailingW = $0 }
+                        }
+                        .padding(.trailing, 10)
                     }
                 }
-                .padding(.trailing, 10)
             }
         }
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .frame(minHeight: Self.standardHeight)
         .background(
             C.headerGradient,
@@ -2070,6 +2197,37 @@ struct BlueHeader: View {
                     .frame(height: 0.5)
             }
         }
+    }
+
+    @ViewBuilder private var leadingView: some View {
+        if let back {
+            HeaderGlassCircleButton(systemName: "chevron.left", accessibilityLabel: "返回", fontSize: 16, action: back)
+                .padding(.leading, 6)
+        } else if let leading {
+            leading.padding(.leading, 10)
+        }
+    }
+
+    @ViewBuilder private var trailingView: some View {
+        if let trailing { trailing }
+    }
+
+    private var titleBlock: some View {
+        VStack(spacing: 1) {
+            Text(title)
+                .font(.system(size: 17.5, weight: .semibold)).foregroundColor(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.76)
+                .accessibilityAddTraits(.isHeader)
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.84))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 
@@ -2087,20 +2245,25 @@ struct SearchBlueHeader: View {
     var body: some View {
         AdaptiveGlassContainer(spacing: 8) {
             HStack(spacing: 8) {
-                HeaderGlassCircleButton(systemName: "chevron.left", accessibilityLabel: "返回", fontSize: 16, action: onBack)
+                HeaderGlassCircleButton(systemName: "chevron.left", accessibilityLabel: "返回", fontSize: 16) {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    onBack()
+                }
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.85))
                         .accessibilityHidden(true)
                     TextField(
-                        "",
+                        placeholder,
                         text: $text,
                         prompt: Text(placeholder).foregroundColor(.white.opacity(0.82))
                     )
                         .font(.system(size: 15))
                         .foregroundColor(.white)
                         .tint(.white)
+                        .disableAutocorrection(true)
+                        .autocapitalization(.none)
                         .submitLabel(.search)
                         .onSubmit {
                             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
@@ -2113,7 +2276,7 @@ struct SearchBlueHeader: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.white.opacity(0.85))
-                                .frame(width: 34, height: 34)
+                                .frame(width: 44, height: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -2121,9 +2284,9 @@ struct SearchBlueHeader: View {
                     }
                 }
                 .padding(.leading, 12)
-                .padding(.trailing, text.isEmpty ? 12 : 4)
+                .padding(.trailing, text.isEmpty ? 12 : 2)
                 .frame(minHeight: 38)
-                .liquidGlassVividHeader(in: Capsule(), interactive: false, fillOpacity: 0.16)
+                .liquidGlassVividHeader(in: Capsule(), interactive: false, fillOpacity: 0.16, applyDarkSchemeToContent: false)
 
                 Button {
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
@@ -2146,6 +2309,7 @@ struct SearchBlueHeader: View {
             .padding(.leading, 6)
             .padding(.trailing, 10)
         }
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .frame(minHeight: BlueHeader.standardHeight + 4)
         .background(C.headerGradient, ignoresSafeAreaEdges: .top)
         .overlay(alignment: .bottom) {

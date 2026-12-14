@@ -483,7 +483,9 @@ final class PatrolAndSessionTests: XCTestCase {
 
         XCTAssertEqual(WeChatPhotoEditorView.TextStyle.plain.next, .outlined)
         XCTAssertEqual(WeChatPhotoEditorView.TextStyle.outlined.next, .solidPill)
-        XCTAssertEqual(WeChatPhotoEditorView.TextStyle.softPill.next, .plain)
+        XCTAssertEqual(WeChatPhotoEditorView.TextStyle.solidPill.next, .softPill)
+        XCTAssertEqual(WeChatPhotoEditorView.TextStyle.softPill.next, .engineeringCard)
+        XCTAssertEqual(WeChatPhotoEditorView.TextStyle.engineeringCard.next, .plain)
         XCTAssertEqual(WeChatPhotoEditorView.currentTimestampText().count, 19)
     }
 
@@ -1149,6 +1151,120 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertEqual(dir.namesByID["u-1"], "黄彬威")
         XCTAssertEqual(dir.namesByID["u-3"], "陈工")
         XCTAssertNil(dir.namesByID["u-2"])
+    }
+
+    @MainActor
+    func testV125FeaturesRemovalRatesComplianceSLAReplayMarkersGeometryAndOfflineKB() throws {
+        // 1. Feature 【1】: HomePlantReadings.computeRemovalRates + HomeStore.formatShiftBrief
+        let qualityRows: [HomePlantReadings.Reading] = [
+            .init(pointId: "in-cod", name: "进水 COD", value: "200 mg/L", digital: false),
+            .init(pointId: "out-cod", name: "出水 COD", value: "20 mg/L", digital: false),
+            .init(pointId: "in-nh3", name: "入水氨氮", value: "30 mg/L", digital: false),
+            .init(pointId: "out-nh3", name: "出水氨氮", value: "1.5 mg/L", digital: false),
+            .init(pointId: "in-tp", name: "进水总磷", value: "0 mg/L", digital: false),
+            .init(pointId: "out-tp", name: "出水总磷", value: "0.2 mg/L", digital: false)
+        ]
+        let rates = HomePlantReadings.computeRemovalRates(from: qualityRows)
+        XCTAssertEqual(rates.map(\.id), ["cod", "nh3"])
+        XCTAssertEqual(rates.first?.percent ?? 0, 90.0, accuracy: 0.01)
+        XCTAssertEqual(rates.last?.percent ?? 0, 95.0, accuracy: 0.01)
+
+        let brief = HomeStore.formatShiftBrief(
+            plantName: "那霍镇水质净化厂",
+            date: "2026-12-14",
+            flowInstant: "120 m³/h",
+            flowYesterday: "2850 m³",
+            flowMonth: "42000 m³",
+            submitted: 3,
+            total: 4,
+            activeAlarmCount: 1,
+            pendingOrderCount: 2,
+            snapshot: nil
+        )
+        XCTAssertTrue(brief.contains("那霍镇水质净化厂"))
+        XCTAssertTrue(brief.contains("120 m³/h"))
+        XCTAssertTrue(brief.contains("3/4"))
+
+        // 2. Feature 【3】: SCADAComplianceMetrics + HistoryChartMath extreme values
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let limit = SCADALimitRange(lower: 6.0, upper: 9.0, label: "国标")
+        let scadaSamples: [(time: Date, value: Double)] = [
+            (t0, 7.0),
+            (t0.addingTimeInterval(600), 9.5),
+            (t0.addingTimeInterval(1200), 9.8),
+            (t0.addingTimeInterval(1800), 7.2)
+        ]
+        let compliance = SCADAComplianceMetrics.compute(samples: scadaSamples, limit: limit)
+        XCTAssertEqual(compliance.sampleCount, 4)
+        XCTAssertEqual(compliance.exceededCount, 2)
+        XCTAssertEqual(compliance.episodeCount, 1)
+        XCTAssertEqual(compliance.complianceRate, 50.0, accuracy: 0.1)
+        XCTAssertGreaterThan(compliance.exceededDuration, 0)
+        XCTAssertEqual(compliance.trendDelta ?? 0, 0.2, accuracy: 0.001)
+
+        // 3. Feature 【10】: WorkOrderIssuerInfo.elapsedDurationText & overdueDays
+        let refDate = try XCTUnwrap(WorkOrderIssuerInfo.parseFlexibleDate("2026-12-14 15:30:00"))
+        XCTAssertEqual(WorkOrderIssuerInfo.elapsedDurationText(from: "2026-12-14 13:15:00", now: refDate), "2时15分")
+        XCTAssertEqual(WorkOrderIssuerInfo.elapsedDurationText(from: "2026-12-12 10:30:00", now: refDate), "2天5时")
+        XCTAssertEqual(WorkOrderIssuerInfo.elapsedDurationText(from: "1900-01-01 00:00:00", now: refDate), "")
+        XCTAssertEqual(WorkOrderIssuerInfo.overdueDays(deadlineRaw: "2026-12-11", comparedTo: refDate), 3)
+        XCTAssertEqual(WorkOrderIssuerInfo.overdueDays(deadlineRaw: "2026-12-14", comparedTo: refDate), 0)
+        XCTAssertNil(WorkOrderIssuerInfo.overdueDays(deadlineRaw: "1900-01-01", comparedTo: refDate))
+
+        // 4. Shift.parseTime midnight/24:00/fractional ISO & Net.objectRows / PlantReadingValue non-finite safety
+        let midnight24 = try XCTUnwrap(Shift.parseTime("2026-12-14 24:00:00"))
+        let nextDay00 = try XCTUnwrap(Shift.parseTime("2026-12-15 00:00:00"))
+        XCTAssertEqual(midnight24.timeIntervalSince1970, nextDay00.timeIntervalSince1970, accuracy: 1.0)
+        XCTAssertNotNil(Shift.parseTime("2026-12-14T08:30:00.123Z"))
+        XCTAssertNil(Shift.parseTime("1900-01-01 00:00:00"))
+        XCTAssertEqual(Net.objectRows([["id": "1"], "skip", ["id": "2"]])?.count, 2)
+        XCTAssertEqual(PlantReadingValue.clean("Infinity"), "")
+        XCTAssertEqual(PlantReadingValue.clean("NaN"), "")
+
+        // 5. Feature 【5】 CameraReplayMotionMarkers.computeMarkers (coalescing + clamping + empty span)
+        let replayStart = t0
+        let replayEnd = t0.addingTimeInterval(3600)
+        let motionEvents: [CameraMotionEvent] = [
+            .init(id: "e1", cameraKey: "c1", cameraTitle: "大门口", timestamp: replayStart.addingTimeInterval(300), intensityPercent: 45, imageFileName: "1.jpg", clipFileName: nil, clipDurationSeconds: nil, unread: true),
+            .init(id: "e2", cameraKey: "c1", cameraTitle: "大门口", timestamp: replayStart.addingTimeInterval(315), intensityPercent: 72, imageFileName: "2.jpg", clipFileName: nil, clipDurationSeconds: nil, unread: true),
+            .init(id: "e3", cameraKey: "c1", cameraTitle: "大门口", timestamp: replayStart.addingTimeInterval(1800), intensityPercent: 60, imageFileName: "3.jpg", clipFileName: nil, clipDurationSeconds: nil, unread: false),
+            .init(id: "e-out", cameraKey: "c1", cameraTitle: "大门口", timestamp: replayEnd.addingTimeInterval(600), intensityPercent: 90, imageFileName: "4.jpg", clipFileName: nil, clipDurationSeconds: nil, unread: false)
+        ]
+        let markers = CameraReplayMotionMarkers.computeMarkers(events: motionEvents, start: replayStart, end: replayEnd)
+        XCTAssertEqual(markers.count, 2)
+        XCTAssertEqual(markers[0].count, 2)
+        XCTAssertEqual(markers[0].peakIntensityPercent, 72)
+        XCTAssertEqual(markers[1].fraction, 0.5, accuracy: 0.01)
+        XCTAssertTrue(CameraReplayMotionMarkers.computeMarkers(events: motionEvents, start: replayEnd, end: replayStart).isEmpty)
+
+        // 6. Feature 【5】 UploadPhotoDraft.formattedByteSize
+        XCTAssertEqual(UploadPhotoDraft.formattedByteSize(512 * 1024), "512KB")
+        XCTAssertEqual(UploadPhotoDraft.formattedByteSize(2_621_440), "2.5MB")
+        XCTAssertEqual(UploadPhotoDraft.formattedByteSize(0), "")
+
+        // 7. PipelineGeometry.sanitizeCoordinate (zero/NaN rejection + swapped lat/lon auto-fix)
+        XCTAssertNil(PipelineGeometry.sanitizeCoordinate(CLLocationCoordinate2D(latitude: 0, longitude: 0)))
+        XCTAssertNil(PipelineGeometry.sanitizeCoordinate(CLLocationCoordinate2D(latitude: .nan, longitude: 111.0)))
+        let swapped = try XCTUnwrap(PipelineGeometry.sanitizeCoordinate(CLLocationCoordinate2D(latitude: 111.2, longitude: 21.6)))
+        XCTAssertEqual(swapped.latitude, 21.6, accuracy: 0.001)
+        XCTAssertEqual(swapped.longitude, 111.2, accuracy: 0.001)
+
+        // 8. Feature 【19】 KnowledgeOfflineCache persistence, favorite toggle & session clear
+        let kbSuite = "com.patrol.checkin.tests.kb.\(UUID().uuidString)"
+        let kbDefaults = UserDefaults(suiteName: kbSuite)!
+        defer { kbDefaults.removePersistentDomain(forName: kbSuite) }
+        let sampleDoc = KnowledgeOfflineCache.CachedDoc(
+            id: "doc-1", title: "MBR膜清洗操作规程", subtitle: "标准作业指导",
+            status: "1", version: "2.0", updatedAt: "2026-12-14", categoryName: "工艺SOP", fileCount: 1
+        )
+        KnowledgeOfflineCache.saveDocs([sampleDoc], forTypeId: "cat-1", defaults: kbDefaults)
+        XCTAssertEqual(KnowledgeOfflineCache.loadDocs(forTypeId: "cat-1", defaults: kbDefaults).first?.title, "MBR膜清洗操作规程")
+        XCTAssertTrue(KnowledgeOfflineCache.toggleFavorite(sampleDoc, defaults: kbDefaults))
+        XCTAssertTrue(KnowledgeOfflineCache.isFavorite(docId: "doc-1", defaults: kbDefaults))
+        XCTAssertFalse(KnowledgeOfflineCache.toggleFavorite(sampleDoc, defaults: kbDefaults))
+        XCTAssertFalse(KnowledgeOfflineCache.isFavorite(docId: "doc-1", defaults: kbDefaults))
+        KnowledgeOfflineCache.clear(forServer: Net.server, userID: Net.shared.userid, defaults: kbDefaults)
+        XCTAssertTrue(KnowledgeOfflineCache.loadDocs(forTypeId: "cat-1", defaults: kbDefaults).isEmpty)
     }
 }
 

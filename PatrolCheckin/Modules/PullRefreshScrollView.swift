@@ -5,9 +5,19 @@ struct PullRefreshScrollView<Content: View>: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     var updatedAt: Date? = nil
     var centerShortContent = false
-    var softEdges: Edge.Set = .vertical
+    var softEdges: Edge.Set = .bottom
     let refresh: @MainActor () async -> Void
     @ViewBuilder let content: () -> Content
+
+    @MainActor
+    private func runNonCancellingRefresh() async {
+        ProMotion120Hz.shared.boost(duration: 0.7)
+        let work = Task { @MainActor in
+            await refresh()
+        }
+        await work.value
+        ProMotion120Hz.shared.boost(duration: 0.5)
+    }
 
     var body: some View {
         let shortHeight: CGFloat = verticalSizeClass == .compact ? 180 : 340
@@ -22,8 +32,22 @@ struct PullRefreshScrollView<Content: View>: View {
                         alignment: centerShortContent ? .center : .top
                     )
             }
+            .scrollBounceBehavior(.always, axes: .vertical)
             .softScrollEdges(softEdges)
-            .refreshable { await refresh() }
+            .refreshable { await runNonCancellingRefresh() }
+        } else if #available(iOS 16.4, *) {
+            GeometryReader { viewport in
+                ScrollView {
+                    VStack(spacing: 0, content: content)
+                        .frame(
+                            maxWidth: .infinity,
+                            minHeight: centerShortContent ? viewport.size.height : nil,
+                            alignment: centerShortContent ? .center : .top
+                        )
+                }
+                .scrollBounceBehavior(.always, axes: .vertical)
+                .refreshable { await runNonCancellingRefresh() }
+            }
         } else if #available(iOS 16.0, *) {
             GeometryReader { viewport in
                 ScrollView {
@@ -34,7 +58,7 @@ struct PullRefreshScrollView<Content: View>: View {
                             alignment: centerShortContent ? .center : .top
                         )
                 }
-                .refreshable { await refresh() }
+                .refreshable { await runNonCancellingRefresh() }
             }
         } else {
             // iOS 15 fallback: SwiftUI ScrollView `.refreshable` requires iOS 16+, so attach UIRefreshControl cleanly.
@@ -163,7 +187,12 @@ private struct RefreshControlHost: UIViewRepresentable {
         }
 
         @objc private func pulled() {
-            guard task == nil else { return }
+            if task != nil {
+                guard completed else { return }
+                task?.cancel()
+                task = nil
+                completed = false
+            }
             let refresh = refresh
             let previousUpdate = updatedAt
             updateTitle()

@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct DateRangeBar: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Binding var start: Date
     @Binding var end: Date
     var includesTime = false
@@ -23,10 +24,19 @@ struct DateRangeBar: View {
     private static let dateTime = formatter("yyyy-MM-dd HH:mm")
 
     var body: some View {
-        HStack(spacing: 8) {
-            button(.start, value: start)
-            Text("至").font(.footnote).foregroundColor(C.sub)
-            button(.end, value: end)
+        Group {
+            if dynamicTypeSize.isAccessibilitySize || (includesTime && dynamicTypeSize >= .xxLarge) {
+                VStack(spacing: 6) {
+                    button(.start, value: start, showPrefix: true)
+                    button(.end, value: end, showPrefix: true)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    button(.start, value: start, showPrefix: false)
+                    Text("至").font(.footnote).foregroundColor(C.sub)
+                    button(.end, value: end, showPrefix: false)
+                }
+            }
         }
         .padding(.horizontal, horizontalPadding)
         .padding(.vertical, 6)
@@ -36,21 +46,28 @@ struct DateRangeBar: View {
         }
     }
 
-    private func button(_ boundary: Boundary, value: Date) -> some View {
+    private func button(_ boundary: Boundary, value: Date, showPrefix: Bool) -> some View {
         let text = Self.display(value, includesTime: includesTime)
         return Button {
             Haptics.selection()
             editing = boundary
         } label: {
-            Text(text)
-                .font(.system(size: 13, weight: .medium))
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .padding(.horizontal, 8)
-                .frame(maxWidth: .infinity, minHeight: 40)
-                .foregroundColor(C.text)
-                .adaptiveInputControl(in: RoundedRectangle(cornerRadius: 11, style: .continuous), legacyCornerRadius: 10)
+            HStack(spacing: 6) {
+                if showPrefix {
+                    Text(boundary.rawValue)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(C.sub)
+                }
+                Text(text)
+                    .font(.system(size: 13, weight: .medium))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .foregroundColor(C.text)
+            .adaptiveInputControl(in: RoundedRectangle(cornerRadius: 11, style: .continuous), legacyCornerRadius: 10)
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
         .accessibilityLabel(boundary.rawValue + (includesTime ? "时间" : "日期"))
@@ -63,6 +80,14 @@ struct DateRangeBar: View {
         let other = boundary == .start ? end : start
         return BusinessDatePickerSheet(title: title, date: boundary == .start ? start : end, includesTime: includesTime,
             invalidMessage: includesTime ? "开始时间需早于结束时间" : "开始日期不能晚于结束日期",
+            quickNowDate: {
+                let now = Date()
+                if boundary == .start {
+                    let latestAllowed = includesTime ? other.addingTimeInterval(-60) : other
+                    return min(now, latestAllowed)
+                }
+                return max(now, includesTime ? other.addingTimeInterval(60) : other)
+            },
             isValid: { draft in
                 let comparison = calendar.compare(draft, to: other, toGranularity: includesTime ? .minute : .day)
                 if includesTime {
@@ -123,96 +148,146 @@ struct BusinessDatePickerSheet: View {
     let title: String
     let includesTime: Bool
     let invalidMessage: String
+    let quickNowDate: (() -> Date)?
     let isValid: (Date) -> Bool
     let onSelect: (Date) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var draft: Date
 
     init(title: String, date: Date, includesTime: Bool, invalidMessage: String = "请选择有效日期",
+         quickNowDate: (() -> Date)? = nil,
          isValid: @escaping (Date) -> Bool = { _ in true }, onSelect: @escaping (Date) -> Void) {
         self.title = title
         self.includesTime = includesTime
         self.invalidMessage = invalidMessage
+        self.quickNowDate = quickNowDate
         self.isValid = isValid
         self.onSelect = onSelect
         _draft = State(initialValue: date)
     }
 
+    private var needsTallSheet: Bool {
+        verticalSizeClass == .compact || dynamicTypeSize.isAccessibilitySize
+    }
+
     var body: some View {
         let content = controls
             .background(C.bg.ignoresSafeArea())
-            .tint(C.bar)
+            .tint(C.barAccent)
         if #available(iOS 16.4, *) {
             content
-                .presentationDetents(verticalSizeClass == .compact ? [.large] : [.height(368), .large])
+                .presentationDetents(needsTallSheet ? [.large] : [.height(374), .large])
                 .presentationDragIndicator(.visible)
                 .presentationBackground(C.bg)
         } else if #available(iOS 16.0, *) {
             content
-                .presentationDetents(verticalSizeClass == .compact ? [.large] : [.height(368), .large])
+                .presentationDetents(needsTallSheet ? [.large] : [.height(374), .large])
                 .presentationDragIndicator(.visible)
         } else {
             content.frame(maxHeight: .infinity, alignment: .top)
         }
     }
 
+    @ViewBuilder
     private var controls: some View {
+        let inner = pickerBody
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 12)
+        Group {
+            if needsTallSheet {
+                ScrollView { inner }
+            } else {
+                inner
+            }
+        }
+        .environment(\.calendar, DateRangeBar.calendar)
+        .environment(\.timeZone, DateRangeBar.zone)
+        .environment(\.locale, Locale(identifier: "zh_CN"))
+    }
+
+    private var pickerBody: some View {
         let valid = isValid(draft)
-        return ScrollView {
-            VStack(spacing: 4) {
+        return VStack(spacing: 4) {
+            if dynamicTypeSize.isAccessibilitySize {
+                Text(title)
+                    .font(.headline)
+                    .foregroundStyle(C.text)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .accessibilityAddTraits(.isHeader)
                 HStack(spacing: 8) {
-                    Button("取消") { dismiss() }
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
+                    cancelButton
                     Spacer()
+                    nowButton
+                    confirmButton(valid: valid)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    cancelButton
+                    Spacer(minLength: 4)
                     Text(title)
                         .font(.headline)
                         .foregroundStyle(C.text)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                         .accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    Button(includesTime ? "现在" : "今天") {
-                        Haptics.selection()
-                        draft = Date()
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(C.bar)
-                    .frame(minWidth: 40, minHeight: 44)
-                    .contentShape(Rectangle())
-                    Button("确定") {
-                        Haptics.selection()
-                        let calendar = DateRangeBar.calendar
-                        let value = includesTime ? calendar.dateInterval(of: .minute, for: draft)?.start ?? draft
-                                                 : calendar.startOfDay(for: draft)
-                        onSelect(value)
-                        dismiss()
-                    }
-                    .font(.body.weight(.semibold))
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-                    .disabled(!valid)
+                    Spacer(minLength: 4)
+                    nowButton
+                    confirmButton(valid: valid)
                 }
-                DatePicker(title, selection: $draft, displayedComponents: includesTime ? [.date, .hourAndMinute] : .date)
-                    .labelsHidden()
-                    .datePickerStyle(.wheel)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 216)
-                    .clipped()
-                Text(invalidMessage)
-                    .font(.footnote)
-                    .foregroundColor(C.dangerRed)
-                    .frame(minHeight: 18)
-                    .opacity(valid ? 0 : 1)
-                    .accessibilityHidden(valid)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 12)
+            DatePicker(title, selection: $draft, displayedComponents: includesTime ? [.date, .hourAndMinute] : .date)
+                .labelsHidden()
+                .datePickerStyle(.wheel)
+                .frame(maxWidth: .infinity)
+                .frame(height: verticalSizeClass == .compact ? 170 : 216)
+                .clipped()
+            Text(invalidMessage)
+                .font(.footnote)
+                .foregroundColor(C.dangerRed)
+                .frame(minHeight: 18)
+                .opacity(valid ? 0 : 1)
+                .accessibilityHidden(valid)
         }
-        .environment(\.calendar, DateRangeBar.calendar)
-        .environment(\.timeZone, DateRangeBar.zone)
-        .environment(\.locale, Locale(identifier: "zh_CN"))
+    }
+
+    private var cancelButton: some View {
+        Button("取消") { dismiss() }
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+    }
+
+    private var nowButton: some View {
+        Button(includesTime ? "现在" : "今天") {
+            Haptics.selection()
+            draft = quickNowDate?() ?? Date()
+        }
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(C.barAccent)
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+    }
+
+    private func confirmButton(valid: Bool) -> some View {
+        Button("确定") {
+            Haptics.selection()
+            let calendar = DateRangeBar.calendar
+            let value = includesTime ? calendar.dateInterval(of: .minute, for: draft)?.start ?? draft
+                                     : calendar.startOfDay(for: draft)
+            onSelect(value)
+            dismiss()
+        }
+        .font(.body.weight(.semibold))
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+        .disabled(!valid)
     }
 }

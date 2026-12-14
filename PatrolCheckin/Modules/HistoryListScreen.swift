@@ -42,10 +42,16 @@ final class HistoryStore: ObservableObject {
         let unit: String
         let abnormal: Bool
         let status: String
+        let query: String
     }
 
-    func load(unit: String, abnormal: Bool, status: String, nextPage: Bool = false) async {
-        let nextFilter = Filter(unit: unit, abnormal: abnormal, status: status)
+    func matches(unit: String, abnormal: Bool, status: String, query: String) -> Bool {
+        filter == Filter(unit: unit, abnormal: abnormal, status: status, query: query)
+    }
+
+    func load(unit: String, abnormal: Bool, status: String, query: String = "", nextPage: Bool = false) async {
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextFilter = Filter(unit: unit, abnormal: abnormal, status: status, query: trimmedQuery)
         let effectiveNextPage = nextPage && filter == nextFilter
         guard !effectiveNextPage || !loading else { return }
         requestNumber += 1
@@ -78,7 +84,7 @@ final class HistoryStore: ObservableObject {
         var parameters = [
             "page": String(requestedPage),
             "rows": String(pageSize),
-            "search_name": "",
+            "search_name": trimmedQuery,
             "sort": "insdt",
             "order": "desc"
         ]
@@ -92,7 +98,7 @@ final class HistoryStore: ObservableObject {
             path = "SIPAIIS_Equipment/maintenance/getMDetailList.do"
             parameters["type"] = "3"
             parameters["search_code"] = unit
-            parameters["status"] = "1"
+            parameters["status"] = status.isEmpty ? "1" : status
         }
         do {
             let raw = try await Net.shared.query(path, parameters)
@@ -100,10 +106,9 @@ final class HistoryStore: ObservableObject {
             guard request == requestNumber else { return }
             let root = Net.dict(raw)
             let nested = Net.dict(root["result"])
-            guard let result = root["rows"] ?? nested["rows"] ?? (raw as? [[String: Any]]) else {
-                throw APIError.message("服务未返回历史记录")
+            guard let received = Net.objectRows(root["rows"]) ?? Net.objectRows(nested["rows"]) ?? Net.objectRows(raw) else {
+                throw APIError.message(Net.message(raw, fallback: "服务未返回历史记录"))
             }
-            let received = Net.array(result)
             if effectiveNextPage {
                 var seen = Set(rows.map { Net.str($0, "id") }.filter { !$0.isEmpty })
                 rows.append(contentsOf: received.filter {
@@ -142,56 +147,94 @@ struct HistoryListScreen: View {
     @Environment(\.dismiss) private var dismiss
     let abnormal: Bool
     @State private var status: AbnormalHistoryStatus = .all
+    @State private var draftQuery: String
+    @State private var appliedQuery: String
     @State private var lastLoadedKey = ""
     @State private var selectedRecord: IdentifiableHistoryRow?
 
-    var body: some View {
-        VStack(spacing: 0) {
-            BlueHeader(title: abnormal ? "异常记录" : "缺陷记录", back: { dismiss() })
+    init(abnormal: Bool, initialQuery: String = "") {
+        self.abnormal = abnormal
+        let trimmed = initialQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        _draftQuery = State(initialValue: trimmed)
+        _appliedQuery = State(initialValue: trimmed)
+    }
 
-            if abnormal {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(AbnormalHistoryStatus.allCases) { option in
-                            let selected = status == option
-                            Button {
-                                Haptics.selection()
-                                status = option
-                            } label: {
+    var body: some View {
+        let statusStats = statusCounts
+        VStack(spacing: 0) {
+            SearchBlueHeader(
+                placeholder: abnormal ? "搜索异常描述 / 设备 / 工艺段" : "搜索缺陷内容 / 设备名称",
+                text: $draftQuery,
+                onBack: { dismiss() },
+                onSubmit: {
+                    appliedQuery = draftQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task { await reload() }
+                },
+                onClear: {
+                    appliedQuery = ""
+                    Task { await reload() }
+                }
+            )
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(AbnormalHistoryStatus.allCases) { option in
+                        let selected = status == option
+                        let cnt = statusStats[option.rawValue]
+                        Button {
+                            Haptics.selection()
+                            status = option
+                        } label: {
+                            HStack(spacing: 4) {
                                 Text(option.title)
                                     .font(.caption.weight(selected ? .semibold : .medium))
-                                    .foregroundStyle(selected ? .white : .primary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .liquidGlassChip(selected: selected)
+                                if let cnt, cnt > 0, (option == .all || status == .all || selected) {
+                                    Text("\(cnt)")
+                                        .font(.caption2.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(selected ? .white.opacity(0.92) : C.barAccent)
+                                }
                             }
-                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-                            .accessibilityAddTraits(selected ? .isSelected : [])
+                            .foregroundStyle(selected ? .white : .primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .liquidGlassChip(selected: selected)
                         }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
                 }
-                .padding(.top, 2)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
             }
+            .padding(.top, 2)
 
             records
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
+        .dismissKeyboardOnDrag()
         .push(item: $selectedRecord) { item in
             HistoryDetailScreen(record: item.data, abnormal: abnormal)
                 .environmentObject(app)
         }
-        .task(id: "\(app.unit)|\(status.rawValue)|\(app.foregroundRefresh)") {
+        .task(id: "\(app.unit)|\(status.rawValue)|\(appliedQuery)|\(app.foregroundRefresh)") {
             Task { await userDirectory.ensureLoaded() }
-            let key = "\(app.unit)|\(status.rawValue)|\(app.foregroundRefresh)"
-            if store.hasLoadedCurrent && store.error == nil && lastLoadedKey == key { return }
+            let key = "\(app.unit)|\(status.rawValue)|\(appliedQuery)|\(app.foregroundRefresh)"
+            if store.hasLoadedCurrent && store.error == nil && store.matches(unit: app.unit, abnormal: abnormal, status: status.rawValue, query: appliedQuery) && lastLoadedKey == key { return }
             await reload()
-            if store.error == nil {
+            if !Task.isCancelled && store.error == nil && store.matches(unit: app.unit, abnormal: abnormal, status: status.rawValue, query: appliedQuery) {
                 lastLoadedKey = key
             }
         }
+    }
+
+    private var statusCounts: [String: Int] {
+        var counts: [String: Int] = ["": store.rows.count]
+        for row in store.rows {
+            let s = PlantReadingValue.clean(Net.str(row, "status"))
+            if !s.isEmpty { counts[s, default: 0] += 1 }
+        }
+        return counts
     }
 
     private struct IdentifiableHistoryRow: Identifiable {
@@ -234,13 +277,13 @@ struct HistoryListScreen: View {
                             if abnormal {
                                 abnormalCard(d)
                             } else {
-                                HistoryTaskRow(id: displayNumber(d), status: "已完成", fields: fields(d))
+                                defectCard(d)
                             }
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         .disabled(Net.str(d, "id").isEmpty)
                         .onAppear {
-                            if store.hasMore && !store.loading && item.index >= items.count - 3 {
+                            if store.hasMore && !store.loading && store.error == nil && item.index >= items.count - 3 {
                                 Task { await reload(nextPage: true) }
                             }
                         }
@@ -260,7 +303,7 @@ struct HistoryListScreen: View {
     }
 
     private func reload(nextPage: Bool = false) async {
-        await store.load(unit: app.unit, abnormal: abnormal, status: status.rawValue, nextPage: nextPage)
+        await store.load(unit: app.unit, abnormal: abnormal, status: status.rawValue, query: appliedQuery, nextPage: nextPage)
         userDirectory.learn(from: store.rows)
     }
 
@@ -283,6 +326,137 @@ struct HistoryListScreen: View {
             ("问题描述", content),
             ("处理内容", result)
         ].filter { !$0.1.isEmpty }
+    }
+
+    private func defectCard(_ row: [String: Any]) -> some View {
+        let number = displayNumber(row)
+        let rawStatus = PlantReadingValue.clean(Net.str(row, "status"))
+        let statusMap = ["0": "处理中", "1": "已完成", "2": "待处理", "3": "已关闭", "4": "已退回"]
+        let statusLabel = statusMap[rawStatus] ?? (rawStatus.isEmpty ? "已完成" : rawStatus)
+        let statusColor: Color = (rawStatus == "1" || rawStatus == "3" || rawStatus.isEmpty) ? C.okGreen
+            : (rawStatus == "4" ? C.dangerRed : (rawStatus == "2" ? C.warnOrange : C.bar))
+
+        let content = PlantReadingValue.clean(Net.str(row, "problemcontent")).isEmpty
+            ? PlantReadingValue.clean(Net.str(row, "contents"))
+            : PlantReadingValue.clean(Net.str(row, "problemcontent"))
+        let result = PlantReadingValue.clean(Net.str(row, "problemresult"))
+        let companyName = PlantReadingValue.clean(Net.str(Net.dict(row["company"]), "name"))
+        let unitName = PlantReadingValue.clean(Net.str(Net.dict(row["unit"]), "name"))
+        let org = !companyName.isEmpty ? companyName : (!unitName.isEmpty ? unitName : app.unitName)
+        let section = Net.dict(row["processSection"])
+        let secName = PlantReadingValue.clean(Net.str(section, "sname")).isEmpty
+            ? PlantReadingValue.clean(Net.str(section, "name"))
+            : PlantReadingValue.clean(Net.str(section, "sname"))
+        let equipment = PlantReadingValue.clean(Net.str(row, "equipmentNames")).isEmpty
+            ? PlantReadingValue.clean(Net.str(row, "equipmentName"))
+            : PlantReadingValue.clean(Net.str(row, "equipmentNames"))
+        let contextMeta = [org, secName, equipment].filter { !$0.isEmpty }.joined(separator: " · ")
+
+        let issuer = WorkOrderIssuerInfo.resolve(dicts: [row], userDirectory: userDirectory.namesByID)
+        let finishRaw = PlantReadingValue.clean(Net.str(row, "actualFinishDate")).isEmpty
+            ? PlantReadingValue.clean(Net.str(row, "solvetime"))
+            : PlantReadingValue.clean(Net.str(row, "actualFinishDate"))
+        let finish = WorkOrderIssuerInfo.cleanTimestamp(finishRaw)
+        let duration = finish.isEmpty ? "" : WorkOrderIssuerInfo.elapsedDurationText(from: issuer.time, to: finish)
+        let plannedDue = WorkOrderIssuerInfo.cleanTimestamp(Net.str(row, "plannedenddt"))
+        let scheduleTag: (text: String, color: Color)? = {
+            guard !plannedDue.isEmpty else { return nil }
+            let ref = WorkOrderIssuerInfo.parseFlexibleDate(finish) ?? Date()
+            guard let diff = WorkOrderIssuerInfo.overdueDays(deadlineRaw: plannedDue, comparedTo: ref) else { return nil }
+            if diff > 0 { return ("逾期 \(diff) 天", C.dangerRed) }
+            if !finish.isEmpty { return ("按期", C.okGreen) }
+            return nil
+        }()
+        let wayRaw = PlantReadingValue.clean(Net.str(row, "maintenanceWay"))
+        let wayName = ["0": "内部处理", "1": "外包处理", "2": "联合处理"][wayRaw] ?? ""
+        let actualMoney = PlantReadingValue.clean(Net.str(row, "actualMoney"))
+        let planMoney = PlantReadingValue.clean(Net.str(row, "planMoney"))
+        let moneyText: String = {
+            if !actualMoney.isEmpty && !planMoney.isEmpty { return "计划 ¥\(planMoney) / 实际 ¥\(actualMoney)" }
+            if !actualMoney.isEmpty { return "实际费用 ¥\(actualMoney)" }
+            if !planMoney.isEmpty { return "计划费用 ¥\(planMoney)" }
+            return ""
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Text(content.isEmpty ? (number.isEmpty ? "缺陷记录" : number) : content)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(C.text)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                StatusPill(text: statusLabel, color: statusColor)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 3)
+                    .accessibilityHidden(true)
+            }
+            if !contextMeta.isEmpty || !number.isEmpty {
+                HStack(spacing: 6) {
+                    if !contextMeta.isEmpty {
+                        Text(contextMeta)
+                            .font(.caption)
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if !number.isEmpty {
+                        Text(number)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            if !wayName.isEmpty || scheduleTag != nil || !duration.isEmpty || !moneyText.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if let scheduleTag {
+                            StatusPill(text: scheduleTag.text, color: scheduleTag.color)
+                        }
+                        if !wayName.isEmpty {
+                            StatusPill(text: wayName, color: C.barAccent)
+                        }
+                        if !duration.isEmpty {
+                            Text("耗时 \(duration)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(C.sub)
+                        }
+                        if !moneyText.isEmpty {
+                            Text(moneyText)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(C.sub)
+                        }
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+            if !result.isEmpty {
+                Text("处理：\(result)")
+                    .font(.footnote)
+                    .foregroundStyle(C.bodyText)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+            if !finish.isEmpty {
+                Text("完成时间：\(finish)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(C.okGreen)
+            }
+            if !issuer.isEmpty {
+                Divider()
+                WorkOrderIssuerLine(label: "下发", info: issuer)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .elevatedCard(cornerRadius: 14)
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .accessibilityElement(children: .combine)
     }
 
     private func abnormalCard(_ row: [String: Any]) -> some View {

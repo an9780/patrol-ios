@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - 排班列表（照 activity_schedule_sheet_list.xml + item_schedule_sheet.xml）
 
@@ -87,12 +88,15 @@ final class ScheduleListStore: ObservableObject {
 
 struct ScheduleListScreen: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var store = ScheduleListStore()
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @State private var keyword = ""
+    @State private var appliedKeyword = ""
     @Environment(\.dismiss) private var dismiss
     @State private var creating = false
     @State private var lastLoadedKey = ""
+    @State private var ignoredDispatchRevision = -1
     @State private var selectedRow: SelectedScheduleRow?
     @State private var deletingID: String?
     @State private var activeAlert: ActiveAlert?
@@ -186,10 +190,14 @@ struct ScheduleListScreen: View {
                 TextField("搜索调度单", text: $keyword)
                     .font(.system(size: 14))
                     .submitLabel(.search)
-                    .onSubmit { Task { await store.load(unit: app.unit, keyword: keyword) } }
+                    .onSubmit {
+                        appliedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task { await store.load(unit: app.unit, keyword: appliedKeyword) }
+                    }
                 if !keyword.isEmpty {
                     Button {
                         keyword = ""
+                        appliedKeyword = ""
                         Task { await store.load(unit: app.unit, keyword: "") }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -202,14 +210,15 @@ struct ScheduleListScreen: View {
                 }
                 Button("搜索") {
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                    Task { await store.load(unit: app.unit, keyword: keyword) }
+                    appliedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task { await store.load(unit: app.unit, keyword: appliedKeyword) }
                 }
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(C.bar)
+                    .foregroundStyle(C.barAccent)
                     .disabled(store.loading)
             }
             .padding(.horizontal, 14)
-            .frame(height: 38)
+            .frame(minHeight: 38)
             .adaptiveSearchField()
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -217,18 +226,18 @@ struct ScheduleListScreen: View {
             let showInitialLoading = store.loading && store.updatedAt == nil && store.rows.isEmpty
             PullRefreshScrollView(updatedAt: store.updatedAt,
                                   centerShortContent: !showInitialLoading && store.rows.isEmpty,
-                                  refresh: { await store.load(unit: app.unit, keyword: keyword) }) {
+                                  refresh: { await store.load(unit: app.unit, keyword: appliedKeyword) }) {
                 if showInitialLoading {
                     WorkOrderSkeletonList()
                 } else if store.rows.isEmpty {
                     EmptyHint(
-                        text: store.error ?? (keyword.isEmpty ? "暂无调度单" : "未找到匹配「\(keyword)」的调度单"),
-                        systemImage: store.error == nil && !keyword.isEmpty ? "magnifyingglass" : nil,
+                        text: store.error ?? (appliedKeyword.isEmpty ? "暂无调度单" : "未找到匹配「\(appliedKeyword)」的调度单"),
+                        systemImage: store.error == nil && !appliedKeyword.isEmpty ? "magnifyingglass" : nil,
                         isError: store.error != nil,
-                        actionTitle: store.error != nil ? "重新加载" : (keyword.isEmpty ? nil : "清除搜索"),
+                        actionTitle: store.error != nil ? "重新加载" : (appliedKeyword.isEmpty ? nil : "清除搜索"),
                         action: store.error != nil
-                            ? { Task { await store.load(unit: app.unit, keyword: keyword) } }
-                            : (keyword.isEmpty ? nil : { keyword = ""; Task { await store.load(unit: app.unit, keyword: "") } })
+                            ? { Task { await store.load(unit: app.unit, keyword: appliedKeyword) } }
+                            : (appliedKeyword.isEmpty ? nil : { keyword = ""; appliedKeyword = ""; Task { await store.load(unit: app.unit, keyword: "") } })
                     )
                 } else {
                     LazyVStack(spacing: 0) {
@@ -242,7 +251,7 @@ struct ScheduleListScreen: View {
                             let rowStatus = status(for: d)
                             card(d, rowID: rowID, rowStatus: rowStatus)
                                 .onAppear {
-                                    if store.hasMore && !store.loading && entry.index >= store.rows.count - 3 {
+                                    if store.hasMore && !store.loading && store.error == nil && entry.index >= store.rows.count - 3 {
                                         Task { await store.loadMore() }
                                     }
                                 }
@@ -255,7 +264,7 @@ struct ScheduleListScreen: View {
                             onLoadMore: {
                                 Task {
                                     if store.error != nil && !store.lastFailedWasNextPage {
-                                        await store.load(unit: app.unit, keyword: keyword)
+                                        await store.load(unit: app.unit, keyword: appliedKeyword)
                                     } else {
                                         await store.loadMore()
                                     }
@@ -272,9 +281,7 @@ struct ScheduleListScreen: View {
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
         .push(isPresented: $creating) {
-            ScheduleCreateScreen(onCreated: {
-                Task { await store.load(unit: app.unit, keyword: keyword) }
-            }).environmentObject(app)
+            ScheduleCreateScreen().environmentObject(app)
         }
         .push(item: $selectedRow) { item in
             DispatchDetailScreen(
@@ -283,8 +290,13 @@ struct ScheduleListScreen: View {
                 previewOrder: item.raw,
                 previewStatus: item.status,
                 onDeleted: {
-                    withAnimation(.easeOut(duration: 0.2)) {
+                    ignoredDispatchRevision = app.dispatchRevision
+                    if reduceMotion {
                         store.removeRow(id: item.id)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            store.removeRow(id: item.id)
+                        }
                     }
                 }
             )
@@ -313,13 +325,23 @@ struct ScheduleListScreen: View {
         }
         .task(id: [app.unit, String(app.foregroundRefresh), String(app.dispatchRevision)]) {
             Task { await userDirectory.ensureLoaded() }
+            if app.dispatchRevision == ignoredDispatchRevision { return }
             let key = "\(app.unit)|\(app.foregroundRefresh)|\(app.dispatchRevision)"
             if store.updatedAt != nil && store.error == nil && lastLoadedKey == key { return }
-            await store.load(unit: app.unit, keyword: keyword)
+            await store.load(unit: app.unit, keyword: appliedKeyword)
             userDirectory.learn(from: store.rows)
             if !Task.isCancelled && store.error == nil {
                 lastLoadedKey = key
             }
+        }
+    }
+
+    private func levelBadge(_ rawLevel: String) -> (text: String, color: Color)? {
+        switch rawLevel {
+        case "1": return ("一级", C.dangerRed)
+        case "2": return ("二级", C.warnOrange)
+        case "3": return ("三级", C.barAccent)
+        default: return rawLevel.isEmpty ? nil : ("\(rawLevel)级", C.barAccent)
         }
     }
 
@@ -337,8 +359,18 @@ struct ScheduleListScreen: View {
             dicts: [d, task],
             userDirectory: userDirectory.namesByID
         )
-        let startDate = String(Net.str(d, "stdt").prefix(10))
-        let showStartDate = !startDate.isEmpty && !issuerInfo.time.hasPrefix(startDate)
+        let startDate = String(PlantReadingValue.clean(Net.str(d, "stdt")).prefix(10))
+        let endDate = String(PlantReadingValue.clean(Net.str(d, "eddt")).prefix(10))
+        let dateRange: String = {
+            if !startDate.isEmpty && !endDate.isEmpty && startDate != endDate { return "\(startDate) 至 \(endDate)" }
+            return !startDate.isEmpty ? startDate : endDate
+        }()
+        let levelInfo = levelBadge(PlantReadingValue.clean(Net.str(d, "adjustmentLevel")))
+        let statusColor: Color = rowStatus == "已完成" ? C.okGreen : (rowStatus == "已驳回" ? C.dangerRed : (rowStatus == "草稿" ? C.sub : C.bar))
+        let isClosed = (rowStatus == "已完成" || rowStatus == "已驳回")
+        let overdueDays = isClosed ? nil : WorkOrderIssuerInfo.overdueDays(deadlineRaw: endDate)
+        let taskCreatedAt = PlantReadingValue.clean(Net.str(task, "createTime"))
+        let waitText = isClosed ? "" : WorkOrderIssuerInfo.elapsedDurationText(from: taskCreatedAt.isEmpty ? issuerInfo.time : taskCreatedAt)
         return VStack(alignment: .leading, spacing: 8) {
             Button {
                 guard !rowID.isEmpty else { return }
@@ -347,17 +379,20 @@ struct ScheduleListScreen: View {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 8) {
                         AdaptiveIconBadge(content: .symbol("arrow.triangle.branch"), accent: C.bar, size: 24)
-                        let rawLevel = Net.str(d, "adjustmentLevel")
-                        let levelLabel = ["1": "一级", "2": "二级", "3": "三级"][rawLevel]
-                            ?? (rawLevel.isEmpty ? "" : rawLevel + "级")
-                        let cardTitle = [Net.str(d, "typeName"), levelLabel].filter { !$0.isEmpty }.joined(separator: " · ")
+                        let cardTitle = PlantReadingValue.clean(Net.str(d, "typeName"))
                         Text(cardTitle.isEmpty ? "工艺调度" : cardTitle)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(C.text)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                        if let overdueDays, overdueDays > 0 {
+                            StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
+                        }
+                        if let levelInfo {
+                            StatusPill(text: levelInfo.text, color: levelInfo.color)
+                        }
                         if !rowStatus.isEmpty {
-                            StatusPill(text: rowStatus, color: rowStatus == "已完成" ? C.okGreen : C.bar)
+                            StatusPill(text: rowStatus, color: statusColor)
                         }
                         Image(systemName: "chevron.right")
                             .font(.caption2.weight(.semibold))
@@ -383,36 +418,45 @@ struct ScheduleListScreen: View {
             Divider()
 
             HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
-                    if !resolvedCompany.isEmpty || showStartDate {
-                        HStack(spacing: 6) {
-                            if !resolvedCompany.isEmpty {
-                                Text(resolvedCompany)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(C.barAccent)
-                                    .lineLimit(1)
-                            }
-                            if showStartDate {
-                                Text("执行 \(startDate)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(C.sub)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                    if !candidates.isEmpty {
-                        Text("待办：" + candidates)
-                            .font(.caption)
-                            .foregroundStyle(C.sub)
-                            .lineLimit(1)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture {
+                Button {
                     guard !rowID.isEmpty, !isDeleting else { return }
                     selectedRow = SelectedScheduleRow(id: rowID, raw: d, status: rowStatus)
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if !resolvedCompany.isEmpty || !dateRange.isEmpty || !waitText.isEmpty {
+                            HStack(spacing: 6) {
+                                if !resolvedCompany.isEmpty {
+                                    Text(resolvedCompany)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(C.barAccent)
+                                        .lineLimit(1)
+                                }
+                                if !dateRange.isEmpty {
+                                    Text("执行 \(dateRange)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(C.sub)
+                                        .lineLimit(1)
+                                }
+                                if !waitText.isEmpty {
+                                    Text("已等 \(waitText)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(C.sub)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        if !candidates.isEmpty {
+                            Text("待办：" + candidates)
+                                .font(.caption)
+                                .foregroundStyle(C.sub)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .disabled(isDeleting)
 
                 if !rowID.isEmpty {
                     Button {
@@ -467,9 +511,14 @@ struct ScheduleListScreen: View {
         do {
             try await DispatchStore.deleteOrder(id: target.id)
             Haptics.success()
-            withAnimation(.easeOut(duration: 0.2)) {
+            if reduceMotion {
                 store.removeRow(id: target.id)
+            } else {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    store.removeRow(id: target.id)
+                }
             }
+            ignoredDispatchRevision = app.dispatchRevision + 1
             app.dispatchRevision += 1
             app.show("调度单已同步删除", style: .success)
         } catch {
@@ -479,9 +528,15 @@ struct ScheduleListScreen: View {
     }
 
     private func status(for order: [String: Any]) -> String {
-        guard let tasks = Net.objectRows(order["tasks"]) else { return "" }
-        guard let task = tasks.first else { return "已完成" }
-        let name = Net.str(task, "name")
-        return name.isEmpty ? "处理中" : name
+        let rawStatus = PlantReadingValue.clean(Net.str(order, "status"))
+        if rawStatus == "3" { return "已驳回" }
+        if rawStatus == "0" { return "草稿" }
+        if let tasks = Net.objectRows(order["tasks"]), let task = tasks.first {
+            let name = Net.str(task, "name")
+            return name.isEmpty ? "处理中" : name
+        }
+        if rawStatus == "2" { return "已完成" }
+        if rawStatus == "1" { return "办理中" }
+        return Net.objectRows(order["tasks"]) != nil ? "已完成" : ""
     }
 }
