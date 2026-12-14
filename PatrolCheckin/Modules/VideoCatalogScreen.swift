@@ -2765,7 +2765,7 @@ struct CameraDetail: View {
             ) { revision, failure, detail, logs, isEnded in
                 guard let current = request, current.revision == revision else { return }
                 if let failure {
-                    let receivedAnyData = !detail.contains("收包 0 B")
+                    let receivedAnyData = !(detail?.contains("收包 0 B") ?? true)
                     if current.allowFallback,
                        !hasRenderedCurrentRequest,
                        !isEnded,
