@@ -337,7 +337,7 @@ final class PatrolStore: ObservableObject {
                 if !rawWorkerName.isEmpty { return rawWorkerName }
                 if !rawWorkerCaption.isEmpty { return rawWorkerCaption }
                 if let mapped = userMap[rawWorkerID], !mapped.isEmpty { return mapped }
-                if rawWorkerID == Net.shared.userid, !Net.shared.username.isEmpty { return Net.shared.username }
+                if rawWorkerID == Net.shared.userid, !Net.shared.caption.isEmpty { return Net.shared.caption }
                 // 避免原始 32 位 UUID 直接裸露在点位卡片上
                 let stripped = rawWorkerID.replacingOccurrences(of: "-", with: "")
                 if stripped.count >= 24 && stripped.allSatisfy({ $0.isHexDigit }) { return "" }
@@ -1157,7 +1157,7 @@ struct PatrolDetailScreen: View {
             )
 
             // 点位区（顶部圆角 14，深色/浅色自适应）
-            PullRefreshScrollView(softEdges: .none, refresh: { await loadDetails(quiet: !(s?.points.isEmpty ?? true)) }) {
+            PullRefreshScrollView(softEdges: [], refresh: { await loadDetails(quiet: !(s?.points.isEmpty ?? true)) }) {
                 if isLandscapeCompact, let s {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 8) {
