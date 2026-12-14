@@ -44,20 +44,57 @@ final class CameraBackgroundTaskGuard: @unchecked Sendable {
     }
 }
 
+private enum CameraAudioSessionMode: Equatable, Sendable {
+    case inactive
+    case ambientMix
+    case audiblePlayback
+}
+
+private final class CameraAudioSessionWorker: @unchecked Sendable {
+    private let queue = DispatchQueue(
+        label: "com.patrol.checkin.camera.audioSession",
+        qos: .userInitiated
+    )
+    private let lock = NSLock()
+    private var latestGeneration: UInt64 = 0
+
+    func schedule(mode: CameraAudioSessionMode) {
+        lock.lock()
+        latestGeneration &+= 1
+        let generation = latestGeneration
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let isCurrent = (generation == self.latestGeneration)
+            self.lock.unlock()
+            guard isCurrent else { return }
+
+            let session = AVAudioSession.sharedInstance()
+            switch mode {
+            case .inactive:
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            case .ambientMix:
+                try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
+                try? session.setActive(true, options: [])
+            case .audiblePlayback:
+                try? session.setCategory(.playback, mode: .moviePlayback, options: [])
+                try? session.setActive(true, options: [])
+            }
+        }
+    }
+}
+
 @MainActor
 final class CameraAudioSessionCoordinator {
     static let shared = CameraAudioSessionCoordinator()
 
     private var activeTokens: [UUID: Bool] = [:] // token -> wantsAudiblePlayback
     private(set) var isInterrupted: Bool = false
-    private var currentMode: SessionMode = .inactive
+    private var currentMode: CameraAudioSessionMode = .inactive
     private var observersInstalled = false
-
-    private enum SessionMode: Equatable {
-        case inactive
-        case ambientMix
-        case audiblePlayback
-    }
+    private let worker = CameraAudioSessionWorker()
 
     var shouldSuppressAlertChime: Bool {
         isInterrupted
@@ -124,7 +161,7 @@ final class CameraAudioSessionCoordinator {
     }
 
     private func reconcileSession(force: Bool) {
-        let target: SessionMode
+        let target: CameraAudioSessionMode
         if activeTokens.isEmpty {
             target = .inactive
         } else if activeTokens.values.contains(true) {
@@ -140,17 +177,7 @@ final class CameraAudioSessionCoordinator {
             return
         }
         currentMode = target
-        let session = AVAudioSession.sharedInstance()
-        switch target {
-        case .inactive:
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
-        case .ambientMix:
-            try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
-            try? session.setActive(true, options: [])
-        case .audiblePlayback:
-            try? session.setCategory(.playback, mode: .moviePlayback, options: [])
-            try? session.setActive(true, options: [])
-        }
+        worker.schedule(mode: target)
     }
 }
 
@@ -284,8 +311,10 @@ final class CameraMotionDetector: @unchecked Sendable {
         let activeHeight = max(1, yEnd - yStart)
 
         // Compute O(N) exact median luminance shift via a 511-bucket histogram (-255...255).
-        // Unlike arithmetic mean, a median stays ~0 when a large foreground car/person covers 30-45%
-        // of the frame, while still cancelling true full-frame auto-exposure / IR brightness shifts.
+        // When >= 35% of the active ROI stays stationary (|diff| <= 12), the background exposure
+        // is stable and a large close-range vehicle/person covering 35–65% of the ROI must NOT
+        // shift `globalShift` into the IR-cut rejection zone — anchor to the stationary cluster median.
+        // Otherwise (< 35% stationary), compute the full-frame median to cancel true global exposure / IR jumps.
         var hist = [Int](repeating: 0, count: 511)
         var totalSamples = 0
         for y in yStart..<yEnd {
@@ -296,14 +325,34 @@ final class CameraMotionDetector: @unchecked Sendable {
                 totalSamples += 1
             }
         }
-        let halfTarget = totalSamples / 2
-        var accum = 0
+
+        let stationaryLow = 255 - 12
+        let stationaryHigh = 255 + 12
+        var stationarySamples = 0
+        for bin in stationaryLow...stationaryHigh {
+            stationarySamples += hist[bin]
+        }
+
         var globalShift = 0
-        for bin in 0..<511 {
-            accum += hist[bin]
-            if accum > halfTarget {
-                globalShift = bin - 255
-                break
+        if totalSamples > 0, stationarySamples * 100 >= totalSamples * 35 {
+            let halfStationary = stationarySamples / 2
+            var accum = 0
+            for bin in stationaryLow...stationaryHigh {
+                accum += hist[bin]
+                if accum > halfStationary {
+                    globalShift = bin - 255
+                    break
+                }
+            }
+        } else {
+            let halfTarget = totalSamples / 2
+            var accum = 0
+            for bin in 0..<511 {
+                accum += hist[bin]
+                if accum > halfTarget {
+                    globalShift = bin - 255
+                    break
+                }
             }
         }
 

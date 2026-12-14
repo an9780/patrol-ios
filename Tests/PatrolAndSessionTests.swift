@@ -784,6 +784,13 @@ final class PatrolAndSessionTests: XCTestCase {
         let uniformShift = base.map { UInt8(min(255, Int($0) + 35)) }
         XCTAssertFalse(CameraMotionDetector.compareLuma(previous: base, current: uniformShift, sensitivity: .high).triggered)
 
+        // Full-frame IR-cut brightness jump (+80 across 85% of frame) is still cleanly rejected
+        var irCutJump = base.map { UInt8(min(255, Int($0) + 80)) }
+        for y in 0..<h {
+            for x in 0..<Int(Double(w) * 0.15) { irCutJump[y * w + x] = base[y * w + x] }
+        }
+        XCTAssertFalse(CameraMotionDetector.compareLuma(previous: base, current: irCutJump, sensitivity: .high).triggered)
+
         // 3. FloatingCameraPIPManager.clearAll() cancels pending openPlayer return transition
         let manager = FloatingCameraPIPManager.shared
         manager.clearAll()
