@@ -660,58 +660,16 @@ final class AttachmentMediaCache: ObservableObject {
             let enableStreamingPreview = item.isImage
             let createdTask = Task<URL, Error> { [weak self] in
                 guard let self else { throw CancellationError() }
-                var acquiredBgSlot = false
-                if !isHighPriority {
-                    acquiredBgSlot = try await self.acquireBackgroundDownloadSlot(forKey: key, priority: priority)
-                }
-                defer {
-                    if acquiredBgSlot {
-                        self.releaseBackgroundDownloadSlot()
-                    }
-                }
-                try Task.checkCancellation()
-                if let cachedNow = self.cachedFileURL(for: item, touchAccess: true) {
-                    self.finishDownload(forKey: key, token: token, succeeded: true)
-                    return cachedNow
-                }
-                let effectivePriority = self.desiredPriorityByKey[key] ?? priority
-                let registry = self.urlTasks
-                let progressiveCallback: (@Sendable (Data) -> Void)? = enableStreamingPreview ? { [weak self] partialData in
-                    Self.decodeQueue.addOperation {
-                        guard let preview = autoreleasepool(invoking: {
-                            Self.decodeProgressivePreview(from: partialData, maxPixelSize: 360)
-                        }) else { return }
-                        Task { @MainActor [weak self] in
-                            guard let self, self.cacheGeneration == gen,
-                                  self.thumbCache.object(forKey: key as NSString) == nil else { return }
-                            self.previewCache.setObject(preview, forKey: key as NSString, cost: Self.imageMemoryCost(preview))
-                            self.progressivePreviewDidChange.send((key: key, image: preview))
-                        }
-                    }
-                } : nil
-                do {
-                    let url = try await Net.shared.downloadAttachmentToFile(
-                        source: item.source,
-                        destinationURL: destination,
-                        priority: effectivePriority,
-                        timeoutInterval: isHighPriority ? 30 : 15,
-                        streamingPreview: enableStreamingPreview,
-                        onTaskCreated: { downloadTask in
-                            registry.set(downloadTask, forKey: key, token: token)
-                        },
-                        onProgress: { [weak self] ratio in
-                            Task { @MainActor [weak self] in
-                                self?.recordProgress(ratio, forKey: key, token: token)
-                            }
-                        },
-                        onProgressiveData: progressiveCallback
-                    )
-                    self.finishDownload(forKey: key, token: token, succeeded: true)
-                    return url
-                } catch {
-                    self.finishDownload(forKey: key, token: token, succeeded: false)
-                    throw error
-                }
+                return try await self.performAttachmentDownload(
+                    item: item,
+                    key: key,
+                    destination: destination,
+                    token: token,
+                    gen: gen,
+                    priority: priority,
+                    isHighPriority: isHighPriority,
+                    enableStreamingPreview: enableStreamingPreview
+                )
             }
             let createdEntry = InFlightDownloadEntry(token: token, task: createdTask)
             inFlightEntries[key] = createdEntry
@@ -729,7 +687,7 @@ final class AttachmentMediaCache: ObservableObject {
 
         let waiterID = UUID()
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
                 if Task.isCancelled || entry.isFinished {
                     continuation.resume(throwing: CancellationError())
                     return
@@ -744,6 +702,76 @@ final class AttachmentMediaCache: ObservableObject {
                 removed.continuation.resume(throwing: CancellationError())
                 self.reconcileAfterWaiterCancelled(entry: entry, key: key)
             }
+        }
+    }
+
+    private func performAttachmentDownload(
+        item: RemoteAttachmentItem,
+        key: String,
+        destination: URL,
+        token: UUID,
+        gen: Int,
+        priority: Float,
+        isHighPriority: Bool,
+        enableStreamingPreview: Bool
+    ) async throws -> URL {
+        var acquiredBgSlot = false
+        if !isHighPriority {
+            acquiredBgSlot = try await acquireBackgroundDownloadSlot(forKey: key, priority: priority)
+        }
+        defer {
+            if acquiredBgSlot {
+                releaseBackgroundDownloadSlot()
+            }
+        }
+        try Task.checkCancellation()
+        if let cachedNow = cachedFileURL(for: item, touchAccess: true) {
+            finishDownload(forKey: key, token: token, succeeded: true)
+            return cachedNow
+        }
+        let effectivePriority = desiredPriorityByKey[key] ?? priority
+        let registry = urlTasks
+        let progressiveCallback: (@Sendable (Data) -> Void)?
+        if enableStreamingPreview {
+            progressiveCallback = { [weak self] partialData in
+                Self.decodeQueue.addOperation {
+                    guard let preview = autoreleasepool(invoking: {
+                        Self.decodeProgressivePreview(from: partialData, maxPixelSize: 360)
+                    }) else { return }
+                    Task { @MainActor in
+                        guard let strongSelf = self,
+                              strongSelf.cacheGeneration == gen,
+                              strongSelf.thumbCache.object(forKey: key as NSString) == nil else { return }
+                        strongSelf.previewCache.setObject(preview, forKey: key as NSString, cost: Self.imageMemoryCost(preview))
+                        strongSelf.progressivePreviewDidChange.send((key: key, image: preview))
+                    }
+                }
+            }
+        } else {
+            progressiveCallback = nil
+        }
+        do {
+            let url = try await Net.shared.downloadAttachmentToFile(
+                source: item.source,
+                destinationURL: destination,
+                priority: effectivePriority,
+                timeoutInterval: isHighPriority ? 30 : 15,
+                streamingPreview: enableStreamingPreview,
+                onTaskCreated: { downloadTask in
+                    registry.set(downloadTask, forKey: key, token: token)
+                },
+                onProgress: { [weak self] ratio in
+                    Task { @MainActor in
+                        self?.recordProgress(ratio, forKey: key, token: token)
+                    }
+                },
+                onProgressiveData: progressiveCallback
+            )
+            finishDownload(forKey: key, token: token, succeeded: true)
+            return url
+        } catch {
+            finishDownload(forKey: key, token: token, succeeded: false)
+            throw error
         }
     }
 

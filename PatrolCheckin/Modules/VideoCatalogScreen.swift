@@ -803,7 +803,7 @@ final class CameraReachabilityStore: ObservableObject {
             let maxConcurrent = 5
             var nextIndex = 0
             await withTaskGroup(of: (Int, Bool?).self) { group in
-                func enqueueNext() {
+                @MainActor func enqueueNext() {
                     let livePip = FloatingCameraPIPManager.shared
                     if !force && livePip.activeStream != nil && (livePip.isPlaying || livePip.isResolvingURL) {
                         return

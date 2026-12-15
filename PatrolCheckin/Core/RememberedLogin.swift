@@ -297,17 +297,20 @@ enum RememberedLogin {
         return result
     }
 
+    private static func withCacheLock<T>(_ body: () -> T) -> T {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return body()
+    }
+
     /// Off-main-thread Keychain read so LoginView & account switch never stall @MainActor.
     static func passwordAsync(for user: String) async -> String? {
         let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let k = key(for: trimmed)
-        cacheLock.lock()
-        if let hit = cachedPasswords[k] {
-            cacheLock.unlock()
+        if let hit = withCacheLock({ cachedPasswords[k] }) {
             return hit
         }
-        cacheLock.unlock()
         return await withCheckedContinuation { continuation in
             ioQueue.async {
                 let value = password(for: trimmed)
@@ -320,16 +323,14 @@ enum RememberedLogin {
         let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         let k = key(for: trimmed)
-        cacheLock.lock()
-        cachedPasswords.updateValue(password, forKey: k)
-        writeGenerations[k, default: 0] &+= 1
-        let gen = writeGenerations[k, default: 0]
-        cacheLock.unlock()
+        let gen: UInt64 = withCacheLock {
+            cachedPasswords.updateValue(password, forKey: k)
+            writeGenerations[k, default: 0] &+= 1
+            return writeGenerations[k, default: 0]
+        }
         return await withCheckedContinuation { continuation in
             ioQueue.async {
-                cacheLock.lock()
-                let current = writeGenerations[k, default: 0]
-                cacheLock.unlock()
+                let current = withCacheLock { writeGenerations[k, default: 0] }
                 guard current == gen else {
                     continuation.resume(returning: true)
                     return

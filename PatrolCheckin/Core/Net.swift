@@ -1745,7 +1745,7 @@ final class Net {
     private func waitOnActiveRefresh(identity: UUID) async throws {
         let waiterID = UUID()
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 if Task.isCancelled || sessionID != identity {
                     continuation.resume(throwing: CancellationError())
                     return

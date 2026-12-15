@@ -858,8 +858,8 @@ final class DataAnomalyStore: ObservableObject {
     private var hasDeferredPersist = false
     private static let autoScanCooldownSeconds: TimeInterval = 15 * 60
 
-    init(directory: URL? = nil, limitStore: SCADALimitStore = .shared) {
-        self.limitStore = limitStore
+    init(directory: URL? = nil, limitStore: SCADALimitStore? = nil) {
+        self.limitStore = limitStore ?? .shared
         let dir: URL
         let loadSync: Bool
         if let directory {
@@ -1926,7 +1926,7 @@ final class DataAnomalyStore: ObservableObject {
                 var nextIdx = 0
 
                 await withTaskGroup(of: (Int, String, Result<[DataAnomalyRecord], Error>).self) { group in
-                    func enqueueNext() {
+                    @MainActor func enqueueNext() {
                         guard !Task.isCancelled, nextIdx < targetPoints.count else { return }
                         if silentBackground && Self.isCameraVideoBusy {
                             abortedForCamera = true
@@ -3762,7 +3762,7 @@ struct CurveAnomalyImportSheet: View {
         let effLimit = DataAnomalyDetector.effectiveStandardLimit(for: pointName, customLimit: activeLimit)
 
         let isUpper: Bool = {
-            if let l = effLimit?.lower, effLimit?.upper == nil { return false }
+            if effLimit?.lower != nil, effLimit?.upper == nil { return false }
             let sliceMin = rawSlice.map(\.value).min() ?? startSample.value
             let sliceMax = rawSlice.map(\.value).max() ?? startSample.value
             let hasLower = effLimit?.lower.map { sliceMin < $0 } ?? false
