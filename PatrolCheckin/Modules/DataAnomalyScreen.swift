@@ -169,22 +169,23 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
         pointID = try c.decodeIfPresent(String.self, forKey: .pointID) ?? ""
         pointName = try c.decodeIfPresent(String.self, forKey: .pointName) ?? ""
         unitText = try c.decodeIfPresent(String.self, forKey: .unitText) ?? ""
-        startedAt = try c.decode(Date.self, forKey: .startedAt)
-        endedAt = max(startedAt, try c.decode(Date.self, forKey: .endedAt))
+        let decodedStart = try c.decode(Date.self, forKey: .startedAt)
+        startedAt = decodedStart
+        endedAt = max(decodedStart, try c.decode(Date.self, forKey: .endedAt))
         let decodedRec = try c.decodeIfPresent(Date.self, forKey: .recoveredAt)
-        recoveredAt = decodedRec.map { max(startedAt, $0) }
+        recoveredAt = decodedRec.map { max(decodedStart, $0) }
         recoveredValue = try c.decodeIfPresent(String.self, forKey: .recoveredValue) ?? ""
         let rawPeak = try c.decodeIfPresent(Double.self, forKey: .peakNumeric)
         peakNumeric = (rawPeak?.isFinite == true) ? rawPeak : nil
         violatedUpper = try c.decodeIfPresent(Bool.self, forKey: .violatedUpper) ?? true
-        detectedAt = try c.decodeIfPresent(Date.self, forKey: .detectedAt) ?? startedAt
+        detectedAt = try c.decodeIfPresent(Date.self, forKey: .detectedAt) ?? decodedStart
         durationMinutes = max(0, try c.decodeIfPresent(Int.self, forKey: .durationMinutes) ?? 0)
         sampleCount = max(1, try c.decodeIfPresent(Int.self, forKey: .sampleCount) ?? 1)
         observedValue = try c.decodeIfPresent(String.self, forKey: .observedValue) ?? ""
         thresholdText = try c.decodeIfPresent(String.self, forKey: .thresholdText) ?? ""
         reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
         operatorName = try c.decodeIfPresent(String.self, forKey: .operatorName) ?? ""
-        monthKey = Self.monthKey(for: startedAt)
+        monthKey = Self.monthKey(for: decodedStart)
     }
 
     var isEffectiveReport: Bool {
