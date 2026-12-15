@@ -288,14 +288,16 @@ final class AttachmentMediaCache: ObservableObject {
         thumbDirectory.appendingPathComponent("\(String(item.cacheKey.prefix(24))).jpg")
     }
 
-    func cachedFileURL(for item: RemoteAttachmentItem) -> URL? {
+    func cachedFileURL(for item: RemoteAttachmentItem, touchAccess: Bool = false) -> URL? {
         let url = diskFileURL(for: item)
         guard FileManager.default.fileExists(atPath: url.path) else {
             cachedFileSizes.removeValue(forKey: item.cacheKey)
             return nil
         }
         if let knownSize = cachedFileSizes[item.cacheKey], knownSize > 0 {
-            touchAccessDateIfNeeded(of: url, forKey: item.cacheKey)
+            if touchAccess {
+                touchAccessDateIfNeeded(of: url, forKey: item.cacheKey)
+            }
             return url
         }
         let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
@@ -304,7 +306,9 @@ final class AttachmentMediaCache: ObservableObject {
             return nil
         }
         cachedFileSizes[item.cacheKey] = size
-        touchAccessDateIfNeeded(of: url, forKey: item.cacheKey)
+        if touchAccess {
+            touchAccessDateIfNeeded(of: url, forKey: item.cacheKey)
+        }
         return url
     }
 
@@ -504,7 +508,7 @@ final class AttachmentMediaCache: ObservableObject {
         for item: RemoteAttachmentItem,
         priority: Float = URLSessionTask.highPriority
     ) async throws -> URL {
-        if let cached = cachedFileURL(for: item) {
+        if let cached = cachedFileURL(for: item, touchAccess: true) {
             return cached
         }
         let key = item.cacheKey
@@ -545,7 +549,7 @@ final class AttachmentMediaCache: ObservableObject {
                     }
                 }
                 try Task.checkCancellation()
-                if let cachedNow = self.cachedFileURL(for: item) {
+                if let cachedNow = self.cachedFileURL(for: item, touchAccess: true) {
                     self.finishDownload(forKey: key, token: token, succeeded: true)
                     return cachedNow
                 }
