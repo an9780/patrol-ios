@@ -35,13 +35,6 @@ struct MyScreen: View {
         return ZStack(alignment: .top) {
             if colorScheme == .dark {
                 C.bg.ignoresSafeArea()
-                VStack(spacing: 0) {
-                    C.headerTop.frame(height: isCompactH ? 60 : 86)
-                    LinearGradient(colors: [C.headerTop, C.bg], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 46)
-                }
-                .ignoresSafeArea(edges: .top)
-                .allowsHitTesting(false)
             } else {
                 C.bg.ignoresSafeArea(.container, edges: .bottom)
                 VStack(spacing: 0) {
@@ -77,10 +70,7 @@ struct MyScreen: View {
                             menuRow("修改密码", systemName: "key.fill", accent: C.barAccent, showArrow: true) {
                                 app.pushRoot(.changePwd)
                             }
-                        }
-                        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
-
-                        VStack(spacing: 0) {
+                            rowDivider
                             appearanceRow
                             rowDivider
                             alarmSoundRow

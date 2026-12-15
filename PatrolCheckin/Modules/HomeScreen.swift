@@ -329,21 +329,22 @@ struct HomeScreen: View {
 
     var body: some View {
         let isCompactH = verticalSizeClass == .compact
+        let heroHeight: CGFloat = isCompactH ? 188 : 236
         ZStack(alignment: .top) {
             if colorScheme == .dark {
                 C.bg.ignoresSafeArea()
-                VStack(spacing: 0) {
-                    C.headerTop.frame(height: isCompactH ? 68 : 96)
-                    LinearGradient(colors: [C.headerTop, C.bg], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 46)
-                }
-                .ignoresSafeArea(edges: .top)
-                .allowsHitTesting(false)
             } else {
                 C.bg.ignoresSafeArea(edges: .bottom)
-                VStack(spacing: 0) {
-                    C.headerTop.frame(height: 220)
-                    Spacer(minLength: 0)
+                GeometryReader { geo in
+                    VStack(spacing: 0) {
+                        Image("moudle_fifth_fg_bg")
+                            .resizable()
+                            .scaledToFill()
+                            .scaleEffect(1.02, anchor: .top)
+                            .frame(width: geo.size.width, height: heroHeight, alignment: .top)
+                            .clipped()
+                        Spacer(minLength: 0)
+                    }
                 }
                 .ignoresSafeArea(edges: .top)
                 .allowsHitTesting(false)
@@ -354,7 +355,21 @@ struct HomeScreen: View {
                 plantHeader
                     .padding(.top, isCompactH ? 2 : 4)
                     .padding(.bottom, 4)
-                    .background(C.headerTop, ignoresSafeAreaEdges: .top)
+                    .background {
+                        if colorScheme == .dark {
+                            C.bg.ignoresSafeArea(edges: .top)
+                        } else {
+                            GeometryReader { geo in
+                                Image("moudle_fifth_fg_bg")
+                                    .resizable()
+                                    .scaledToFill()
+                                    .scaleEffect(1.02, anchor: .top)
+                                    .frame(width: geo.size.width, height: heroHeight, alignment: .top)
+                            }
+                            .clipped()
+                            .ignoresSafeArea(edges: .top)
+                        }
+                    }
 
                 PullRefreshScrollView(
                     softEdges: .bottom,
@@ -401,7 +416,7 @@ struct HomeScreen: View {
                                 .padding(.bottom, 22)
                             }
                             .frame(minHeight: isCompactH ? 76 : 90, alignment: .top)
-                            .background { HeaderArtwork(asset: "moudle_main_title_bg", bottomCornerRadius: 14) }
+                            .background(Color.clear)
 
                             VStack(spacing: 0) {
                                 if let alerts = readingsSnapshot?.alerts, !alerts.isEmpty {
@@ -490,7 +505,7 @@ struct HomeScreen: View {
                 .padding(.bottom, 22)
             }
             .frame(maxWidth: .infinity, minHeight: 54, alignment: .topLeading)
-            .background { HeaderArtwork(asset: "moudle_main_title_bg", bottomCornerRadius: 18) }
+            .background(Color.clear)
 
             moduleGrid
                 .padding(.vertical, 8)

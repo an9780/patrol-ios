@@ -281,161 +281,115 @@ struct AboutScreen: View {
         let detail: String
     }
 
-    private struct TipItem: Identifiable {
-        var id: String { title }
-        let icon: String
-        let title: String
-        let detail: String
-    }
-
     private let features: [FeatureItem] = [
         FeatureItem(icon: "checkmark.seal.fill", color: C.barAccent,
-                    title: "巡检打卡", detail: "查看日常与临时巡检任务，支持现场定位打卡、设备巡检记录、图片补充及任务备注。"),
+                    title: "巡检打卡", detail: "现场定位与巡检记录"),
         FeatureItem(icon: "video.fill", color: C.barAccent,
-                    title: "视频监控", detail: "支持厂区摄像头实时预览与历史录像回放，内置拉伸全屏、双指缩放平移、快进倍速与一键截图。"),
+                    title: "视频监控", detail: "实时预览与录像回放"),
         FeatureItem(icon: "waveform.path.ecg", color: C.barAccent,
-                    title: "生产监视", detail: "实时查看各厂区水质、水量、仪表与设备运行指标，点击测点可追溯历史趋势曲线。"),
+                    title: "生产监视", detail: "水质水量与趋势曲线"),
         FeatureItem(icon: "wrench.and.screwdriver.fill", color: C.barAccent,
-                    title: "异常与工单", detail: "现场异常一键上报并生成缺陷，支持维修/保养工单审批、备件登记与附件即时预览。"),
+                    title: "异常工单", detail: "上报审批与备件登记"),
         FeatureItem(icon: "arrow.triangle.branch", color: C.barAccent,
-                    title: "调度管理", detail: "随时发起和审核生产调度申请，完整记录审批节点与现场照片凭证。"),
+                    title: "调度管理", detail: "调度申请与流程审核"),
         FeatureItem(icon: "bell.badge.fill", color: C.barAccent,
-                    title: "报警与知识库", detail: "按时段与级别检索、确认历史报警，随时查阅工艺文档、操作规程与设备档案。")
-    ]
-
-    private let tips: [TipItem] = [
-        TipItem(icon: "hand.draw", title: "流畅手势", detail: "任意子页面均支持从屏幕左边缘右滑返回；监控画面支持双指捏合、双击放大与单指拖动。"),
-        TipItem(icon: "arrow.clockwise", title: "下拉刷新", detail: "首页、巡检任务、工单、报警与监控列表均支持下拉获取最新厂区数据。"),
-        TipItem(icon: "lock.shield", title: "状态保持", detail: "切换后台后自动保持登录与当前厂区状态，并在返回前台时自动同步最新任务。")
+                    title: "报警与知识库", detail: "历史报警与工艺规程")
     ]
 
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: "关于软件", back: { dismiss() })
             ScrollView {
-                VStack(spacing: 18) {
+                VStack(spacing: 16) {
                     let heroLogo = Image("moudle_ipatrol_logo")
                         .resizable()
                         .scaledToFill()
-                        .frame(width: 78, height: 78)
-                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .frame(width: 68, height: 68)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 .strokeBorder(C.cardHairline, lineWidth: 0.7)
                         )
                         .accessibilityHidden(true)
 
                     Group {
                         if verticalSizeClass == .compact {
-                            HStack(spacing: 16) {
+                            HStack(spacing: 14) {
                                 heroLogo
-                                VStack(alignment: .leading, spacing: 4) {
+                                VStack(alignment: .leading, spacing: 3) {
                                     Text(displayName)
-                                        .font(.title2.weight(.semibold))
+                                        .font(.title3.weight(.semibold))
                                         .accessibilityAddTraits(.isHeader)
-                                    Text("智慧水务 · 厂区运营与巡检移动平台")
-                                        .font(.subheadline)
+                                    Text("当前版本 \(version)")
+                                        .font(.footnote)
+                                        .monospacedDigit()
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer(minLength: 0)
                             }
                             .multilineTextAlignment(.leading)
                         } else {
-                            VStack(spacing: 10) {
+                            VStack(spacing: 8) {
                                 heroLogo
                                 Text(displayName)
-                                    .font(.title2.weight(.semibold))
+                                    .font(.title3.weight(.semibold))
                                     .accessibilityAddTraits(.isHeader)
-                                Text("智慧水务 · 厂区运营与巡检移动平台")
-                                    .font(.subheadline)
+                                Text("智慧水务 · 厂区运营与巡检平台")
+                                    .font(.footnote)
                                     .foregroundStyle(.secondary)
+                                Text("当前版本 \(version)")
+                                    .font(.caption)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 3)
+                                    .background(C.cardBg, in: Capsule())
                             }
                             .multilineTextAlignment(.center)
                         }
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, verticalSizeClass == .compact ? 14 : 24)
+                    .padding(.vertical, verticalSizeClass == .compact ? 14 : 22)
                     .padding(.horizontal, 16)
-                    .background {
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .fill(LinearGradient(
-                                colors: [C.bar.opacity(0.13), C.bar.opacity(0.03)],
-                                startPoint: .topLeading, endPoint: .bottomTrailing
-                            ))
-                    }
+                    .elevatedCard(cornerRadius: 16, shadowOpacity: 0.04, shadowRadius: 5)
 
-                    VStack(alignment: .leading, spacing: 14) {
-                        Label("核心功能", systemImage: "sparkles")
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("核心功能")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
-                        ForEach(Array(features.enumerated()), id: \.element.id) { index, item in
-                            HStack(alignment: .top, spacing: 12) {
-                                AdaptiveIconBadge(content: .symbol(item.icon), accent: item.color, size: 34)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Text(item.detail)
-                                        .font(.footnote)
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
+                        LazyVGrid(
+                            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                            spacing: 10
+                        ) {
+                            ForEach(features) { item in
+                                HStack(spacing: 10) {
+                                    AdaptiveIconBadge(content: .symbol(item.icon), accent: item.color, size: 30, cornerRatio: 0.28)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title)
+                                            .font(.footnote.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(item.detail)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.85)
+                                    }
+                                    Spacer(minLength: 0)
                                 }
-                            }
-                            if index < features.count - 1 {
-                                Divider().padding(.leading, 46)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 9)
+                                .background(C.cardBg.opacity(0.75), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                             }
                         }
                     }
                     .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5)
-
-                    VStack(alignment: .leading, spacing: 11) {
-                        Label("使用技巧", systemImage: "lightbulb.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        ForEach(Array(tips.enumerated()), id: \.element.id) { index, tip in
-                            HStack(alignment: .top, spacing: 10) {
-                                AdaptiveIconBadge(
-                                    content: .symbol(tip.icon),
-                                    accent: C.bar,
-                                    size: 28,
-                                    cornerRatio: 0.28
-                                )
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(tip.title)
-                                        .font(.footnote.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Text(tip.detail)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            if index < tips.count - 1 {
-                                Divider().padding(.leading, 38)
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5)
-
-                    VStack(spacing: 4) {
-                        Text("专注一线水务运维，让巡检、监控与工单协同更高效")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text("当前版本 \(version)")
-                            .font(.caption2)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    }
-                    .multilineTextAlignment(.center)
-                    .padding(.top, 4)
+                    .elevatedCard(cornerRadius: 16, shadowOpacity: 0.04, shadowRadius: 5)
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 28)
+                .padding(.top, 14)
+                .padding(.bottom, 24)
                 .frame(maxWidth: 540)
                 .frame(maxWidth: .infinity)
             }
