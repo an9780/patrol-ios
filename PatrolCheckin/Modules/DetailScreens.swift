@@ -16,6 +16,7 @@ final class UserDirectoryCache: ObservableObject {
 
     private var loadedServer = ""
     private var loading = false
+    private var inFlightTreeTask: Task<TreeParseResult, Error>?
     private var lastFailureAt: Date?
     private var sessionGeneration = 0
     private var pendingSaveTask: Task<Void, Never>?
@@ -31,6 +32,70 @@ final class UserDirectoryCache: ObservableObject {
     func cacheTreeSnapshot(users: [FormOption], rows: [[String: Any]]) {
         if !users.isEmpty { cachedTreeUsers = users }
         if !rows.isEmpty { cachedTreeRows = rows }
+        persistTreeToDisk(rows: rows)
+    }
+
+    private func persistTreeToDisk(rows: [[String: Any]]) {
+        guard !rows.isEmpty, JSONSerialization.isValidJSONObject(rows) else { return }
+        let ns = DiskSWRCache.currentNamespace()
+        Task.detached(priority: .utility) {
+            if let data = try? JSONSerialization.data(withJSONObject: rows) {
+                DiskSWRCache.shared.saveRawData(data, namespace: ns, key: "user_tree_rows")
+            }
+        }
+    }
+
+    /// Single-flight + DiskSWRCache backed full user tree loader shared by all pickers (0ms after cold restart!).
+    func loadTreeIfNeeded(forceRefresh: Bool = false) async throws -> (users: [FormOption], rows: [[String: Any]]) {
+        if !forceRefresh && !cachedTreeUsers.isEmpty && !cachedTreeRows.isEmpty {
+            return (cachedTreeUsers, cachedTreeRows)
+        }
+        let ns = DiskSWRCache.currentNamespace()
+        if !forceRefresh,
+           let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: "user_tree_rows", maxStaleTTL: 7 * 86400) {
+            let parsed = await Task.detached(priority: .userInitiated) { () -> TreeParseResult in
+                let decoded = (try? JSONSerialization.jsonObject(with: hit.data)) ?? []
+                let rows = Net.objectRows(decoded) ?? []
+                let opts = FormOption.treeOptions(from: rows, users: true)
+                return TreeParseResult(options: opts, treeRows: rows)
+            }.value
+            if !parsed.options.isEmpty && !parsed.treeRows.isEmpty {
+                cachedTreeUsers = parsed.options
+                cachedTreeRows = parsed.treeRows
+                return (parsed.options, parsed.treeRows)
+            }
+        }
+        if let existing = inFlightTreeTask {
+            let res = try await existing.value
+            return (res.options, res.treeRows)
+        }
+        let generation = sessionGeneration
+        let task = Task<TreeParseResult, Error> {
+            let raw = try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do")
+            try Task.checkCancellation()
+            let rawBox = RawPayloadBox(value: raw)
+            return await Task.detached(priority: .userInitiated) { () -> TreeParseResult in
+                let opts = FormOption.treeOptions(from: rawBox.value, users: true)
+                let rows = Net.objectRows(Net.dict(rawBox.value)["result"]) ?? Net.array(rawBox.value)
+                return TreeParseResult(options: opts, treeRows: rows)
+            }.value
+        }
+        inFlightTreeTask = task
+        defer {
+            if sessionGeneration == generation {
+                inFlightTreeTask = nil
+            }
+        }
+        let res = try await task.value
+        if sessionGeneration == generation {
+            if !res.options.isEmpty { cachedTreeUsers = res.options }
+            if !res.treeRows.isEmpty {
+                cachedTreeRows = res.treeRows
+                persistTreeToDisk(rows: res.treeRows)
+            }
+            learn(pairs: res.options.map { (id: $0.id, name: $0.name) })
+        }
+        return (res.options, res.treeRows)
     }
 
     private struct TreeParseResult: @unchecked Sendable {
@@ -75,7 +140,10 @@ final class UserDirectoryCache: ObservableObject {
             guard sessionGeneration == generation else { return }
             let options = parsed.options
             if !options.isEmpty { cachedTreeUsers = options }
-            if !parsed.treeRows.isEmpty { cachedTreeRows = parsed.treeRows }
+            if !parsed.treeRows.isEmpty {
+                cachedTreeRows = parsed.treeRows
+                persistTreeToDisk(rows: parsed.treeRows)
+            }
             var merged = namesByID
             for opt in options {
                 let id = PlantReadingValue.clean(opt.id)
@@ -129,6 +197,8 @@ final class UserDirectoryCache: ObservableObject {
 
     func resetForNewSession() {
         sessionGeneration &+= 1
+        inFlightTreeTask?.cancel()
+        inFlightTreeTask = nil
         pendingSaveTask?.cancel()
         pendingSaveTask = nil
         loadedServer = ""
@@ -605,6 +675,8 @@ struct WorkOrderFlowEntry: Identifiable {
     let user: String
     let time: String
     let files: [FlowFileItem]
+    let imageItems: [RemoteAttachmentItem]
+    let docFiles: [FlowFileItem]
 
     static func decode(_ response: [String: Any]) -> [Self] {
         Net.array(response, key: "businessUnitRecords").enumerated().map { index, row in
@@ -618,6 +690,24 @@ struct WorkOrderFlowEntry: Identifiable {
                 return FlowFileItem(id: path, filename: name.isEmpty ? String(path.split(separator: "/").last ?? "附件") : name,
                                     filepath: path)
             }
+            let nodeName = Net.str(row, "taskName")
+            let stepTitle = nodeName.isEmpty ? "流程附件" : nodeName
+            var imgs: [RemoteAttachmentItem] = []
+            var docs: [FlowFileItem] = []
+            for file in files {
+                if !file.filepath.isEmpty {
+                    let item = RemoteAttachmentItem(
+                        source: .taskMaterial(path: file.filepath),
+                        filename: file.filename,
+                        subtitle: stepTitle
+                    )
+                    if item.isImage {
+                        imgs.append(item)
+                        continue
+                    }
+                }
+                docs.append(file)
+            }
             let userObj = Net.dict(row["user"])
             let userName: String = {
                 let caption = PlantReadingValue.clean(Net.str(userObj, "caption"))
@@ -628,8 +718,9 @@ struct WorkOrderFlowEntry: Identifiable {
                 if !fromRow.isEmpty { return fromRow }
                 return PlantReadingValue.clean(Net.str(userObj, "id"))
             }()
-            return Self(id: index, node: Net.str(row, "taskName"), record: Net.str(row, "record"),
-                        user: userName, time: Net.str(row, "insdt"), files: files)
+            return Self(id: index, node: nodeName, record: Net.str(row, "record"),
+                        user: userName, time: Net.str(row, "insdt"), files: files,
+                        imageItems: imgs, docFiles: docs)
         }
     }
 }
@@ -648,19 +739,7 @@ struct WorkOrderFlowSection: View {
     }
 
     private var allFlowImages: [RemoteAttachmentItem] {
-        var collected: [RemoteAttachmentItem] = []
-        for entry in flow {
-            let stepTitle = entry.node.isEmpty ? "流程附件" : entry.node
-            for file in entry.files where !file.filepath.isEmpty {
-                let item = RemoteAttachmentItem(
-                    source: .taskMaterial(path: file.filepath),
-                    filename: file.filename,
-                    subtitle: stepTitle
-                )
-                if item.isImage { collected.append(item) }
-            }
-        }
-        return RemoteAttachmentItem.deduplicatedImages(from: collected)
+        RemoteAttachmentItem.deduplicatedImages(from: flow.flatMap(\.imageItems))
     }
 
     var body: some View {
@@ -673,19 +752,8 @@ struct WorkOrderFlowSection: View {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(flow.enumerated()), id: \.element.id) { index, entry in
                         let isLatest = index == flow.count - 1
-                        let stepTitle = entry.node.isEmpty ? "流程附件" : entry.node
-                        let stepImages: [RemoteAttachmentItem] = entry.files.compactMap { file in
-                            guard !file.filepath.isEmpty else { return nil }
-                            let item = RemoteAttachmentItem(
-                                source: .taskMaterial(path: file.filepath),
-                                filename: file.filename,
-                                subtitle: stepTitle
-                            )
-                            return item.isImage ? item : nil
-                        }
-                        let docFiles = entry.files.filter {
-                            $0.filepath.isEmpty || !RemoteAttachmentItem.isImageFile(filename: $0.filename, path: $0.filepath)
-                        }
+                        let stepImages = entry.imageItems
+                        let docFiles = entry.docFiles
                         HStack(alignment: .top, spacing: 10) {
                             VStack(spacing: 0) {
                                 Image(systemName: isLatest ? "circle.inset.filled" : "circle.fill")
@@ -778,6 +846,11 @@ struct WorkOrderFlowSection: View {
                     }
                     .textCase(nil)
                 }
+            }
+        }
+        .task(id: allImages.map(\.id)) {
+            if !allImages.isEmpty {
+                AttachmentMediaCache.shared.prefetchImages(allImages, limit: 9)
             }
         }
         .onDisappear {

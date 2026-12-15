@@ -98,6 +98,33 @@ final class FaultStore: ObservableObject {
         }
     }
 
+    func invalidateUnitScopedCache() {
+        for key in Array(cache.keys) where key.tab == .abnormity {
+            cache.removeValue(forKey: key)
+        }
+    }
+
+    private static func diskKey(for filter: Filter) -> String? {
+        guard filter.search.isEmpty else { return nil }
+        return "fault_list|\(filter.tab.rawValue)|\(filter.unit)"
+    }
+
+    private func hydrateFromDiskIfNeeded(for filter: Filter, expectedRequest: Int) async {
+        guard rows.isEmpty, let dKey = Self.diskKey(for: filter) else { return }
+        let ns = DiskSWRCache.currentNamespace()
+        guard let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: dKey, maxStaleTTL: 24 * 3600),
+              requestNumber == expectedRequest, self.filter == filter, rows.isEmpty,
+              let json = try? JSONSerialization.jsonObject(with: hit.data),
+              let parsed = FaultStore.decodedRows(from: json, tab: filter.tab),
+              !parsed.rows.isEmpty else { return }
+        rows = parsed.rows
+        hasLoadedCurrent = true
+        updatedAt = hit.savedAt
+        page = 1
+        hasMore = parsed.rawCount == pageSize
+        loading = false
+    }
+
     func isCacheFresh(tab: FaultTab, unit: String, search: String, maxAge: TimeInterval = 45) -> Bool {
         let key = Filter(tab: tab, unit: unit, search: search)
         guard let entry = cache[key] else { return false }
@@ -167,6 +194,9 @@ final class FaultStore: ObservableObject {
                 loadingMore = false
             }
         }
+        if !nextPage && rows.isEmpty {
+            await hydrateFromDiskIfNeeded(for: next, expectedRequest: request)
+        }
         do {
             let raw = try await Net.shared.query(tab.path, tab.params(unit: unit, search: search, page: requestedPage, pageSize: pageSize))
             try Task.checkCancellation()
@@ -185,6 +215,11 @@ final class FaultStore: ObservableObject {
                 rows = unique
                 updatedAt = now
                 hasLoadedCurrent = true
+                if let dKey = Self.diskKey(for: next),
+                   JSONSerialization.isValidJSONObject(raw),
+                   let data = try? JSONSerialization.data(withJSONObject: raw) {
+                    DiskSWRCache.shared.saveRawData(data, namespace: DiskSWRCache.currentNamespace(), key: dKey)
+                }
             }
             page = requestedPage
             let root = Net.dict(raw)
@@ -235,6 +270,8 @@ final class FaultStore: ObservableObject {
 }
 
 struct FaultScreen: View {
+    var isTabActive: Bool = true
+
     private enum OwnershipFilter: String, CaseIterable, Identifiable {
         case all = "全部"
         case mine = "待我处理"
@@ -253,6 +290,8 @@ struct FaultScreen: View {
     @State private var search = ""
     @State private var appliedSearch = ""
     @State private var lastLoadedKey = ""
+    @State private var lastGlobalRefreshKey = ""
+    @State private var lastObservedUnit = ""
     @State private var tabLoadTask: Task<Void, Never>?
 
     private func openFaultReport() {
@@ -479,7 +518,7 @@ struct FaultScreen: View {
                     DispatchScreen(
                         keyword: search,
                         refreshTrigger: dispatchRefreshTrigger,
-                        isActive: tab == .dispatch && app.tabRouter.selected == 1
+                        isActive: tab == .dispatch && isTabActive
                     )
                         .environmentObject(app)
                         .opacity(tab == .dispatch ? 1 : 0)
@@ -494,14 +533,20 @@ struct FaultScreen: View {
         .hideSystemNavBar()
         .dismissKeyboardOnDrag()
         .onDisappear { tabLoadTask?.cancel() }
-        .task(id: [app.unit, String(app.foregroundRefresh), String(app.faultListRevision), String(app.tabRouter.selected == 1)]) {
-            guard app.tabRouter.selected == 1 else { return }
+        .task(id: [app.unit, String(app.foregroundRefresh), String(app.faultListRevision), String(isTabActive)]) {
+            guard isTabActive else { return }
             Task { await userDirectory.ensureLoaded() }
-            let effectiveUnit = tab == .abnormity ? app.unit : ""
-            let key = "\(effectiveUnit)|\(app.foregroundRefresh)|\(app.faultListRevision)"
-            if lastLoadedKey != key {
+            let globalKey = "\(app.foregroundRefresh)|\(app.faultListRevision)"
+            if !lastGlobalRefreshKey.isEmpty && lastGlobalRefreshKey != globalKey {
                 store.invalidateCache()
+            } else if !lastObservedUnit.isEmpty && lastObservedUnit != app.unit {
+                // Only `.abnormity` is plant-scoped; keep role-scoped repair/maintain/dispose caches intact
+                store.invalidateUnitScopedCache()
             }
+            lastGlobalRefreshKey = globalKey
+            lastObservedUnit = app.unit
+            let effectiveUnit = tab == .abnormity ? app.unit : ""
+            let key = "\(effectiveUnit)|\(globalKey)"
             guard tab != .dispatch else { return }
             if store.hasLoadedCurrent && store.error == nil && lastLoadedKey == key { return }
             await reload(force: true)

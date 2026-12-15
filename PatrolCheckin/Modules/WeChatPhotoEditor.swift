@@ -116,10 +116,24 @@ struct UploadPhotoDraft: Identifiable {
         return image
     }
 
+    nonisolated private static func encodeStandardJPEG(_ image: UIImage, preferredQuality: CGFloat) -> Data? {
+        let baseQ = min(max(preferredQuality, 0.50), 0.72)
+        guard var data = image.jpegData(compressionQuality: baseQ) else { return nil }
+        // 自适应体积上限（<= 280KB），兼顾 SV30 刻度/仪表铭牌清晰度与全员下载速度
+        let ceiling = 280 * 1024
+        if data.count > ceiling, let lower = image.jpegData(compressionQuality: max(0.54, baseQ - 0.10)) {
+            data = lower
+        }
+        if data.count > ceiling * 3 / 2, let compact = image.jpegData(compressionQuality: 0.48) {
+            data = compact
+        }
+        return data
+    }
+
     static func make(from rawImage: UIImage,
                      id: UUID = UUID(),
                      assetID: String? = nil,
-                     quality: CGFloat = 0.75,
+                     quality: CGFloat = 0.65,
                      isEdited: Bool = false,
                      useOriginalQuality: Bool = false,
                      preservedOriginalJPEGData: Data? = nil,
@@ -127,7 +141,7 @@ struct UploadPhotoDraft: Identifiable {
                      capturedDate: Date? = nil) async -> UploadPhotoDraft {
         await Task.detached(priority: .userInitiated) {
             autoreleasepool {
-                let targetMax: CGFloat = useOriginalQuality ? 2400 : 1600
+                let targetMax: CGFloat = useOriginalQuality ? 2048 : 1280
                 let activeImg = rawImage.normalizedUpForEditing(maxSide: targetMax)
                 let thumb = activeImg.normalizedUpForEditing(maxSide: 240)
                 let originalData: Data?
@@ -137,13 +151,12 @@ struct UploadPhotoDraft: Identifiable {
                         originalData = preserved
                         data = preserved
                     } else {
-                        let enc = activeImg.jpegData(compressionQuality: 0.90)
+                        let enc = activeImg.jpegData(compressionQuality: 0.84)
                         originalData = enc
                         data = enc
                     }
                 } else {
-                    // 标清模式仅做 1 次 JPEG 编码，不再提前编码 2400px 原图或二次 0.75 指纹图
-                    data = activeImg.jpegData(compressionQuality: quality)
+                    data = Self.encodeStandardJPEG(activeImg, preferredQuality: quality)
                     originalData = preservedOriginalJPEGData
                 }
                 let hash = data.map(Self.sha256Hex)
@@ -168,7 +181,7 @@ struct UploadPhotoDraft: Identifiable {
     nonisolated static func makeSync(fromFileURL fileURL: URL,
                                      id: UUID = UUID(),
                                      assetID: String? = nil,
-                                     quality: CGFloat = 0.75,
+                                     quality: CGFloat = 0.65,
                                      useOriginalQuality: Bool = false) -> UploadPhotoDraft? {
         autoreleasepool {
             let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
@@ -176,7 +189,7 @@ struct UploadPhotoDraft: Identifiable {
                 return nil
             }
             let meta = Self.readEXIFMetadata(from: source)
-            let targetMax: CGFloat = useOriginalQuality ? 2400 : 1600
+            let targetMax: CGFloat = useOriginalQuality ? 2048 : 1280
             let thumbOpts: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceShouldCacheImmediately: true,
@@ -199,7 +212,9 @@ struct UploadPhotoDraft: Identifiable {
             } else {
                 thumb = activeImg.normalizedUpForEditing(maxSide: 240)
             }
-            let data = activeImg.jpegData(compressionQuality: useOriginalQuality ? 0.90 : quality)
+            let data = useOriginalQuality
+                ? activeImg.jpegData(compressionQuality: 0.84)
+                : Self.encodeStandardJPEG(activeImg, preferredQuality: quality)
             let originalData: Data? = useOriginalQuality ? data : nil
             let hash = data.map(Self.sha256Hex)
             return UploadPhotoDraft(
@@ -253,13 +268,11 @@ struct UploadPhotoDraft: Identifiable {
         return (coord, date)
     }
 
-    private static let exifDateFormatter: DateFormatter = {
-        let f = DateFormatter()
+    private static let exifDateFormatter = LockedDateFormatter { f in
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone(identifier: "Asia/Shanghai")
         f.dateFormat = "yyyy:MM:dd HH:mm:ss"
-        return f
-    }()
+    }
 
     nonisolated private static func readEXIFMetadata(at url: URL) -> (location: CLLocationCoordinate2D?, date: Date?) {
         let opts: [CFString: Any] = [kCGImageSourceShouldCache: false]
@@ -289,10 +302,11 @@ struct UploadPhotoDraft: Identifiable {
         return (coord, date)
     }
 
-    /// 切换「原图 / 标清」：原图档 0ms 直接复用已缓存的 0.90 原图字节，零重复编码
-    func withQualityMode(original: Bool, standardQuality: CGFloat = 0.75) async -> UploadPhotoDraft {
+    /// 切换「原图 / 标清」：避免对已降采样标清图做无意义的 0.90 体积膨胀重编码
+    func withQualityMode(original: Bool, standardQuality: CGFloat = 0.65) async -> UploadPhotoDraft {
         if useOriginalQuality == original && jpegData != nil { return self }
         let currentOrigData = originalJPEGData
+        let currentJPEGData = jpegData
         let fallbackImg = image
         let currentThumb = thumbnail
         let currentID = id
@@ -318,10 +332,29 @@ struct UploadPhotoDraft: Identifiable {
                         capturedDate: capDate
                     )
                 }
+                // 无更高分辨率原图字节且已处于标清分辨率时，避免对同分辨率图像以 0.90 重编码造成 2.5× 假原图体积膨胀
+                if original && currentOrigData == nil, let existingData = currentJPEGData, !existingData.isEmpty,
+                   max(fallbackImg.size.width * fallbackImg.scale, fallbackImg.size.height * fallbackImg.scale) <= 1300 {
+                    return UploadPhotoDraft(
+                        id: currentID,
+                        assetID: currentAssetID,
+                        image: fallbackImg,
+                        thumbnail: currentThumb ?? fallbackImg.normalizedUpForEditing(maxSide: 240),
+                        originalJPEGData: existingData,
+                        jpegData: existingData,
+                        fingerprint: currentFingerprint ?? Self.sha256Hex(existingData),
+                        isEdited: edited,
+                        useOriginalQuality: true,
+                        capturedLocation: loc,
+                        capturedDate: capDate
+                    )
+                }
                 let base = currentOrigData.flatMap(UIImage.init(data:)) ?? fallbackImg
-                let target = original ? base.normalizedUpForEditing(maxSide: 2400)
-                                      : base.normalizedUpForEditing(maxSide: 1600)
-                let data = target.jpegData(compressionQuality: original ? 0.90 : standardQuality)
+                let target = original ? base.normalizedUpForEditing(maxSide: 2048)
+                                      : base.normalizedUpForEditing(maxSide: 1280)
+                let data = original
+                    ? target.jpegData(compressionQuality: 0.84)
+                    : Self.encodeStandardJPEG(target, preferredQuality: standardQuality)
                 let nextOrigData = currentOrigData ?? (original ? data : nil)
                 return UploadPhotoDraft(
                     id: currentID,

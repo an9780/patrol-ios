@@ -1,13 +1,78 @@
 import SwiftUI
 import UIKit
 
+/// 设备分类与故障库首页 SWR 缓存（故障库与设备查询共享设备分类列表）。
+@MainActor
+final class FaultLibraryCache {
+    static let shared = FaultLibraryCache()
+    static let classesDiskKey = "equipment_classes_v1"
+
+    private let classFreshTTL: TimeInterval = 12 * 3600
+    private let classMaxStaleTTL: TimeInterval = 7 * 86400
+    private let pageFreshTTL: TimeInterval = 10 * 60
+    private let pageMaxStaleTTL: TimeInterval = 24 * 3600
+
+    struct CachedPage: Codable, Equatable, Sendable {
+        let entries: [FaultLibraryEntry]
+        let hasMore: Bool
+    }
+
+    private init() {}
+
+    func loadCategories() async -> DiskSWRCache.EntryResult<[FormOption]>? {
+        await DiskSWRCache.shared.load(
+            [FormOption].self,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: Self.classesDiskKey,
+            freshTTL: classFreshTTL,
+            maxStaleTTL: classMaxStaleTTL
+        )
+    }
+
+    func saveCategories(_ categories: [FormOption]) {
+        guard !categories.isEmpty else { return }
+        DiskSWRCache.shared.save(
+            categories,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: Self.classesDiskKey
+        )
+    }
+
+    func loadPage1(category: String) async -> DiskSWRCache.EntryResult<CachedPage>? {
+        guard !category.isEmpty else { return nil }
+        return await DiskSWRCache.shared.load(
+            CachedPage.self,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: "fault_lib_p1|\(category)",
+            freshTTL: pageFreshTTL,
+            maxStaleTTL: pageMaxStaleTTL
+        )
+    }
+
+    func savePage1(_ page: CachedPage, category: String) {
+        guard !category.isEmpty else { return }
+        DiskSWRCache.shared.save(
+            page,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: "fault_lib_p1|\(category)"
+        )
+    }
+}
+
+struct FaultLibraryEntry: Identifiable, Codable, Equatable, Sendable {
+    let option: FormOption
+    let description: String
+    let number: String
+    var id: String { option.id }
+}
+
 struct FaultLibraryPicker: View {
     let selectedID: String?
     let onPick: (FormOption) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var categories: [FormOption] = []
     @State private var categoryID = ""
-    @State private var entries: [Entry] = []
+    @State private var entries: [FaultLibraryEntry] = []
     @State private var keyword = ""
     @State private var searchedKeyword = ""
     @State private var searchNonce = 0
@@ -17,13 +82,9 @@ struct FaultLibraryPicker: View {
     @State private var error: String?
     @State private var requestID = UUID()
     @State private var retryPage = 1
+    @State private var loadMoreTask: Task<Void, Never>?
 
-    private struct Entry: Identifiable {
-        let option: FormOption
-        let description: String
-        let number: String
-        var id: String { option.id }
-    }
+    private let pageSize = 40
 
     var body: some View {
         StackNavigation(lightStatusBar: false) {
@@ -93,7 +154,7 @@ struct FaultLibraryPicker: View {
                                 action: {
                                     Task {
                                         if categories.isEmpty { await readCategories() }
-                                        else { await readEntries(category: categoryID, search: searchedKeyword, page: retryPage) }
+                                        else { await readEntries(category: categoryID, search: searchedKeyword, page: retryPage, forceRefresh: true) }
                                     }
                                 }
                             )
@@ -151,7 +212,7 @@ struct FaultLibraryPicker: View {
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
                             .onAppear {
                                 if hasMore && !loading && error == nil && index >= entries.count - 3 {
-                                    Task { await readEntries(category: categoryID, search: searchedKeyword, page: page + 1) }
+                                    triggerLoadMore(targetPage: page + 1)
                                 }
                             }
                         }
@@ -166,7 +227,7 @@ struct FaultLibraryPicker: View {
                             count: entries.count,
                             itemUnit: "条故障",
                             onLoadMore: {
-                                Task { await readEntries(category: categoryID, search: searchedKeyword, page: error == nil ? page + 1 : retryPage) }
+                                triggerLoadMore(targetPage: error == nil ? page + 1 : retryPage)
                             }
                         )
                         .listRowBackground(Color.clear)
@@ -188,11 +249,29 @@ struct FaultLibraryPicker: View {
             }
             .task { await readCategories() }
             .task(id: "\(categoryID)|\(searchedKeyword)|\(searchNonce)") {
+                loadMoreTask?.cancel()
+                loadMoreTask = nil
                 guard !categoryID.isEmpty else { return }
-                entries = []
                 page = 1
                 hasMore = false
-                await readEntries(category: categoryID, search: searchedKeyword, page: 1)
+                if searchedKeyword.isEmpty,
+                   let cached = await FaultLibraryCache.shared.loadPage1(category: categoryID) {
+                    entries = cached.value.entries
+                    hasMore = cached.value.hasMore
+                    error = nil
+                    if cached.isFresh {
+                        loading = false
+                        return
+                    }
+                    await readEntries(category: categoryID, search: searchedKeyword, page: 1, quiet: true)
+                } else {
+                    entries = []
+                    await readEntries(category: categoryID, search: searchedKeyword, page: 1)
+                }
+            }
+            .onDisappear {
+                loadMoreTask?.cancel()
+                loadMoreTask = nil
             }
         }
     }
@@ -203,9 +282,33 @@ struct FaultLibraryPicker: View {
         searchNonce &+= 1
     }
 
+    private func triggerLoadMore(targetPage: Int) {
+        loadMoreTask?.cancel()
+        let cat = categoryID
+        let q = searchedKeyword
+        loadMoreTask = Task {
+            await readEntries(category: cat, search: q, page: targetPage)
+        }
+    }
+
     private func readCategories() async {
-        loading = true
-        error = nil
+        var quiet = false
+        if let cached = await FaultLibraryCache.shared.loadCategories(), !cached.value.isEmpty {
+            categories = cached.value
+            if categoryID.isEmpty, let first = categories.first?.id {
+                categoryID = first
+            }
+            error = nil
+            if cached.isFresh {
+                loading = false
+                return
+            }
+            quiet = true
+        }
+        if !quiet {
+            loading = true
+            error = nil
+        }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Equipment/equipment/equipmentClass/getEquipmentClassForSelect.do")
@@ -214,16 +317,18 @@ struct FaultLibraryPicker: View {
             guard let rows = Net.objectRows(root["result"] ?? raw) else {
                 throw APIError.message(Net.message(raw, fallback: "未获取到设备分类"))
             }
-            categories = rows.compactMap {
-                let id = Net.str($0, "id")
-                let name = Net.str($0, "text")
+            let decoded = rows.compactMap { row -> FormOption? in
+                let id = Net.str(row, "id")
+                let name = Net.str(row, "text")
                 return id.isEmpty || name.isEmpty ? nil : FormOption(id: id, name: name)
             }
+            categories = decoded
+            FaultLibraryCache.shared.saveCategories(decoded)
             if let first = categories.first?.id {
-                let unchanged = (categoryID == first)
-                categoryID = first
-                if unchanged {
-                    await readEntries(category: first, search: searchedKeyword, page: 1)
+                if categoryID.isEmpty || !categories.contains(where: { $0.id == categoryID }) {
+                    categoryID = first
+                } else if !quiet {
+                    await readEntries(category: categoryID, search: searchedKeyword, page: 1)
                 }
             } else {
                 categoryID = ""
@@ -231,20 +336,24 @@ struct FaultLibraryPicker: View {
             }
         } catch {
             loading = false
-            if !Task.isCancelled && !(error is CancellationError) { self.error = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && categories.isEmpty {
+                self.error = error.localizedDescription
+            }
         }
     }
 
-    private func readEntries(category: String, search: String, page requestedPage: Int) async {
+    private func readEntries(category: String, search: String, page requestedPage: Int, quiet: Bool = false, forceRefresh: Bool = false) async {
         let id = UUID()
         requestID = id
         retryPage = requestedPage
-        loading = true
-        error = nil
+        if !quiet {
+            loading = true
+            error = nil
+        }
         defer { if requestID == id { loading = false } }
         do {
             let raw = try await Net.shared.query("SIPAIIS_Equipment/maintenance/faultLibrary/getList.do",
-                ["page": String(requestedPage), "rows": "100", "sort": "unit_id", "order": "asc",
+                ["page": String(requestedPage), "rows": String(pageSize), "sort": "unit_id", "order": "asc",
                  "pid": category, "search_name": search])
             try Task.checkCancellation()
             guard requestID == id, category == categoryID, search == searchedKeyword else { return }
@@ -254,20 +363,30 @@ struct FaultLibraryPicker: View {
                 throw APIError.message(Net.message(raw, fallback: "未获取到故障条目"))
             }
             var ids = Set(requestedPage == 1 ? [] : entries.map(\.id))
-            let received: [Entry] = rows.compactMap {
+            let received: [FaultLibraryEntry] = rows.compactMap {
                 let id = Net.str($0, "id")
                 let name = Net.str($0, "faultName")
                 guard !id.isEmpty, !name.isEmpty, ids.insert(id).inserted else { return nil }
-                return Entry(option: FormOption(id: id, name: name), description: Net.str($0, "faultDescribe"),
+                return FaultLibraryEntry(option: FormOption(id: id, name: name), description: Net.str($0, "faultDescribe"),
                              number: Net.str($0, "faultNumber"))
             }
             if requestedPage == 1 { entries = received }
             else { entries.append(contentsOf: received) }
             page = requestedPage
             let total = Net.int(payload, "total")
-            hasMore = !received.isEmpty && (total > 0 ? requestedPage * 100 < total : rows.count == 100)
+            hasMore = !received.isEmpty && (total > 0 ? requestedPage * pageSize < total : rows.count == pageSize)
+            if requestedPage == 1 && search.isEmpty {
+                FaultLibraryCache.shared.savePage1(
+                    FaultLibraryCache.CachedPage(entries: received, hasMore: hasMore),
+                    category: category
+                )
+            }
         } catch {
-            if !Task.isCancelled && !(error is CancellationError), requestID == id { self.error = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError), requestID == id {
+                if !quiet || entries.isEmpty || forceRefresh {
+                    self.error = error.localizedDescription
+                }
+            }
         }
     }
 }

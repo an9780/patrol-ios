@@ -193,7 +193,7 @@ struct ScheduleAuditScreen: View {
             .background(C.bg)
             .softScrollEdges(.bottom)
             .refreshable {
-                if !previewOnly && !busy && !deleting { await load() }
+                if !previewOnly && !busy && !deleting { await load(forceRefresh: true) }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if !loading && loadError == nil { submitBar }
@@ -317,6 +317,7 @@ struct ScheduleAuditScreen: View {
         do {
             try await DispatchStore.deleteOrder(id: businessId)
             Haptics.success()
+            Self.auditDetailCache.removeValue(forKey: "\(Net.server)|\(taskId)")
             app.dispatchRevision += 1
             app.show("调度单已同步删除", style: .success)
             if let onDeleted {
@@ -771,24 +772,42 @@ struct ScheduleAuditScreen: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
+    private struct CachedAuditEntry {
+        let task: [String: Any]
+        let order: [String: Any]
+        let workTasks: [[String: Any]]
+        let savedAt: Date
+    }
+
+    @MainActor private static var auditDetailCache: [String: CachedAuditEntry] = [:]
+
     private func loadViewRecordsQuietly() async -> Any? {
         guard !businessId.isEmpty else { return nil }
         return try? await Net.shared.getQuery(
-            "SIPAIIS_DataCenter/work/processAdjustment/showView.do", ["id": businessId]
+            "SIPAIIS_DataCenter/work/processAdjustment/showView.do",
+            ["id": businessId],
+            background: true
         )
     }
 
-    private func load() async {
-        loading = true
+    private func load(forceRefresh: Bool = false) async {
+        let cacheKey = "\(Net.server)|\(taskId)"
+        if !forceRefresh, let hit = Self.auditDetailCache[cacheKey], Date().timeIntervalSince(hit.savedAt) < 60 {
+            task = hit.task
+            order = hit.order
+            workTasks = hit.workTasks
+            if route.isEmpty { route = routes.first?.id ?? "" }
+            loading = false
+            loadError = nil
+            return
+        }
+        loading = task.isEmpty
         loadError = nil
         defer { loading = false }
         do {
-            // 与审核详情并发拉取 showView.do，节省 1 轮完整 RTT 且受任务自动取消保护
-            async let detailTask = Net.shared.getQuery(
+            let raw = try await Net.shared.getQuery(
                 "SIPAIIS_DataCenter/work/processAdjustment/showActCommDetail.do", ["taskId": taskId])
-            async let viewTask = loadViewRecordsQuietly()
-
-            let raw = try await detailTask
+            try Task.checkCancellation()
             let envelope = Net.dict(raw)
             var result = Net.dict(envelope["result"])
             if result.isEmpty, let json = envelope["result"] as? String {
@@ -808,12 +827,27 @@ struct ScheduleAuditScreen: View {
             workTasks = Net.array(result, key: "workTasks")
             route = routes.first?.id ?? ""
             userDirectory.learn(from: [entity, metadata])
+            Self.auditDetailCache[cacheKey] = CachedAuditEntry(task: metadata, order: entity, workTasks: workTasks, savedAt: Date())
+            if Self.auditDetailCache.count > 16,
+               let oldest = Self.auditDetailCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key,
+               oldest != cacheKey {
+                Self.auditDetailCache.removeValue(forKey: oldest)
+            }
             loading = false
-            if let viewRaw = await viewTask, !Task.isCancelled {
-                let viewResult = Net.dict(Net.dict(viewRaw)["result"])
-                flow = WorkOrderFlowEntry.decode(viewResult)
-                let viewRecords = Net.array(viewResult, key: "businessUnitRecords")
-                userDirectory.learn(from: [Net.dict(viewResult["businessEntity"])] + viewRecords)
+
+            // Only fetch showView.do in background if issuer person/time is still unresolved (ScheduleAuditScreen does not display flow!)
+            let mergedData = previewOrder.merging(entity) { p, l in
+                if l is NSNull || (l as? String)?.isEmpty == true { return p }
+                return l
+            }
+            let currentIssuer = WorkOrderIssuerInfo.resolve(dicts: [mergedData, metadata], userDirectory: userDirectory.namesByID)
+            if currentIssuer.person.isEmpty || currentIssuer.time.isEmpty {
+                if let viewRaw = await loadViewRecordsQuietly(), !Task.isCancelled {
+                    let viewResult = Net.dict(Net.dict(viewRaw)["result"])
+                    flow = WorkOrderFlowEntry.decode(viewResult)
+                    let viewRecords = Net.array(viewResult, key: "businessUnitRecords")
+                    userDirectory.learn(from: [Net.dict(viewResult["businessEntity"])] + viewRecords)
+                }
             }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) {
@@ -824,22 +858,19 @@ struct ScheduleAuditScreen: View {
 
     private func loadUsers() async {
         guard !loadingUsers else { return }
-        if !userDirectory.cachedTreeUsers.isEmpty && !userDirectory.cachedTreeRows.isEmpty {
-            users = userDirectory.cachedTreeUsers
-            organization = OrganizationNode.decode(userDirectory.cachedTreeRows)
-            return
-        }
         loadingUsers = true
         usersError = nil
         defer { loadingUsers = false }
         do {
-            let raw = try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do")
+            let tree = try await userDirectory.loadTreeIfNeeded()
             try Task.checkCancellation()
-            let treeRows = Net.objectRows(Net.dict(raw)["result"]) ?? Net.array(raw)
-            users = FormOption.treeOptions(from: raw, users: true)
-            userDirectory.cacheTreeSnapshot(users: users, rows: treeRows)
-            userDirectory.learn(pairs: users.map { (id: $0.id, name: $0.name) })
-            organization = OrganizationNode.decode(treeRows)
+            users = tree.users
+            let rawRows = tree.rows
+            let decodedOrg = await Task.detached(priority: .userInitiated) {
+                OrganizationNode.decode(rawRows)
+            }.value
+            try Task.checkCancellation()
+            organization = decodedOrg
         } catch {
             if !Task.isCancelled && !(error is CancellationError) { usersError = error.localizedDescription }
         }
@@ -852,13 +883,24 @@ struct ScheduleAuditScreen: View {
             }
             return
         }
+        let ns = DiskSWRCache.currentNamespace()
+        let dictKey = "dict|Business_ProcessAdjustment|\(app.unit)"
+        if let hit = await DiskSWRCache.shared.load([String: String].self, namespace: ns, key: dictKey, freshTTL: 12 * 3600) {
+            typeNames = hit.value
+            if hit.isFresh { return }
+        }
         do {
             let raw = try await Net.shared.query("SIPAIIS_Base/base/dict/data.do",
                 ["dictType": "Business_ProcessAdjustment", "unitId": app.unit], background: true)
+            var map: [String: String] = [:]
             for row in Net.array(raw, key: "result") {
                 let value = Net.str(row, "value")
                 let name = Net.str(row, "label")
-                if !value.isEmpty && !name.isEmpty { typeNames[value] = name }
+                if !value.isEmpty && !name.isEmpty { map[value] = name }
+            }
+            if !map.isEmpty {
+                typeNames = map
+                DiskSWRCache.shared.save(map, namespace: ns, key: dictKey)
             }
         } catch {
             // The work order's own type name remains available.
@@ -970,6 +1012,7 @@ struct ScheduleAuditScreen: View {
                 throw APIError.message(Net.message(response))
             }
             Haptics.success()
+            Self.auditDetailCache.removeValue(forKey: "\(Net.server)|\(taskId)")
             app.dispatchRevision += 1
             app.show("调度审核已提交")
             onSubmitted()

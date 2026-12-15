@@ -3,6 +3,7 @@ import SwiftUI
 // MARK: - 我的（照 res/layout/fragment_fifth.xml 还原）
 
 struct MyScreen: View {
+    var isTabActive: Bool = true
     @EnvironmentObject var app: AppState
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -74,6 +75,10 @@ struct MyScreen: View {
                                 app.pushRoot(.knowledge)
                             }
                             rowDivider
+                            MyDataAnomalyMenuRow {
+                                app.pushRoot(.dataAnomaly)
+                            }
+                            rowDivider
                             menuRow("修改密码", systemName: "key.fill", accent: C.barAccent, showArrow: true) {
                                 app.pushRoot(.changePwd)
                             }
@@ -119,7 +124,17 @@ struct MyScreen: View {
             }
         }
         .hideSystemNavBar()
-        .onAppear { refreshCacheSize() }
+        .onAppear {
+            if isTabActive { refreshCacheSize() }
+        }
+        .onChange(of: isTabActive) { active in
+            if active {
+                refreshCacheSize()
+            } else {
+                cacheSizeTask?.cancel()
+                cacheSizeTask = nil
+            }
+        }
         .onDisappear {
             cacheSizeTask?.cancel()
             cacheSizeTask = nil
@@ -129,7 +144,7 @@ struct MyScreen: View {
             case .clearCache:
                 return Alert(
                     title: Text("清理缓存"),
-                    message: Text("将清理本地临时缓存、下载附件与动检录像缓存，不会退出登录或清除监控收藏。"),
+                    message: Text("将清理本地临时缓存、下载附件与动检录像缓存，不会退出登录、清除监控收藏或数据异常报告档案。"),
                     primaryButton: .destructive(Text("立即清理")) { clearLocalCache() },
                     secondaryButton: .cancel(Text("取消"))
                 )
@@ -362,7 +377,8 @@ struct MyScreen: View {
         cacheSizeTask = Task {
             let text = await Task.detached(priority: .utility) {
                 let fm = FileManager.default
-                var bytes = Self.directoryByteSize(fm.temporaryDirectory)
+                var bytes = DiskSWRCache.shared.diskUsageBytes()
+                    + Self.directoryByteSize(fm.temporaryDirectory)
                     + Int64(URLCache.shared.currentDiskUsage)
                 if Task.isCancelled { return "" }
                 if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
@@ -402,6 +418,8 @@ struct MyScreen: View {
             MaintainStore.clearCache()
             FaultReportSectionCache.shared.clear()
             ScheduleOptionsCache.shared.clear()
+            ProcessSectionStore.shared.clear()
+            DiskSWRCache.shared.clearAllDisk()
 
             // 并行清理所有磁盘缓存并在同一次遍历内统计剩余临时文件体积，免去清理后二次遍历
             async let clearThumbs: Void = VideoCatalogScreen.clearThumbnailCacheAndWait()
@@ -485,6 +503,57 @@ struct MyScreen: View {
         let mb = kb / 1024.0
         if mb < 1024 { return String(format: "%.1f MB", mb) }
         return String(format: "%.2f GB", mb / 1024.0)
+    }
+}
+
+private struct MyDataAnomalyMenuRow: View {
+    @ObservedObject private var anomalyStore = DataAnomalyStore.shared
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let action: () -> Void
+
+    var body: some View {
+        let count = anomalyStore.effectiveCount(forMonth: anomalyStore.currentMonthKey)
+        Button {
+            Haptics.selection()
+            action()
+        } label: {
+            HStack(spacing: 12) {
+                AdaptiveIconBadge(content: .symbol("waveform.path.ecg"), accent: C.barAccent, size: 28)
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("数据异常报告")
+                            .font(.system(size: 16))
+                            .foregroundColor(C.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("本月 \(count) 份")
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(count > 0 ? C.barAccent : .secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text("数据异常报告")
+                        .font(.system(size: 16))
+                        .foregroundColor(C.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text("本月 \(count) 份")
+                        .font(.system(size: 13).monospacedDigit())
+                        .foregroundStyle(count > 0 ? C.barAccent : .secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .frame(minHeight: 52)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("数据异常报告，本月 \(count) 份")
     }
 }
 

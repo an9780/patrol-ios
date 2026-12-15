@@ -265,6 +265,87 @@ enum WorkOrderNode: String {
     }
 }
 
+@MainActor
+private final class FaultAuditDetailCache {
+    static let shared = FaultAuditDetailCache()
+    private struct Entry {
+        let detail: [String: Any]
+        let flow: [WorkOrderFlowEntry]
+        let fetchedAt: Date
+    }
+    private var entries: [String: Entry] = [:]
+    private let ttl: TimeInterval = 60
+
+    private func key(orderID: String, audit: Bool) -> String {
+        "\(Net.server)|\(Net.shared.userid)|\(audit ? "a" : "h")|\(orderID)"
+    }
+
+    func get(orderID: String, audit: Bool) -> (detail: [String: Any], flow: [WorkOrderFlowEntry], isFresh: Bool)? {
+        guard !orderID.isEmpty, let entry = entries[key(orderID: orderID, audit: audit)] else { return nil }
+        let age = Date().timeIntervalSince(entry.fetchedAt)
+        guard age < 600 else {
+            entries.removeValue(forKey: key(orderID: orderID, audit: audit))
+            return nil
+        }
+        return (entry.detail, entry.flow, age < ttl)
+    }
+
+    func set(detail: [String: Any], flow: [WorkOrderFlowEntry], orderID: String, audit: Bool) {
+        guard !orderID.isEmpty, !detail.isEmpty else { return }
+        if entries.count >= 16, let oldest = entries.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
+            entries.removeValue(forKey: oldest)
+        }
+        entries[key(orderID: orderID, audit: audit)] = Entry(detail: detail, flow: flow, fetchedAt: Date())
+    }
+
+    func invalidate(orderID: String) {
+        guard !orderID.isEmpty else { return }
+        entries.removeValue(forKey: key(orderID: orderID, audit: true))
+        entries.removeValue(forKey: key(orderID: orderID, audit: false))
+    }
+}
+
+@MainActor
+private final class WorkOrderAttachmentListCache {
+    static let shared = WorkOrderAttachmentListCache()
+    struct StoredAttachment {
+        let file: FlowFileItem
+        let serverKey: String?
+    }
+    private struct Entry {
+        let items: [StoredAttachment]
+        let fetchedAt: Date
+    }
+    private var entries: [String: Entry] = [:]
+    private let ttl: TimeInterval = 45
+
+    private func key(masterID: String, namespace: String) -> String {
+        "\(Net.server)|\(Net.shared.userid)|\(namespace)|\(masterID)"
+    }
+
+    func get(masterID: String, namespace: String) -> (items: [StoredAttachment], isFresh: Bool)? {
+        guard !masterID.isEmpty, let entry = entries[key(masterID: masterID, namespace: namespace)] else { return nil }
+        let age = Date().timeIntervalSince(entry.fetchedAt)
+        guard age < 600 else {
+            entries.removeValue(forKey: key(masterID: masterID, namespace: namespace))
+            return nil
+        }
+        return (entry.items, age < ttl)
+    }
+
+    func set(_ items: [StoredAttachment], masterID: String, namespace: String) {
+        guard !masterID.isEmpty else { return }
+        if entries.count >= 32, let oldest = entries.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
+            entries.removeValue(forKey: oldest)
+        }
+        entries[key(masterID: masterID, namespace: namespace)] = Entry(items: items, fetchedAt: Date())
+    }
+
+    func invalidate(masterID: String, namespace: String) {
+        entries.removeValue(forKey: key(masterID: masterID, namespace: namespace))
+    }
+}
+
 struct FaultAuditScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
@@ -532,7 +613,7 @@ struct FaultAuditScreen: View {
                     }
                 case .library:
                     OrderedPhotoLibraryPicker(
-                        selectionLimit: 0,
+                        selectionLimit: 18,
                         quality: 0.75,
                         onStartImport: { count in importingPhotoCount = count },
                         onComplete: { imported in
@@ -950,19 +1031,55 @@ struct FaultAuditScreen: View {
     }
 
     private func load(quiet: Bool = false) async {
-        if !quiet {
+        var effectiveQuiet = quiet
+        if !quiet, detail.isEmpty,
+           let cached = FaultAuditDetailCache.shared.get(orderID: order.id, audit: audit) {
+            detail = cached.detail
+            if !cached.flow.isEmpty { flow = cached.flow }
+            loading = false
+            loadError = nil
+            effectiveQuiet = true
+        }
+        if !effectiveQuiet {
             loading = true
             loadError = nil
         }
-        defer { if !quiet { loading = false } }
+        defer { if !effectiveQuiet { loading = false } }
         let params = WorkOrderNode.detailParameters(taskID: order.id, order: order.raw, node: node)
+        let shouldPrefetchRoutes = !effectiveQuiet && mayEdit && supportsWorkflow && cachedRoutesByDecision[passed] == nil
+        let initialPassDecision = passed
+        let initialOrderID = order.id
+        let isAuditNode = audit
         do {
-            let action = audit ? "showAuditDetail" : "showHandleDetail"
-            let raw = try await Net.shared.query("SIPAIIS_Equipment/maintenance/\(action).do", params)
+            let action = isAuditNode ? "showAuditDetail" : "showHandleDetail"
+            async let detailTask = Net.shared.query("SIPAIIS_Equipment/maintenance/\(action).do", params)
+            let prefetchedRoutesTask: Task<[[String: Any]]?, Never>? = shouldPrefetchRoutes ? Task {
+                do {
+                    let response = try await Net.shared.query(
+                        "SIPAIIS_Base/activiti/workflow/getRoutesForSelect2.do",
+                        ["taskId": initialOrderID, "passFlag": isAuditNode && !initialPassDecision ? "false" : "true"]
+                    )
+                    guard let rows = Net.objectRows(response) ?? Net.objectRows(Net.dict(response)["result"]) else { return nil }
+                    return rows.compactMap { row -> [String: Any]? in
+                        let title = Net.str(row, "text")
+                        let name = title.isEmpty ? Net.str(row, "name") : title
+                        guard !name.isEmpty else { return nil }
+                        var route = row
+                        if Net.str(row, "routeNum").isEmpty { route["routeNum"] = Net.str(row, "id") }
+                        guard !Net.str(route, "routeNum").isEmpty else { return nil }
+                        route.removeValue(forKey: "passFlag")
+                        return route
+                    }
+                } catch {
+                    return nil
+                }
+            } : nil
+            let raw = try await detailTask
             let root = Net.dict(raw)
             let result = Net.dict(root["result"])
             let loaded = result.isEmpty ? root : result
             guard !Net.dict(loaded["maintenanceDetail"]).isEmpty else {
+                prefetchedRoutesTask?.cancel()
                 throw APIError.message(Net.message(raw, fallback: "未获取到工单详情"))
             }
             try Task.checkCancellation()
@@ -971,12 +1088,19 @@ struct FaultAuditScreen: View {
             if !decodedFlow.isEmpty || flow.isEmpty {
                 flow = decodedFlow
             }
+            FaultAuditDetailCache.shared.set(detail: loaded, flow: flow, orderID: order.id, audit: audit)
             userDirectory.learn(from: [loaded, Net.dict(loaded["maintenanceDetail"]), order.raw] + Net.array(loaded, key: "businessUnitRecords"))
             flowError = nil
+            if let prefetchedRoutesTask {
+                if let prefetched = await prefetchedRoutesTask.value, !prefetched.isEmpty {
+                    cachedRoutesByDecision[initialPassDecision] = prefetched
+                }
+            }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) {
-                if quiet {
-                    actionError = error.localizedDescription
+                if effectiveQuiet {
+                    if detail.isEmpty { loadError = error.localizedDescription }
+                    else if quiet { actionError = error.localizedDescription }
                 } else {
                     loadError = error.localizedDescription
                 }
@@ -1131,6 +1255,11 @@ struct FaultAuditScreen: View {
                     for await (photoID, err) in group {
                         if let err {
                             if firstPhotoError == nil { firstPhotoError = err }
+                            if err is APIError, case APIError.authenticationRequired = err {
+                                group.cancelAll()
+                            } else if Net.isUnconfirmedNetworkError(err) {
+                                group.cancelAll()
+                            }
                         } else {
                             uploadedPhotoIDs.insert(photoID)
                             uploadedCount += 1
@@ -1180,6 +1309,7 @@ struct FaultAuditScreen: View {
             guard WorkOrderNode.submitSucceeded(raw) else {
                 throw APIError.message(Net.message(raw, fallback: "提交未完成，请重试"))
             }
+            FaultAuditDetailCache.shared.invalidate(orderID: order.id)
             Haptics.success()
             app.faultListRevision += 1
             app.show(evaluating ? "维修评价已提交" : (audit ? "工单审核已提交" : "工单处理结果已提交"))
@@ -1267,12 +1397,14 @@ struct FaultAuditScreen: View {
             }
             if receiver == nil {
                 guard Net.shared.userid == requestingUser else { return }
+                FaultAuditDetailCache.shared.invalidate(orderID: order.id)
                 claimedBy = requestingUser
                 Haptics.success()
                 app.show("工单已领取")
                 await load(quiet: true)
                 onClaimed?()
             } else {
+                FaultAuditDetailCache.shared.invalidate(orderID: order.id)
                 Haptics.success()
                 app.faultListRevision += 1
                 app.show("工单已转派")
@@ -1337,6 +1469,9 @@ struct WorkOrderAttachments: View {
             imgs.filter { abnormal && mayDelete && $0.serverKey != nil }
                 .map { remoteItem(for: $0.file).cacheKey }
         )
+        if !cachedImageItems.isEmpty {
+            AttachmentMediaCache.shared.prefetchImages(cachedImageItems, limit: 9)
+        }
     }
 
     var body: some View {
@@ -1351,7 +1486,7 @@ struct WorkOrderAttachments: View {
                 ProgressView("正在读取附件")
             } else if let loadError {
                 Text(loadError).font(.footnote).foregroundStyle(.secondary)
-                Button("重新读取") { Task { await load() } }
+                Button("重新读取") { Task { await load(forceRefresh: true) } }
             } else if files.isEmpty {
                 Text("暂无附件").foregroundStyle(.secondary)
             }
@@ -1433,9 +1568,22 @@ struct WorkOrderAttachments: View {
         }
     }
 
-    private func load() async {
-        loading = true
-        loadError = nil
+    private func load(forceRefresh: Bool = false) async {
+        var quiet = false
+        if !forceRefresh, let cached = WorkOrderAttachmentListCache.shared.get(masterID: masterID, namespace: namespace) {
+            files = cached.items.map { Attachment(file: $0.file, serverKey: $0.serverKey) }
+            rebuildCachedItems()
+            hasLoaded = true
+            loadedMasterID = masterID
+            loading = false
+            loadError = nil
+            if cached.isFresh { return }
+            quiet = true
+        }
+        if !quiet {
+            loading = true
+            loadError = nil
+        }
         defer { loading = false }
         do {
             var fields = ["masterId": masterID, "nameSpace": namespace]
@@ -1459,11 +1607,18 @@ struct WorkOrderAttachments: View {
                 let key = Net.str(row, "id").trimmingCharacters(in: .whitespacesAndNewlines)
                 return Attachment(file: file, serverKey: key.isEmpty || key.lowercased() == "null" ? nil : key)
             }
+            WorkOrderAttachmentListCache.shared.set(
+                files.map { WorkOrderAttachmentListCache.StoredAttachment(file: $0.file, serverKey: $0.serverKey) },
+                masterID: masterID,
+                namespace: namespace
+            )
             rebuildCachedItems()
             hasLoaded = true
             loadedMasterID = masterID
         } catch {
-            if !Task.isCancelled && !(error is CancellationError) { loadError = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && (!quiet || files.isEmpty) {
+                loadError = error.localizedDescription
+            }
         }
     }
 
@@ -1515,6 +1670,7 @@ struct WorkOrderAttachments: View {
                 throw APIError.message(Net.message(raw, fallback: "删除附件未完成，请重试"))
             }
             files.removeAll { $0.id == attachment.id }
+            WorkOrderAttachmentListCache.shared.invalidate(masterID: masterID, namespace: namespace)
             rebuildCachedItems()
             Haptics.success()
         } catch {
@@ -1717,66 +1873,100 @@ struct MaintainOrderMeta {
     }
 }
 
+@MainActor
+private final class MaintainDetailCache {
+    static let shared = MaintainDetailCache()
+    private let freshTTL: TimeInterval = 60
+    private let maxStaleTTL: TimeInterval = 24 * 3600
+
+    private static func key(for orderID: String) -> String {
+        "maintain_detail_v1|\(orderID)"
+    }
+
+    func load(orderID: String) async -> (rows: [[String: Any]], isFresh: Bool)? {
+        guard !orderID.isEmpty,
+              let hit = await DiskSWRCache.shared.loadRawData(
+                namespace: DiskSWRCache.currentNamespace(),
+                key: Self.key(for: orderID),
+                freshTTL: freshTTL,
+                maxStaleTTL: maxStaleTTL
+              ) else { return nil }
+        let rows: [[String: Any]]? = await Task.detached(priority: .userInitiated) {
+            guard let obj = try? JSONSerialization.jsonObject(with: hit.value) else { return nil }
+            return Net.objectRows(obj)
+        }.value
+        guard let rows else { return nil }
+        return (rows, hit.isFresh)
+    }
+
+    func save(rows: [[String: Any]], orderID: String) {
+        guard !orderID.isEmpty, JSONSerialization.isValidJSONObject(rows),
+              let data = try? JSONSerialization.data(withJSONObject: rows) else { return }
+        DiskSWRCache.shared.saveRawData(
+            data,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: Self.key(for: orderID)
+        )
+    }
+
+    func invalidate(orderID: String) {
+        guard !orderID.isEmpty else { return }
+        DiskSWRCache.shared.remove(
+            namespace: DiskSWRCache.currentNamespace(),
+            key: Self.key(for: orderID)
+        )
+    }
+}
+
 struct MaintainDetailScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
     let order: GenericRow
     @State private var entries: [GenericRow] = []
+    @State private var snapshots: [EntrySnapshot] = []
     @State private var loading = true
     @State private var hasLoaded = false
     @State private var error: String?
     @State private var showEntryForm = false
-    @State private var editingEntry: GenericRow?
+    @State private var editingEntry: EntrySnapshot?
     @State private var statusFilter = 0 // 0 全部, 1 待保养, 2 已完成
     @State private var searchText = ""
     @State private var loadedOrderID = ""
     @State private var loadGeneration = 0
 
-    private var meta: MaintainOrderMeta {
-        MaintainOrderMeta(order: order, fallbackPlant: app.unitName, entries: entries, userDirectory: userDirectory.namesByID)
+    private struct EntrySnapshot: Identifiable {
+        let row: GenericRow
+        let id: String
+        let device: String
+        let isPending: Bool
+        let requirements: [String]
+        let result: [String]
+        let sectionName: String
+        let equipmentCode: String
+        let worker: String
+        let issued: String
+        let due: String
+        let finished: String
+        let planMoney: String
+        let actualMoney: String
+        let materialOpinion: String
+        let hasValidPlanMoney: Bool
+        let hasValidActualMoney: Bool
+        let canEdit: Bool
+        let searchBlob: String
     }
 
-    private func isEntryDone(_ entry: GenericRow) -> Bool {
+    private static func buildSnapshot(_ entry: GenericRow) -> EntrySnapshot {
         let st = PlantReadingValue.clean(Net.str(entry.raw, "status"))
-        return st == "1" || st == "2" || st == "3" || st.contains("完成")
-    }
-
-    private var doneCount: Int {
-        entries.filter { isEntryDone($0) }.count
-    }
-
-    private var pendingCount: Int {
-        entries.count - doneCount
-    }
-
-    private var filteredEntries: [GenericRow] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return entries.filter { entry in
-            let isPending = !isEntryDone(entry)
-            if statusFilter == 1 && !isPending { return false }
-            if statusFilter == 2 && isPending { return false }
-            guard !q.isEmpty else { return true }
-            let device = entryDeviceName(entry)
-            let code = Net.str(entry.raw, "equipmentCode")
-            let content = Net.str(entry.raw, "problemcontent") + " " + Net.str(entry.raw, "problemresult")
-            return device.localizedCaseInsensitiveContains(q)
-                || code.localizedCaseInsensitiveContains(q)
-                || content.localizedCaseInsensitiveContains(q)
-        }
-    }
-
-    private func entryDeviceName(_ entry: GenericRow) -> String {
-        MaintainOrderMeta.firstClean([
+        let isDone = st == "1" || st == "2" || st == "3" || st.contains("完成")
+        let isPending = !isDone
+        let device = MaintainOrderMeta.firstClean([
             Net.str(entry.raw, "equipmentNames"),
             Net.str(entry.raw, "equipmentName"),
             Net.str(Net.dict(entry.raw["equipment"]), "equipmentname"),
             entry.title.hasPrefix("记录 ") ? "" : entry.title
         ])
-    }
-
-    private func entryChecklist(_ entry: GenericRow) -> (requirements: [String], result: [String]) {
-        let isPending = !isEntryDone(entry)
         let contentItems = MaintainOrderMeta.parseChecklist(
             MaintainOrderMeta.firstClean([
                 Net.str(entry.raw, "problemcontent"),
@@ -1786,14 +1976,86 @@ struct MaintainDetailScreen: View {
             ])
         )
         let resultItems = MaintainOrderMeta.parseChecklist(Net.str(entry.raw, "problemresult"))
-        if isPending {
-            if !contentItems.isEmpty {
-                return (contentItems, resultItems)
-            }
-            // Monthly schedule templates store maintenance checklist items inside `problemresult` while `problemcontent` is `,,,`.
-            return (resultItems, [])
+        let requirements: [String]
+        let result: [String]
+        if isPending && contentItems.isEmpty {
+            requirements = resultItems
+            result = []
+        } else {
+            requirements = contentItems
+            result = resultItems
         }
-        return (contentItems, resultItems)
+        let sectionName = MaintainOrderMeta.firstClean([
+            Net.str(entry.raw, "processSectionName"),
+            Net.str(entry.raw, "pSectionName")
+        ])
+        let equipmentCode = MaintainOrderMeta.firstClean([
+            Net.str(entry.raw, "equipmentCode"),
+            Net.str(Net.dict(entry.raw["equipment"]), "equipmentcardid")
+        ])
+        let worker = MaintainOrderMeta.firstClean([
+            Net.str(entry.raw, "maintenanceManName"),
+            Net.str(entry.raw, "solverName"),
+            Net.str(Net.dict(entry.raw["user"]), "caption")
+        ])
+        let issued = MaintainOrderMeta.cleanStamp(MaintainOrderMeta.firstClean([
+            Net.str(entry.raw, "insdt"),
+            Net.str(entry.raw, "startDate")
+        ])) ?? ""
+        let due = MaintainOrderMeta.cleanStamp(Net.str(entry.raw, "plannedenddt")) ?? ""
+        let finished = MaintainOrderMeta.cleanStamp(MaintainOrderMeta.firstClean([
+            Net.str(entry.raw, "solvetime"),
+            Net.str(entry.raw, "actualFinishDate")
+        ])) ?? ""
+        let planMoney = PlantReadingValue.clean(Net.str(entry.raw, "planMoney"))
+        let actualMoney = PlantReadingValue.clean(Net.str(entry.raw, "actualMoney"))
+        let materialOpinion = PlantReadingValue.clean(Net.str(entry.raw, "materialOpinion"))
+        let hasValidPlanMoney = !planMoney.isEmpty && (Double(planMoney) ?? 0) > 0
+        let hasValidActualMoney = !actualMoney.isEmpty && (Double(actualMoney) ?? 0) > 0
+        let blob = [device, equipmentCode, Net.str(entry.raw, "problemcontent"), Net.str(entry.raw, "problemresult")].joined(separator: " ").lowercased()
+        return EntrySnapshot(
+            row: entry,
+            id: entry.id,
+            device: device,
+            isPending: isPending,
+            requirements: requirements,
+            result: result,
+            sectionName: sectionName,
+            equipmentCode: equipmentCode,
+            worker: worker,
+            issued: issued,
+            due: due,
+            finished: finished,
+            planMoney: planMoney,
+            actualMoney: actualMoney,
+            materialOpinion: materialOpinion,
+            hasValidPlanMoney: hasValidPlanMoney,
+            hasValidActualMoney: hasValidActualMoney,
+            canEdit: isPending && !Net.str(entry.raw, "id").isEmpty,
+            searchBlob: blob
+        )
+    }
+
+    private var meta: MaintainOrderMeta {
+        MaintainOrderMeta(order: order, fallbackPlant: app.unitName, entries: entries, userDirectory: userDirectory.namesByID)
+    }
+
+    private var doneCount: Int {
+        snapshots.reduce(into: 0) { if !$1.isPending { $0 += 1 } }
+    }
+
+    private var pendingCount: Int {
+        snapshots.count - doneCount
+    }
+
+    private var filteredSnapshots: [EntrySnapshot] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return snapshots.filter { snap in
+            if statusFilter == 1 && !snap.isPending { return false }
+            if statusFilter == 2 && snap.isPending { return false }
+            guard !q.isEmpty else { return true }
+            return snap.searchBlob.contains(q)
+        }
     }
 
     private func statusColor(_ code: String) -> Color {
@@ -1809,7 +2071,7 @@ struct MaintainDetailScreen: View {
         let m = meta
         VStack(spacing: 0) {
             BlueHeader(title: "保养工单详情", back: { dismiss() })
-            PullRefreshScrollView(refresh: { await load() }) {
+            PullRefreshScrollView(refresh: { await load(forceRefresh: true) }) {
                 VStack(alignment: .leading, spacing: 12) {
                     // ── 工单总览卡片 ──
                     let effectiveStatus: (text: String, color: Color) = {
@@ -1958,18 +2220,18 @@ struct MaintainDetailScreen: View {
                             text: error,
                             isError: true,
                             actionTitle: "重试",
-                            action: { Task { await load() } }
+                            action: { Task { await load(forceRefresh: true) } }
                         )
                         .elevatedCard(cornerRadius: 14, shadowRadius: 5)
-                    } else if filteredEntries.isEmpty {
+                    } else if filteredSnapshots.isEmpty {
                         EmptyHint(text: entries.isEmpty ? "暂无保养明细" : "当前筛选条件下暂无保养项")
                     } else {
                         if let error {
                             Text(error).font(.footnote).foregroundColor(C.dangerRed)
                         }
                         LazyVStack(spacing: 10) {
-                            ForEach(filteredEntries) { entry in
-                                maintainEntryCard(entry)
+                            ForEach(filteredSnapshots) { snap in
+                                maintainEntryCard(snap)
                             }
                         }
                     }
@@ -1996,22 +2258,23 @@ struct MaintainDetailScreen: View {
         }
         .push(isPresented: $showEntryForm) {
             MaintainFillScreen(maintenanceId: order.id) {
+                MaintainDetailCache.shared.invalidate(orderID: order.id)
                 MaintainStore.invalidateUnitCache(app.unit)
                 app.maintainRevision += 1
-                Task { await load() }
+                Task { await load(forceRefresh: true) }
             }
         }
-        .push(item: $editingEntry) { entry in
-            let parsed = entryChecklist(entry)
+        .push(item: $editingEntry) { snap in
             MaintainResultScreen(
                 maintenanceID: order.id,
-                entryID: entry.id,
-                equipmentName: entryDeviceName(entry),
-                checklist: parsed.requirements
+                entryID: snap.id,
+                equipmentName: snap.device,
+                checklist: snap.requirements
             ) {
+                MaintainDetailCache.shared.invalidate(orderID: order.id)
                 MaintainStore.invalidateUnitCache(app.unit)
                 app.maintainRevision += 1
-                Task { await load() }
+                Task { await load(forceRefresh: true) }
             }
         }
     }
@@ -2047,38 +2310,21 @@ struct MaintainDetailScreen: View {
         }
     }
 
-    private func maintainEntryCard(_ entry: GenericRow) -> some View {
-        let device = entryDeviceName(entry)
-        let isPending = !isEntryDone(entry)
-        let parsed = entryChecklist(entry)
-        let sectionName = MaintainOrderMeta.firstClean([
-            Net.str(entry.raw, "processSectionName"),
-            Net.str(entry.raw, "pSectionName")
-        ])
-        let equipmentCode = MaintainOrderMeta.firstClean([
-            Net.str(entry.raw, "equipmentCode"),
-            Net.str(Net.dict(entry.raw["equipment"]), "equipmentcardid")
-        ])
-        let worker = MaintainOrderMeta.firstClean([
-            Net.str(entry.raw, "maintenanceManName"),
-            Net.str(entry.raw, "solverName"),
-            Net.str(Net.dict(entry.raw["user"]), "caption")
-        ])
-        let issued = MaintainOrderMeta.cleanStamp(MaintainOrderMeta.firstClean([
-            Net.str(entry.raw, "insdt"),
-            Net.str(entry.raw, "startDate")
-        ])) ?? ""
-        let due = MaintainOrderMeta.cleanStamp(Net.str(entry.raw, "plannedenddt")) ?? ""
+    private func maintainEntryCard(_ snap: EntrySnapshot) -> some View {
+        let device = snap.device
+        let isPending = snap.isPending
+        let sectionName = snap.sectionName
+        let equipmentCode = snap.equipmentCode
+        let worker = snap.worker
+        let issued = snap.issued
+        let due = snap.due
         let overdueDays = (isPending && !due.isEmpty) ? WorkOrderIssuerInfo.overdueDays(deadlineRaw: due) : nil
-        let finished = MaintainOrderMeta.cleanStamp(MaintainOrderMeta.firstClean([
-            Net.str(entry.raw, "solvetime"),
-            Net.str(entry.raw, "actualFinishDate")
-        ])) ?? ""
-        let planMoney = PlantReadingValue.clean(Net.str(entry.raw, "planMoney"))
-        let actualMoney = PlantReadingValue.clean(Net.str(entry.raw, "actualMoney"))
-        let materialOpinion = PlantReadingValue.clean(Net.str(entry.raw, "materialOpinion"))
-        let hasValidPlanMoney = !planMoney.isEmpty && (Double(planMoney) ?? 0) > 0
-        let hasValidActualMoney = !actualMoney.isEmpty && (Double(actualMoney) ?? 0) > 0
+        let finished = snap.finished
+        let planMoney = snap.planMoney
+        let actualMoney = snap.actualMoney
+        let materialOpinion = snap.materialOpinion
+        let hasValidPlanMoney = snap.hasValidPlanMoney
+        let hasValidActualMoney = snap.hasValidActualMoney
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
@@ -2156,12 +2402,12 @@ struct MaintainDetailScreen: View {
                 .foregroundColor(C.sub)
             }
 
-            if !parsed.requirements.isEmpty {
+            if !snap.requirements.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("保养内容")
                         .font(.caption.weight(.semibold))
                         .foregroundColor(C.sub)
-                    ForEach(Array(parsed.requirements.enumerated()), id: \.offset) { idx, item in
+                    ForEach(Array(snap.requirements.enumerated()), id: \.offset) { idx, item in
                         HStack(alignment: .top, spacing: 7) {
                             Text("\(idx + 1)")
                                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
@@ -2181,7 +2427,7 @@ struct MaintainDetailScreen: View {
                 .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
-            if !parsed.result.isEmpty {
+            if !snap.result.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Image(systemName: isPending ? "info.circle" : "checkmark.seal.fill")
@@ -2197,7 +2443,7 @@ struct MaintainDetailScreen: View {
                                 .foregroundColor(C.sub)
                         }
                     }
-                    Text(parsed.result.joined(separator: "\n"))
+                    Text(snap.result.joined(separator: "\n"))
                         .font(.system(size: 14))
                         .foregroundColor(C.bodyText)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2211,11 +2457,11 @@ struct MaintainDetailScreen: View {
                     .foregroundColor(C.okGreen)
             }
 
-            if isPending, !Net.str(entry.raw, "id").isEmpty {
+            if snap.canEdit {
                 HStack {
                     Spacer()
                     Button {
-                        editingEntry = entry
+                        editingEntry = snap
                     } label: {
                         Label("填写保养结果", systemImage: "square.and.pencil")
                             .font(.system(size: 13.5, weight: .semibold))
@@ -2235,11 +2481,30 @@ struct MaintainDetailScreen: View {
         .elevatedCard(cornerRadius: 14, shadowRadius: 5)
     }
 
-    private func load() async {
+    private func applyRows(_ rows: [[String: Any]]) {
+        let built = rows.enumerated().map { GenericRow.from($0.element, index: $0.offset) }
+        entries = built
+        snapshots = built.map { Self.buildSnapshot($0) }
+        hasLoaded = true
+        userDirectory.learn(from: [order.raw] + rows)
+    }
+
+    private func load(forceRefresh: Bool = false) async {
         loadGeneration += 1
         let gen = loadGeneration
-        loading = true
-        error = nil
+        var quiet = false
+        if !forceRefresh, entries.isEmpty, let cached = await MaintainDetailCache.shared.load(orderID: order.id) {
+            guard loadGeneration == gen else { return }
+            applyRows(cached.rows)
+            loading = false
+            error = nil
+            if cached.isFresh { return }
+            quiet = true
+        }
+        if !quiet {
+            loading = true
+            error = nil
+        }
         defer { if loadGeneration == gen { loading = false } }
         do {
             let raw = try await Net.shared.query(
@@ -2251,11 +2516,10 @@ struct MaintainDetailScreen: View {
             }
             try Task.checkCancellation()
             guard loadGeneration == gen else { return }
-            entries = rows.enumerated().map { GenericRow.from($0.element, index: $0.offset) }
-            hasLoaded = true
-            userDirectory.learn(from: [order.raw] + rows)
+            applyRows(rows)
+            MaintainDetailCache.shared.save(rows: rows, orderID: order.id)
         } catch {
-            if loadGeneration == gen && !Task.isCancelled && !(error is CancellationError) {
+            if loadGeneration == gen && !Task.isCancelled && !(error is CancellationError) && (!quiet || entries.isEmpty) {
                 self.error = error.localizedDescription
             }
         }

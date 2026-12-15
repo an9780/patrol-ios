@@ -4,9 +4,144 @@ import UIKit
 
 // MARK: - 报警列表（严格照 res/layout/item_alarm.xml 还原）
 
+struct AlarmParsedRecord: Sendable {
+    let key: String
+    let id: String
+    let status: String
+    let alarmLevel: String
+    let categoryName: String
+    let displayTime: String
+    let sectionName: String
+    let desc: String
+    let pointID: String
+    let pointName: String
+    let recoverTime: String
+    let confirmUserRaw: String
+    let plantHint: String
+    let unitIDHints: [String]
+
+    nonisolated static func parse(_ d: [String: Any]) -> AlarmParsedRecord {
+        let key = AlarmStore.alarmKey(d)
+        let id = Net.str(d, "id")
+        let status = Net.str(d, "status")
+        let alarmLevel = Net.str(d, "alarmLevel")
+        let categoryName = AlarmStore.categoryDisplayName(d)
+        let displayTime = AlarmStore.displayTime(d)
+        let sectionName = AlarmStore.resolveSectionName(d)
+        let desc = Net.str(d, "describe").isEmpty ? Net.str(d, "content") : Net.str(d, "describe")
+        let pointID: String = {
+            for k in ["mpointId", "mPointId", "pointId", "measurePointId"] {
+                let v = Net.str(d, k).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !v.isEmpty && v.lowercased() != "null" { return v }
+            }
+            let mp = Net.dict(d["mPoint"])
+            let nested = Net.str(mp, "id").trimmingCharacters(in: .whitespacesAndNewlines)
+            return nested.lowercased() == "null" ? "" : nested
+        }()
+        let pointName: String = {
+            var rawName = ""
+            for k in ["mpointName", "mPointName", "parmname", "pointName"] {
+                let v = Net.str(d, k).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !v.isEmpty && v.lowercased() != "null" {
+                    rawName = v
+                    break
+                }
+            }
+            if rawName.isEmpty {
+                let mp = Net.dict(d["mPoint"])
+                rawName = Net.str(mp, "parmname").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let normalized = rawName.replacingOccurrences(of: "入水", with: "进水")
+            if normalized.isEmpty { return "报警测点" }
+            let secNorm = sectionName.replacingOccurrences(of: "入水", with: "进水")
+            let inflowTokens = ["进水", "原水", "进厂", "粗格栅", "细格栅", "调节池", "提升泵"]
+            let outflowTokens = ["出水", "排口", "排放", "总排", "尾水", "外排"]
+            let nameHasDir = inflowTokens.contains { normalized.contains($0) } || outflowTokens.contains { normalized.contains($0) }
+            if !nameHasDir && !secNorm.isEmpty {
+                let secIn = inflowTokens.contains { secNorm.contains($0) }
+                let secOut = outflowTokens.contains { secNorm.contains($0) }
+                if secIn && !secOut { return "进水" + normalized }
+                if secOut && !secIn { return "出水" + normalized }
+            }
+            return normalized
+        }()
+        let recoverTime: String = {
+            for k in ["recoverTime", "recoveryTime", "endTime", "cancelTime"] {
+                let v = Net.str(d, k).replacingOccurrences(of: "T", with: " ")
+                if !v.isEmpty && !v.hasPrefix("1900-") { return String(v.prefix(16)) }
+            }
+            return ""
+        }()
+        let confirmUserRaw: String = {
+            for k in ["confirmUserName", "confirmUser", "dealUserName"] {
+                let raw = Net.str(d, k)
+                if !raw.isEmpty { return raw }
+            }
+            return ""
+        }()
+        let directPlant = AlarmStore.resolvePlantName(
+            d,
+            orgUnits: [],
+            fallbackPlantName: "",
+            isAggregateUnit: true,
+            unitNamesByID: nil
+        )
+        var unitIDs: [String] = []
+        for dictKey in ["unit", "company"] {
+            let nested = Net.dict(d[dictKey])
+            let nid = PlantReadingValue.clean(Net.str(nested, "id"))
+            if !nid.isEmpty { unitIDs.append(nid) }
+        }
+        let mp = Net.dict(d["mPoint"])
+        if !mp.isEmpty {
+            for k in ["unitId", "companyId", "bizId", "bizid", "unit_id", "company_id"] {
+                let v = PlantReadingValue.clean(Net.str(mp, k))
+                if !v.isEmpty { unitIDs.append(v) }
+            }
+        }
+        if Net.dict(d["unit"]).isEmpty {
+            let rawU = PlantReadingValue.clean(Net.str(d, "unit"))
+            if !rawU.isEmpty { unitIDs.append(rawU) }
+        }
+        for k in ["unitId", "unit_id", "companyId", "company_id", "orgId", "bizId", "bizid"] {
+            let v = PlantReadingValue.clean(Net.str(d, k))
+            if !v.isEmpty { unitIDs.append(v) }
+        }
+        return AlarmParsedRecord(
+            key: key,
+            id: id,
+            status: status,
+            alarmLevel: alarmLevel,
+            categoryName: categoryName,
+            displayTime: displayTime,
+            sectionName: sectionName,
+            desc: desc,
+            pointID: pointID,
+            pointName: pointName,
+            recoverTime: recoverTime,
+            confirmUserRaw: confirmUserRaw,
+            plantHint: directPlant,
+            unitIDHints: unitIDs
+        )
+    }
+
+    nonisolated func resolvedPlant(unitLookup: [String: String], fallbackPlantName: String, isAggregateUnit: Bool) -> String {
+        if !plantHint.isEmpty { return plantHint }
+        for uid in unitIDHints {
+            if let hit = unitLookup[uid], !hit.isEmpty { return hit }
+        }
+        if !isAggregateUnit {
+            let clean = fallbackPlantName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && clean != "正在加载…" { return clean }
+        }
+        return ""
+    }
+}
+
 @MainActor
 final class AlarmStore: ObservableObject {
     @Published var rows: [[String: Any]] = []
+    @Published private(set) var parsedRecords: [AlarmParsedRecord] = []
     @Published var loading = false
     @Published private(set) var loadingMore = false
     @Published var error: String?
@@ -19,8 +154,11 @@ final class AlarmStore: ObservableObject {
     private var coreFilters: [String: String] = [:]
     private var lastEndTime: String = ""
     private var knownAlarmKeys: Set<String> = []
+    private var loadedRowKeys: Set<String> = []
     private var seeded = false
-    private let pageSize = 50
+    private let pageSize = 30
+    private var currentUnit = ""
+    private var isDefaultQuery = false
 
     var loadedPageCount: Int { page }
 
@@ -178,14 +316,18 @@ final class AlarmStore: ObservableObject {
             error = "开始时间应早于结束时间"
             return
         }
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let format = Self.dateTimeFormatter
         let nextEddt = format.string(from: end) + ":59"
         let nextCore = ["unitId": unit, "rows": String(pageSize), "sort": "insdt", "order": "desc",
                         "stdt": format.string(from: start) + ":00",
                         "alarmLevel": level, "alarmType": category, "subscription": "",
-                        "describe": query.trimmingCharacters(in: .whitespacesAndNewlines)]
+                        "describe": trimmedQuery]
         var nextFilters = nextCore
         nextFilters["eddt"] = nextEddt
+        let defaultScope = trimmedQuery.isEmpty && level.isEmpty && category.isEmpty
+        currentUnit = unit
+        isDefaultQuery = defaultScope
         let isForwardSlideOnly = (coreFilters == nextCore && !lastEndTime.isEmpty && nextEddt >= lastEndTime)
         if filters != nextFilters {
             filters = nextFilters
@@ -194,6 +336,8 @@ final class AlarmStore: ObservableObject {
             if !isForwardSlideOnly {
                 page = 0
                 rows = []
+                parsedRecords = []
+                loadedRowKeys = []
                 hasMore = false
                 updatedAt = nil
                 knownAlarmKeys = []
@@ -201,7 +345,54 @@ final class AlarmStore: ObservableObject {
             }
         }
         requestNumber += 1
-        await loadPage(1, request: requestNumber)
+        let req = requestNumber
+        if defaultScope && rows.isEmpty && !unit.isEmpty {
+            await hydrateDefaultPage1FromDisk(unit: unit, request: req)
+        }
+        await loadPage(1, request: req)
+    }
+
+    private func hydrateDefaultPage1FromDisk(unit: String, request: Int) async {
+        guard let hit = await DiskSWRCache.shared.loadRawData(
+            namespace: DiskSWRCache.currentNamespace(),
+            key: "alarm_p1_v1|\(unit)",
+            freshTTL: 30,
+            maxStaleTTL: 24 * 3600
+        ) else { return }
+        guard requestNumber == request, rows.isEmpty else { return }
+        let parsed: ([[String: Any]], [AlarmParsedRecord], Set<String>)? = await Task.detached(priority: .userInitiated) {
+            guard let obj = try? JSONSerialization.jsonObject(with: hit.value),
+                  let rawRows = Net.objectRows(obj) else { return nil }
+            var seen = Set<String>()
+            var kept: [[String: Any]] = []
+            var recs: [AlarmParsedRecord] = []
+            kept.reserveCapacity(rawRows.count)
+            recs.reserveCapacity(rawRows.count)
+            for item in rawRows {
+                let rec = AlarmParsedRecord.parse(item)
+                if rec.key.isEmpty || rec.key == "|" || seen.insert(rec.key).inserted {
+                    kept.append(item)
+                    recs.append(rec)
+                }
+            }
+            return (kept, recs, seen)
+        }.value
+        guard let (kept, recs, seen) = parsed, requestNumber == request, rows.isEmpty else { return }
+        rows = kept
+        parsedRecords = recs
+        loadedRowKeys = seen
+        knownAlarmKeys.formUnion(seen)
+        seeded = true
+        updatedAt = hit.savedAt
+    }
+
+    func markConfirmed(id: String) {
+        if let index = rows.firstIndex(where: { Net.str($0, "id") == id && Net.str($0, "status") == "0" }) {
+            rows[index]["status"] = "1"
+            if index < parsedRecords.count {
+                parsedRecords[index] = AlarmParsedRecord.parse(rows[index])
+            }
+        }
     }
 
     func loadMore() async {
@@ -213,7 +404,8 @@ final class AlarmStore: ObservableObject {
     private func loadPage(_ nextPage: Int, request: Int) async {
         var parameters = filters
         parameters["page"] = String(nextPage)
-        loading = true
+        let quietHydrated = (nextPage == 1 && !rows.isEmpty)
+        if !quietHydrated { loading = true }
         if nextPage > 1 { loadingMore = true }
         error = nil
         lastFailedWasNextPage = false
@@ -234,23 +426,46 @@ final class AlarmStore: ObservableObject {
             guard let received = Net.objectRows(payload) else {
                 throw APIError.message(Net.message(raw, fallback: "未获取到报警记录列表"))
             }
-            if nextPage == 1 {
-                var seen = Set<String>()
-                rows = received.filter { item in
-                    let k = Self.alarmKey(item)
-                    return k.isEmpty || k == "|" || seen.insert(k).inserted
+            let existingKeys = nextPage == 1 ? Set<String>() : loadedRowKeys
+            let count = Net.optionalInt(result, "total") ?? Net.optionalInt(root, "total")
+            let (filteredRows, filteredRecs, nextKeys): ([[String: Any]], [AlarmParsedRecord], Set<String>) = await Task.detached(priority: .userInitiated) {
+                var seen = existingKeys
+                var outRows: [[String: Any]] = []
+                var outRecs: [AlarmParsedRecord] = []
+                outRows.reserveCapacity(received.count)
+                outRecs.reserveCapacity(received.count)
+                for item in received {
+                    let rec = AlarmParsedRecord.parse(item)
+                    if rec.key.isEmpty || rec.key == "|" || seen.insert(rec.key).inserted {
+                        outRows.append(item)
+                        outRecs.append(rec)
+                    }
                 }
+                return (outRows, outRecs, seen)
+            }.value
+            try Task.checkCancellation()
+            guard requestNumber == request else { return }
+            if nextPage == 1 {
+                rows = filteredRows
+                parsedRecords = filteredRecs
+                loadedRowKeys = nextKeys
                 updatedAt = Date()
-                notifyIfNewAlarms(rows)
+                notifyIfNewAlarms(filteredRecs)
+                if isDefaultQuery && !currentUnit.isEmpty,
+                   JSONSerialization.isValidJSONObject(filteredRows),
+                   let data = try? JSONSerialization.data(withJSONObject: filteredRows) {
+                    DiskSWRCache.shared.saveRawData(
+                        data,
+                        namespace: DiskSWRCache.currentNamespace(),
+                        key: "alarm_p1_v1|\(currentUnit)"
+                    )
+                }
             } else {
-                var seen = Set(rows.map(Self.alarmKey).filter { !$0.isEmpty && $0 != "|" })
-                rows.append(contentsOf: received.filter { item in
-                    let k = Self.alarmKey(item)
-                    return k.isEmpty || k == "|" || seen.insert(k).inserted
-                })
+                rows.append(contentsOf: filteredRows)
+                parsedRecords.append(contentsOf: filteredRecs)
+                loadedRowKeys = nextKeys
             }
             page = nextPage
-            let count = Net.optionalInt(result, "total") ?? Net.optionalInt(root, "total")
             if let count, count > 0 {
                 hasMore = !received.isEmpty && nextPage * pageSize < count
             } else {
@@ -265,19 +480,18 @@ final class AlarmStore: ObservableObject {
         }
     }
 
-    private func notifyIfNewAlarms(_ received: [[String: Any]]) {
-        let keys = Set(received.map(Self.alarmKey).filter { !$0.isEmpty && $0 != "|" })
+    private func notifyIfNewAlarms(_ received: [AlarmParsedRecord]) {
+        let keys = Set(received.map(\.key).filter { !$0.isEmpty && $0 != "|" })
         defer {
             knownAlarmKeys.formUnion(keys)
             seeded = true
         }
         guard seeded else { return }
         AlarmHiddenStore.shared.syncNamespaceIfNeeded()
-        let hasNewUnconfirmed = received.contains { row in
-            guard Net.str(row, "status") == "0" else { return false }
-            let key = Self.alarmKey(row)
-            guard !key.isEmpty && key != "|" else { return false }
-            return !knownAlarmKeys.contains(key) && !AlarmHiddenStore.shared.isHidden(key)
+        let hasNewUnconfirmed = received.contains { rec in
+            guard rec.status == "0" else { return false }
+            guard !rec.key.isEmpty && rec.key != "|" else { return false }
+            return !knownAlarmKeys.contains(rec.key) && !AlarmHiddenStore.shared.isHidden(rec.key)
         }
         let soundEnabled = UserDefaults.standard.object(forKey: "alarmSoundEnabled") as? Bool ?? true
         if hasNewUnconfirmed && soundEnabled {
@@ -418,6 +632,8 @@ struct AlarmScreen: View {
     @State private var lastFailedConfirmID: String?
     @State private var lastLoadedKey = ""
     @State private var selectedPoint: AlarmPointTarget?
+    @State private var isScreenVisible = false
+    @State private var pendingForegroundReload = false
 
     init(initialQuery: String = "") {
         let trimmed = initialQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -429,6 +645,8 @@ struct AlarmScreen: View {
         let id = UUID()
         let pointID: String
         let name: String
+        let plantID: String?
+        let plantName: String?
     }
 
     private enum AlarmAlert {
@@ -446,7 +664,7 @@ struct AlarmScreen: View {
         let index: Int
         let key: String
         let plantName: String
-        let row: [String: Any]
+        let record: AlarmParsedRecord
     }
 
     private struct AlarmSnapshot {
@@ -473,18 +691,16 @@ struct AlarmScreen: View {
         var resolvedKeys: [String] = []
         var hiddenInLoadedKeys: [String] = []
         var seen = Set<String>()
-        for row in store.rows {
-            let key = AlarmStore.alarmKey(row)
+        for rec in store.parsedRecords {
+            let key = rec.key
             if !key.isEmpty && hidden.contains(key) {
                 hiddenInLoadedKeys.append(key)
                 continue
             }
-            let plantTitle = AlarmStore.resolvePlantName(
-                row,
-                orgUnits: app.orgUnits,
+            let plantTitle = rec.resolvedPlant(
+                unitLookup: unitLookup,
                 fallbackPlantName: app.unitName,
-                isAggregateUnit: app.isAggregateUnit,
-                unitNamesByID: unitLookup
+                isAggregateUnit: app.isAggregateUnit
             )
             if !plantTitle.isEmpty {
                 if plantBuckets[plantTitle] == nil { plantOrder.append(plantTitle) }
@@ -494,7 +710,7 @@ struct AlarmScreen: View {
                 continue
             }
             totalVisible += 1
-            let status = Net.str(row, "status")
+            let status = rec.status
             if status == "0" { unconfirmed += 1 }
             else if status == "1" { confirmed += 1 }
             else if status == "2" {
@@ -502,11 +718,10 @@ struct AlarmScreen: View {
                 if !key.isEmpty && key != "|" { resolvedKeys.append(key) }
             }
             if statusFilter.isEmpty || status == statusFilter {
-                let rawID = Net.str(row, "id")
                 let idx = items.count
-                let base = rawID.isEmpty ? "alarm-\(AlarmStore.displayTime(row))-\(idx)" : rawID
+                let base = rec.id.isEmpty ? "alarm-\(rec.displayTime)-\(idx)" : rec.id
                 let uniqueID = seen.insert(base).inserted ? base : "\(base)-\(idx)"
-                items.append(AlarmRowItem(id: uniqueID, index: idx, key: key, plantName: plantTitle, row: row))
+                items.append(AlarmRowItem(id: uniqueID, index: idx, key: key, plantName: plantTitle, record: rec))
             }
         }
         let plantCounts = plantOrder.map { ($0, plantBuckets[$0] ?? 0) }
@@ -752,7 +967,7 @@ struct AlarmScreen: View {
                 } else {
                     LazyVStack(spacing: 0) {
                         ForEach(items) { item in
-                            alarmRow(item.row, key: item.key, resolvedPlantName: item.plantName)
+                            alarmRow(item.record, resolvedPlantName: item.plantName)
                                 .onAppear {
                                     if store.hasMore && !store.loading && store.error == nil && item.index >= items.count - 3 {
                                         Task { await store.loadMore() }
@@ -777,18 +992,38 @@ struct AlarmScreen: View {
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
         .push(item: $selectedPoint) { target in
-            PointHistoryScreen(pointId: target.pointID, pointName: target.name)
-                .environmentObject(app)
-                .hideTabBar()
+            PointHistoryScreen(
+                pointId: target.pointID,
+                pointName: target.name,
+                plantId: target.plantID,
+                plantName: target.plantName
+            )
+            .environmentObject(app)
+            .hideTabBar()
         }
         .onAppear {
+            isScreenVisible = true
             hiddenStore.syncNamespaceIfNeeded()
+            if pendingForegroundReload {
+                pendingForegroundReload = false
+                Task { await reload() }
+            }
+        }
+        .onDisappear {
+            isScreenVisible = false
         }
         .onChange(of: app.unit) { _ in
             plantFilter = ""
         }
-        .task(id: "\(app.unit)|\(Int(start.timeIntervalSince1970))|\(Int(end.timeIntervalSince1970))|\(level)|\(category.rawValue)|\(appliedQuery)|\(app.foregroundRefresh)") {
-            let key = "\(app.unit)|\(Int(start.timeIntervalSince1970))|\(Int(end.timeIntervalSince1970))|\(level)|\(category.rawValue)|\(appliedQuery)|\(app.foregroundRefresh)"
+        .onChange(of: app.foregroundRefresh) { _ in
+            if isScreenVisible {
+                Task { await reload() }
+            } else {
+                pendingForegroundReload = true
+            }
+        }
+        .task(id: "\(app.unit)|\(Int(start.timeIntervalSince1970))|\(Int(end.timeIntervalSince1970))|\(level)|\(category.rawValue)|\(appliedQuery)") {
+            let key = "\(app.unit)|\(Int(start.timeIntervalSince1970))|\(Int(end.timeIntervalSince1970))|\(level)|\(category.rawValue)|\(appliedQuery)"
             if store.updatedAt != nil && store.error == nil && lastLoadedKey == key { return }
             await reload()
             if !Task.isCancelled && store.error == nil {
@@ -1035,9 +1270,7 @@ struct AlarmScreen: View {
             guard Net.isOK(raw) || Net.str(Net.dict(raw), "code") == "1" else {
                 throw APIError.message(Net.message(raw, fallback: "报警确认未完成，请重试"))
             }
-            if let index = store.rows.firstIndex(where: { Net.str($0, "id") == id && Net.str($0, "status") == "0" }) {
-                store.rows[index]["status"] = "1"
-            }
+            store.markConfirmed(id: id)
             Haptics.success()
             app.show("报警已确认")
             if store.loadedPageCount <= 1 {
@@ -1051,48 +1284,22 @@ struct AlarmScreen: View {
     }
 
     /// 报警记录现代卡片（14pt 连续圆角 + 厂区/工艺段标识 + 状态胶囊 + 测点曲线跳转 + 删除清理）
-    private func alarmRow(_ d: [String: Any], key: String, resolvedPlantName: String) -> some View {
-        let state = Net.str(d, "status")
+    private func alarmRow(_ rec: AlarmParsedRecord, resolvedPlantName: String) -> some View {
+        let state = rec.status
         let stateText = ["0": "报警中", "1": "已确认", "2": "已恢复"][state] ?? state
         let stateColor: Color = state == "0" ? C.dangerRed : (state == "2" ? C.okGreen : PlantReadingIcon.PaletteToken.ocean.color)
-        let id = Net.str(d, "id")
-        let pointID: String = {
-            for k in ["mpointId", "mPointId", "pointId", "measurePointId"] {
-                let v = Net.str(d, k).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !v.isEmpty && v.lowercased() != "null" { return v }
-            }
-            let mp = Net.dict(d["mPoint"])
-            let nested = Net.str(mp, "id").trimmingCharacters(in: .whitespacesAndNewlines)
-            return nested.lowercased() == "null" ? "" : nested
-        }()
-        let pointName: String = {
-            for k in ["mpointName", "mPointName", "parmname", "pointName"] {
-                let v = Net.str(d, k).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !v.isEmpty && v.lowercased() != "null" { return v }
-            }
-            let mp = Net.dict(d["mPoint"])
-            let nested = Net.str(mp, "parmname").trimmingCharacters(in: .whitespacesAndNewlines)
-            return nested.isEmpty ? "报警测点" : nested
-        }()
+        let id = rec.id
+        let key = rec.key
+        let pointID = rec.pointID
+        let pointName = rec.pointName
         let plantTitle = resolvedPlantName
-        let sectionTitle = AlarmStore.resolveSectionName(d)
-        let desc = Net.str(d, "describe").isEmpty ? Net.str(d, "content") : Net.str(d, "describe")
-        let recoverTime: String = {
-            for k in ["recoverTime", "recoveryTime", "endTime", "cancelTime"] {
-                let v = Net.str(d, k).replacingOccurrences(of: "T", with: " ")
-                if !v.isEmpty && !v.hasPrefix("1900-") { return String(v.prefix(16)) }
-            }
-            return ""
-        }()
+        let sectionTitle = rec.sectionName
+        let desc = rec.desc
+        let recoverTime = rec.recoverTime
         let confirmUser: String = {
-            for k in ["confirmUserName", "confirmUser", "dealUserName"] {
-                let raw = Net.str(d, k)
-                if !raw.isEmpty {
-                    let resolved = UserDirectoryCache.shared.namesByID[raw] ?? raw
-                    if resolved.count < 24 { return resolved }
-                }
-            }
-            return ""
+            guard !rec.confirmUserRaw.isEmpty else { return "" }
+            let resolved = UserDirectoryCache.shared.namesByID[rec.confirmUserRaw] ?? rec.confirmUserRaw
+            return resolved.count < 24 ? resolved : ""
         }()
         let stateSymbol: String = state == "0"
             ? "bell.badge.fill"
@@ -1108,14 +1315,14 @@ struct AlarmScreen: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    let levelText = levelName(Net.str(d, "alarmLevel"))
+                    let levelText = levelName(rec.alarmLevel)
                     if !levelText.isEmpty {
                         Text(levelText)
                             .font(.system(size: 14.5, weight: .semibold))
                             .foregroundColor(state == "0" ? C.dangerRed : C.text)
                             .lineLimit(1)
                     }
-                    let cat = categoryName(d)
+                    let cat = rec.categoryName
                     if !cat.isEmpty {
                         Text(cat)
                             .font(.caption)
@@ -1170,17 +1377,18 @@ struct AlarmScreen: View {
                     }
                 }
 
-                let timeLabel = Text(String(AlarmStore.displayTime(d).prefix(16)))
+                let timeLabel = Text(String(rec.displayTime.prefix(16)))
                     .font(.caption)
                     .monospacedDigit()
                     .lineLimit(1)
                     .foregroundStyle(.secondary)
 
+                let targetPlantID = rec.unitIDHints.first { !$0.isEmpty } ?? (app.isAggregateUnit ? nil : app.unit)
                 if hasMultipleActions || dynamicTypeSize >= .xLarge {
                     VStack(alignment: .leading, spacing: 6) {
                         timeLabel
                         HStack(spacing: 8) {
-                            alarmRowActions(state: state, id: id, key: key, pointID: pointID, pointName: pointName)
+                            alarmRowActions(state: state, id: id, key: key, pointID: pointID, pointName: pointName, plantID: targetPlantID, plantName: plantTitle)
                             Spacer(minLength: 0)
                         }
                     }
@@ -1188,7 +1396,7 @@ struct AlarmScreen: View {
                     HStack(spacing: 6) {
                         timeLabel
                         Spacer(minLength: 4)
-                        alarmRowActions(state: state, id: id, key: key, pointID: pointID, pointName: pointName)
+                        alarmRowActions(state: state, id: id, key: key, pointID: pointID, pointName: pointName, plantID: targetPlantID, plantName: plantTitle)
                     }
                 }
             }
@@ -1202,7 +1410,7 @@ struct AlarmScreen: View {
         .accessibilityElement(children: .contain)
         .contextMenu {
             Button {
-                UIPasteboard.general.string = [plantTitle, desc, AlarmStore.displayTime(d)]
+                UIPasteboard.general.string = [plantTitle, desc, rec.displayTime]
                     .filter { !$0.isEmpty }
                     .joined(separator: " ")
                 app.show("已复制报警内容")
@@ -1229,11 +1437,16 @@ struct AlarmScreen: View {
     }
 
     @ViewBuilder
-    private func alarmRowActions(state: String, id: String, key: String, pointID: String, pointName: String) -> some View {
+    private func alarmRowActions(state: String, id: String, key: String, pointID: String, pointName: String, plantID: String?, plantName: String) -> some View {
         if !pointID.isEmpty {
             Button {
                 Haptics.selection()
-                selectedPoint = AlarmPointTarget(pointID: pointID, name: pointName)
+                selectedPoint = AlarmPointTarget(
+                    pointID: pointID,
+                    name: pointName,
+                    plantID: plantID,
+                    plantName: plantName.isEmpty ? nil : plantName
+                )
             } label: {
                 HStack(spacing: 3) {
                     Image(systemName: "chart.xyaxis.line")

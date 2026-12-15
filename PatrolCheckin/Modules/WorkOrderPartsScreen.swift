@@ -1,12 +1,96 @@
 import SwiftUI
 
+struct EquipmentPartOption: Identifiable, Equatable, Codable, Sendable {
+    let id: String
+    let partsId: String
+    let partsName: String
+    let partsSpecification: String
+
+    var detailText: String {
+        [partsSpecification, partsId].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    static func decodeRows(_ rows: [[String: Any]]) -> [EquipmentPartOption] {
+        var seen = Set<String>()
+        var result: [EquipmentPartOption] = []
+        result.reserveCapacity(rows.count)
+        for (idx, part) in rows.enumerated() {
+            let pid = Net.str(part, "partsId").trimmingCharacters(in: .whitespacesAndNewlines)
+            let pname = Net.str(part, "partsName").trimmingCharacters(in: .whitespacesAndNewlines)
+            let spec = Net.str(part, "partsSpecification").trimmingCharacters(in: .whitespacesAndNewlines)
+            let stableID = pid.isEmpty ? "part-\(idx)-\(pname)" : pid
+            guard !stableID.isEmpty, seen.insert(stableID).inserted else { continue }
+            result.append(EquipmentPartOption(
+                id: stableID,
+                partsId: pid,
+                partsName: pname.isEmpty ? pid : pname,
+                partsSpecification: spec
+            ))
+        }
+        return result
+    }
+}
+
+/// 设备备件列表共享 SWR 缓存（设备备件登记、故障部件登记、设备详情共享）。
+@MainActor
+final class EquipmentPartsCatalogCache {
+    static let shared = EquipmentPartsCatalogCache()
+    private let freshTTL: TimeInterval = 10 * 60
+    private let maxStaleTTL: TimeInterval = 24 * 3600
+
+    private init() {}
+
+    private static func key(for equipmentId: String) -> String {
+        "eq_parts_v1|\(equipmentId)"
+    }
+
+    func peek(equipmentId: String) -> DiskSWRCache.EntryResult<[EquipmentPartOption]>? {
+        guard !equipmentId.isEmpty else { return nil }
+        return DiskSWRCache.shared.peekMemory(
+            [EquipmentPartOption].self,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: Self.key(for: equipmentId),
+            freshTTL: freshTTL,
+            maxStaleTTL: maxStaleTTL
+        )
+    }
+
+    func load(equipmentId: String) async -> DiskSWRCache.EntryResult<[EquipmentPartOption]>? {
+        guard !equipmentId.isEmpty else { return nil }
+        return await DiskSWRCache.shared.load(
+            [EquipmentPartOption].self,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: Self.key(for: equipmentId),
+            freshTTL: freshTTL,
+            maxStaleTTL: maxStaleTTL
+        )
+    }
+
+    func save(_ parts: [EquipmentPartOption], equipmentId: String) {
+        guard !equipmentId.isEmpty else { return }
+        DiskSWRCache.shared.save(
+            parts,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: Self.key(for: equipmentId)
+        )
+    }
+
+    func invalidate(equipmentId: String) {
+        guard !equipmentId.isEmpty else { return }
+        DiskSWRCache.shared.remove(
+            namespace: DiskSWRCache.currentNamespace(),
+            key: Self.key(for: equipmentId)
+        )
+    }
+}
+
 struct WorkOrderPartsScreen: View {
     var unitOverride: String = ""
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var equipment: FormOption?
     @State private var choosingEquipment = false
-    @State private var parts: [[String: Any]] = []
+    @State private var parts: [EquipmentPartOption] = []
     @State private var name = ""
     @State private var code = ""
     @State private var specification = ""
@@ -47,13 +131,8 @@ struct WorkOrderPartsScreen: View {
                     Section("已登记备件") {
                         if loading && !hasLoaded && parts.isEmpty { ProgressView("正在读取备件") }
                         if parts.isEmpty && !loading && error == nil { Text("暂无备件").foregroundStyle(.secondary) }
-                        ForEach(parts.enumerated().map { idx, part in
-                            let pid = Net.str(part, "partsId")
-                            let pname = Net.str(part, "partsName")
-                            let spec = Net.str(part, "partsSpecification")
-                            return (id: pid.isEmpty ? "part-\(idx)-\(pname)" : "\(pid)-\(idx)", name: pname, detail: [spec, pid].filter { !$0.isEmpty }.joined(separator: " · "))
-                        }, id: \.id) { row in
-                            workOrderValue(row.name, row.detail)
+                        ForEach(parts) { row in
+                            workOrderValue(row.partsName, row.detailText)
                         }
                     }
                     .listRowBackground(C.surface)
@@ -78,7 +157,7 @@ struct WorkOrderPartsScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .softScrollEdges(.bottom)
-            .refreshable { if let equipment { await load(equipment.id, quiet: true) } }
+            .refreshable { if let equipment { await load(equipment.id, quiet: true, forceRefresh: true) } }
             .dismissKeyboardOnDrag()
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let equipment {
@@ -90,7 +169,7 @@ struct WorkOrderPartsScreen: View {
                         notice: error,
                         noticeIsError: true,
                         noticeActionTitle: (!hasLoaded && error != nil && !loading) ? "重新读取" : nil,
-                        noticeAction: (!hasLoaded && error != nil && !loading) ? { Task { await load(equipment.id) } } : nil
+                        noticeAction: (!hasLoaded && error != nil && !loading) ? { Task { await load(equipment.id, forceRefresh: true) } } : nil
                     ) {
                         focusedField = nil
                         confirmSave = true
@@ -117,9 +196,15 @@ struct WorkOrderPartsScreen: View {
                 let changed = equipment?.id != id
                 equipment = FormOption(id: id, name: Net.str(row, "equipmentname"))
                 if changed || error != nil {
-                    parts = []
-                    hasLoaded = false
-                    loadedEquipmentID = ""
+                    if let mem = EquipmentPartsCatalogCache.shared.peek(equipmentId: id) {
+                        parts = mem.value
+                        hasLoaded = true
+                        loadedEquipmentID = mem.isFresh ? id : ""
+                    } else {
+                        parts = []
+                        hasLoaded = false
+                        loadedEquipmentID = ""
+                    }
                 }
                 error = nil
                 name = ""
@@ -134,8 +219,21 @@ struct WorkOrderPartsScreen: View {
         }
     }
 
-    private func load(_ id: String, quiet: Bool = false) async {
-        if !quiet { loading = true }
+    private func load(_ id: String, quiet: Bool = false, forceRefresh: Bool = false) async {
+        var effectiveQuiet = quiet
+        if !forceRefresh, let cached = await EquipmentPartsCatalogCache.shared.load(equipmentId: id) {
+            guard equipment?.id == id else { return }
+            parts = cached.value
+            hasLoaded = true
+            loadedEquipmentID = id
+            error = nil
+            if cached.isFresh {
+                loading = false
+                return
+            }
+            effectiveQuiet = true
+        }
+        if !effectiveQuiet { loading = true }
         defer { if equipment?.id == id { loading = false } }
         do {
             let raw = try await Net.shared.getQuery("SIPAIIS_Equipment/equipment/equipmentParts/getList.do", [
@@ -149,12 +247,16 @@ struct WorkOrderPartsScreen: View {
             guard let rows = Net.objectRows(root["rows"] ?? result["rows"] ?? root["result"] ?? raw) else {
                 throw APIError.message(Net.message(raw, fallback: "未获取到设备备件列表"))
             }
-            parts = rows
+            let decoded = EquipmentPartOption.decodeRows(rows)
+            parts = decoded
             hasLoaded = true
             loadedEquipmentID = id
             error = nil
+            EquipmentPartsCatalogCache.shared.save(decoded, equipmentId: id)
         } catch {
-            if !Task.isCancelled && !(error is CancellationError), equipment?.id == id { self.error = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError), equipment?.id == id {
+                if !hasLoaded || !effectiveQuiet { self.error = error.localizedDescription }
+            }
         }
     }
 
@@ -170,13 +272,14 @@ struct WorkOrderPartsScreen: View {
                 "partsId": partCode, "partsSpecification": specification.trimmingCharacters(in: .whitespacesAndNewlines)
             ])
             guard Net.isOK(raw) else { throw APIError.message(Net.message(raw, fallback: "备件保存未完成，请重试")) }
+            EquipmentPartsCatalogCache.shared.invalidate(equipmentId: selected.id)
             name = ""
             code = ""
             specification = ""
             saving = false
             Haptics.success()
             app.show("备件已保存")
-            await load(selected.id, quiet: true)
+            await load(selected.id, quiet: true, forceRefresh: true)
         } catch {
             saving = false
             if !(error is CancellationError) { self.error = error.localizedDescription }

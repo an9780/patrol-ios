@@ -17,6 +17,7 @@ struct PersistedSession: Codable {
     private static let service = "com.patrol.checkin.session"
     private static let account = "active"
     private static let fallbackDefaultsKey = "com.patrol.checkin.session.fallback"
+    private static let activeHintDefaultsKey = "com.patrol.checkin.session.hasActive"
 
     private static var fallbackFileURL: URL? {
         guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
@@ -67,6 +68,12 @@ struct PersistedSession: Codable {
             return hit
         }
         cacheLock.unlock()
+        // Fast-path: skip Keychain IPC on cold launch when app explicitly knows user is logged out
+        if UserDefaults.standard.object(forKey: activeHintDefaultsKey) != nil,
+           !UserDefaults.standard.bool(forKey: activeHintDefaultsKey) {
+            setCached(nil)
+            return nil
+        }
         var request = baseQuery
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -176,12 +183,14 @@ struct PersistedSession: Codable {
     @discardableResult
     static func save(_ session: PersistedSession) -> Bool {
         let sanitized = sanitize(session)
+        UserDefaults.standard.set(true, forKey: activeHintDefaultsKey)
         setCached(sanitized, bumpGeneration: true)
         return writeKeychain(sanitized)
     }
 
     static func saveAsync(_ session: PersistedSession) {
         let sanitized = sanitize(session)
+        UserDefaults.standard.set(true, forKey: activeHintDefaultsKey)
         let gen = setCached(sanitized, bumpGeneration: true)
         ioQueue.async {
             guard currentWriteGeneration() == gen else { return }
@@ -230,6 +239,7 @@ struct PersistedSession: Codable {
     }
 
     static func clear() {
+        UserDefaults.standard.set(false, forKey: activeHintDefaultsKey)
         cacheLock.lock()
         cachedValue = nil
         hasLoadedCache = true
@@ -285,6 +295,49 @@ enum RememberedLogin {
         let result = cachedPasswords[k] ?? resolved
         cacheLock.unlock()
         return result
+    }
+
+    /// Off-main-thread Keychain read so LoginView & account switch never stall @MainActor.
+    static func passwordAsync(for user: String) async -> String? {
+        let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let k = key(for: trimmed)
+        cacheLock.lock()
+        if let hit = cachedPasswords[k] {
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
+        return await withCheckedContinuation { continuation in
+            ioQueue.async {
+                let value = password(for: trimmed)
+                continuation.resume(returning: value)
+            }
+        }
+    }
+
+    static func saveAsyncResult(user: String, password: String) async -> Bool {
+        let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let k = key(for: trimmed)
+        cacheLock.lock()
+        cachedPasswords.updateValue(password, forKey: k)
+        writeGenerations[k, default: 0] &+= 1
+        let gen = writeGenerations[k, default: 0]
+        cacheLock.unlock()
+        return await withCheckedContinuation { continuation in
+            ioQueue.async {
+                cacheLock.lock()
+                let current = writeGenerations[k, default: 0]
+                cacheLock.unlock()
+                guard current == gen else {
+                    continuation.resume(returning: true)
+                    return
+                }
+                let ok = writeKeychain(trimmed: trimmed, key: k, password: password)
+                continuation.resume(returning: ok)
+            }
+        }
     }
 
     private static func key(for user: String) -> String { Net.server + "\n" + user }

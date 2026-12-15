@@ -161,6 +161,7 @@ private final class PipelineLocationTracker: NSObject, ObservableObject, CLLocat
         Task { @MainActor [weak self] in
             guard let self, self.isTracking else { return }
             self.currentLocation = latest
+            PatrolSubmissionLocation.recordExternalFix(latest)
         }
     }
 }
@@ -589,16 +590,18 @@ struct PipelineMapScreen: View {
             if let map {
                 PipelineEditorScreen(
                     plant: activePlant,
-                    assets: map.lines.compactMap(\.editable) + map.points.compactMap(\.editable)
-                ) {
-                    Task { await loadMap(forceRefresh: true) }
-                }
+                    assets: map.lines.compactMap(\.editable) + map.points.compactMap(\.editable),
+                    onSaved: {},
+                    onAssetPatched: { assetID, merged, geometryChanged in
+                        patchMapAsset(assetID: assetID, merged: merged, geometryChanged: geometryChanged)
+                    }
+                )
                 .environmentObject(app)
             }
         }
         .push(item: $editingSingleAsset) { asset in
-            PipelineAssetForm(plant: activePlant, asset: asset, onSaved: {
-                Task { await loadMap(forceRefresh: true) }
+            PipelineAssetForm(plant: activePlant, asset: asset, onSaved: {}, onAttributesSaved: { merged, geometryChanged in
+                patchMapAsset(assetID: asset.id, merged: merged, geometryChanged: geometryChanged)
             })
             .environmentObject(app)
         }
@@ -1971,6 +1974,22 @@ struct PipelineMapScreen: View {
         mapDataCache.removeAll()
     }
 
+    private func patchMapAsset(assetID: String, merged: [String: Any], geometryChanged: Bool) {
+        let currentUnit = activeUnit
+        if geometryChanged {
+            Self.mapDataCache.removeValue(forKey: Self.mapCacheKey(for: currentUnit))
+            Task { await loadMap(forceRefresh: true) }
+            return
+        }
+        guard let existing = map else { return }
+        let patched = existing.patchingAsset(assetID: assetID, merged: merged)
+        map = patched
+        Self.mapDataCache[Self.mapCacheKey(for: currentUnit)] = (patched, Date())
+        if let sel = selectedFeature, sel.editable?.id == assetID {
+            selectedFeature = patched.feature(for: sel.id) ?? sel
+        }
+    }
+
     // MARK: - 网络请求与巡检闭环
 
     private func loadMap(forceRefresh: Bool = false) async {
@@ -1992,16 +2011,41 @@ struct PipelineMapScreen: View {
             lastLoadedMapUnit = requestedUnit
             return
         }
-        loading = true
+        let ns = DiskSWRCache.currentNamespace()
+        let bizDiskKey = "pipe_biz_v1|\(requestedUnit)"
+        loading = (map == nil)
         defer { if mapRequestID == reqID && requestedUnit == activeUnit { loading = false } }
         do {
-            let raw = try await Net.shared.query(
-                "SIPAIIS_DataCenter/visual/datacenterVisual4Biz/getBizInfoAll.do",
-                ["unitId": requestedUnit, "tags": "DACCJS,DACCCS", "ng": ""])
-            try Task.checkCancellation()
-            guard mapRequestID == reqID, requestedUnit == activeUnit else { return }
-            guard let config = Net.objectRows(Net.dict(raw)["result"])?.first else {
-                throw APIError.message(Net.message(raw, fallback: "未获取到厂区地图配置"))
+            var config: [String: Any]?
+            if !forceRefresh,
+               let cachedBiz = await DiskSWRCache.shared.loadRawData(
+                    namespace: ns,
+                    key: bizDiskKey,
+                    freshTTL: 24 * 3600,
+                    maxStaleTTL: 7 * 86400
+               ),
+               cachedBiz.isFresh {
+                config = await Task.detached(priority: .userInitiated) {
+                    (try? JSONSerialization.jsonObject(with: cachedBiz.value)) as? [String: Any]
+                }.value
+            }
+            if config == nil {
+                let raw = try await Net.shared.query(
+                    "SIPAIIS_DataCenter/visual/datacenterVisual4Biz/getBizInfoAll.do",
+                    ["unitId": requestedUnit, "tags": "DACCJS,DACCCS", "ng": ""])
+                try Task.checkCancellation()
+                guard mapRequestID == reqID, requestedUnit == activeUnit else { return }
+                guard let fetchedConfig = Net.objectRows(Net.dict(raw)["result"])?.first else {
+                    throw APIError.message(Net.message(raw, fallback: "未获取到厂区地图配置"))
+                }
+                config = fetchedConfig
+                if JSONSerialization.isValidJSONObject(fetchedConfig),
+                   let bizData = try? JSONSerialization.data(withJSONObject: fetchedConfig) {
+                    DiskSWRCache.shared.saveRawData(bizData, namespace: ns, key: bizDiskKey)
+                }
+            }
+            guard let config else {
+                throw APIError.message("未获取到厂区地图配置")
             }
             let latText = Net.str(config, "lttd").isEmpty ? Net.str(config, "LTTD") : Net.str(config, "lttd")
             let lonText = Net.str(config, "lgtd").isEmpty ? Net.str(config, "LGTD") : Net.str(config, "lgtd")
@@ -2040,11 +2084,11 @@ struct PipelineMapScreen: View {
                 throw APIError.message("该厂区尚未配置管网图层")
             }
             async let lineResult: Result<[PipelineMapData.Feature], Error> = {
-                do { return .success(try await PipelineMapData.features(line, kind: .line, servicePath: linePath)) }
+                do { return .success(try await PipelineMapData.features(line, kind: .line, servicePath: linePath, namespace: ns, forceRefresh: forceRefresh)) }
                 catch { return .failure(error) }
             }()
             async let pointResult: Result<[PipelineMapData.Feature], Error> = {
-                do { return .success(try await PipelineMapData.features(point, kind: .point, servicePath: pointPath)) }
+                do { return .success(try await PipelineMapData.features(point, kind: .point, servicePath: pointPath, namespace: ns, forceRefresh: forceRefresh)) }
                 catch { return .failure(error) }
             }()
             let (lRes, pRes) = await (lineResult, pointResult)
@@ -2064,12 +2108,19 @@ struct PipelineMapScreen: View {
             if lineFeatures.isEmpty && pointFeatures.isEmpty, let layerError {
                 throw layerError
             }
-            let refreshedMap = PipelineMapData(
-                rawCenter: safeRaw,
-                displayCenter: displayCoordinate,
-                wgsCenter: wgsCoordinate,
-                lines: lineFeatures, points: pointFeatures
-            )
+            let capturedLines = lineFeatures
+            let capturedPoints = pointFeatures
+            let refreshedMap = await Task.detached(priority: .userInitiated) {
+                PipelineMapData(
+                    rawCenter: safeRaw,
+                    displayCenter: displayCoordinate,
+                    wgsCenter: wgsCoordinate,
+                    lines: capturedLines,
+                    points: capturedPoints
+                )
+            }.value
+            try Task.checkCancellation()
+            guard mapRequestID == reqID, requestedUnit == activeUnit else { return }
             if Self.mapDataCache.count >= 8 {
                 if let oldest = Self.mapDataCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key {
                     Self.mapDataCache.removeValue(forKey: oldest)
@@ -2419,7 +2470,7 @@ private struct PipelineMapData {
         }
     }
 
-    let id = UUID()
+    let id: UUID
     let rawCenter: CLLocationCoordinate2D?
     let displayCenter: CLLocationCoordinate2D?
     let wgsCenter: CLLocationCoordinate2D?
@@ -2428,11 +2479,13 @@ private struct PipelineMapData {
     private let featureLookup: [String: Feature]
     private let featureIDsByKey: [String: [String]]
 
-    init(rawCenter: CLLocationCoordinate2D?,
+    init(id: UUID = UUID(),
+         rawCenter: CLLocationCoordinate2D?,
          displayCenter: CLLocationCoordinate2D?,
          wgsCenter: CLLocationCoordinate2D?,
          lines: [Feature],
          points: [Feature]) {
+        self.id = id
         self.rawCenter = rawCenter
         self.displayCenter = displayCenter
         self.wgsCenter = wgsCenter
@@ -2471,6 +2524,36 @@ private struct PipelineMapData {
         }
         self.featureLookup = lookup
         self.featureIDsByKey = idBuckets
+    }
+
+    /// 纯属性修改就地补丁：保持同一 `id`，MapKit 零重绘且免重下数 MB ArcGIS GeoJSON
+    func patchingAsset(assetID: String, merged: [String: Any]) -> PipelineMapData {
+        func patchList(_ list: [Feature]) -> [Feature] {
+            list.map { f in
+                guard let ed = f.editable, ed.id == assetID else { return f }
+                let updatedEditable = ed.withUpdatedAttributes(merged)
+                let newName = updatedEditable.name
+                return Feature(
+                    id: f.id,
+                    name: newName,
+                    kind: f.kind,
+                    shapes: f.shapes,
+                    editable: updatedEditable,
+                    wgsCenter: f.wgsCenter,
+                    displayCenter: f.displayCenter,
+                    wgsPolylines: f.wgsPolylines,
+                    wgsPolygons: f.wgsPolygons
+                )
+            }
+        }
+        return PipelineMapData(
+            id: id,
+            rawCenter: rawCenter,
+            displayCenter: displayCenter,
+            wgsCenter: wgsCenter,
+            lines: patchList(lines),
+            points: patchList(points)
+        )
     }
 
     func feature(for recordID: String) -> Feature? {
@@ -2609,70 +2692,102 @@ private struct PipelineMapData {
             .appendingPathComponent("FeatureServer/0/query")
     }
 
-    static func features(_ layer: URL?, kind: PipelineEditableAsset.Kind, servicePath: String) async throws -> [Feature] {
+    static func features(
+        _ layer: URL?,
+        kind: PipelineEditableAsset.Kind,
+        servicePath: String,
+        namespace: String,
+        forceRefresh: Bool
+    ) async throws -> [Feature] {
         guard let layer, var url = URLComponents(url: layer, resolvingAgainstBaseURL: false) else { return [] }
         url.queryItems = ["where": "1=1", "outFields": "*", "outSR": "4326", "f": "geojson"]
             .map { URLQueryItem(name: $0.key, value: $0.value) }
         guard let requestURL = url.url else { throw APIError.message("管网图层地址无效") }
-        var req = URLRequest(url: requestURL)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        req.timeoutInterval = 30
+        let diskKey = "pipe_geo_v1|\(servicePath)"
         let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await URLSession.shared.data(for: req)
-        } catch {
-            throw Net.friendlyNetworkError(error)
-        }
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw APIError.message("无法读取 ArcGIS 管网图层")
-        }
-        // 单次解析 GeoJSON：避免对数 MB 管网数据做双重 JSONSerialization，仅在解码失败或头部包含 error 时解析报错
-        let decoded: [MKGeoJSONObject]
-        do {
-            let decoder = MKGeoJSONDecoder()
-            decoded = try decoder.decode(data)
-        } catch {
-            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let arcError = json["error"] as? [String: Any] {
-                let msg = Net.str(arcError, "message")
-                throw APIError.message(msg.isEmpty ? "ArcGIS 图层服务返回错误" : "图层服务异常：\(msg)")
+        if !forceRefresh,
+           let hit = await DiskSWRCache.shared.loadRawData(
+                namespace: namespace,
+                key: diskKey,
+                freshTTL: 24 * 3600,
+                maxStaleTTL: 7 * 86400
+           ),
+           hit.isFresh {
+            data = hit.value
+        } else {
+            do {
+                var req = URLRequest(url: requestURL)
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+                req.timeoutInterval = 30
+                let (fetched, response) = try await Net.shared.fetchRawData(req, priority: URLSessionTask.highPriority)
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                    throw APIError.message("无法读取 ArcGIS 管网图层")
+                }
+                data = fetched
+                DiskSWRCache.shared.saveRawData(fetched, namespace: namespace, key: diskKey)
+            } catch {
+                if let fallback = await DiskSWRCache.shared.loadRawData(
+                    namespace: namespace,
+                    key: diskKey,
+                    freshTTL: 24 * 3600,
+                    maxStaleTTL: 7 * 86400
+                ) {
+                    data = fallback.value
+                } else {
+                    throw error
+                }
             }
-            throw error
         }
-        let serviceName = servicePath.trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(separator: "/").last.map(String.init) ?? ""
-        return decoded.compactMap { object in
-            guard let feature = object as? MKGeoJSONFeature else { return nil }
-            let fields = feature.properties.flatMap { try? JSONSerialization.jsonObject(with: $0) }
-            let row = Net.dict(fields)
-            let start = Net.str(row, "SP_NAME")
-            let end = Net.str(row, "EP_NAME")
-            let lineName = Net.str(row, "PIPE_NAME")
-            let name = lineName.isEmpty ? Net.str(row, "POINT_NAME") : lineName
-            let key = start.isEmpty || end.isEmpty ? Net.str(row, "POINT_CODE") : "\(start)HLXPA\(end)"
-            let objectID = Net.str(row, "OBJECTID")
-            let editable = !serviceName.isEmpty && Int(objectID).map { $0 > 0 } == true
-                ? PipelineEditableAsset(kind: kind, table: serviceName, objectID: objectID, attributes: row)
-                : nil
-            let safeID = key.isEmpty ? (objectID.isEmpty ? UUID().uuidString : "\(kind.rawValue)-\(objectID)") : key
-            let wgsCoords = extractWGSCoordinates(from: feature.geometry)
-            let wgsCenter = centerOf(shapes: feature.geometry)
-            let gcjShapes = feature.geometry.compactMap { convertShapeToGCJ02($0) }
-            guard !gcjShapes.isEmpty else { return nil }
-            let displayCenter = centerOf(shapes: gcjShapes) ?? wgsCenter.map { PatrolLocationFix.wgs84ToGcj02($0) }
-            return Feature(
-                id: safeID,
-                name: name,
-                kind: kind,
-                shapes: gcjShapes,
-                editable: editable,
-                wgsCenter: wgsCenter,
-                displayCenter: displayCenter,
-                wgsPolylines: wgsCoords.polylines,
-                wgsPolygons: wgsCoords.polygons
-            )
-        }
+        try Task.checkCancellation()
+        // 在后台协作线程解析数 MB GeoJSON 与坐标纠偏，彻底消除主线程卡顿
+        let parsedFeatures: [Feature] = try await Task.detached(priority: .userInitiated) {
+            let decoded: [MKGeoJSONObject]
+            do {
+                let decoder = MKGeoJSONDecoder()
+                decoded = try decoder.decode(data)
+            } catch {
+                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let arcError = json["error"] as? [String: Any] {
+                    let msg = Net.str(arcError, "message")
+                    throw APIError.message(msg.isEmpty ? "ArcGIS 图层服务返回错误" : "图层服务异常：\(msg)")
+                }
+                throw error
+            }
+            let serviceName = servicePath.trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(separator: "/").last.map(String.init) ?? ""
+            return decoded.compactMap { object in
+                guard let feature = object as? MKGeoJSONFeature else { return nil }
+                let fields = feature.properties.flatMap { try? JSONSerialization.jsonObject(with: $0) }
+                let row = Net.dict(fields)
+                let start = Net.str(row, "SP_NAME")
+                let end = Net.str(row, "EP_NAME")
+                let lineName = Net.str(row, "PIPE_NAME")
+                let name = lineName.isEmpty ? Net.str(row, "POINT_NAME") : lineName
+                let key = start.isEmpty || end.isEmpty ? Net.str(row, "POINT_CODE") : "\(start)HLXPA\(end)"
+                let objectID = Net.str(row, "OBJECTID")
+                let editable = !serviceName.isEmpty && Int(objectID).map { $0 > 0 } == true
+                    ? PipelineEditableAsset(kind: kind, table: serviceName, objectID: objectID, attributes: row)
+                    : nil
+                let safeID = key.isEmpty ? (objectID.isEmpty ? UUID().uuidString : "\(kind.rawValue)-\(objectID)") : key
+                let wgsCoords = extractWGSCoordinates(from: feature.geometry)
+                let wgsCenter = centerOf(shapes: feature.geometry)
+                let gcjShapes = feature.geometry.compactMap { convertShapeToGCJ02($0) }
+                guard !gcjShapes.isEmpty else { return nil }
+                let displayCenter = centerOf(shapes: gcjShapes) ?? wgsCenter.map { PatrolLocationFix.wgs84ToGcj02($0) }
+                return Feature(
+                    id: safeID,
+                    name: name,
+                    kind: kind,
+                    shapes: gcjShapes,
+                    editable: editable,
+                    wgsCenter: wgsCenter,
+                    displayCenter: displayCenter,
+                    wgsPolylines: wgsCoords.polylines,
+                    wgsPolygons: wgsCoords.polygons
+                )
+            }
+        }.value
+        return parsedFeatures
     }
 }
 
@@ -2686,17 +2801,22 @@ private final class CasedPolylineRenderer: MKPolylineRenderer {
             super.draw(mapRect, zoomScale: zoomScale, in: context)
             return
         }
+        let baseWidth = MKRoadWidthAtZoomScale(zoomScale)
+        let scaledWidth = max(lineWidth / zoomScale, baseWidth * 0.25)
+        let casingWidth = scaledWidth + 2.6 / zoomScale
+        let padMap = Double(casingWidth)
+        let paddedMapRect = mapRect.insetBy(dx: -padMap, dy: -padMap)
+        guard paddedMapRect.intersects(polyline.boundingMapRect) else { return }
         if self.path == nil { createPath() }
         guard let cgPath = self.path else {
             super.draw(mapRect, zoomScale: zoomScale, in: context)
             return
         }
-        let baseWidth = MKRoadWidthAtZoomScale(zoomScale)
-        let scaledWidth = max(lineWidth / zoomScale, baseWidth * 0.25)
         context.saveGState()
+        context.clip(to: rect(for: paddedMapRect))
         context.addPath(cgPath)
         context.setStrokeColor(casingColor.cgColor)
-        context.setLineWidth(scaledWidth + 2.6 / zoomScale)
+        context.setLineWidth(casingWidth)
         context.setLineCap(.round)
         context.setLineJoin(.round)
         context.strokePath()
@@ -2713,22 +2833,52 @@ private final class CasedMultiPolylineRenderer: MKMultiPolylineRenderer {
             super.draw(mapRect, zoomScale: zoomScale, in: context)
             return
         }
-        if self.path == nil { createPath() }
-        guard let cgPath = self.path else {
-            super.draw(mapRect, zoomScale: zoomScale, in: context)
-            return
-        }
         let baseWidth = MKRoadWidthAtZoomScale(zoomScale)
         let scaledWidth = max(lineWidth / zoomScale, baseWidth * 0.25)
+        let casingWidth = scaledWidth + 2.6 / zoomScale
+        let padMap = Double(casingWidth)
+        let paddedMapRect = mapRect.insetBy(dx: -padMap, dy: -padMap)
+        guard paddedMapRect.intersects(multiPolyline.boundingMapRect) else { return }
+
+        // 仅构建并描边与当前瓦片相交的折线子集，放大查看单条街道时跳过屏外数百条管线
+        let visiblePath = CGMutablePath()
+        var hasVisible = false
+        for line in multiPolyline.polylines {
+            guard paddedMapRect.intersects(line.boundingMapRect) else { continue }
+            let count = line.pointCount
+            guard count >= 2 else { continue }
+            let pts = line.points()
+            visiblePath.move(to: point(for: pts[0]))
+            for i in 1..<count {
+                visiblePath.addLine(to: point(for: pts[i]))
+            }
+            hasVisible = true
+        }
+        guard hasVisible else { return }
+
+        let clipRect = rect(for: paddedMapRect)
         context.saveGState()
-        context.addPath(cgPath)
+        context.clip(to: clipRect)
+        context.addPath(visiblePath)
         context.setStrokeColor(casingColor.cgColor)
-        context.setLineWidth(scaledWidth + 2.6 / zoomScale)
+        context.setLineWidth(casingWidth)
         context.setLineCap(.round)
         context.setLineJoin(.round)
         context.strokePath()
+
+        if let strokeCG = strokeColor?.cgColor {
+            context.addPath(visiblePath)
+            context.setStrokeColor(strokeCG)
+            context.setLineWidth(scaledWidth)
+            context.setLineCap(lineCap)
+            context.setLineJoin(lineJoin)
+            if let pattern = lineDashPattern, !pattern.isEmpty {
+                let lengths = pattern.map { CGFloat($0.doubleValue) / zoomScale }
+                context.setLineDash(phase: lineDashPhase / zoomScale, lengths: lengths)
+            }
+            context.strokePath()
+        }
         context.restoreGState()
-        super.draw(mapRect, zoomScale: zoomScale, in: context)
     }
 }
 

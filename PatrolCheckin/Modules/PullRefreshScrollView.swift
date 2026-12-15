@@ -8,66 +8,78 @@ struct PullRefreshScrollView<Content: View>: View {
     var softEdges: Edge.Set = .bottom
     let refresh: @MainActor () async -> Void
     @ViewBuilder let content: () -> Content
+    @State private var activeRefreshTask: Task<Void, Never>?
 
     @MainActor
     private func runNonCancellingRefresh() async {
         ProMotion120Hz.shared.boost(duration: 0.7)
+        activeRefreshTask?.cancel()
         let work = Task { @MainActor in
             await refresh()
         }
+        activeRefreshTask = work
         await work.value
+        if activeRefreshTask == work {
+            activeRefreshTask = nil
+        }
         ProMotion120Hz.shared.boost(duration: 0.5)
     }
 
     var body: some View {
         let shortHeight: CGFloat = verticalSizeClass == .compact ? 180 : 340
-        if #available(iOS 17.0, *) {
-            // iOS 17–27: Single persistent VStack avoids structural identity resets when centerShortContent flips,
-            // and never clamps tall content to viewport height.
-            ScrollView {
-                VStack(spacing: 0, content: content)
-                    .frame(
-                        maxWidth: .infinity,
-                        minHeight: centerShortContent ? shortHeight : nil,
-                        alignment: centerShortContent ? .center : .top
-                    )
-            }
-            .scrollBounceBehavior(.always, axes: .vertical)
-            .softScrollEdges(softEdges)
-            .refreshable { await runNonCancellingRefresh() }
-        } else if #available(iOS 16.4, *) {
-            GeometryReader { viewport in
+        Group {
+            if #available(iOS 17.0, *) {
+                // iOS 17–27: Single persistent VStack avoids structural identity resets when centerShortContent flips,
+                // and never clamps tall content to viewport height.
                 ScrollView {
                     VStack(spacing: 0, content: content)
                         .frame(
                             maxWidth: .infinity,
-                            minHeight: centerShortContent ? viewport.size.height : nil,
+                            minHeight: centerShortContent ? shortHeight : nil,
                             alignment: centerShortContent ? .center : .top
                         )
                 }
                 .scrollBounceBehavior(.always, axes: .vertical)
+                .softScrollEdges(softEdges)
                 .refreshable { await runNonCancellingRefresh() }
-            }
-        } else if #available(iOS 16.0, *) {
-            GeometryReader { viewport in
-                ScrollView {
-                    VStack(spacing: 0, content: content)
-                        .frame(
-                            maxWidth: .infinity,
-                            minHeight: centerShortContent ? viewport.size.height : nil,
-                            alignment: centerShortContent ? .center : .top
-                        )
+            } else if #available(iOS 16.4, *) {
+                GeometryReader { viewport in
+                    ScrollView {
+                        VStack(spacing: 0, content: content)
+                            .frame(
+                                maxWidth: .infinity,
+                                minHeight: centerShortContent ? viewport.size.height : nil,
+                                alignment: centerShortContent ? .center : .top
+                            )
+                    }
+                    .scrollBounceBehavior(.always, axes: .vertical)
+                    .refreshable { await runNonCancellingRefresh() }
                 }
-                .refreshable { await runNonCancellingRefresh() }
-            }
-        } else {
-            // iOS 15 fallback: SwiftUI ScrollView `.refreshable` requires iOS 16+, so attach UIRefreshControl cleanly.
-            GeometryReader { viewport in
-                ScrollView {
-                    page(height: viewport.size.height + 1)
-                        .background(RefreshControlHost(updatedAt: updatedAt, refresh: refresh))
+            } else if #available(iOS 16.0, *) {
+                GeometryReader { viewport in
+                    ScrollView {
+                        VStack(spacing: 0, content: content)
+                            .frame(
+                                maxWidth: .infinity,
+                                minHeight: centerShortContent ? viewport.size.height : nil,
+                                alignment: centerShortContent ? .center : .top
+                            )
+                    }
+                    .refreshable { await runNonCancellingRefresh() }
+                }
+            } else {
+                // iOS 15 fallback: SwiftUI ScrollView `.refreshable` requires iOS 16+, so attach UIRefreshControl cleanly.
+                GeometryReader { viewport in
+                    ScrollView {
+                        page(height: viewport.size.height + 1)
+                            .background(RefreshControlHost(updatedAt: updatedAt, refresh: refresh))
+                    }
                 }
             }
+        }
+        .onDisappear {
+            activeRefreshTask?.cancel()
+            activeRefreshTask = nil
         }
     }
 

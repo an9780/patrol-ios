@@ -443,6 +443,12 @@ struct KnowledgeAttachmentScreen: View {
             version = parsedVersion
             updatedAt = parsedUpdated
             attachments = parsedFiles
+            let prefetchedImgs = parsedFiles
+                .filter { RemoteAttachmentItem.isImageFile(filename: $0.name, path: $0.path) }
+                .map { remoteItem(for: $0) }
+            if !prefetchedImgs.isEmpty {
+                AttachmentMediaCache.shared.prefetchImages(prefetchedImgs, limit: 6)
+            }
             KnowledgeOfflineCache.saveDetail(
                 .init(summary: parsedSummary, version: parsedVersion, updatedAt: parsedUpdated, attachments: parsedFiles),
                 forDocId: documentID
@@ -514,7 +520,7 @@ struct KnowledgeAttachmentScreen: View {
         var ok = 0
         var fail = 0
         var nextIndex = 0
-        let concurrency = min(2, items.count)
+        let concurrency = min(4, items.count)
         await withTaskGroup(of: (String, Bool).self) { group in
             func enqueueNext() {
                 guard nextIndex < items.count else { return }

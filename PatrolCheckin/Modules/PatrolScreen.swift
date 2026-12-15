@@ -248,6 +248,74 @@ final class PatrolStore: ObservableObject {
         "\(Net.server)|\(Net.shared.userid)|\(unit)|\(date)"
     }
 
+    private static func diskCacheKey(unit: String, date: String) -> String {
+        "patrol_shifts_v1|\(unit)|\(date)"
+    }
+
+    nonisolated static func decodeShifts(
+        from taskRows: [[String: Any]],
+        existingPointsByShiftID: [String: [Point]] = [:],
+        userMap: [String: String] = [:]
+    ) -> [Shift] {
+        var out: [Shift] = []
+        out.reserveCapacity(taskRows.count)
+        var seenShiftIDs = Set<String>()
+        for t in taskRows {
+            let rid = Net.str(t, "id")
+            guard !rid.isEmpty, seenShiftIDs.insert(rid).inserted else { continue }
+            var s = Shift(id: rid,
+                          name: Net.str(t, "name"),
+                          start: Net.str(t, "startTime"),
+                          end: Net.str(t, "endTime"),
+                          resultId: Net.str(t, "resultId"))
+            s.serverStatus = Net.str(t, "status")
+            s.isTemporary = Net.str(t, "patrolModelId") == "temp"
+            s.content = Net.str(t, "content")
+            let type = Net.str(t, "type")
+            if !type.isEmpty { s.patrolType = type }
+            let result = Net.str(t, "workResult").trimmingCharacters(in: .whitespacesAndNewlines)
+            s.workResult = result.lowercased() == "null" ? "" : result
+            let resolvedIssuer = WorkOrderIssuerInfo.resolve(dicts: [t], userDirectory: userMap)
+            if !resolvedIssuer.person.isEmpty { s.issuer = resolvedIssuer.person }
+            let rawIssuerID = ["insuser", "insUser", "createUserId", "createBy", "submitUser", "startUserId"]
+                .lazy
+                .map { PlantReadingValue.clean(Net.str(t, $0)) }
+                .first { !$0.isEmpty }
+            if let rawIssuerID { s.issuerID = rawIssuerID }
+            if !resolvedIssuer.time.isEmpty { s.issuedAt = resolvedIssuer.time }
+            s.points = existingPointsByShiftID[rid] ?? []
+            out.append(s)
+        }
+        return out
+    }
+
+    /// 首页加载 `getPatrolRecord4APP.do` 后直接把当日班次写入巡检共享缓存，点进「巡检任务」0ms 秒开免重复请求。
+    static func seedFromHome(rows taskRows: [[String: Any]], unit: String, date: String) {
+        guard !unit.isEmpty, !date.isEmpty else { return }
+        let ckey = cacheKey(unit: unit, date: date)
+        let existingPoints: [String: [Point]] = Dictionary(
+            uniqueKeysWithValues: (sharedShiftsCache[ckey]?.shifts ?? []).map { ($0.id, $0.points) }
+        )
+        UserDirectoryCache.shared.learn(from: taskRows)
+        let decoded = decodeShifts(from: taskRows, existingPointsByShiftID: existingPoints, userMap: UserDirectoryCache.shared.namesByID)
+        let now = Date()
+        sharedShiftsCache[ckey] = (shifts: decoded, savedAt: now)
+        if sharedShiftsCache.count > 12 {
+            if let oldest = sharedShiftsCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key,
+               oldest != ckey {
+                sharedShiftsCache.removeValue(forKey: oldest)
+            }
+        }
+        DiskSWRCache.shared.save(decoded, namespace: DiskSWRCache.currentNamespace(), key: diskCacheKey(unit: unit, date: date))
+    }
+
+    private func syncCurrentShiftsToCache() {
+        guard !demonstration, !loadedUnit.isEmpty, !loadedDate.isEmpty else { return }
+        let ckey = Self.cacheKey(unit: loadedUnit, date: loadedDate)
+        Self.sharedShiftsCache[ckey] = (shifts: shifts, savedAt: updatedAt ?? Date())
+        DiskSWRCache.shared.save(shifts, namespace: DiskSWRCache.currentNamespace(), key: Self.diskCacheKey(unit: loadedUnit, date: loadedDate))
+    }
+
     init(demonstration: Bool) {
         self.demonstration = demonstration
     }
@@ -258,7 +326,7 @@ final class PatrolStore: ObservableObject {
         }
     }
 
-    func load(unit: String, date: String, isAggregate: Bool = false) async {
+    func load(unit: String, date: String, isAggregate: Bool = false, forceRefresh: Bool = false) async {
         if demonstration {
             if shifts.isEmpty { shifts = Self.sampleShifts(date: date) }
             updatedAt = Date()
@@ -268,16 +336,33 @@ final class PatrolStore: ObservableObject {
         let reqID = UUID()
         loadRequestID = reqID
         let ckey = Self.cacheKey(unit: unit, date: date)
-        if loadedUnit != unit || loadedDate != date {
+        var freshlySeeded = false
+        if loadedUnit != unit || loadedDate != date || shifts.isEmpty {
             if let cached = Self.sharedShiftsCache[ckey] {
                 shifts = cached.shifts
                 updatedAt = cached.savedAt
-            } else {
+                freshlySeeded = !forceRefresh && Date().timeIntervalSince(cached.savedAt) < 15
+            } else if let disk = await DiskSWRCache.shared.load(
+                [Shift].self,
+                namespace: DiskSWRCache.currentNamespace(),
+                key: Self.diskCacheKey(unit: unit, date: date),
+                freshTTL: 15,
+                maxStaleTTL: 24 * 3600
+            ), loadRequestID == reqID {
+                shifts = disk.value
+                updatedAt = disk.savedAt
+                Self.sharedShiftsCache[ckey] = (shifts: disk.value, savedAt: disk.savedAt)
+            } else if loadedUnit != unit || loadedDate != date {
                 shifts = []
                 updatedAt = nil
             }
             loadedUnit = unit
             loadedDate = date
+        }
+        if freshlySeeded {
+            loading = false
+            error = nil
+            return
         }
         let hasCached = !shifts.isEmpty
         if !hasCached { loading = true }
@@ -301,34 +386,8 @@ final class PatrolStore: ObservableObject {
             }
             UserDirectoryCache.shared.learn(from: taskRows)
             let userMap = UserDirectoryCache.shared.namesByID
-            var out: [Shift] = []
-            var seenShiftIDs = Set<String>()
-            for t in taskRows {
-                let rid = Net.str(t, "id")
-                guard !rid.isEmpty, seenShiftIDs.insert(rid).inserted else { continue }
-                var s = Shift(id: rid,
-                              name: Net.str(t, "name"),
-                              start: Net.str(t, "startTime"),
-                              end: Net.str(t, "endTime"),
-                              resultId: Net.str(t, "resultId"))
-                s.serverStatus = Net.str(t, "status")
-                s.isTemporary = Net.str(t, "patrolModelId") == "temp"
-                s.content = Net.str(t, "content")
-                let type = Net.str(t, "type")
-                if !type.isEmpty { s.patrolType = type }
-                let result = Net.str(t, "workResult").trimmingCharacters(in: .whitespacesAndNewlines)
-                s.workResult = result.lowercased() == "null" ? "" : result
-                let resolvedIssuer = WorkOrderIssuerInfo.resolve(dicts: [t], userDirectory: userMap)
-                if !resolvedIssuer.person.isEmpty { s.issuer = resolvedIssuer.person }
-                let rawIssuerID = ["insuser", "insUser", "createUserId", "createBy", "submitUser", "startUserId"]
-                    .lazy
-                    .map { PlantReadingValue.clean(Net.str(t, $0)) }
-                    .first { !$0.isEmpty }
-                if let rawIssuerID { s.issuerID = rawIssuerID }
-                if !resolvedIssuer.time.isEmpty { s.issuedAt = resolvedIssuer.time }
-                s.points = shifts.first { $0.id == rid }?.points ?? []
-                out.append(s)
-            }
+            let existingPoints = Dictionary(uniqueKeysWithValues: shifts.map { ($0.id, $0.points) })
+            let out = Self.decodeShifts(from: taskRows, existingPointsByShiftID: existingPoints, userMap: userMap)
             shifts = out
             let now = Date()
             updatedAt = now
@@ -339,6 +398,7 @@ final class PatrolStore: ObservableObject {
                     Self.sharedShiftsCache.removeValue(forKey: oldest)
                 }
             }
+            DiskSWRCache.shared.save(out, namespace: DiskSWRCache.currentNamespace(), key: Self.diskCacheKey(unit: unit, date: date))
             Task { await UserDirectoryCache.shared.ensureLoaded() }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && loadRequestID == reqID {
@@ -391,6 +451,7 @@ final class PatrolStore: ObservableObject {
         try Task.checkCancellation()
         if let index = shifts.firstIndex(where: { $0.id == id }) {
             shifts[index].points = points
+            syncCurrentShiftsToCache()
         }
     }
 
@@ -427,6 +488,7 @@ final class PatrolStore: ObservableObject {
         if let i = shifts.firstIndex(where: { $0.id == shiftID }),
            let j = shifts[i].points.firstIndex(where: { $0.recordId == current.recordId && $0.id == point.id }) {
             shifts[i].points[j] = current
+            syncCurrentShiftsToCache()
         }
         if current.finish.isEmpty || current.worker.isEmpty {
             refreshPointDetails(afterCheckInFor: shiftID)
@@ -458,6 +520,7 @@ final class PatrolStore: ObservableObject {
             if !record.finish.isEmpty { points[position].finish = record.finish }
         }
         shifts[index].points = points
+        syncCurrentShiftsToCache()
     }
 
     func refreshEquipmentPoint(_ point: Point, shiftID: String) async {
@@ -472,6 +535,7 @@ final class PatrolStore: ObservableObject {
                   let j = shifts[i].points.firstIndex(where: { $0.id == point.id && $0.isEquipmentPoint })
             else { continue }
             shifts[i].points[j] = confirmed
+            syncCurrentShiftsToCache()
             return
         }
     }
@@ -537,6 +601,7 @@ final class PatrolStore: ObservableObject {
         if let index = shifts.firstIndex(where: { $0.id == shiftID }) {
             shifts[index].serverStatus = shifts[index].allPointsDone ? "3" : "4"
             shifts[index].workResult = remarks
+            syncCurrentShiftsToCache()
         }
     }
 
@@ -880,7 +945,7 @@ struct PatrolScreen: View {
 
     private func refreshTasks() async {
         let previous = store.updatedAt
-        await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit)
+        await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit, forceRefresh: true)
         if store.updatedAt != previous { didPullToRefresh = true }
     }
 
@@ -1139,6 +1204,9 @@ struct PatrolDetailScreen: View {
             .onAppear {
                 isVisible = true
                 draftRemarksPreview = currentRemarks
+                if !store.demonstration && shift?.isSubmitted != true {
+                    PatrolSubmissionLocation.warmUpIfAuthorized()
+                }
             }
             .onDisappear { isVisible = false }
             .onChange(of: app.foregroundRefresh) { _ in

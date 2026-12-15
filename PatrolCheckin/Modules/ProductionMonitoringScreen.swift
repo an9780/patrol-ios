@@ -65,7 +65,132 @@ enum MonitoringSelectionStore {
     }
 }
 
+struct ProcessSectionItem: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    let code: String
+    let name: String
+
+    var optionByCode: FormOption { FormOption(id: code, name: name) }
+    var optionByID: FormOption { FormOption(id: id, name: name) }
+}
+
+/// 跨模块共享工艺段 SWR + Single-Flight 仓库（生产监视「所有点」与异常上报共享同一份磁盘/内存缓存）。
+/// 每次仅拉取 `rows=100`（按需自动翻页），避免 `rows=1000` 慢查询与并发重复拉取。
+@MainActor
+final class ProcessSectionStore {
+    static let shared = ProcessSectionStore()
+
+    private let freshTTL: TimeInterval = 30 * 60
+    private let maxStaleTTL: TimeInterval = 7 * 86400
+    private var inFlight: [String: Task<[ProcessSectionItem], Error>] = [:]
+    private var generation: UInt64 = 0
+
+    private init() {}
+
+    private static func cacheKey(unitId: String) -> String {
+        "process_sections|\(unitId)"
+    }
+
+    func peekCached(unitId: String) -> DiskSWRCache.EntryResult<[ProcessSectionItem]>? {
+        guard !unitId.isEmpty else { return nil }
+        return DiskSWRCache.shared.peekMemory(
+            [ProcessSectionItem].self,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: Self.cacheKey(unitId: unitId),
+            freshTTL: freshTTL,
+            maxStaleTTL: maxStaleTTL
+        )
+    }
+
+    func loadCached(unitId: String) async -> DiskSWRCache.EntryResult<[ProcessSectionItem]>? {
+        guard !unitId.isEmpty else { return nil }
+        return await DiskSWRCache.shared.load(
+            [ProcessSectionItem].self,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: Self.cacheKey(unitId: unitId),
+            freshTTL: freshTTL,
+            maxStaleTTL: maxStaleTTL
+        )
+    }
+
+    func fetch(unitId: String, forceRefresh: Bool = false) async throws -> [ProcessSectionItem] {
+        guard !unitId.isEmpty else { return [] }
+        let ns = DiskSWRCache.currentNamespace()
+        let key = Self.cacheKey(unitId: unitId)
+        if !forceRefresh, let hit = await loadCached(unitId: unitId), hit.isFresh {
+            return hit.value
+        }
+        let flightKey = "\(ns)|\(unitId)"
+        if let existing = inFlight[flightKey] {
+            return try await existing.value
+        }
+        let gen = generation
+        let task = Task<[ProcessSectionItem], Error> {
+            var collected: [ProcessSectionItem] = []
+            var seenCodes = Set<String>()
+            var seenIDs = Set<String>()
+            let pageSize = 100
+            var page = 1
+            while page <= 5 {
+                let raw = try await Net.shared.query(
+                    "SIPAIIS_DataCenter/work/processSection/getlist.do",
+                    ["unitId": unitId, "page": String(page), "rows": String(pageSize)]
+                )
+                try Task.checkCancellation()
+                let decoded = try await Task.detached(priority: .userInitiated) { () throws -> (items: [ProcessSectionItem], rawCount: Int, total: Int) in
+                    let root = Net.dict(raw)
+                    let records = root["rows"] ?? Net.dict(root["result"])["rows"] ?? root["result"] ?? raw
+                    guard let rows = Net.objectRows(records) else {
+                        throw APIError.message(Net.message(raw, fallback: "服务未返回工艺段列表"))
+                    }
+                    let total = max(Net.int(root, "total"), Net.int(Net.dict(root["result"]), "total"))
+                    var pageItems: [ProcessSectionItem] = []
+                    pageItems.reserveCapacity(rows.count)
+                    for row in rows {
+                        let rawID = Net.str(row, "id").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let code = Net.str(row, "code").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let name = Net.str(row, "name").trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !name.isEmpty, FormOption.showsProcessItem(name) else { continue }
+                        let effectiveID = rawID.isEmpty ? code : rawID
+                        let effectiveCode = code.isEmpty ? rawID : code
+                        guard !effectiveID.isEmpty, !effectiveCode.isEmpty else { continue }
+                        pageItems.append(ProcessSectionItem(id: effectiveID, code: effectiveCode, name: name))
+                    }
+                    return (pageItems, rows.count, total)
+                }.value
+                for item in decoded.items {
+                    if seenCodes.insert(item.code).inserted || seenIDs.insert(item.id).inserted {
+                        collected.append(item)
+                    }
+                }
+                let hasMorePages = decoded.rawCount >= pageSize && (decoded.total == 0 || page * pageSize < decoded.total)
+                if !hasMorePages { break }
+                page += 1
+            }
+            return collected
+        }
+        inFlight[flightKey] = task
+        defer {
+            if generation == gen {
+                inFlight.removeValue(forKey: flightKey)
+            }
+        }
+        let items = try await task.value
+        if generation == gen && !items.isEmpty {
+            DiskSWRCache.shared.save(items, namespace: ns, key: key)
+        }
+        return items
+    }
+
+    func clear() {
+        generation &+= 1
+        for t in inFlight.values { t.cancel() }
+        inFlight.removeAll()
+    }
+}
+
 struct ProductionMonitoringScreen: View {
+    var isTabActive: Bool = true
     @EnvironmentObject private var app: AppState
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
@@ -137,7 +262,17 @@ struct ProductionMonitoringScreen: View {
     }
 
     private func checkThresholdAlarms(_ list: [Reading]) {
-        limitStore.notifyIfNewlyExceeded(list.map { (pointID: $0.id, name: $0.name, valueText: $0.value, digital: $0.digital) })
+        guard !list.isEmpty else { return }
+        let mapped = list.map { (pointID: $0.id, name: $0.name, valueText: $0.value, digital: $0.digital) }
+        let limitSoundPlayed = limitStore.notifyIfNewlyExceeded(mapped)
+        let resolvedPlantName = app.unitName == "正在加载…" ? "" : app.unitName
+        DataAnomalyStore.shared.observeLiveReadings(
+            plantID: app.unit,
+            plantName: resolvedPlantName,
+            readings: mapped,
+            operatorName: app.currentUserName,
+            playFeedback: !limitSoundPlayed
+        )
     }
 
     private struct PointFilter: Equatable {
@@ -145,7 +280,6 @@ struct ProductionMonitoringScreen: View {
         let section: String
         let signal: String
         let refresh: Int
-        let ready: Bool
     }
 
     private var filter: PointFilter {
@@ -153,8 +287,7 @@ struct ProductionMonitoringScreen: View {
             unit: app.unit,
             section: sectionCode,
             signal: signal,
-            refresh: app.foregroundRefresh,
-            ready: sectionsLoaded && loadedSectionsUnit == app.unit
+            refresh: app.foregroundRefresh
         )
     }
 
@@ -168,7 +301,7 @@ struct ProductionMonitoringScreen: View {
         LiveKey(tab: tab, group: group, points: filter)
     }
 
-    private struct Reading: Identifiable {
+    private struct Reading: Identifiable, Codable, Equatable, Sendable {
         let id: String
         let name: String
         let value: String
@@ -176,10 +309,15 @@ struct ProductionMonitoringScreen: View {
         let digital: Bool
     }
 
+    private struct AllPointsPageCache: Codable {
+        let points: [Reading]
+        let more: Bool
+    }
+
     var body: some View {
         Group {
             if app.isAggregateUnit {
-                ProductionBoardScreen(embedded: true)
+                ProductionBoardScreen(embedded: true, isTabActive: isTabActive)
             } else {
                 singlePlantBody
             }
@@ -254,42 +392,85 @@ struct ProductionMonitoringScreen: View {
                 )
             )
             MonitoringTabs(titles: ["集控监视", "所有点"], selection: $tab)
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                TextField("快速筛选测点名称（如 COD、氨氮、提升泵）", text: $searchText)
-                    .font(.system(size: 14))
-                    .submitLabel(.search)
-                    .disableAutocorrection(true)
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                            .frame(width: 34, height: 34)
-                            .contentShape(Rectangle())
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    TextField("快速筛选测点名称（如 COD、氨氮、提升泵）", text: $searchText)
+                        .font(.system(size: 14))
+                        .submitLabel(.search)
+                        .disableAutocorrection(true)
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, height: 34)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清除筛选")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清除筛选")
                 }
+                .padding(.leading, 12)
+                .padding(.trailing, searchText.isEmpty ? 12 : 4)
+                .frame(minHeight: 38)
+                .adaptiveSearchField()
+
+                Button {
+                    Haptics.selection()
+                    app.pushRoot(.dataAnomaly)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.caption.weight(.semibold))
+                        Text("异常报告")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundStyle(C.barAccent)
+                    .padding(.horizontal, 11)
+                    .frame(minHeight: 38)
+                    .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                .accessibilityLabel("数据异常报告")
             }
-            .padding(.leading, 12)
-            .padding(.trailing, searchText.isEmpty ? 12 : 4)
-            .frame(minHeight: 38)
-            .adaptiveSearchField()
             .padding(.horizontal, 12)
             .padding(.bottom, 6)
+            let activeLimitAlerts: [SCADALimitAlarmBanner.AlertItem] = {
+                if tab == 0 { return loadedGroupsUnit == app.unit ? limitAlerts(for: centralPoints) : [] }
+                return loadedSectionsUnit == app.unit ? limitAlerts(for: points) : []
+            }()
+            DataAnomalyOngoingBanner(
+                plantID: app.unit,
+                excludingExceedancePointIDs: Set(activeLimitAlerts.map(\.pointID)),
+                excludingExceedancePointNames: Set(activeLimitAlerts.map { DataAnomalyDetector.normalizedPointName($0.name) }),
+                onTapRecord: { rec in
+                    if !rec.pointID.isEmpty {
+                        let start = rec.startedAt.addingTimeInterval(-2 * 3600)
+                        let end = Date()
+                        app.pushRoot(.pointHistory(id: rec.pointID, name: rec.pointName, interval: DateInterval(start: start, end: max(start.addingTimeInterval(3600), end)), unit: rec.unitText))
+                    } else {
+                        app.pushRoot(.dataAnomaly)
+                    }
+                },
+                onOpenReport: {
+                    app.pushRoot(.dataAnomaly)
+                }
+            )
             ZStack {
-                centralMonitoring
+                centralMonitoring(alerts: tab == 0 ? activeLimitAlerts : [])
                     .opacity(tab == 0 ? 1 : 0)
                     .allowsHitTesting(tab == 0)
                     .accessibilityHidden(tab != 0)
                     .zIndex(tab == 0 ? 1 : 0)
 
                 if tab == 1 || visitedAllPoints {
-                    allPointsMonitoring
+                    allPointsMonitoring(alerts: tab == 1 ? activeLimitAlerts : [])
                         .opacity(tab == 1 ? 1 : 0)
                         .allowsHitTesting(tab == 1)
                         .accessibilityHidden(tab != 1)
@@ -300,17 +481,14 @@ struct ProductionMonitoringScreen: View {
             .onChange(of: tab) { newTab in
                 if newTab == 1 {
                     visitedAllPoints = true
-                    if loadedSectionsUnit != app.unit && !sectionsLoaded {
-                        Task { await loadSections() }
-                    }
                 }
             }
         }
-        .task(id: [app.unit, String(app.tabRouter.selected == 2)]) {
-            guard app.tabRouter.selected == 2 else { return }
+        .task(id: "\(app.unit)|\(isTabActive)") {
+            guard isTabActive else { return }
             let unitKey = app.unit
             guard !app.isAggregateUnit, !unitKey.isEmpty else { return }
-            if lastLoadedUnit == unitKey && loadedGroupsUnit == unitKey && (tab != 1 || loadedSectionsUnit == unitKey) { return }
+            if lastLoadedUnit == unitKey && loadedGroupsUnit == unitKey { return }
             lastLoadedUnit = unitKey
             searchText = ""
             lastLoadedAllFilter = nil
@@ -318,19 +496,41 @@ struct ProductionMonitoringScreen: View {
             loadedCentralGroupKey = ""
             loadedGroupsUnit = ""
             loadedSectionsUnit = ""
+            let ns = DiskSWRCache.currentNamespace()
             let rememberedGroup = MonitoringSelectionStore.savedGroup(for: unitKey, userID: Net.shared.userid)
-            if let cachedGroups = groupCache[unitKey], !cachedGroups.isEmpty {
-                groups = cachedGroups
+            var hydratedGroups = groupCache[unitKey] ?? []
+            var groupsAreFresh = false
+            if hydratedGroups.isEmpty {
+                if let memHit = DiskSWRCache.shared.peekMemory([FormOption].self, namespace: ns, key: "scada_groups|\(unitKey)", freshTTL: 30 * 60) {
+                    hydratedGroups = memHit.value
+                    groupsAreFresh = memHit.isFresh
+                } else if let diskHit = await DiskSWRCache.shared.load([FormOption].self, namespace: ns, key: "scada_groups|\(unitKey)", freshTTL: 30 * 60) {
+                    guard app.unit == unitKey else { return }
+                    hydratedGroups = diskHit.value
+                    groupsAreFresh = diskHit.isFresh
+                }
+            }
+            if !hydratedGroups.isEmpty {
+                groupCache[unitKey] = hydratedGroups
+                groups = hydratedGroups
                 let nextGroup: String
-                if !rememberedGroup.isEmpty, cachedGroups.contains(where: { $0.id == rememberedGroup }) {
+                if !rememberedGroup.isEmpty, hydratedGroups.contains(where: { $0.id == rememberedGroup }) {
                     nextGroup = rememberedGroup
                 } else {
-                    nextGroup = cachedGroups.first?.id ?? ""
+                    nextGroup = hydratedGroups.first?.id ?? ""
                 }
                 group = nextGroup
                 let cacheKey = "\(unitKey)|\(nextGroup)"
-                centralPoints = centralCache[cacheKey] ?? []
-                loadedCentralGroupKey = centralPoints.isEmpty ? "" : cacheKey
+                var cachedCentral = centralCache[cacheKey] ?? []
+                if cachedCentral.isEmpty, !nextGroup.isEmpty {
+                    if let hit = await DiskSWRCache.shared.load([Reading].self, namespace: ns, key: "scada_central|\(cacheKey)", freshTTL: 30) {
+                        guard app.unit == unitKey else { return }
+                        cachedCentral = hit.value
+                        centralCache[cacheKey] = cachedCentral
+                    }
+                }
+                centralPoints = cachedCentral
+                loadedCentralGroupKey = cachedCentral.isEmpty ? "" : cacheKey
                 loadedGroupsUnit = unitKey
             } else {
                 groups = []
@@ -338,30 +538,40 @@ struct ProductionMonitoringScreen: View {
                 centralPoints = []
                 centralLoading = true
             }
-            points = []
-            sections = []
-            sectionsLoaded = false
-            sectionCode = MonitoringSelectionStore.savedSection(for: unitKey, userID: Net.shared.userid)
-            // 仅在「所有点」页签处于激活态时拉取 1000 行工艺段，集控页签不白发工艺段请求
-            if tab == 1 {
-                async let allPointOptions: Void = loadSections()
-                async let centralOptions: Void = loadGroups()
-                _ = await (allPointOptions, centralOptions)
-            } else if !rememberedGroup.isEmpty && centralPoints.isEmpty {
-                // 有记忆分组时并发预拉分组测点与分组列表，砍掉 1 轮串行瀑布等待
-                async let centralOptions: Void = loadGroups()
-                async let rememberedPoints: Void = loadGroupPoints(quiet: false)
-                _ = await (centralOptions, rememberedPoints)
+            let rememberedSection = MonitoringSelectionStore.savedSection(for: unitKey, userID: Net.shared.userid)
+            sectionCode = rememberedSection
+            if let secHit = ProcessSectionStore.shared.peekCached(unitId: unitKey), !secHit.value.isEmpty {
+                sections = secHit.value.map(\.optionByCode)
+                sectionsLoaded = true
+                loadedSectionsUnit = unitKey
+                if !rememberedSection.isEmpty,
+                   let ptHit = DiskSWRCache.shared.peekMemory(AllPointsPageCache.self, namespace: ns, key: "scada_all|\(unitKey)|\(rememberedSection)|\(signal)", freshTTL: 30) {
+                    points = ptHit.value.points
+                    more = ptHit.value.more
+                    page = ptHit.value.points.isEmpty ? 0 : 1
+                } else {
+                    points = []
+                }
             } else {
-                await loadGroups()
+                points = []
+                sections = []
+                sectionsLoaded = false
+            }
+            // 仅负责加载集控分组（工艺段由 allPointsMonitoring 的唯一 .task 负责，杜绝重复请求与自取消）
+            if !groupsAreFresh {
+                if tab == 0 && !rememberedGroup.isEmpty && centralPoints.isEmpty {
+                    async let centralOptions: Void = loadGroups()
+                    async let rememberedPoints: Void = loadGroupPoints(quiet: false)
+                    _ = await (centralOptions, rememberedPoints)
+                } else if tab == 0 || groups.isEmpty {
+                    await loadGroups()
+                }
             }
         }
         .onChange(of: app.foregroundRefresh) { _ in
-            guard app.tabRouter.selected == 2, !app.isAggregateUnit else { return }
+            guard isTabActive, !app.isAggregateUnit else { return }
             if tab == 0 && groups.isEmpty {
                 Task { await loadGroups() }
-            } else if tab == 1 && !sectionsLoaded {
-                Task { await loadSections() }
             }
         }
         .background(
@@ -384,7 +594,7 @@ struct ProductionMonitoringScreen: View {
         .dismissKeyboardOnDrag()
     }
 
-    private var allPointsMonitoring: some View {
+    private func allPointsMonitoring(alerts allAlerts: [SCADALimitAlarmBanner.AlertItem]) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Picker("工艺段", selection: $sectionCode) {
@@ -420,7 +630,6 @@ struct ProductionMonitoringScreen: View {
             .padding(.bottom, 8)
             .disabled(!sectionsLoaded)
 
-            let allAlerts = limitAlerts(for: points)
             if !allAlerts.isEmpty {
                 SCADALimitAlarmBanner(alerts: allAlerts) { alert in
                     let matchedUnit = points.first(where: { $0.id == alert.pointID })?.unit ?? ""
@@ -431,7 +640,7 @@ struct ProductionMonitoringScreen: View {
             }
 
             List {
-                if !sectionsLoaded && sectionError == nil {
+                if !sectionsLoaded && sectionError == nil && sectionCode.isEmpty && points.isEmpty {
                     HStack {
                         Spacer()
                         ProgressView("正在读取工艺段…")
@@ -562,27 +771,46 @@ struct ProductionMonitoringScreen: View {
             .softScrollEdges(.vertical)
             .refreshable {
                 if sectionCode.isEmpty || !sectionsLoaded {
-                    await loadSections(quiet: sectionsLoaded)
+                    await loadSections(quiet: sectionsLoaded, forceRefresh: true)
                 } else {
                     await load(page: 1, quiet: !points.isEmpty)
                 }
             }
         }
-        .task(id: "\(filter.unit)|\(filter.section)|\(filter.signal)|\(filter.refresh)|\(filter.ready)|\(tab == 1 && app.tabRouter.selected == 2)") {
-            guard tab == 1 && app.tabRouter.selected == 2 else { return }
-            if !sectionsLoaded && loadedSectionsUnit != app.unit {
-                await loadSections()
+        // 任务 1：工艺段目录（独立生命周期，不因 sectionsLoaded 变化而自取消！）
+        .task(id: "\(app.unit)|\(tab == 1 && isTabActive && !app.isAggregateUnit)") {
+            guard tab == 1 && isTabActive && !app.isAggregateUnit, !app.unit.isEmpty else { return }
+            if loadedSectionsUnit == app.unit && sectionsLoaded && sectionError == nil { return }
+            await loadSections(quiet: !sections.isEmpty)
+        }
+        // 任务 2：测点列表（有记忆工艺段时与工艺段目录并发拉取，彻底消除 2-RTT 串行瀑布）
+        .task(id: "\(filter.unit)|\(filter.section)|\(filter.signal)|\(filter.refresh)|\(tab == 1 && isTabActive && !app.isAggregateUnit)") {
+            guard tab == 1 && isTabActive && !app.isAggregateUnit else { return }
+            let targetFilter = filter
+            if targetFilter.section.isEmpty {
+                if !points.isEmpty {
+                    points = []
+                    page = 0
+                    more = false
+                }
+                loading = false
+                error = nil
+                lastFailedWasNextPage = false
+                return
             }
-            guard filter.ready else { return }
-            if lastLoadedAllFilter == filter && error == nil { return }
-            await load(page: 1)
-            if !Task.isCancelled && error == nil && self.filter == filter {
-                lastLoadedAllFilter = filter
+            if lastLoadedAllFilter == targetFilter && error == nil { return }
+            let isOnlyForegroundBump = lastLoadedAllFilter != nil
+                && lastLoadedAllFilter?.unit == targetFilter.unit
+                && lastLoadedAllFilter?.section == targetFilter.section
+                && lastLoadedAllFilter?.signal == targetFilter.signal
+            await load(page: 1, quiet: isOnlyForegroundBump && !points.isEmpty)
+            if !Task.isCancelled && error == nil && self.filter == targetFilter {
+                lastLoadedAllFilter = targetFilter
             }
         }
     }
 
-    private var centralMonitoring: some View {
+    private func centralMonitoring(alerts centralAlerts: [SCADALimitAlarmBanner.AlertItem]) -> some View {
         VStack(spacing: 0) {
             Picker("监视范围", selection: $group) {
                 if groups.isEmpty { Text("暂无监视范围").tag("") }
@@ -599,7 +827,6 @@ struct ProductionMonitoringScreen: View {
                 MonitoringSelectionStore.saveGroup(newGroup, for: app.unit, userID: Net.shared.userid)
             }
 
-            let centralAlerts = limitAlerts(for: centralPoints)
             if !centralAlerts.isEmpty {
                 SCADALimitAlarmBanner(alerts: centralAlerts) { alert in
                     let matchedUnit = centralPoints.first(where: { $0.id == alert.pointID })?.unit ?? ""
@@ -659,8 +886,8 @@ struct ProductionMonitoringScreen: View {
                 }
             }
         }
-        .task(id: [app.unit, group, loadedGroupsUnit, String(app.foregroundRefresh), String(tab == 0 && app.tabRouter.selected == 2)]) {
-            guard tab == 0, app.tabRouter.selected == 2, !app.isAggregateUnit, loadedGroupsUnit == app.unit, !group.isEmpty else { return }
+        .task(id: [app.unit, group, loadedGroupsUnit, String(app.foregroundRefresh), String(tab == 0 && isTabActive)]) {
+            guard tab == 0, isTabActive, !app.isAggregateUnit, loadedGroupsUnit == app.unit, !group.isEmpty else { return }
             let key = "\(app.unit)|\(group)|\(app.foregroundRefresh)"
             if lastLoadedCentralKey == key && centralError == nil { return }
             await loadGroupPoints(quiet: !centralPoints.isEmpty && loadedCentralGroupKey == "\(app.unit)|\(group)")
@@ -798,17 +1025,25 @@ struct ProductionMonitoringScreen: View {
                 ["companyId": requestedUnit, "type": "1"])
             try Task.checkCancellation()
             guard groupReqID == reqID, requestedUnit == app.unit else { return }
-            guard let rows = Net.objectRows(response) else {
-                throw APIError.message(Net.message(response, fallback: "监视范围加载失败"))
+            let decodedGroups = try await Task.detached(priority: .userInitiated) { () throws -> [FormOption] in
+                guard let rows = Net.objectRows(response) else {
+                    throw APIError.message(Net.message(response, fallback: "监视范围加载失败"))
+                }
+                var seenIDs = Set<String>()
+                return rows.compactMap { item in
+                    let id = Net.str(item, "id")
+                    let name = Net.str(item, "text")
+                    guard !id.isEmpty, !name.isEmpty, FormOption.showsProcessItem(name), seenIDs.insert(id).inserted else { return nil }
+                    return FormOption(id: id, name: name)
+                }
+            }.value
+            try Task.checkCancellation()
+            guard groupReqID == reqID, requestedUnit == app.unit else { return }
+            groups = decodedGroups
+            groupCache[requestedUnit] = decodedGroups
+            if !decodedGroups.isEmpty {
+                DiskSWRCache.shared.save(decodedGroups, namespace: DiskSWRCache.currentNamespace(), key: "scada_groups|\(requestedUnit)")
             }
-            var seenIDs = Set<String>()
-            groups = rows.compactMap { item in
-                let id = Net.str(item, "id")
-                let name = Net.str(item, "text")
-                guard !id.isEmpty, !name.isEmpty, FormOption.showsProcessItem(name), seenIDs.insert(id).inserted else { return nil }
-                return FormOption(id: id, name: name)
-            }
-            groupCache[requestedUnit] = groups
             let rememberedGroup = MonitoringSelectionStore.savedGroup(for: requestedUnit, userID: Net.shared.userid)
             let newGroup: String
             if !rememberedGroup.isEmpty, groups.contains(where: { $0.id == rememberedGroup }) {
@@ -826,7 +1061,7 @@ struct ProductionMonitoringScreen: View {
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && groupReqID == reqID && requestedUnit == app.unit {
                 centralLoading = false
-                centralError = error.localizedDescription
+                if groups.isEmpty { centralError = error.localizedDescription }
             }
         }
     }
@@ -843,9 +1078,16 @@ struct ProductionMonitoringScreen: View {
         centralReqID += 1
         let reqID = centralReqID
         let cacheKey = "\(requestedUnit)|\(requestedGroup)"
+        let ns = DiskSWRCache.currentNamespace()
         let switchingGroup = loadedCentralGroupKey != cacheKey
         if switchingGroup {
-            let cached = centralCache[cacheKey] ?? []
+            var cached = centralCache[cacheKey] ?? []
+            if cached.isEmpty,
+               let diskHit = await DiskSWRCache.shared.load([Reading].self, namespace: ns, key: "scada_central|\(cacheKey)", freshTTL: 30) {
+                guard centralReqID == reqID, requestedGroup == group, requestedUnit == app.unit else { return }
+                cached = diskHit.value
+                centralCache[cacheKey] = cached
+            }
             centralPoints = cached
             loadedCentralGroupKey = cached.isEmpty ? "" : cacheKey
             centralError = nil
@@ -861,39 +1103,61 @@ struct ProductionMonitoringScreen: View {
                 ["companyId": requestedUnit, "pid": requestedGroup])
             try Task.checkCancellation()
             guard centralReqID == reqID, requestedGroup == group, requestedUnit == app.unit else { return }
-            guard let rows = Net.objectRows(response) else {
-                throw APIError.message(Net.message(response, fallback: "测点加载失败"))
+            let groupName = groups.first { $0.id == requestedGroup }?.name ?? ""
+            let decoded = try await Task.detached(priority: .userInitiated) { () throws -> [Reading] in
+                guard let rows = Net.objectRows(response) else {
+                    throw APIError.message(Net.message(response, fallback: "测点加载失败"))
+                }
+                var seen = Set<String>()
+                return rows.compactMap { item -> Reading? in
+                    guard let reading = Self.makeReading(Net.dict(item["mPoint"]), sectionName: groupName), seen.insert(reading.id).inserted else { return nil }
+                    return reading
+                }
+            }.value
+            try Task.checkCancellation()
+            guard centralReqID == reqID, requestedGroup == group, requestedUnit == app.unit else { return }
+            let changed = centralPoints != decoded
+            if changed {
+                centralPoints = decoded
             }
-            var seen = Set<String>()
-            let decoded = rows.compactMap { item -> Reading? in
-                guard let reading = makeReading(Net.dict(item["mPoint"])), seen.insert(reading.id).inserted else { return nil }
-                return reading
-            }
-            centralPoints = decoded
             loadedCentralGroupKey = cacheKey
-            centralCache[cacheKey] = decoded
-            centralError = nil
+            lastLoadedCentralKey = "\(requestedUnit)|\(requestedGroup)|\(app.foregroundRefresh)"
+            if changed || centralCache[cacheKey] == nil {
+                centralCache[cacheKey] = decoded
+                if !decoded.isEmpty {
+                    DiskSWRCache.shared.save(decoded, namespace: ns, key: "scada_central|\(cacheKey)")
+                }
+            }
+            if centralError != nil { centralError = nil }
             if tab == 0 {
                 checkThresholdAlarms(decoded)
             }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && centralReqID == reqID && requestedGroup == group && requestedUnit == app.unit {
-                if !suppressError {
+                if !suppressError && centralPoints.isEmpty {
                     centralError = error.localizedDescription
                 }
             }
         }
     }
 
-    private func makeReading(_ row: [String: Any], sectionName: String = "") -> Reading? {
+    private nonisolated static func makeReading(_ row: [String: Any], sectionName: String = "") -> Reading? {
         let id = Net.str(row, "id")
         guard !id.isEmpty else { return nil }
         let name = Net.str(row, "parmname").replacingOccurrences(of: "入水", with: "进水")
         guard FormOption.showsProcessItem(name) else { return nil }
         let location = sectionName.replacingOccurrences(of: "入水", with: "进水")
-        let direction = ["进水", "出水"].filter { location.contains($0) }
-        let label = direction.count == 1 && !name.contains("进水") && !name.contains("出水") && !name.isEmpty
-            ? direction[0] + name : name
+        let inflowTokens = ["进水", "原水", "进厂", "粗格栅", "细格栅", "调节池", "提升泵"]
+        let outflowTokens = ["出水", "排口", "排放", "总排", "尾水", "外排"]
+        let nameHasDir = inflowTokens.contains { name.contains($0) } || outflowTokens.contains { name.contains($0) }
+        let locIn = inflowTokens.contains { location.contains($0) }
+        let locOut = outflowTokens.contains { location.contains($0) }
+        let label: String = {
+            guard !nameHasDir && !name.isEmpty else { return name }
+            if locIn && !locOut { return "进水" + name }
+            if locOut && !locIn { return "出水" + name }
+            return name
+        }()
         let value = PlantReadingValue.clean(Net.str(row, "parmvalue"))
         let unitText = PlantReadingValue.normalizeUnit(PlantReadingValue.clean(Net.str(row, "unit")))
         let kind = Net.str(row, "signaltype")
@@ -907,7 +1171,7 @@ struct ProductionMonitoringScreen: View {
 
     private func load(page requestedPage: Int, quiet: Bool = false) async {
         let current = filter
-        guard current.ready, !current.section.isEmpty else {
+        guard !current.unit.isEmpty, !current.section.isEmpty else {
             if current.section.isEmpty {
                 requestNumber += 1
                 points = []
@@ -922,12 +1186,24 @@ struct ProductionMonitoringScreen: View {
         guard requestedPage == 1 || !loading else { return }
         requestNumber += 1
         let request = requestNumber
+        let ns = DiskSWRCache.currentNamespace()
+        let page1CacheKey = "scada_all|\(current.unit)|\(current.section)|\(current.signal)"
+        var hydratedFromCache = false
         if requestedPage == 1 && !quiet {
-            points = []
-            page = 0
-            more = false
+            if let hit = await DiskSWRCache.shared.load(AllPointsPageCache.self, namespace: ns, key: page1CacheKey, freshTTL: 30) {
+                guard requestNumber == request && filter == current else { return }
+                points = hit.value.points
+                more = hit.value.more
+                page = hit.value.points.isEmpty ? 0 : 1
+                hydratedFromCache = !hit.value.points.isEmpty
+            } else {
+                points = []
+                page = 0
+                more = false
+            }
         }
-        if !quiet {
+        let effectiveQuiet = quiet || hydratedFromCache
+        if !effectiveQuiet {
             loading = true
             error = nil
             lastFailedWasNextPage = false
@@ -940,93 +1216,110 @@ struct ProductionMonitoringScreen: View {
                  "page": String(requestedPage), "rows": "20", "sort": "ParmName", "signaltype": current.signal])
             try Task.checkCancellation()
             guard requestNumber == request, filter == current else { return }
-            let root = Net.dict(raw)
-            let result = Net.dict(root["result"])
-            let payload = result["list"] ?? result["rows"] ?? root["rows"] ?? root["result"] ?? raw
-            guard let rows = Net.objectRows(payload) else {
-                throw APIError.message(Net.message(raw, fallback: "服务未返回测点列表"))
-            }
             let sectionName = sections.first { $0.id == current.section }?.name ?? ""
-            let decoded = rows.compactMap { makeReading($0, sectionName: sectionName) }
-            if quiet && page > 1 {
+            let parsed = try await Task.detached(priority: .userInitiated) { () throws -> (decoded: [Reading], rawCount: Int, total: Int) in
+                let root = Net.dict(raw)
+                let result = Net.dict(root["result"])
+                let payload = result["list"] ?? result["rows"] ?? root["rows"] ?? root["result"] ?? raw
+                guard let rows = Net.objectRows(payload) else {
+                    throw APIError.message(Net.message(raw, fallback: "服务未返回测点列表"))
+                }
+                let decoded = rows.compactMap { Self.makeReading($0, sectionName: sectionName) }
+                let total = max(Net.int(root, "total"), Net.int(result, "total"))
+                return (decoded, rows.count, total)
+            }.value
+            try Task.checkCancellation()
+            guard requestNumber == request, filter == current else { return }
+            let decoded = parsed.decoded
+            if effectiveQuiet && requestedPage == 1 && page > 1 {
                 let updates = Dictionary(decoded.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 var merged = points.map { updates[$0.id] ?? $0 }
                 let existingIDs = Set(merged.map(\.id))
                 let freshOnes = decoded.filter { !existingIDs.contains($0.id) }
                 if !freshOnes.isEmpty { merged.insert(contentsOf: freshOnes, at: 0) }
-                points = merged
-                error = nil
-                lastFailedWasNextPage = false
-                if tab == 1 { checkThresholdAlarms(points) }
+                if points != merged { points = merged }
+                if error != nil { error = nil }
+                if lastFailedWasNextPage { lastFailedWasNextPage = false }
+                if tab == 1 { checkThresholdAlarms(decoded) }
                 return
             }
-            if quiet { points = [] }
-            var ids = Set(points.map(\.id))
+            var nextPoints = requestedPage == 1 ? [] : points
+            var ids = Set(nextPoints.map(\.id))
             for point in decoded where ids.insert(point.id).inserted {
-                points.append(point)
+                nextPoints.append(point)
             }
+            let nextMore = parsed.rawCount > 0 && (parsed.total > 0 ? requestedPage * 20 < parsed.total : parsed.rawCount == 20)
+            let changed = points != nextPoints || more != nextMore
+            if points != nextPoints { points = nextPoints }
             page = requestedPage
-            let total = max(Net.int(root, "total"), Net.int(result, "total"))
-            more = !rows.isEmpty && (total > 0 ? requestedPage * 20 < total : rows.count == 20)
-            error = nil
-            lastFailedWasNextPage = false
-            if tab == 1 { checkThresholdAlarms(points) }
+            if more != nextMore { more = nextMore }
+            if requestedPage == 1 && !nextPoints.isEmpty && (changed || !effectiveQuiet) {
+                DiskSWRCache.shared.save(AllPointsPageCache(points: nextPoints, more: nextMore), namespace: ns, key: page1CacheKey)
+            }
+            if error != nil { error = nil }
+            if lastFailedWasNextPage { lastFailedWasNextPage = false }
+            if tab == 1 { checkThresholdAlarms(decoded) }
         } catch {
-            if !Task.isCancelled && !(error is CancellationError) && requestNumber == request && filter == current && (!quiet || points.isEmpty) {
+            if !Task.isCancelled && !(error is CancellationError) && requestNumber == request && filter == current && (!effectiveQuiet || points.isEmpty) {
                 self.error = error.localizedDescription
                 self.lastFailedWasNextPage = requestedPage > 1
             }
         }
     }
 
-    private func loadSections(quiet: Bool = false) async {
+    private func loadSections(quiet: Bool = false, forceRefresh: Bool = false) async {
         let requestedUnit = app.unit
         guard !app.isAggregateUnit, !requestedUnit.isEmpty else { return }
         sectionReqID += 1
         let reqID = sectionReqID
         sectionError = nil
-        if !quiet { sectionsLoaded = false }
+
+        // 0ms SWR hydration from shared ProcessSectionStore (memory/disk)
+        var hydratedFresh = false
+        if !forceRefresh, let cached = await ProcessSectionStore.shared.loadCached(unitId: requestedUnit), !cached.value.isEmpty {
+            guard sectionReqID == reqID, app.unit == requestedUnit else { return }
+            applySections(cached.value.map(\.optionByCode), for: requestedUnit)
+            hydratedFresh = cached.isFresh
+            if hydratedFresh { return }
+        } else if !quiet && sections.isEmpty {
+            sectionsLoaded = false
+        }
+
         do {
-            let raw = try await Net.shared.query("SIPAIIS_DataCenter/work/processSection/getlist.do",
-                ["unitId": requestedUnit, "page": "1", "rows": "1000"])
+            let items = try await ProcessSectionStore.shared.fetch(unitId: requestedUnit, forceRefresh: forceRefresh)
             try Task.checkCancellation()
             guard sectionReqID == reqID, app.unit == requestedUnit else { return }
-            let root = Net.dict(raw)
-            let records = root["rows"] ?? Net.dict(root["result"])["rows"] ?? root["result"] ?? raw
-            guard let rows = Net.objectRows(records) else {
-                throw APIError.message(Net.message(raw, fallback: "服务未返回工艺段列表"))
-            }
-            var seenCodes = Set<String>()
-            sections = rows.compactMap { row in
-                let code = Net.str(row, "code")
-                let name = Net.str(row, "name")
-                guard !code.isEmpty, !name.isEmpty, FormOption.showsProcessItem(name), seenCodes.insert(code).inserted else { return nil }
-                return FormOption(id: code, name: name)
-            }
-            loadedSectionsUnit = requestedUnit
-            let preferredCode = sectionCode.isEmpty
-                ? MonitoringSelectionStore.savedSection(for: requestedUnit, userID: Net.shared.userid)
-                : sectionCode
-            if !preferredCode.isEmpty && sections.contains(where: { $0.id == preferredCode }) {
-                if sectionCode != preferredCode {
-                    sectionCode = preferredCode
-                }
-            } else {
-                if !preferredCode.isEmpty && !sections.isEmpty {
-                    MonitoringSelectionStore.saveSection("", for: requestedUnit, userID: Net.shared.userid)
-                }
-                sectionCode = ""
-                points = []
-                page = 0
-                more = false
-            }
-            sectionsLoaded = true
+            applySections(items.map(\.optionByCode), for: requestedUnit)
             if sections.isEmpty { sectionError = "当前厂区暂无可用工艺段" }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && sectionReqID == reqID && app.unit == requestedUnit {
-                sectionError = error.localizedDescription
+                if sections.isEmpty {
+                    sectionError = error.localizedDescription
+                }
             }
         }
+    }
+
+    private func applySections(_ decoded: [FormOption], for requestedUnit: String) {
+        sections = decoded
+        loadedSectionsUnit = requestedUnit
+        let preferredCode = sectionCode.isEmpty
+            ? MonitoringSelectionStore.savedSection(for: requestedUnit, userID: Net.shared.userid)
+            : sectionCode
+        if !preferredCode.isEmpty && sections.contains(where: { $0.id == preferredCode }) {
+            if sectionCode != preferredCode {
+                sectionCode = preferredCode
+            }
+        } else if !sections.isEmpty {
+            if !preferredCode.isEmpty {
+                MonitoringSelectionStore.saveSection("", for: requestedUnit, userID: Net.shared.userid)
+            }
+            sectionCode = ""
+            points = []
+            page = 0
+            more = false
+        }
+        sectionsLoaded = true
     }
 }
 

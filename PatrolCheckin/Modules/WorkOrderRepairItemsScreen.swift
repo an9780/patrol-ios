@@ -14,18 +14,24 @@ struct WorkOrderRepairItemsScreen: View {
     @State private var loadedDeviceID = ""
     @State private var message: String?
     @State private var messageIsError = true
-    @State private var initialSnapshot = ""
+    @State private var initialSnapshot: DraftSnapshot?
+    @State private var cachedCatalogParts: [String: [EquipmentPartOption]] = [:]
     @State private var pendingSwitchDeviceID: String?
     @State private var confirmDiscardBack = false
 
-    private var currentDraftSnapshot: String {
-        let faultSnap = faults.map { "\($0.id):\($0.selected ? 1 : 0):\($0.remark)" }.joined(separator: "|")
-        let partSnap = parts.map { "\($0.id):\($0.quantity)" }.joined(separator: "|")
-        return "\(taskDescription)||\(faultSnap)||\(partSnap)"
+    private struct DraftSnapshot: Equatable {
+        let taskDescription: String
+        let faults: [Fault]
+        let parts: [Part]
+    }
+
+    private var currentDraftSnapshot: DraftSnapshot {
+        DraftSnapshot(taskDescription: taskDescription, faults: faults, parts: parts)
     }
 
     private var hasUnsavedChanges: Bool {
-        !loadedDeviceID.isEmpty && !initialSnapshot.isEmpty && currentDraftSnapshot != initialSnapshot
+        guard !loadedDeviceID.isEmpty, let initialSnapshot else { return false }
+        return currentDraftSnapshot != initialSnapshot
     }
 
     private struct Device: Identifiable {
@@ -35,14 +41,14 @@ struct WorkOrderRepairItemsScreen: View {
         let taskDescription: String
     }
 
-    private struct Fault: Identifiable {
+    private struct Fault: Identifiable, Equatable {
         let id: String
         let name: String
         var selected: Bool
         var remark: String
     }
 
-    private struct Part: Identifiable {
+    private struct Part: Identifiable, Equatable {
         let id: String
         let name: String
         var quantity: String
@@ -239,7 +245,7 @@ struct WorkOrderRepairItemsScreen: View {
         }
     }
 
-    private func loadDetails(_ id: String, quiet: Bool = false) async {
+    private func loadDetails(_ id: String, quiet: Bool = false, reuseParts: Bool = false) async {
         guard let device = devices.first(where: { $0.id == id }) else {
             loading = false
             return
@@ -251,18 +257,39 @@ struct WorkOrderRepairItemsScreen: View {
         }
         defer { if id == selectedID && !Task.isCancelled { loading = false } }
         do {
-            async let faultReply = Net.shared.getQuery(
-                "SIPAIIS_Equipment/maintenancePlanRecordEquipment/getRecordEmAndFaultBlockList.do",
-                ["equipmentId": id, "recordId": recordID])
-            async let partReply = Net.shared.getQuery(
-                "SIPAIIS_Equipment/equipment/equipmentParts/selectEquipmentById.do", ["id": id])
-            let (faultRaw, partRaw) = try await (faultReply, partReply)
+            var knownParts: [EquipmentPartOption]? = reuseParts ? cachedCatalogParts[id] : nil
+            if knownParts == nil, let cached = await EquipmentPartsCatalogCache.shared.load(equipmentId: id), cached.isFresh {
+                knownParts = cached.value
+                cachedCatalogParts[id] = cached.value
+            }
+            let faultRaw: Any
+            let catalogParts: [EquipmentPartOption]
+            if let knownParts {
+                faultRaw = try await Net.shared.getQuery(
+                    "SIPAIIS_Equipment/maintenancePlanRecordEquipment/getRecordEmAndFaultBlockList.do",
+                    ["equipmentId": id, "recordId": recordID])
+                catalogParts = knownParts
+            } else {
+                async let faultReply = Net.shared.getQuery(
+                    "SIPAIIS_Equipment/maintenancePlanRecordEquipment/getRecordEmAndFaultBlockList.do",
+                    ["equipmentId": id, "recordId": recordID])
+                async let partReply = Net.shared.getQuery(
+                    "SIPAIIS_Equipment/equipment/equipmentParts/selectEquipmentById.do", ["id": id])
+                let (fetchedFault, partRaw) = try await (faultReply, partReply)
+                faultRaw = fetchedFault
+                let partResult = Net.dict(Net.dict(partRaw)["result"])
+                guard let partRows = Net.objectRows(partResult["equipmentPartsList"]) else {
+                    throw APIError.message("未获取到故障项目或备件列表")
+                }
+                let decodedParts = EquipmentPartOption.decodeRows(partRows)
+                catalogParts = decodedParts
+                cachedCatalogParts[id] = decodedParts
+                EquipmentPartsCatalogCache.shared.save(decodedParts, equipmentId: id)
+            }
             try Task.checkCancellation()
             guard id == selectedID else { return }
             let faultResult = Net.dict(Net.dict(faultRaw)["result"])
-            let partResult = Net.dict(Net.dict(partRaw)["result"])
-            guard let faultRows = Net.objectRows(faultResult["faults"]),
-                  let partRows = Net.objectRows(partResult["equipmentPartsList"]) else {
+            guard let faultRows = Net.objectRows(faultResult["faults"]) else {
                 throw APIError.message("未获取到故障项目或备件列表")
             }
             let savedRecord = Net.dict(faultResult["record"])
@@ -287,10 +314,10 @@ struct WorkOrderRepairItemsScreen: View {
                              remark: PlantReadingValue.clean(Net.str($0, "remark")))
             }
             var partIDs = Set<String>()
-            parts = partRows.compactMap {
-                let key = Net.str($0, "partsId")
+            parts = catalogParts.compactMap { option in
+                let key = option.partsId
                 guard !key.isEmpty, partIDs.insert(key).inserted else { return nil }
-                let name = Net.str($0, "partsName")
+                let name = option.partsName
                 return Part(id: key, name: name.isEmpty ? key : name, quantity: quantities[key] ?? "")
             }
             for (key, quantity) in quantities.sorted(by: { $0.key < $1.key }) where !key.isEmpty && !partIDs.contains(key) {
@@ -345,7 +372,8 @@ struct WorkOrderRepairItemsScreen: View {
             messageIsError = false
             message = "登记已保存"
             app.show("故障部件登记已保存", style: .success)
-            await loadDetails(device.id, quiet: true)
+            initialSnapshot = currentDraftSnapshot
+            await loadDetails(device.id, quiet: true, reuseParts: true)
         } catch {
             saving = false
             if !(error is CancellationError) {

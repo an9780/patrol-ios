@@ -100,6 +100,10 @@ final class CameraAudioSessionCoordinator {
         isInterrupted
     }
 
+    var hasActivePlayback: Bool {
+        !activeTokens.isEmpty
+    }
+
     private init() {
         installObserversIfNeeded()
     }
@@ -872,6 +876,29 @@ final class CameraMP4Recorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return outputSize
+    }
+
+    var canAcceptFrame: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return active && !isStopping && inFlightFrames < 2
+    }
+
+    func startAsync(videoSize: CGSize) async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in
+            writerQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                do {
+                    let url = try self.start(videoSize: videoSize)
+                    continuation.resume(returning: url)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     /// Starts a new H.264 MP4 recording session with even dimensions preserving camera aspect ratio.
@@ -2137,9 +2164,9 @@ enum RTSPStreamProber {
 
     /// Lightweight zero-video-bandwidth RTSP `DESCRIBE` probe (no `SETUP`/`PLAY` stream opened so plant NVRs
     /// and 4G uplinks are never saturated, and live camera playback stays instant).
-    /// Returns `.online` on 200 OK with media SDP, `.offline` only on explicit server offline status codes,
-    /// and `.inconclusive` on transient network/timeout/dialect responses so online cameras are never misflagged.
-    static func probe(url: URL, overallTimeout: TimeInterval = 10.0) async -> RTSPProbeOutcome {
+    /// Returns `.online` on 200 OK with media SDP, `.offline` on explicit server offline codes or TCP RST refused,
+    /// and `.inconclusive` on transient network/timeout/privacy-denied responses.
+    static func probe(url: URL, overallTimeout: TimeInterval = 3.8) async -> RTSPProbeOutcome {
         guard let scheme = url.scheme?.lowercased(),
               scheme == "rtsp" || scheme == "rtsps",
               let host = url.host, !host.isEmpty else {
@@ -2150,7 +2177,7 @@ enum RTSPStreamProber {
         let originalUser = url.user
         let originalPassword = url.password
 
-        for _ in 0...2 {
+        for _ in 0...1 {
             if Task.isCancelled { return .inconclusive }
             if Date() >= overallDeadline { return .inconclusive }
             switch await probeSingleHop(
@@ -2230,8 +2257,10 @@ enum RTSPStreamProber {
         }
 
         do {
-            // 1. TCP/TLS connect (generous 5.0s for rural 4G/VPN plant gateways)
-            let connectTimeout = min(5.0, max(0.8, overallDeadline.timeIntervalSinceNow))
+            // 1. TCP/TLS connect (收紧至 <= 2.0s 且绝不越界 overallDeadline)
+            let remainingForConnect = overallDeadline.timeIntervalSinceNow
+            guard remainingForConnect > 0.15 else { return finish(.inconclusive) }
+            let connectTimeout = min(2.0, remainingForConnect)
             try await client.connect(timeout: connectTimeout)
 
             // 2. DESCRIBE only (with optional 301/302 redirect & 401 Basic/Digest auth retry).
@@ -2247,10 +2276,10 @@ enum RTSPStreamProber {
                     authorization: authHeader
                 )
                 cseq += 1
-                try await client.send(Data(req.utf8), deadline: min(overallDeadline, Date().addingTimeInterval(3.0)))
+                try await client.send(Data(req.utf8), deadline: min(overallDeadline, Date().addingTimeInterval(1.2)))
                 let (resp, _) = try await readRTSPResponse(
                     client: client,
-                    deadline: min(overallDeadline, Date().addingTimeInterval(6.0)),
+                    deadline: min(overallDeadline, Date().addingTimeInterval(2.2)),
                     videoRTPChannel: nil
                 )
                 if resp.statusCode == 301 || resp.statusCode == 302 {
@@ -2277,11 +2306,13 @@ enum RTSPStreamProber {
                 let hasMedia = sdpLow.contains("m=video") || sdpLow.contains("m=")
                 return finish(hasMedia ? .online : .inconclusive)
             }
-            // Only mark offline on explicit server-side channel/device unavailability codes.
-            if [404, 410, 454, 500, 502, 503, 504].contains(describeResp.statusCode) {
+            // Only mark offline on explicit server-side channel/device unavailability codes (including RFC 2326 462).
+            if [404, 410, 454, 462, 500, 502, 503, 504].contains(describeResp.statusCode) {
                 return finish(.offline)
             }
             return finish(.inconclusive)
+        } catch ProbeIOError.refused {
+            return finish(.offline)
         } catch {
             return finish(.inconclusive)
         }
@@ -2380,8 +2411,8 @@ enum RTSPStreamProber {
             var headers: [String: String] = [:]
             for line in lines.dropFirst() {
                 if let colon = line.firstIndex(of: ":") {
-                    let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                    let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    let key = line[..<colon].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
                     if !key.isEmpty {
                         // Prefer Digest over Basic when camera sends multiple WWW-Authenticate headers
                         if key == "www-authenticate", let existing = headers[key],
@@ -2520,10 +2551,14 @@ enum RTSPStreamProber {
         return id.isEmpty ? nil : id
     }
 
+    private static let interleavedChannelRegex = try? NSRegularExpression(
+        pattern: #"interleaved\s*=\s*(\d+)"#,
+        options: .caseInsensitive
+    )
+
     static func parseInterleavedRTPChannel(from transportHeader: String?) -> UInt8 {
         guard let transportHeader else { return 0 }
-        let pattern = #"interleaved\s*=\s*(\d+)"#
-        if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+        if let regex = interleavedChannelRegex,
            let match = regex.firstMatch(in: transportHeader, range: NSRange(transportHeader.startIndex..., in: transportHeader)),
            let range = Range(match.range(at: 1), in: transportHeader),
            let num = UInt8(transportHeader[range]) {
@@ -2531,6 +2566,16 @@ enum RTSPStreamProber {
         }
         return 0
     }
+
+    private static let digestRealmRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[,\s])realm\s*=\s*(?:"([^"]*)"|([^,\s]+))"#, options: .caseInsensitive
+    )
+    private static let digestNonceRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[,\s])nonce\s*=\s*(?:"([^"]*)"|([^,\s]+))"#, options: .caseInsensitive
+    )
+    private static let digestQopRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[,\s])qop\s*=\s*(?:"([^"]*)"|([^,\s]+))"#, options: .caseInsensitive
+    )
 
     static func buildAuthorizationHeader(
         wwwAuthenticate: String,
@@ -2542,9 +2587,8 @@ enum RTSPStreamProber {
     ) -> String? {
         let trimmed = wwwAuthenticate.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.lowercased().hasPrefix("digest ") {
-            func param(_ name: String) -> String? {
-                let pattern = #"(?:^|[,\s])"# + NSRegularExpression.escapedPattern(for: name) + #"\s*=\s*(?:"([^"]*)"|([^,\s]+))"#
-                guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+            func matchRegex(_ regex: NSRegularExpression?) -> String? {
+                guard let regex,
                       let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)) else {
                     return nil
                 }
@@ -2555,10 +2599,10 @@ enum RTSPStreamProber {
                 }
                 return nil
             }
-            guard let realm = param("realm"), let nonce = param("nonce") else { return nil }
+            guard let realm = matchRegex(digestRealmRegex), let nonce = matchRegex(digestNonceRegex) else { return nil }
             let ha1 = md5Hex("\(user):\(realm):\(password)")
             let ha2 = md5Hex("\(method):\(uri)")
-            if let qop = param("qop"), qop.lowercased().contains("auth") {
+            if let qop = matchRegex(digestQopRegex), qop.lowercased().contains("auth") {
                 let nc = String(format: "%08x", max(1, nonceCount))
                 let cnonce = String(UUID().uuidString.prefix(12)).lowercased()
                 let resp = md5Hex("\(ha1):\(nonce):\(nc):\(cnonce):auth:\(ha2)")
@@ -2602,14 +2646,22 @@ enum RTSPStreamProber {
     }
 
     private final class AsyncTCPClient: @unchecked Sendable {
+        /// 共享高优探测串行队列（避免每路建队列 + 杜绝 .utility 定时器合并延迟与取消优先级反转）
+        private static let sharedQueue = DispatchQueue(label: "com.patrol.checkin.rtsp-probe", qos: .userInitiated)
         private let connection: NWConnection
-        private let queue = DispatchQueue(label: "com.patrol.checkin.rtsp-probe.\(UUID().uuidString.prefix(8))", qos: .utility)
         private var closed = false
-        private var activeCancelHook: (() -> Void)?
+        private var activeCancelHook: ((Error) -> Void)?
         var buffer = Data()
 
         init(host: String, port: NWEndpoint.Port, isTLS: Bool) {
-            let params: NWParameters = isTLS ? .tls : .tcp
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            tcpOptions.connectionTimeout = 2
+            tcpOptions.connectionDropTime = 3
+            let params = NWParameters(tls: isTLS ? NWProtocolTLS.Options() : nil, tcp: tcpOptions)
+            params.preferNoProxies = true
+            params.expiredDNSBehavior = .allow
+            params.serviceClass = .responsiveData
             self.connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
         }
 
@@ -2629,7 +2681,7 @@ enum RTSPStreamProber {
             switch error {
             case .posix(let code):
                 if code == .ECONNREFUSED { return ProbeIOError.refused }
-                if code == .ENETDOWN || code == .ENETUNREACH || code == .EHOSTUNREACH || code == .EPERM {
+                if code == .ENETDOWN || code == .EPERM {
                     return ProbeIOError.localNetworkBlocked
                 }
             case .dns(let dnsErr):
@@ -2645,7 +2697,7 @@ enum RTSPStreamProber {
         func connect(timeout: TimeInterval) async throws {
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                    queue.async { [weak self] in
+                    Self.sharedQueue.async { [weak self] in
                         guard let self, !self.closed else {
                             cont.resume(throwing: ProbeIOError.closed)
                             return
@@ -2653,7 +2705,6 @@ enum RTSPStreamProber {
                         let once = OnceFlag()
                         let timer = DispatchWorkItem { [weak self] in
                             guard once.tryFire() else { return }
-                            self?.connection.stateUpdateHandler = nil
                             self?.activeCancelHook = nil
                             self?.closeInternal()
                             cont.resume(throwing: ProbeIOError.timeout)
@@ -2661,15 +2712,19 @@ enum RTSPStreamProber {
                         let finish: (Result<Void, Error>) -> Void = { [weak self] result in
                             guard once.tryFire() else { return }
                             timer.cancel()
-                            self?.connection.stateUpdateHandler = nil
                             self?.activeCancelHook = nil
                             switch result {
-                            case .success: cont.resume()
-                            case .failure(let err): cont.resume(throwing: err)
+                            case .success:
+                                // 建连成功后持续监测链路断流/失活，避免读写期 Wi-Fi↔5G 切换傻等超时
+                                self?.installPostConnectMonitors()
+                                cont.resume()
+                            case .failure(let err):
+                                self?.closeInternal()
+                                cont.resume(throwing: err)
                             }
                         }
-                        self.activeCancelHook = {
-                            finish(.failure(CancellationError()))
+                        self.activeCancelHook = { err in
+                            finish(.failure(err))
                         }
                         self.connection.stateUpdateHandler = { state in
                             switch state {
@@ -2678,24 +2733,47 @@ enum RTSPStreamProber {
                             case .failed(let nwErr):
                                 finish(.failure(Self.classify(nwErr)))
                             case .waiting(let nwErr):
-                                let classified = Self.classify(nwErr)
-                                if case ProbeIOError.refused = classified {
-                                    finish(.failure(ProbeIOError.refused))
-                                } else if case ProbeIOError.localNetworkBlocked = classified {
-                                    finish(.failure(ProbeIOError.localNetworkBlocked))
-                                }
+                                // 探测无需等待系统切换网络接口，任意 waiting 错误（EHOSTDOWN/ETIMEDOUT/DNS/TLS 等）立即快速失败
+                                finish(.failure(Self.classify(nwErr)))
                             case .cancelled:
                                 finish(.failure(CancellationError()))
                             default:
                                 break
                             }
                         }
-                        self.queue.asyncAfter(deadline: .now() + max(0.2, timeout), execute: timer)
-                        self.connection.start(queue: self.queue)
+                        Self.sharedQueue.asyncAfter(deadline: .now() + max(0.2, timeout), execute: timer)
+                        self.connection.start(queue: Self.sharedQueue)
                     }
                 }
             } onCancel: {
                 self.cancel()
+            }
+        }
+
+        private func installPostConnectMonitors() {
+            connection.stateUpdateHandler = { [weak self] state in
+                guard let self else { return }
+                switch state {
+                case .failed(let nwErr), .waiting(let nwErr):
+                    let hook = self.activeCancelHook
+                    self.activeCancelHook = nil
+                    self.closeInternal()
+                    hook?(Self.classify(nwErr))
+                case .cancelled:
+                    let hook = self.activeCancelHook
+                    self.activeCancelHook = nil
+                    self.closeInternal()
+                    hook?(CancellationError())
+                default:
+                    break
+                }
+            }
+            connection.viabilityUpdateHandler = { [weak self] viable in
+                guard let self, !viable else { return }
+                let hook = self.activeCancelHook
+                self.activeCancelHook = nil
+                self.closeInternal()
+                hook?(ProbeIOError.failed)
             }
         }
 
@@ -2704,7 +2782,7 @@ enum RTSPStreamProber {
             guard remaining > 0 else { throw ProbeIOError.timeout }
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                    queue.async { [weak self] in
+                    Self.sharedQueue.async { [weak self] in
                         guard let self, !self.closed else {
                             cont.resume(throwing: ProbeIOError.closed)
                             return
@@ -2722,11 +2800,13 @@ enum RTSPStreamProber {
                             self?.activeCancelHook = nil
                             switch result {
                             case .success: cont.resume()
-                            case .failure(let err): cont.resume(throwing: err)
+                            case .failure(let err):
+                                self?.closeInternal()
+                                cont.resume(throwing: err)
                             }
                         }
-                        self.activeCancelHook = { finish(.failure(CancellationError())) }
-                        self.queue.asyncAfter(deadline: .now() + remaining, execute: timer)
+                        self.activeCancelHook = { err in finish(.failure(err)) }
+                        Self.sharedQueue.asyncAfter(deadline: .now() + remaining, execute: timer)
                         self.connection.send(content: data, completion: .contentProcessed { error in
                             if let error {
                                 finish(.failure(Self.classify(error)))
@@ -2741,34 +2821,12 @@ enum RTSPStreamProber {
             }
         }
 
-        func sendBestEffort(_ data: Data, timeout: TimeInterval) async {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                queue.async { [weak self] in
-                    guard let self, !self.closed else {
-                        cont.resume()
-                        return
-                    }
-                    let once = OnceFlag()
-                    let timer = DispatchWorkItem {
-                        guard once.tryFire() else { return }
-                        cont.resume()
-                    }
-                    self.queue.asyncAfter(deadline: .now() + timeout, execute: timer)
-                    self.connection.send(content: data, completion: .contentProcessed { _ in
-                        guard once.tryFire() else { return }
-                        timer.cancel()
-                        cont.resume()
-                    })
-                }
-            }
-        }
-
         func receiveMore(deadline: Date) async throws {
             let remaining = deadline.timeIntervalSinceNow
             guard remaining > 0 else { throw ProbeIOError.timeout }
             let chunk: Data = try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
-                    queue.async { [weak self] in
+                    Self.sharedQueue.async { [weak self] in
                         guard let self, !self.closed else {
                             cont.resume(throwing: ProbeIOError.closed)
                             return
@@ -2786,11 +2844,13 @@ enum RTSPStreamProber {
                             self?.activeCancelHook = nil
                             switch result {
                             case .success(let data): cont.resume(returning: data)
-                            case .failure(let err): cont.resume(throwing: err)
+                            case .failure(let err):
+                                self?.closeInternal()
+                                cont.resume(throwing: err)
                             }
                         }
-                        self.activeCancelHook = { finish(.failure(CancellationError())) }
-                        self.queue.asyncAfter(deadline: .now() + remaining, execute: timer)
+                        self.activeCancelHook = { err in finish(.failure(err)) }
+                        Self.sharedQueue.asyncAfter(deadline: .now() + remaining, execute: timer)
                         self.connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, isComplete, error in
                             if let data, !data.isEmpty {
                                 finish(.success(data))
@@ -2814,21 +2874,25 @@ enum RTSPStreamProber {
             guard !closed else { return }
             closed = true
             connection.stateUpdateHandler = nil
-            connection.cancel()
+            connection.viabilityUpdateHandler = nil
+            connection.forceCancel()
         }
 
         func cancel() {
-            queue.async {
+            // 同步发 RST 立即中断底层 socket，不等待 FIN/ACK 或排队延迟
+            connection.forceCancel()
+            Self.sharedQueue.async {
                 let hook = self.activeCancelHook
                 self.activeCancelHook = nil
                 self.closeInternal()
-                hook?()
+                hook?(CancellationError())
             }
         }
 
         deinit {
             connection.stateUpdateHandler = nil
-            connection.cancel()
+            connection.viabilityUpdateHandler = nil
+            connection.forceCancel()
         }
     }
 }

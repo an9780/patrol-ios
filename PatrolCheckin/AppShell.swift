@@ -100,6 +100,7 @@ enum RootDestination: Identifiable {
     case pipelineLocation
     case video
     case productionBoard
+    case dataAnomaly
     case pointHistory(id: String, name: String, interval: DateInterval? = nil, unit: String = "")
     case about
     case knowledge
@@ -119,6 +120,7 @@ enum RootDestination: Identifiable {
         case .pipelineLocation: return "pipelineLocation"
         case .video: return "video"
         case .productionBoard: return "productionBoard"
+        case .dataAnomaly: return "dataAnomaly"
         case let .pointHistory(id, name, _, _): return "pointHistory:\(id):\(name)"
         case .about: return "about"
         case .knowledge: return "knowledge"
@@ -167,7 +169,7 @@ struct TabScopedPoller<Key: Equatable>: View {
                     let effectiveInterval = throttle ? max(intervalSeconds * 3, 90) : intervalSeconds
                     do { try await Task.sleep(nanoseconds: effectiveInterval * 1_000_000_000) } catch { return }
                     guard !Task.isCancelled else { return }
-                    if FloatingCameraPIPManager.shared.returnTarget != nil { continue }
+                    if FloatingCameraPIPManager.shared.activeStream != nil || FloatingCameraPIPManager.shared.returnTarget != nil { continue }
                     await action()
                 }
             }
@@ -344,13 +346,25 @@ final class AppState: ObservableObject {
                 orgUnits = cachedUnits
                 let leaf = cachedUnits.filter(\.isPlant).map { FormOption(id: $0.id, name: $0.name) }
                 plants = leaf.isEmpty ? cachedUnits.map { FormOption(id: $0.id, name: $0.name) } : leaf
+                hasFreshPlantsInSession = Self.isCachedOrgUnitsFresh(userid: saved.userid)
             }
             attemptedAutoLogin = true
             loggedIn = true
+            syncAuthorizedAnomalyPlants()
         }
         Net.shared.onSessionExpired = { [weak self] in
             guard let self, self.loggedIn else { return }
             self.handleExpiredSession()
+        }
+    }
+
+    func syncAuthorizedAnomalyPlants() {
+        var ids = Set<String>()
+        for u in orgUnits where !u.id.isEmpty { ids.insert(u.id) }
+        for p in plants where !p.id.isEmpty { ids.insert(p.id) }
+        if !unit.isEmpty { ids.insert(unit) }
+        if !ids.isEmpty {
+            DataAnomalyStore.shared.updateAuthorizedPlants(ids)
         }
     }
 
@@ -373,6 +387,7 @@ final class AppState: ObservableObject {
             setAutoLogin(false)
             if !previousUserID.isEmpty {
                 UserDefaults.standard.removeObject(forKey: Self.orgUnitsCacheKey(userid: previousUserID))
+                UserDefaults.standard.removeObject(forKey: Self.orgUnitsSavedAtKey(userid: previousUserID))
             }
             toastCenter.item = nil
         }
@@ -383,13 +398,19 @@ final class AppState: ObservableObject {
             Net.shared.clear()
         }
 
-        // 3. 彻底清空所有跨账号单例缓存、磁盘附件与动检事件
-        VideoCatalogScreen.clearSessionCaches()
+        // 3. 彻底清空所有跨账号单例缓存、磁盘附件与动检事件（仅主动登出清盘，会话过期保留磁盘缓存加速重登）
+        VideoCatalogScreen.clearSessionCaches(clearDisk: sendServerLogout)
         CameraMotionEventStore.shared.resetForNewSession(clearDisk: sendServerLogout)
-        AttachmentMediaCache.shared.clearAllCache()
+        AttachmentMediaCache.shared.resetForNewSession(clearDisk: sendServerLogout)
+        if sendServerLogout {
+            DiskSWRCache.shared.clearAllDisk()
+        } else {
+            DiskSWRCache.shared.clearMemory()
+        }
         UserDirectoryCache.shared.resetForNewSession()
         SCADALimitStore.shared.resetForNewSession()
         AlarmHiddenStore.shared.syncNamespaceIfNeeded()
+        ProcessSectionStore.shared.clear()
         FaultReportSectionCache.shared.clear()
         ScheduleOptionsCache.shared.clear()
         HomePlantReadings.clearMemoryCache()
@@ -401,6 +422,8 @@ final class AppState: ObservableObject {
         PipelineMapScreen.clearCache()
         KnowledgeOfflineCache.clearMemory()
         MaintainStore.clearCache()
+        DataAnomalyStore.shared.resetSessionTransientState()
+        PatrolAlarmLiveActivityManager.shared.endAllImmediately()
         if sendServerLogout {
             let server = Net.server
             let uid = previousUserID
@@ -448,6 +471,17 @@ final class AppState: ObservableObject {
         "com.patrol.checkin.orgUnits.\(Net.server).\(userid)"
     }
 
+    private static func orgUnitsSavedAtKey(userid: String) -> String {
+        "com.patrol.checkin.orgUnitsAt.\(Net.server).\(userid)"
+    }
+
+    private static func isCachedOrgUnitsFresh(userid: String) -> Bool {
+        guard !userid.isEmpty else { return false }
+        let ts = UserDefaults.standard.double(forKey: orgUnitsSavedAtKey(userid: userid))
+        guard ts > 0 else { return false }
+        return Date().timeIntervalSince1970 - ts < 6 * 60 * 60
+    }
+
     private static func loadCachedOrgUnits(userid: String) -> [OrgUnit] {
         guard !userid.isEmpty,
               let data = UserDefaults.standard.data(forKey: orgUnitsCacheKey(userid: userid)),
@@ -460,9 +494,12 @@ final class AppState: ObservableObject {
     private static func saveCachedOrgUnits(_ units: [OrgUnit], userid: String) {
         guard !userid.isEmpty, !units.isEmpty else { return }
         let key = orgUnitsCacheKey(userid: userid)
+        let tsKey = orgUnitsSavedAtKey(userid: userid)
+        let now = Date().timeIntervalSince1970
         DispatchQueue.global(qos: .utility).async {
             if let data = try? JSONEncoder().encode(units) {
                 UserDefaults.standard.set(data, forKey: key)
+                UserDefaults.standard.set(now, forKey: tsKey)
             }
         }
     }
@@ -504,6 +541,11 @@ final class AppState: ObservableObject {
         return RememberedLogin.password(for: user.trimmingCharacters(in: .whitespacesAndNewlines)) ?? ""
     }
 
+    func savedPasswordAsync() async -> String {
+        guard rememberPassword else { return "" }
+        return await RememberedLogin.passwordAsync(for: user.trimmingCharacters(in: .whitespacesAndNewlines)) ?? ""
+    }
+
     func chooseAccount(_ account: String) {
         guard account != user, recentAccounts.contains(account) else { return }
         let hasSaved = RememberedLogin.password(for: account) != nil
@@ -512,6 +554,20 @@ final class AppState: ObservableObject {
         user = account
         sessionExpiredMessage = nil
         setAutoLogin(false)
+    }
+
+    func chooseAccountAsync(_ account: String) async -> String {
+        guard account != user, recentAccounts.contains(account) else {
+            return await savedPasswordAsync()
+        }
+        user = account
+        sessionExpiredMessage = nil
+        setAutoLogin(false)
+        let saved = await RememberedLogin.passwordAsync(for: account) ?? ""
+        let hasSaved = !saved.isEmpty
+        rememberPassword = hasSaved
+        UserDefaults.standard.set(hasSaved, forKey: "rememberPassword")
+        return saved
     }
 
     func refreshAfterReturningToForeground() {
@@ -524,16 +580,20 @@ final class AppState: ObservableObject {
     func passwordDidChange(_ password: String) {
         let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
         Net.shared.updateSessionPassword(password, for: trimmed)
-        if rememberPassword {
-            if !RememberedLogin.save(user: trimmed, password: password) {
+        let shouldRemember = rememberPassword
+        Task { @MainActor [weak self] in
+            if shouldRemember {
+                let ok = await RememberedLogin.saveAsyncResult(user: trimmed, password: password)
+                if !ok, let self {
+                    RememberedLogin.clear(user: trimmed)
+                    self.setAutoLogin(false)
+                    self.show("新密码未能保存到钥匙串。", style: .warning)
+                }
+            } else {
                 RememberedLogin.clear(user: trimmed)
-                setAutoLogin(false)
-                show("新密码未能保存到钥匙串。", style: .warning)
             }
-        } else {
-            RememberedLogin.clear(user: trimmed)
+            await Net.shared.refreshSessionAfterPasswordChange()
         }
-        Task { await Net.shared.refreshSessionAfterPasswordChange() }
     }
 
     func loginOnLaunch(password: String) async {
@@ -567,7 +627,7 @@ final class AppState: ObservableObject {
                 orgUnits = cachedUnits
                 let leaf = cachedUnits.filter(\.isPlant).map { FormOption(id: $0.id, name: $0.name) }
                 plants = leaf.isEmpty ? cachedUnits.map { FormOption(id: $0.id, name: $0.name) } : leaf
-                hasFreshPlantsInSession = false
+                hasFreshPlantsInSession = Self.isCachedOrgUnitsFresh(userid: r.userid)
             } else if r.bizid.isEmpty {
                 await loadPlants(force: true)
             } else {
@@ -588,6 +648,7 @@ final class AppState: ObservableObject {
                 throw APIError.message(reason)
             }
             unit = initialUnitID
+            syncAuthorizedAnomalyPlants()
             date = AppState.today()
             caption = r.caption
             totalLoginHours = r.totalLoginHours
@@ -645,7 +706,12 @@ final class AppState: ObservableObject {
                 }
             }
             do {
-                let data = try await Net.shared.getQuery("SIPAIIS_Base/user/getUnitForTree_Workshop.do", [:])
+                let runInBackground = !force && !self.orgUnits.isEmpty
+                let data = try await Net.shared.getQuery(
+                    "SIPAIIS_Base/user/getUnitForTree_Workshop.do",
+                    [:],
+                    background: runInBackground
+                )
                 try Task.checkCancellation()
                 guard self.loadPlantsRequestID == reqID else { return }
                 let parsedTree = OrgUnit.parseTree(from: data)
@@ -662,6 +728,7 @@ final class AppState: ObservableObject {
                         self.unit = fallback.id
                     }
                     self.hasFreshPlantsInSession = true
+                    self.syncAuthorizedAnomalyPlants()
                 }
                 if self.orgUnits.isEmpty && self.plants.isEmpty { self.plantError = "暂无可选厂区" }
             } catch {
@@ -1021,6 +1088,7 @@ struct RootView: View {
     @StateObject private var app = AppState()
     @State private var backgroundedAt: Date? = nil
     @State private var foregroundResumeTask: Task<Void, Never>? = nil
+    @State private var pendingAnomalyDeepLink = false
 
     private var preferredAppearance: ColorScheme? {
         AppAppearanceMode(rawValue: appearanceModeRaw)?.colorScheme
@@ -1072,6 +1140,9 @@ struct RootView: View {
         .onAppear {
             ProMotion120Hz.shared.installIfNeeded()
             applyWindowAppearance()
+            if !app.loggedIn {
+                PatrolAlarmLiveActivityManager.shared.endAllImmediately()
+            }
         }
         .onChange(of: appearanceModeRaw) { _ in
             applyWindowAppearance()
@@ -1080,8 +1151,23 @@ struct RootView: View {
             if !isLoggedIn {
                 foregroundResumeTask?.cancel()
                 foregroundResumeTask = nil
+                pendingAnomalyDeepLink = false
+            } else if pendingAnomalyDeepLink {
+                pendingAnomalyDeepLink = false
+                openDataAnomalyFromDeepLink()
             }
             applyWindowAppearance()
+        }
+        .onOpenURL { url in
+            guard url.scheme?.lowercased() == "patrolcheckin" else { return }
+            let host = (url.host ?? "").lowercased()
+            let path = url.path.lowercased()
+            guard host == "data-anomaly" || path.contains("data-anomaly") else { return }
+            if app.loggedIn {
+                openDataAnomalyFromDeepLink()
+            } else {
+                pendingAnomalyDeepLink = true
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
             let today = AppState.today()
@@ -1097,11 +1183,19 @@ struct RootView: View {
                 ProMotion120Hz.shared.pauseNow()
                 VideoCatalogScreen.clearPrefetchedStreamURLs()
                 CameraMP4Recorder.cleanupStaleTempFiles(olderThanSeconds: 900)
+                DataAnomalyStore.shared.handleAppBackgrounded()
             } else if phase == .active {
                 ProMotion120Hz.shared.installIfNeeded()
+                if app.loggedIn, !app.unit.isEmpty, (!app.orgUnits.isEmpty || !app.plants.isEmpty) {
+                    app.syncAuthorizedAnomalyPlants()
+                    DataAnomalyStore.shared.syncLiveActivity(activePlantID: app.isAggregateUnit ? nil : app.unit)
+                } else if !app.loggedIn {
+                    PatrolAlarmLiveActivityManager.shared.endAllImmediately()
+                }
                 if let bgAt = backgroundedAt {
                     backgroundedAt = nil
                     let elapsed = Date().timeIntervalSince(bgAt)
+                    Net.shared.handleForegroundResume(elapsed: elapsed)
                     let dayChanged = app.date != AppState.today()
                     // Avoid thundering-herd reloads & pagination resets on brief <25s app switches (e.g. Maps/WeChat)
                     if elapsed >= 25 || dayChanged {
@@ -1115,6 +1209,15 @@ struct RootView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func openDataAnomalyFromDeepLink() {
+        AppOrientationDelegate.returnToPortrait()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard app.loggedIn else { return }
+            app.pushRoot(.dataAnomaly)
         }
     }
 }
@@ -1312,7 +1415,7 @@ struct LoginView: View {
         }
         .preferredColorScheme(.dark)
         .task {
-            let saved = app.savedPassword()
+            let saved = await app.savedPasswordAsync()
             password = saved
             passwordFromKeychain = !saved.isEmpty
             await app.loginOnLaunch(password: password)
@@ -1454,11 +1557,12 @@ struct LoginView: View {
                         ForEach(app.recentAccounts, id: \.self) { account in
                             Button {
                                 Haptics.selection()
-                                app.chooseAccount(account)
-                                let saved = app.savedPassword()
-                                password = saved
-                                passwordFromKeychain = !saved.isEmpty
                                 showPassword = false
+                                Task { @MainActor in
+                                    let saved = await app.chooseAccountAsync(account)
+                                    password = saved
+                                    passwordFromKeychain = !saved.isEmpty
+                                }
                             } label: {
                                 if account == app.user { Label(account, systemImage: "checkmark") }
                                 else { Text(account) }
@@ -1648,6 +1752,8 @@ struct MainTabView: View {
             FloatingCameraPIPReturnHost()
                 .environmentObject(app)
             FloatingCameraPIPOverlay()
+            DataAnomalyAlertToastBridge()
+                .environmentObject(app)
         }
         .tint(C.barAccent)
         .onChange(of: tabRouter.selected) { _ in
@@ -1667,6 +1773,19 @@ struct MainTabView: View {
                 guard !Task.isCancelled else { return }
                 VideoCatalogScreen.prewarmPlayer()
                 await UserDirectoryCache.shared.ensureLoaded()
+            }
+            .task(id: "\(app.unit)|\(app.foregroundRefresh)|\(app.loggedIn)|\(app.orgUnits.count)|\(app.plants.count)") {
+                guard app.loggedIn, !app.unit.isEmpty, (!app.orgUnits.isEmpty || !app.plants.isEmpty) else { return }
+                app.syncAuthorizedAnomalyPlants()
+                let resolvedPlantName = app.unitName == "正在加载…" ? "" : app.unitName
+                DataAnomalyStore.shared.syncLiveActivity(activePlantID: app.isAggregateUnit ? nil : app.unit)
+                DataAnomalyStore.shared.scheduleAutoScanIfNeeded(
+                    plantID: app.unit,
+                    plantName: resolvedPlantName,
+                    operatorName: app.currentUserName,
+                    orgUnits: app.orgUnits,
+                    isAggregate: app.isAggregateUnit
+                )
             }
     }
 
@@ -1724,44 +1843,45 @@ struct MainTabView: View {
 
     @ViewBuilder
     private var tabBarRoot: some View {
+        let rootOverlayOpen = tabRouter.rootDestination != nil
         if #available(iOS 18.0, *) {
             TabView(selection: $tabRouter.selected) {
                 Tab(value: 0) {
-                    HomeScreen().hideSystemNavBar()
+                    HomeScreen(isTabActive: tabRouter.selected == 0 && !rootOverlayOpen).hideSystemNavBar()
                 } label: {
                     tabLabel("主页", systemName: "house", tag: 0)
                 }
                 Tab(value: 1) {
-                    FaultScreen().hideSystemNavBar()
+                    FaultScreen(isTabActive: tabRouter.selected == 1 && !rootOverlayOpen).hideSystemNavBar()
                 } label: {
                     tabLabel("异常", systemName: "wrench", tag: 1)
                 }
                 Tab(value: 2) {
-                    ProductionMonitoringScreen().hideSystemNavBar()
+                    ProductionMonitoringScreen(isTabActive: tabRouter.selected == 2 && !rootOverlayOpen).hideSystemNavBar()
                 } label: {
                     tabLabel("监视", systemName: "chart.bar", tag: 2)
                 }
                 Tab(value: 3) {
-                    MyScreen().hideSystemNavBar()
+                    MyScreen(isTabActive: tabRouter.selected == 3 && !rootOverlayOpen).hideSystemNavBar()
                 } label: {
                     tabLabel("我的", systemName: "person", tag: 3)
                 }
             }
         } else {
             TabView(selection: $tabRouter.selected) {
-                HomeScreen()
+                HomeScreen(isTabActive: tabRouter.selected == 0 && !rootOverlayOpen)
                     .hideSystemNavBar()
                     .tabItem { tabLabel("主页", systemName: "house", tag: 0) }
                     .tag(0)
-                FaultScreen()
+                FaultScreen(isTabActive: tabRouter.selected == 1 && !rootOverlayOpen)
                     .hideSystemNavBar()
                     .tabItem { tabLabel("异常", systemName: "wrench", tag: 1) }
                     .tag(1)
-                ProductionMonitoringScreen()
+                ProductionMonitoringScreen(isTabActive: tabRouter.selected == 2 && !rootOverlayOpen)
                     .hideSystemNavBar()
                     .tabItem { tabLabel("监视", systemName: "chart.bar", tag: 2) }
                     .tag(2)
-                MyScreen()
+                MyScreen(isTabActive: tabRouter.selected == 3 && !rootOverlayOpen)
                     .hideSystemNavBar()
                     .tabItem { tabLabel("我的", systemName: "person", tag: 3) }
                     .tag(3)
@@ -1794,6 +1914,8 @@ struct MainTabView: View {
             VideoCatalogScreen().environmentObject(app)
         case .productionBoard:
             ProductionBoardScreen().environmentObject(app)
+        case .dataAnomaly:
+            DataAnomalyScreen().environmentObject(app)
         case let .pointHistory(id, name, interval, unit):
             PointHistoryScreen(pointId: id, pointName: name, unit: unit, initialInterval: interval).environmentObject(app)
         case .about:

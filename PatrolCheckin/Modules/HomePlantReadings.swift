@@ -14,8 +14,10 @@ struct HomePlantReadings: View {
     @ObservedObject private var limitStore = SCADALimitStore.shared
     let unit: String
     var refreshTrigger: Int = 0
+    var isTabActive: Bool = true
     var showsInlineAlertBanner: Bool = true
     var onSnapshotChange: ((BriefSnapshot) -> Void)? = nil
+    var onOpenDataAnomaly: (() -> Void)? = nil
     var onSelectReading: ((Reading) -> Void)? = nil
 
     struct Reading: Identifiable, Codable, Equatable {
@@ -67,6 +69,7 @@ struct HomePlantReadings: View {
     @State private var selection = 0
     @State private var readings: [Category: [Reading]] = [:]
     @State private var loading = false
+    @State private var inFlight = false
     @State private var error: String?
     @State private var displayedUnit = ""
     @State private var lastLoadedKey = ""
@@ -185,7 +188,8 @@ struct HomePlantReadings: View {
                     if let matched = allReadingsList.first(where: { $0.id == alert.id }) {
                         onSelectReading?(matched)
                     } else if !alert.pointID.isEmpty {
-                        app.pushRoot(.pointHistory(id: alert.pointID, name: alert.name))
+                        let unitText = PlantReadingValue.splitNumberAndUnit(PlantReadingValue.displayValue(alert.valueText)).unit
+                        app.pushRoot(.pointHistory(id: alert.pointID, name: alert.name, unit: unitText))
                     }
                 }
                 .padding(.horizontal, 12)
@@ -331,6 +335,10 @@ struct HomePlantReadings: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 24)
             }
+            if let onOpenDataAnomaly {
+                Divider().padding(.horizontal, 12)
+                HomeDataAnomalyFooterRow(plantID: unit, action: onOpenDataAnomaly)
+            }
         }
         .background(
             TabScopedPoller(
@@ -341,7 +349,7 @@ struct HomePlantReadings: View {
                 intervalSeconds: 30,
                 runImmediately: false
             ) {
-                if !loading { await load(quiet: true) }
+                if !inFlight { await load(quiet: true) }
             }
         )
         .onAppear {
@@ -357,10 +365,13 @@ struct HomePlantReadings: View {
         .onChange(of: limitStore.limits) { _ in
             publishSnapshot()
         }
-        .task(id: [unit, String(app.foregroundRefresh), String(refreshTrigger), String(app.tabRouter.selected == 0)]) {
-            guard app.tabRouter.selected == 0 else { return }
+        .task(id: [unit, String(app.foregroundRefresh), String(refreshTrigger), String(isTabActive)]) {
+            guard isTabActive else { return }
             let key = "\(unit)|\(app.foregroundRefresh)|\(refreshTrigger)"
-            if displayedUnit == unit && lastLoadedKey == key && error == nil && !isFromCache { return }
+            if displayedUnit == unit && lastLoadedKey == key && error == nil && !isFromCache {
+                publishSnapshot()
+                return
+            }
             let ok = await load(quiet: displayedUnit == unit && !readings.isEmpty)
             if ok && !Task.isCancelled && error == nil && displayedUnit == unit {
                 lastLoadedKey = key
@@ -548,6 +559,8 @@ struct HomePlantReadings: View {
 
     @MainActor
     private static var memoryCache: [String: (readings: [Category: [Reading]], savedAt: Date)] = [:]
+    @MainActor
+    private static var inFlightFetches: [String: Task<[Category: [Reading]], Error>] = [:]
 
     @MainActor
     static func cachedMemoryReadings(unit: String, maxAge: TimeInterval = 300) -> [Category: [Reading]]? {
@@ -556,9 +569,33 @@ struct HomePlantReadings: View {
         return hit.readings
     }
 
+    /// Single-flight cached fetch shared by HomePlantReadings, ProductionBoardScreen, and ComparePointPickerSheet.
+    @MainActor
+    static func fetchOrCached(unit: String, maxAge: TimeInterval = 0, background: Bool = false) async throws -> [Category: [Reading]] {
+        if maxAge > 0, let cached = cachedMemoryReadings(unit: unit, maxAge: maxAge) {
+            return cached
+        }
+        let key = readingsCacheKey(unit: unit) ?? unit
+        if let existing = inFlightFetches[key] {
+            return try await existing.value
+        }
+        let task = Task<[Category: [Reading]], Error> {
+            try await Self.fetch(unit: unit, background: background)
+        }
+        inFlightFetches[key] = task
+        defer { inFlightFetches.removeValue(forKey: key) }
+        let fresh = try await task.value
+        if !fresh.isEmpty, let cKey = readingsCacheKey(unit: unit) {
+            memoryCache[cKey] = (fresh, Date())
+        }
+        return fresh
+    }
+
     @MainActor
     static func clearMemoryCache() {
         memoryCache.removeAll()
+        for task in inFlightFetches.values { task.cancel() }
+        inFlightFetches.removeAll()
     }
 
     @MainActor
@@ -638,30 +675,66 @@ struct HomePlantReadings: View {
         }
         let id = UUID()
         loadID = id
+        inFlight = true
         if !effectiveQuiet {
             loading = true
             error = nil
         }
-        defer { if loadID == id { loading = false } }
+        defer {
+            if loadID == id {
+                loading = false
+                inFlight = false
+            }
+        }
         do {
-            let next = try await Self.fetch(unit: unit)
+            let next = try await Self.fetchOrCached(unit: unit, maxAge: 0)
             try Task.checkCancellation()
             guard loadID == id, unit == app.unit else { return false }
             let now = Date()
             let changed = readings != next
-            readings = next
-            displayedUnit = unit
-            updatedAt = now
-            isFromCache = false
-            error = nil
+            let wasFromCache = isFromCache
+            let prevClock = updatedAt.map { Self.updateClock.string(from: $0) }
+            let nextClock = Self.updateClock.string(from: now)
+            if changed { readings = next }
+            if displayedUnit != unit { displayedUnit = unit }
+            if wasFromCache || prevClock != nextClock { updatedAt = now }
+            if isFromCache { isFromCache = false }
+            if error != nil { error = nil }
             if changed {
                 Self.saveCachedReadings(next, unit: unit, savedAt: now)
             } else if let key = Self.readingsCacheKey(unit: unit) {
                 Self.memoryCache[key] = (next, now)
             }
-            publishSnapshot()
-            let flat = next.values.flatMap { $0 }.map { (pointID: $0.pointId, name: $0.name, valueText: $0.value, digital: $0.digital) }
-            limitStore.notifyIfNewlyExceeded(flat)
+            if changed || wasFromCache {
+                publishSnapshot()
+            }
+            var seenLiveKeys = Set<String>()
+            var flat: [(pointID: String, name: String, valueText: String, digital: Bool)] = []
+            for cat in Category.allCases {
+                for row in next[cat] ?? [] {
+                    let dedup = row.pointId.isEmpty ? row.name : row.pointId
+                    guard seenLiveKeys.insert(dedup).inserted else { continue }
+                    flat.append((pointID: row.pointId, name: row.name, valueText: row.value, digital: row.digital))
+                }
+            }
+            let limitSoundPlayed = !limitStore.limits.isEmpty && limitStore.notifyIfNewlyExceeded(flat)
+            let resolvedPlantName = app.unitName == "正在加载…" ? "" : app.unitName
+            DataAnomalyStore.shared.observeLiveReadings(
+                plantID: unit,
+                plantName: resolvedPlantName,
+                readings: flat,
+                operatorName: app.currentUserName,
+                playFeedback: !limitSoundPlayed
+            )
+            if !app.orgUnits.isEmpty || !app.plants.isEmpty {
+                DataAnomalyStore.shared.scheduleAutoScanIfNeeded(
+                    plantID: unit,
+                    plantName: resolvedPlantName,
+                    operatorName: app.currentUserName,
+                    orgUnits: app.orgUnits,
+                    isAggregate: app.isAggregateUnit
+                )
+            }
             return true
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && loadID == id && unit == app.unit {
@@ -671,10 +744,11 @@ struct HomePlantReadings: View {
         }
     }
 
-    nonisolated static func fetch(unit: String) async throws -> [Category: [Reading]] {
+    nonisolated static func fetch(unit: String, background: Bool = false) async throws -> [Category: [Reading]] {
         let raw = try await Net.shared.query(
             "SIPAIIS_DataCenter/zone/getBizWaterDataByFile4GY.do",
-            ["unitId": unit, "ng": ""])
+            ["unitId": unit, "ng": ""],
+            background: background)
         let root = Net.dict(raw)
         let payload = root["result"] ?? root["data"] ?? raw
         let decoded = Net.objectRows(payload)
@@ -1124,7 +1198,35 @@ struct PlantReadingIcon: View, Equatable {
         return false
     }
 
+    private final class SpecCacheBox: @unchecked Sendable {
+        static let shared = SpecCacheBox()
+        private let lock = NSLock()
+        private var cache: [String: Spec] = [:]
+        func get(_ key: String) -> Spec? {
+            lock.lock()
+            let v = cache[key]
+            lock.unlock()
+            return v
+        }
+        func set(_ spec: Spec, forKey key: String) {
+            lock.lock()
+            if cache.count >= 512 { cache.removeAll(keepingCapacity: true) }
+            cache[key] = spec
+            lock.unlock()
+        }
+    }
+
     nonisolated static func resolveSpec(name: String, isWaterVolume: Bool = false) -> Spec {
+        let cacheKey = isWaterVolume ? "V|\(name)" : "N|\(name)"
+        if let hit = SpecCacheBox.shared.get(cacheKey) {
+            return hit
+        }
+        let computed = computeSpec(name: name, isWaterVolume: isWaterVolume)
+        SpecCacheBox.shared.set(computed, forKey: cacheKey)
+        return computed
+    }
+
+    nonisolated private static func computeSpec(name: String, isWaterVolume: Bool) -> Spec {
         let text = name.lowercased()
 
         // 1) 故障 / 报警 / 保护类监测点最优先（避免「流量计故障」「COD分析仪故障」「绕组超温报警」被误判为水量/水质/仪表）
@@ -1211,7 +1313,8 @@ struct PlantReadingIcon: View, Equatable {
             return Spec(kind: .runtime, content: .symbol("clock.fill"), palette: .slate)
         }
         if text.contains("流量") || text.contains("水量") || text.contains("排泥量")
-            || text.contains("进水累计") || text.contains("出水累计") || text.contains("日累计") || text.contains("总累计") || text.contains("累计量") {
+            || text.contains("进水累计") || text.contains("入水累计") || text.contains("出水累计")
+            || text.contains("日累计") || text.contains("总累计") || text.contains("累计量") {
             let sym: String = {
                 if #available(iOS 16.0, *), text.contains("流量") && !text.contains("累计") {
                     return "water.waves"
@@ -1276,5 +1379,66 @@ struct PlantReadingIcon: View, Equatable {
             accent: spec.palette.color,
             size: size
         )
+    }
+}
+
+/// 独立观察 DataAnomalyStore 的首页/总览紧凑入口行，避免父级高频视图订阅无关更新
+struct HomeDataAnomalyFooterRow: View {
+    @ObservedObject private var anomalyStore = DataAnomalyStore.shared
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let plantID: String?
+    let action: () -> Void
+
+    var body: some View {
+        let count = anomalyStore.effectiveCount(forMonth: anomalyStore.currentMonthKey, plantID: plantID)
+        let ongoing = anomalyStore.ongoingCount(plantID: plantID, now: Date())
+        let countBadge = Text("本月 \(count) 份")
+            .font(.caption.weight(.semibold).monospacedDigit())
+            .foregroundStyle(ongoing > 0 ? C.dangerRed : (count > 0 ? C.warnOrange : C.sub))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                (ongoing > 0 ? C.dangerRed : (count > 0 ? C.warnOrange : C.sub)).opacity(0.12),
+                in: Capsule()
+            )
+        Button {
+            Haptics.selection()
+            action()
+        } label: {
+            HStack(spacing: 10) {
+                AdaptiveIconBadge(content: .symbol("waveform.path.ecg"), accent: ongoing > 0 ? C.dangerRed : C.barAccent, size: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("数据异常报告")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(C.text)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                    Text(ongoing > 0 ? "当前 \(ongoing) 项异常未恢复 · 自动追踪恢复时间" : "自动记录超标/恒值与恢复 · 按月存档")
+                        .font(.caption2)
+                        .foregroundStyle(ongoing > 0 ? C.dangerRed : C.sub)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                    if dynamicTypeSize.isAccessibilitySize {
+                        countBadge
+                            .padding(.top, 2)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if !dynamicTypeSize.isAccessibilitySize {
+                    countBadge
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(minHeight: 50)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("数据异常报告，本月 \(count) 份\(ongoing > 0 ? "，\(ongoing) 项未恢复" : "")")
     }
 }

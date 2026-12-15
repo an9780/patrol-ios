@@ -193,17 +193,28 @@ struct UserPickerScreen: View {
     private func load() async {
         guard !loading else { return }
         let cacheKey = "\(Net.server)|\(targetUnit)"
+        let diskKey = "unit_users_v1|\(targetUnit)"
         if let cached = Self.unitUsersCache[cacheKey], Date().timeIntervalSince(cached.savedAt) < 300 {
-            var seenIDs = Set(preselected.map(\.id))
-            var merged = preselected
-            for item in cached.users where seenIDs.insert(item.id).inserted {
-                merged.append(item)
-            }
-            users = merged
+            applyMergedUsers(cached.users)
             return
         }
-        loading = true
-        error = nil
+        var quiet = false
+        if let disk = await DiskSWRCache.shared.load(
+            [FormOption].self,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: diskKey,
+            freshTTL: 600,
+            maxStaleTTL: 7 * 86400
+        ), !disk.value.isEmpty {
+            applyMergedUsers(disk.value)
+            Self.unitUsersCache[cacheKey] = (disk.value, disk.savedAt)
+            if disk.isFresh { return }
+            quiet = true
+        }
+        if !quiet {
+            loading = true
+            error = nil
+        }
         defer { loading = false }
         do {
             let raw = try await Net.shared.query(
@@ -221,8 +232,6 @@ struct UserPickerScreen: View {
             guard let arr = resolved else {
                 throw APIError.message(Net.message(raw, fallback: "后台未返回人员列表"))
             }
-            var seenIDs = Set(preselected.map(\.id))
-            var merged = preselected
             var fetchedOptions: [FormOption] = []
             var fetchedSeen = Set<String>()
             var learnedPairs: [(id: String, name: String)] = []
@@ -237,19 +246,27 @@ struct UserPickerScreen: View {
                 if fetchedSeen.insert(id).inserted {
                     fetchedOptions.append(FormOption(id: id, name: display))
                 }
-                if seenIDs.insert(id).inserted {
-                    merged.append(FormOption(id: id, name: display))
-                }
             }
             // 一次性批量写入人员通讯录，彻底消除 for 循环内 O(N²) 拷贝与 N 次全局视图重绘
             UserDirectoryCache.shared.learn(pairs: learnedPairs)
             Self.unitUsersCache[cacheKey] = (fetchedOptions, Date())
-            users = merged
+            DiskSWRCache.shared.save(fetchedOptions, namespace: DiskSWRCache.currentNamespace(), key: diskKey)
+            applyMergedUsers(fetchedOptions)
+            error = nil
         } catch {
-            if !Task.isCancelled && !(error is CancellationError) {
+            if !Task.isCancelled && !(error is CancellationError) && (!quiet || users.count <= preselected.count) {
                 self.error = error.localizedDescription
             }
         }
+    }
+
+    private func applyMergedUsers(_ list: [FormOption]) {
+        var seenIDs = Set(preselected.map(\.id))
+        var merged = preselected
+        for item in list where seenIDs.insert(item.id).inserted {
+            merged.append(item)
+        }
+        users = merged
     }
 }
 
@@ -336,6 +353,11 @@ enum PatrolPhotoUploader {
             for await (draftID, err) in group {
                 if let err {
                     if firstError == nil { firstError = err }
+                    if err is APIError, case APIError.authenticationRequired = err {
+                        group.cancelAll()
+                    } else if Net.isUnconfirmedNetworkError(err) {
+                        group.cancelAll()
+                    }
                 } else {
                     succeededIDs.insert(draftID)
                     completedCount += 1
@@ -370,7 +392,7 @@ struct PhotoGrid: View {
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            LazyHStack(spacing: 8) {
                 ForEach(Array(photos.enumerated()), id: \.element.id) { idx, draft in
                     ZStack(alignment: .topTrailing) {
                         Button {

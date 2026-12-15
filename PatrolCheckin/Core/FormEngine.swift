@@ -22,7 +22,7 @@ struct FormField: Identifiable {
     var id: String { key }
 }
 
-struct FormOption: Identifiable, Hashable {
+struct FormOption: Identifiable, Hashable, Codable, Sendable {
     static func showsProcessItem(_ name: String) -> Bool {
         !name.contains("变压器") && !name.contains("變壓器")
     }
@@ -32,20 +32,26 @@ struct FormOption: Identifiable, Hashable {
     static func treeOptions(from data: Any, users: Bool) -> [FormOption] {
         let roots = Net.array(data, key: "result")
         var found = Set<String>()
-        func walk(_ nodes: [[String: Any]], depth: Int) -> [FormOption] {
-            guard depth < 32 else { return [] }
-            return nodes.flatMap { node -> [FormOption] in
+        var result: [FormOption] = []
+        result.reserveCapacity(64)
+        func walk(_ nodes: [[String: Any]], depth: Int) {
+            guard depth < 32 else { return }
+            for node in nodes {
                 let children = Net.array(node, key: "children")
                 let id = Net.str(node, "id")
                 let name = Net.str(node, "label")
                 let selectable = users ? Net.str(node, "type") == "U" : children.isEmpty
                 if selectable && !id.isEmpty && !name.isEmpty && found.insert(id).inserted {
-                    return [FormOption(id: id, name: name)]
+                    result.append(FormOption(id: id, name: name))
+                    continue
                 }
-                return walk(children, depth: depth + 1)
+                if !children.isEmpty {
+                    walk(children, depth: depth + 1)
+                }
             }
         }
-        return walk(roots.isEmpty ? Net.array(data) : roots, depth: 0)
+        walk(roots.isEmpty ? Net.array(data) : roots, depth: 0)
+        return result
     }
 }
 

@@ -66,24 +66,38 @@ struct PipelineEditableAsset: Identifiable {
         }
     }
 
+    static let coordinateKeys: Set<String> = ["SP_LGTD", "SP_LTTD", "EP_LGTD", "EP_LTTD", "LGTD", "LTTD"]
+
     let kind: Kind
     let table: String
     let objectID: String
     let attributes: [String: Any]
-    var id: String { "\(kind.rawValue)/\(table)/\(objectID)" }
-    var code: String { Net.str(attributes, kind == .line ? "PIPE_CODE" : "POINT_CODE") }
-    var road: String { Net.str(attributes, "ROAD_NAME") }
-    var name: String {
-        let name = Net.str(attributes, kind == .line ? "PIPE_NAME" : "POINT_NAME")
-        return name.isEmpty ? (code.isEmpty ? objectID : code) : name
-    }
+    let id: String
+    let code: String
+    let road: String
+    let name: String
+    let summaryLine: String
+    let highlightPairs: [(label: String, value: String)]
+    let searchIndex: String
 
-    /// Compact 1-line summary for asset list & map callout cards.
-    var summaryLine: String {
-        let keys = kind == .line
+    init(kind: Kind, table: String, objectID: String, attributes: [String: Any]) {
+        self.kind = kind
+        self.table = table
+        self.objectID = objectID
+        self.attributes = attributes
+        self.id = "\(kind.rawValue)/\(table)/\(objectID)"
+        let resolvedCode = Net.str(attributes, kind == .line ? "PIPE_CODE" : "POINT_CODE")
+        let resolvedRoad = Net.str(attributes, "ROAD_NAME")
+        let rawName = Net.str(attributes, kind == .line ? "PIPE_NAME" : "POINT_NAME")
+        let resolvedName = rawName.isEmpty ? (resolvedCode.isEmpty ? objectID : resolvedCode) : rawName
+        self.code = resolvedCode
+        self.road = resolvedRoad
+        self.name = resolvedName
+
+        let summaryKeys = kind == .line
             ? ["PIPE_METE", "PIPE_MATER", "PIPELENGTH", "ROAD_NAME"]
             : ["POINT_XZ", "ATTACHMENT", "DEPTH", "ROAD_NAME"]
-        let parts = keys.compactMap { key -> String? in
+        let summaryParts = summaryKeys.compactMap { key -> String? in
             let v = PlantReadingValue.clean(Net.str(attributes, key))
             guard !v.isEmpty else { return nil }
             switch key {
@@ -93,22 +107,24 @@ struct PipelineEditableAsset: Identifiable {
             default: return v
             }
         }
-        return parts.joined(separator: " · ")
-    }
+        self.summaryLine = summaryParts.joined(separator: " · ")
 
-    /// Non-empty key-value pairs for the interactive map callout card.
-    var highlightPairs: [(label: String, value: String)] {
-        let keys: [(String, String)] = kind == .line
+        let pairKeys: [(String, String)] = kind == .line
             ? [("PIPE_CODE", "编号"), ("PIPE_METE", "管径"), ("PIPE_MATER", "材质"),
                ("PIPELENGTH", "管长"), ("FLOWDIREC", "流向"), ("ROAD_NAME", "路名"),
                ("DMA_NAME", "分区"), ("BURIED_WAY", "埋设方式")]
             : [("POINT_CODE", "编号"), ("POINT_XZ", "性质"), ("ATTACHMENT", "附属物"),
                ("DEPTH", "埋深"), ("POINT_GG", "规格"), ("ROAD_NAME", "路名"),
                ("DMA", "分区"), ("DMGC", "地面高程")]
-        return keys.compactMap { key, label in
+        self.highlightPairs = pairKeys.compactMap { key, label in
             let v = PlantReadingValue.clean(Net.str(attributes, key))
             return v.isEmpty ? nil : (label, v)
         }
+        self.searchIndex = "\(resolvedName)\u{0001}\(resolvedCode)\u{0001}\(resolvedRoad)".lowercased()
+    }
+
+    func withUpdatedAttributes(_ merged: [String: Any]) -> PipelineEditableAsset {
+        PipelineEditableAsset(kind: kind, table: table, objectID: objectID, attributes: merged)
     }
 }
 
@@ -116,35 +132,81 @@ struct PipelineEditorScreen: View {
     let plant: String
     let assets: [PipelineEditableAsset]
     let onSaved: () -> Void
+    var onAssetPatched: ((_ assetID: String, _ merged: [String: Any], _ geometryChanged: Bool) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
-    @State private var kind = PipelineEditableAsset.Kind.line
+    @State private var kind: PipelineEditableAsset.Kind
+    @State private var lineAssets: [PipelineEditableAsset]
+    @State private var pointAssets: [PipelineEditableAsset]
+    @State private var matches: [PipelineEditableAsset]
     @State private var query = ""
     @State private var saved = Set<String>()
-    @State private var updatedAttributes: [String: [String: Any]] = [:]
     @State private var editingAsset: PipelineEditableAsset?
+    @State private var filterTask: Task<Void, Never>?
 
-    private var effectiveAssets: [PipelineEditableAsset] {
-        assets.map { item in
-            guard let updated = updatedAttributes[item.id] else { return item }
-            return PipelineEditableAsset(kind: item.kind, table: item.table, objectID: item.objectID, attributes: updated)
+    init(
+        plant: String,
+        assets: [PipelineEditableAsset],
+        onSaved: @escaping () -> Void,
+        onAssetPatched: ((_ assetID: String, _ merged: [String: Any], _ geometryChanged: Bool) -> Void)? = nil
+    ) {
+        self.plant = plant
+        self.assets = assets
+        self.onSaved = onSaved
+        self.onAssetPatched = onAssetPatched
+        var lines: [PipelineEditableAsset] = []
+        var points: [PipelineEditableAsset] = []
+        lines.reserveCapacity(assets.count / 2)
+        points.reserveCapacity(assets.count / 2)
+        for item in assets {
+            if item.kind == .line { lines.append(item) }
+            else { points.append(item) }
         }
+        let initialKind: PipelineEditableAsset.Kind = (lines.isEmpty && !points.isEmpty) ? .point : .line
+        _kind = State(initialValue: initialKind)
+        _lineAssets = State(initialValue: lines)
+        _pointAssets = State(initialValue: points)
+        _matches = State(initialValue: initialKind == .line ? lines : points)
     }
 
-    private func matchingAssets(in source: [PipelineEditableAsset]) -> [PipelineEditableAsset] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return source.filter {
-            $0.kind == kind && (q.isEmpty
-                || $0.name.localizedCaseInsensitiveContains(q)
-                || $0.code.localizedCaseInsensitiveContains(q)
-                || $0.road.localizedCaseInsensitiveContains(q))
+    private var activePool: [PipelineEditableAsset] {
+        kind == .line ? lineAssets : pointAssets
+    }
+
+    private func scheduleFilter(immediate: Bool) {
+        filterTask?.cancel()
+        let pool = activePool
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty {
+            matches = pool
+            return
+        }
+        if immediate || pool.count <= 120 {
+            matches = pool.filter { $0.searchIndex.contains(q) }
+            return
+        }
+        let searchKeys = pool.map(\.searchIndex)
+        filterTask = Task {
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            let matchedIndices: [Int] = await Task.detached(priority: .userInitiated) {
+                var out: [Int] = []
+                out.reserveCapacity(min(64, searchKeys.count))
+                for i in searchKeys.indices {
+                    if searchKeys[i].contains(q) {
+                        out.append(i)
+                    }
+                }
+                return out
+            }.value
+            guard !Task.isCancelled else { return }
+            let latestPool = activePool
+            matches = matchedIndices.compactMap { latestPool.indices.contains($0) ? latestPool[$0] : nil }
         }
     }
 
     var body: some View {
-        let currentAssets = effectiveAssets
-        let lineCount = currentAssets.reduce(0) { $0 + ($1.kind == .line ? 1 : 0) }
-        let pointCount = currentAssets.count - lineCount
-        let matches = matchingAssets(in: currentAssets)
+        let lineCount = lineAssets.count
+        let pointCount = pointAssets.count
         VStack(spacing: 0) {
             BlueHeader(title: "管网设施编辑", back: { dismiss() })
 
@@ -155,7 +217,10 @@ struct PipelineEditorScreen: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .onChange(of: kind) { _ in Haptics.selection() }
+                .onChange(of: kind) { _ in
+                    Haptics.selection()
+                    scheduleFilter(immediate: true)
+                }
 
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
@@ -165,6 +230,7 @@ struct PipelineEditorScreen: View {
                         .font(.system(size: 14.5))
                         .submitLabel(.search)
                         .disableAutocorrection(true)
+                        .onChange(of: query) { _ in scheduleFilter(immediate: false) }
                     if !query.isEmpty {
                         Button { query = "" } label: {
                             Image(systemName: "xmark.circle.fill")
@@ -257,18 +323,30 @@ struct PipelineEditorScreen: View {
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
+        .onDisappear {
+            filterTask?.cancel()
+            filterTask = nil
+        }
         .push(item: $editingAsset) { asset in
             PipelineAssetForm(plant: plant, asset: asset, onSaved: {
                 saved.insert(asset.id)
-                onSaved()
-            }, onAttributesSaved: { merged in
-                updatedAttributes[asset.id] = merged
+                if onAssetPatched == nil {
+                    onSaved()
+                }
+            }, onAttributesSaved: { merged, geometryChanged in
+                let updated = asset.withUpdatedAttributes(merged)
+                if asset.kind == .line {
+                    if let idx = lineAssets.firstIndex(where: { $0.id == asset.id }) {
+                        lineAssets[idx] = updated
+                    }
+                } else {
+                    if let idx = pointAssets.firstIndex(where: { $0.id == asset.id }) {
+                        pointAssets[idx] = updated
+                    }
+                }
+                scheduleFilter(immediate: true)
+                onAssetPatched?(asset.id, merged, geometryChanged)
             })
-        }
-        .onAppear {
-            if !assets.contains(where: { $0.kind == .line }) && assets.contains(where: { $0.kind == .point }) {
-                kind = .point
-            }
         }
     }
 }
@@ -279,7 +357,7 @@ struct PipelineAssetForm: View {
     let plant: String
     let asset: PipelineEditableAsset
     let onSaved: () -> Void
-    var onAttributesSaved: (([String: Any]) -> Void)? = nil
+    var onAttributesSaved: ((_ merged: [String: Any], _ geometryChanged: Bool) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var drafts: [String: String] = [:]
     @State private var saving = false
@@ -632,7 +710,8 @@ struct PipelineAssetForm: View {
             for (key, value) in normalizedEdits {
                 merged[key] = value
             }
-            onAttributesSaved?(merged)
+            let geometryChanged = normalizedEdits.keys.contains { PipelineEditableAsset.coordinateKeys.contains($0) }
+            onAttributesSaved?(merged, geometryChanged)
             dismiss()
             onSaved()
         } catch {

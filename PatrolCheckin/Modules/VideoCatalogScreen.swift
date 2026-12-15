@@ -7,9 +7,23 @@ import UIKit
 @MainActor
 final class CameraLiveURLPrefetcher {
     static let shared = CameraLiveURLPrefetcher()
-    private let cacheTTL: TimeInterval = 12
+
+    enum ConsumeResult {
+        case hit(url: URL, at: Date, fromCache: Bool)
+        case failed(Error)
+        case miss
+    }
+
+    private struct InFlightEntry {
+        let id: UUID
+        let speculative: Bool
+        let startedAt: Date
+        let task: Task<Result<(url: URL, at: Date), Error>, Never>
+    }
+
+    private let cacheTTL: TimeInterval = 6.0
     private var generation: UInt64 = 0
-    private var inFlight: [String: (id: UUID, task: Task<(url: URL, at: Date)?, Never>)] = [:]
+    private var inFlight: [String: InFlightEntry] = [:]
     private var cached: [String: (url: URL, at: Date)] = [:]
     private var claimedInFlightIDs: Set<UUID> = []
 
@@ -17,7 +31,7 @@ final class CameraLiveURLPrefetcher {
         "\(Net.server)|\(cameraID)"
     }
 
-    func prefetch(camera: GenericRow) {
+    func prefetch(camera: GenericRow, speculative: Bool = false) {
         let cameraID = Net.str(camera.raw, "cameraIndexCode")
         guard !cameraID.isEmpty else { return }
         let key = cacheKey(cameraID)
@@ -27,7 +41,8 @@ final class CameraLiveURLPrefetcher {
         let taskID = UUID()
         let gen = generation
         let ttl = cacheTTL
-        let task = Task<(url: URL, at: Date)?, Never> { [weak self] in
+        let startedAt = Date()
+        let task = Task<Result<(url: URL, at: Date), Error>, Never> { [weak self] in
             defer {
                 if self?.inFlight[key]?.id == taskID {
                     self?.inFlight.removeValue(forKey: key)
@@ -37,45 +52,66 @@ final class CameraLiveURLPrefetcher {
             do {
                 let response = try await Net.shared.queryJSON(
                     "SIPAIIS_Visual/work/camera/getCameraPreview.do",
-                    ["indexCode": cameraID, "type": "hikvision", "previewType": "rtsp"]
+                    ["indexCode": cameraID, "type": "hikvision", "previewType": "rtsp"],
+                    background: speculative,
+                    timeoutInterval: speculative ? 5.5 : 8.0,
+                    allowSpeculativeRelogin: !speculative,
+                    retryOnConnectionLost: !speculative
                 )
                 try Task.checkCancellation()
                 let address = try CameraStreamAddress.fromResponse(response, liveFallback: liveFallback)
-                guard CameraStreamAddress.isRTSP(address) else { return nil }
-                let fetchedAt = Date()
-                // Only cache if generation still matches and a consumer hasn't already claimed this single-use token
-                if let self, self.generation == gen, !self.claimedInFlightIDs.contains(taskID),
-                   Date().timeIntervalSince(fetchedAt) < ttl {
-                    self.cached[key] = (address, fetchedAt)
+                guard CameraStreamAddress.isRTSP(address) else {
+                    return .failure(APIError.message(CameraStreamAddress.incompatibleMessage(for: address)))
                 }
-                return (address, fetchedAt)
+                // Measure token freshness from request start so slow HTTP responses never stretch single-use TTL
+                if let self, self.generation == gen, !self.claimedInFlightIDs.contains(taskID),
+                   Date().timeIntervalSince(startedAt) < ttl {
+                    self.cached[key] = (address, startedAt)
+                }
+                return .success((address, startedAt))
             } catch {
-                return nil
+                return .failure(error)
             }
         }
-        inFlight[key] = (taskID, task)
+        inFlight[key] = InFlightEntry(id: taskID, speculative: speculative, startedAt: startedAt, task: task)
     }
 
-    func consume(cameraID: String) async -> (url: URL, at: Date)? {
-        guard !cameraID.isEmpty else { return nil }
+    func cancelSpeculativePrefetches(except cameraID: String? = nil) {
+        let keepKey = cameraID.flatMap { $0.isEmpty ? nil : cacheKey($0) }
+        for (key, entry) in inFlight where entry.speculative && key != keepKey {
+            entry.task.cancel()
+            inFlight.removeValue(forKey: key)
+        }
+    }
+
+    func consume(cameraID: String) async -> ConsumeResult {
+        guard !cameraID.isEmpty else { return .miss }
         let key = cacheKey(cameraID)
         if let hit = cached.removeValue(forKey: key), Date().timeIntervalSince(hit.at) < cacheTTL {
-            return hit
+            return .hit(url: hit.url, at: hit.at, fromCache: true)
         }
         if let entry = inFlight.removeValue(forKey: key) {
             claimedInFlightIDs.insert(entry.id)
             let gen = generation
-            let hit = await withTaskCancellationHandler {
+            let result = await withTaskCancellationHandler {
                 await entry.task.value
             } onCancel: {
                 entry.task.cancel()
             }
-            if let hit, generation == gen, Date().timeIntervalSince(hit.at) < cacheTTL {
-                cached.removeValue(forKey: key)
-                return hit
+            guard generation == gen else { return .miss }
+            switch result {
+            case .success(let hit):
+                if Date().timeIntervalSince(hit.at) < cacheTTL {
+                    cached.removeValue(forKey: key)
+                    return .hit(url: hit.url, at: hit.at, fromCache: entry.speculative)
+                }
+                return .miss
+            case .failure(let error):
+                if error is CancellationError { return .miss }
+                return .failed(error)
             }
         }
-        return nil
+        return .miss
     }
 
     func clear() {
@@ -95,6 +131,14 @@ enum CameraUserPreferences {
     private static let motionSensitivityKey = "com.patrol.checkin.camera.motionSensitivity"
     private static let motionAlertSoundKey = "com.patrol.checkin.camera.motionAlertSound"
     private static let motionAutoRecordClipKey = "com.patrol.checkin.camera.motionAutoRecordClip"
+    private static let softwareDecodeMapTTL: TimeInterval = 24 * 60 * 60
+
+    private static var cachedFavStorageKey = ""
+    private static var cachedFavKeys: Set<String> = []
+    private static var cachedRecentStorageKey = ""
+    private static var cachedRecentKeys: [String] = []
+    private static var cachedSoftStorageKey = ""
+    private static var cachedSoftDecodeMap: [String: TimeInterval] = [:]
 
     static var isMuted: Bool {
         get { UserDefaults.standard.bool(forKey: mutedKey) }
@@ -150,13 +194,77 @@ enum CameraUserPreferences {
         "com.patrol.checkin.recentCameras.\(Net.server).\(Net.shared.userid)"
     }
 
+    private static var softwareDecodeStorageKey: String {
+        "com.patrol.checkin.camera.softDecodeMap.\(Net.server).\(Net.shared.userid)"
+    }
+
+    private static var lastUnitStorageKey: String {
+        "com.patrol.checkin.camera.lastUnit.\(Net.server).\(Net.shared.userid)"
+    }
+
+    static var lastSelectedUnitID: String? {
+        get {
+            let val = UserDefaults.standard.string(forKey: lastUnitStorageKey)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return val.isEmpty ? nil : val
+        }
+        set {
+            let trimmed = newValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if trimmed.isEmpty {
+                UserDefaults.standard.removeObject(forKey: lastUnitStorageKey)
+            } else {
+                UserDefaults.standard.set(trimmed, forKey: lastUnitStorageKey)
+            }
+        }
+    }
+
     static func cameraKey(_ camera: GenericRow) -> String {
         let code = Net.str(camera.raw, "cameraIndexCode")
         return code.isEmpty ? camera.id : code
     }
 
+    private static func loadSoftDecodeMap() -> [String: TimeInterval] {
+        let sk = softwareDecodeStorageKey
+        if cachedSoftStorageKey == sk { return cachedSoftDecodeMap }
+        cachedSoftStorageKey = sk
+        let raw = UserDefaults.standard.dictionary(forKey: sk) as? [String: TimeInterval] ?? [:]
+        let cutoff = Date().timeIntervalSince1970 - softwareDecodeMapTTL
+        cachedSoftDecodeMap = raw.filter { $0.value >= cutoff }
+        return cachedSoftDecodeMap
+    }
+
+    /// Per-camera software-decode preference (24h TTL) so one H.265/problematic channel never poisons all other cameras.
+    static func prefersSoftwareDecode(for camera: GenericRow) -> Bool {
+        let key = cameraKey(camera)
+        guard !key.isEmpty else { return false }
+        let map = loadSoftDecodeMap()
+        guard let savedAt = map[key] else { return false }
+        return Date().timeIntervalSince1970 - savedAt < softwareDecodeMapTTL
+    }
+
+    static func setPrefersSoftwareDecode(_ enabled: Bool, for camera: GenericRow) {
+        let key = cameraKey(camera)
+        guard !key.isEmpty else { return }
+        var map = loadSoftDecodeMap()
+        let cutoff = Date().timeIntervalSince1970 - softwareDecodeMapTTL
+        map = map.filter { $0.value >= cutoff }
+        if enabled {
+            map[key] = Date().timeIntervalSince1970
+        } else {
+            map.removeValue(forKey: key)
+        }
+        cachedSoftStorageKey = softwareDecodeStorageKey
+        cachedSoftDecodeMap = map
+        UserDefaults.standard.set(map, forKey: softwareDecodeStorageKey)
+    }
+
     static func favoriteKeys() -> Set<String> {
-        Set(UserDefaults.standard.stringArray(forKey: favoriteStorageKey) ?? [])
+        let sk = favoriteStorageKey
+        if cachedFavStorageKey != sk {
+            cachedFavStorageKey = sk
+            cachedFavKeys = Set(UserDefaults.standard.stringArray(forKey: sk) ?? [])
+        }
+        return cachedFavKeys
     }
 
     static func isFavorite(_ camera: GenericRow) -> Bool {
@@ -175,12 +283,19 @@ enum CameraUserPreferences {
             set.insert(key)
             nowFavorite = true
         }
+        cachedFavStorageKey = favoriteStorageKey
+        cachedFavKeys = set
         UserDefaults.standard.set(Array(set), forKey: favoriteStorageKey)
         return nowFavorite
     }
 
     static func recentKeys() -> [String] {
-        UserDefaults.standard.stringArray(forKey: recentStorageKey) ?? []
+        let sk = recentStorageKey
+        if cachedRecentStorageKey != sk {
+            cachedRecentStorageKey = sk
+            cachedRecentKeys = UserDefaults.standard.stringArray(forKey: sk) ?? []
+        }
+        return cachedRecentKeys
     }
 
     static func recordRecent(_ camera: GenericRow) {
@@ -189,6 +304,8 @@ enum CameraUserPreferences {
         var list = recentKeys().filter { $0 != key }
         list.insert(key, at: 0)
         if list.count > 6 { list = Array(list.prefix(6)) }
+        cachedRecentStorageKey = recentStorageKey
+        cachedRecentKeys = list
         UserDefaults.standard.set(list, forKey: recentStorageKey)
     }
 
@@ -449,7 +566,7 @@ private struct CameraRowThumbnail: View {
 final class CameraReachabilityStore: ObservableObject {
     static let shared = CameraReachabilityStore()
 
-    private struct Entry {
+    private struct Entry: Codable {
         let isOnline: Bool
         let updatedAt: Date
     }
@@ -458,13 +575,18 @@ final class CameraReachabilityStore: ObservableObject {
     @Published private(set) var isProbing = false
     @Published private(set) var probedCount = 0
     @Published private(set) var totalProbeCount = 0
+    @Published private(set) var probingKeys: Set<String> = []
 
     private var entries: [String: Entry] = [:]
     private var inconclusiveUntil: [String: Date] = [:]
     private var activeProbeTask: Task<Void, Never>?
     private var activeProbeToken = UUID()
-    private let onlineTTL: TimeInterval = 6 * 60
-    private let offlineTTL: TimeInterval = 5 * 60
+    private var pendingExtraCameras: [GenericRow] = []
+    private var loadedNamespace = ""
+    private var persistTask: Task<Void, Never>?
+    private let onlineTTL: TimeInterval = 5 * 60
+    private let offlineTTL: TimeInterval = 3 * 60
+    private let swrDisplayTTL: TimeInterval = 24 * 60 * 60
     private let inconclusiveTTL: TimeInterval = 90
 
     private init() {}
@@ -475,13 +597,58 @@ final class CameraReachabilityStore: ObservableObject {
         return "\(Net.server)|\(key)"
     }
 
+    func hydrateFromDiskIfNeeded() {
+        let ns = DiskSWRCache.currentNamespace()
+        guard loadedNamespace != ns else { return }
+        loadedNamespace = ns
+        if let memHit = DiskSWRCache.shared.peekMemory([String: Entry].self, namespace: ns, key: "camera_reachability", freshTTL: swrDisplayTTL, maxStaleTTL: swrDisplayTTL) {
+            mergeHydrated(memHit.value)
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let hit = await DiskSWRCache.shared.load([String: Entry].self, namespace: ns, key: "camera_reachability", freshTTL: self.swrDisplayTTL, maxStaleTTL: self.swrDisplayTTL),
+               self.loadedNamespace == ns {
+                self.mergeHydrated(hit.value)
+            }
+        }
+    }
+
+    private func mergeHydrated(_ persisted: [String: Entry]) {
+        let now = Date()
+        var changed = false
+        for (k, v) in persisted where now.timeIntervalSince(v.updatedAt) < swrDisplayTTL {
+            if let existing = entries[k], existing.updatedAt >= v.updatedAt { continue }
+            entries[k] = v
+            changed = true
+        }
+        if changed { revision &+= 1 }
+    }
+
+    private func schedulePersist() {
+        persistTask?.cancel()
+        let ns = DiskSWRCache.currentNamespace()
+        let snapshot = entries
+        persistTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 600_000_000) } catch { return }
+            let cutoff = Date().addingTimeInterval(-swrDisplayTTL)
+            let pruned = snapshot.filter { $0.value.updatedAt >= cutoff }
+            DiskSWRCache.shared.save(pruned, namespace: ns, key: "camera_reachability")
+        }
+    }
+
+    func isProbing(_ camera: GenericRow) -> Bool {
+        guard isProbing else { return false }
+        let skey = storageKey(for: camera)
+        return !skey.isEmpty && probingKeys.contains(skey)
+    }
+
     func effectiveOnlineState(for camera: GenericRow) -> Bool? {
         let staticState = VideoCatalogScreen.resolveOnlineState(camera)
         if staticState == false { return false }
         let skey = storageKey(for: camera)
         if !skey.isEmpty, let entry = entries[skey] {
-            let ttl = entry.isOnline ? onlineTTL : offlineTTL
-            if Date().timeIntervalSince(entry.updatedAt) < ttl {
+            if Date().timeIntervalSince(entry.updatedAt) < swrDisplayTTL {
                 return entry.isOnline
             }
         }
@@ -494,6 +661,7 @@ final class CameraReachabilityStore: ObservableObject {
         guard !skey.isEmpty else { return false }
         let changed = entries[skey]?.isOnline != online
         entries[skey] = Entry(isOnline: online, updatedAt: Date())
+        schedulePersist()
         if changed && flushImmediately {
             revision &+= 1
         }
@@ -504,40 +672,71 @@ final class CameraReachabilityStore: ObservableObject {
         activeProbeTask?.cancel()
         activeProbeTask = nil
         activeProbeToken = UUID()
+        pendingExtraCameras.removeAll()
         if isProbing { isProbing = false }
+        if !probingKeys.isEmpty { probingKeys.removeAll() }
         if probedCount != 0 { probedCount = 0 }
         if totalProbeCount != 0 { totalProbeCount = 0 }
     }
 
-    func clear() {
+    func clear(clearDisk: Bool = true) {
         activeProbeTask?.cancel()
         activeProbeTask = nil
         activeProbeToken = UUID()
+        persistTask?.cancel()
+        persistTask = nil
+        pendingExtraCameras.removeAll()
         entries.removeAll()
         inconclusiveUntil.removeAll()
+        loadedNamespace = ""
+        if clearDisk {
+            DiskSWRCache.shared.remove(namespace: DiskSWRCache.currentNamespace(), key: "camera_reachability")
+        }
         if isProbing { isProbing = false }
+        if !probingKeys.isEmpty { probingKeys.removeAll() }
         if probedCount != 0 { probedCount = 0 }
         if totalProbeCount != 0 { totalProbeCount = 0 }
         revision &+= 1
     }
 
+    /// Used by pagination so appending page 2+ never cancels in-flight page 1 probes.
+    func probeAdditionalCameras(_ cameras: [GenericRow]) {
+        if isProbing {
+            pendingExtraCameras = cameras
+        } else {
+            probeCameras(cameras, force: false)
+        }
+    }
+
     func probeCameras(_ cameras: [GenericRow], force: Bool = false) {
         guard !ProcessInfo.processInfo.arguments.contains("--camera-playback-test") else { return }
+        hydrateFromDiskIfNeeded()
+        // Never fight an actively playing/resolving PiP stream for NVR sessions
+        let pip = FloatingCameraPIPManager.shared
+        if !force && pip.activeStream != nil && (pip.isPlaying || pip.isResolvingURL) {
+            pauseProbing()
+            return
+        }
         // Always cancel any stale probe from a previous unit/search even if the new list has 0 candidates
         activeProbeTask?.cancel()
         activeProbeTask = nil
+        pendingExtraCameras.removeAll()
         let token = UUID()
         activeProbeToken = token
 
-        let activePipCameraID = FloatingCameraPIPManager.shared.activeStream?.cameraID
+        let activePipCameraID = pip.activeStream?.cameraID
         let favs = CameraUserPreferences.favoriteKeys()
         let recents = Set(CameraUserPreferences.recentKeys())
+        var seenSKeys = Set<String>()
         let filtered = cameras.filter { cam in
-            if VideoCatalogScreen.resolveOnlineState(cam) == false { return false }
+            let staticState = VideoCatalogScreen.resolveOnlineState(cam)
+            if staticState == false { return false }
+            // Trust explicit real-time server online status unless user tapped "重测"
+            if !force && staticState == true { return false }
             let camKey = CameraUserPreferences.cameraKey(cam)
             if let activePipCameraID, !activePipCameraID.isEmpty, camKey == activePipCameraID { return false }
             let skey = storageKey(for: cam)
-            guard !skey.isEmpty else { return false }
+            guard !skey.isEmpty, seenSKeys.insert(skey).inserted else { return false }
             if !force, let entry = entries[skey] {
                 let ttl = entry.isOnline ? onlineTTL : offlineTTL
                 if Date().timeIntervalSince(entry.updatedAt) < ttl { return false }
@@ -547,36 +746,41 @@ final class CameraReachabilityStore: ObservableObject {
             }
             return true
         }
-        // Probe recently played / favorited / thumbnailed cameras first so playable channels jump to top quickly
+        // Probe recently played / favorited / thumbnailed / previously-online cameras first so playable channels jump to top fast
         let prioritized = filtered.sorted { a, b in
             let ka = CameraUserPreferences.cameraKey(a)
             let kb = CameraUserPreferences.cameraKey(b)
-            let pa = (favs.contains(ka) ? 4 : 0) + (recents.contains(ka) ? 2 : 0) + (CameraThumbnailCache.shared.cachedImage(for: a) != nil ? 1 : 0)
-            let pb = (favs.contains(kb) ? 4 : 0) + (recents.contains(kb) ? 2 : 0) + (CameraThumbnailCache.shared.cachedImage(for: b) != nil ? 1 : 0)
+            let sa = storageKey(for: a)
+            let sb = storageKey(for: b)
+            let pa = (favs.contains(ka) ? 8 : 0)
+                + (recents.contains(ka) ? 4 : 0)
+                + (entries[sa]?.isOnline == true ? 2 : 0)
+                + (CameraThumbnailCache.shared.cachedImage(for: a) != nil ? 1 : 0)
+            let pb = (favs.contains(kb) ? 8 : 0)
+                + (recents.contains(kb) ? 4 : 0)
+                + (entries[sb]?.isOnline == true ? 2 : 0)
+                + (CameraThumbnailCache.shared.cachedImage(for: b) != nil ? 1 : 0)
             return pa > pb
         }
         let candidates: [GenericRow] = Array(prioritized.prefix(60))
         guard !candidates.isEmpty else {
             isProbing = false
+            probingKeys.removeAll()
             probedCount = 0
             totalProbeCount = 0
             return
         }
-        let tasks: [(index: Int, code: String, camKey: String, fallback: URL?)] = candidates.enumerated().map { idx, cam in
+        let tasks: [(index: Int, code: String, camKey: String, skey: String, fallback: URL?)] = candidates.enumerated().map { idx, cam in
             let code = Net.str(cam.raw, "cameraIndexCode").trimmingCharacters(in: .whitespacesAndNewlines)
             let fallback = CameraStreamAddress.parse(Net.str(cam.raw, "url"))
-            return (idx, code, CameraUserPreferences.cameraKey(cam), fallback)
+            return (idx, code, CameraUserPreferences.cameraKey(cam), storageKey(for: cam), fallback)
         }
         isProbing = true
+        probingKeys = Set(tasks.map(\.skey))
         probedCount = 0
         totalProbeCount = tasks.count
         activeProbeTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            // 短暂礼让 400ms：若用户进列表后直接点击收藏/常用摄像头，不与刚点的通道抢海康 NVR 会话
-            if !force {
-                do { try await Task.sleep(nanoseconds: 400_000_000) } catch { return }
-                guard !Task.isCancelled && self.activeProbeToken == token else { return }
-            }
             var pendingChanges = false
             var lastFlush = Date()
             var completed = 0
@@ -586,27 +790,34 @@ final class CameraReachabilityStore: ObservableObject {
                 }
                 if self.activeProbeToken == token {
                     self.isProbing = false
+                    self.probingKeys.removeAll()
                     self.probedCount = 0
                     self.totalProbeCount = 0
+                    let extra = self.pendingExtraCameras
+                    self.pendingExtraCameras.removeAll()
+                    if !extra.isEmpty {
+                        self.probeCameras(extra, force: false)
+                    }
                 }
             }
-            let initialPipActive = FloatingCameraPIPManager.shared.activeStream != nil
-            let maxConcurrent = initialPipActive ? 1 : 2
+            let maxConcurrent = 5
             var nextIndex = 0
             await withTaskGroup(of: (Int, Bool?).self) { group in
-                func enqueueNext(activePipCameraID: String?, pipNow: Bool) {
+                func enqueueNext() {
+                    let livePip = FloatingCameraPIPManager.shared
+                    if !force && livePip.activeStream != nil && (livePip.isPlaying || livePip.isResolvingURL) {
+                        return
+                    }
+                    let activePipID = livePip.activeStream?.cameraID
                     while nextIndex < tasks.count {
                         let item = tasks[nextIndex]
                         nextIndex += 1
-                        if let activePipCameraID, activePipCameraID == item.camKey {
+                        if let activePipID, activePipID == item.camKey {
                             completed += 1
+                            self.probingKeys.remove(item.skey)
                             continue
                         }
                         group.addTask {
-                            if pipNow {
-                                try? await Task.sleep(nanoseconds: 220_000_000)
-                                if Task.isCancelled { return (item.index, nil) }
-                            }
                             let ok = await Self.probeSingle(code: item.code, liveFallback: item.fallback)
                             return (item.index, ok)
                         }
@@ -614,27 +825,29 @@ final class CameraReachabilityStore: ObservableObject {
                     }
                 }
                 for _ in 0..<min(maxConcurrent, tasks.count) {
-                    let livePip = FloatingCameraPIPManager.shared.activeStream
-                    enqueueNext(activePipCameraID: livePip?.cameraID, pipNow: livePip != nil)
+                    enqueueNext()
                 }
                 for await (idx, online) in group {
                     if Task.isCancelled || self.activeProbeToken != token { break }
                     completed += 1
-                    if let online, candidates.indices.contains(idx) {
-                        let skey = self.storageKey(for: candidates[idx])
-                        if !skey.isEmpty { self.inconclusiveUntil.removeValue(forKey: skey) }
-                        if self.mark(candidates[idx], online: online, flushImmediately: false) {
-                            pendingChanges = true
-                        }
-                    } else if candidates.indices.contains(idx) {
-                        let skey = self.storageKey(for: candidates[idx])
-                        if !skey.isEmpty {
+                    var discoveredOnline = false
+                    if candidates.indices.contains(idx) {
+                        let cam = candidates[idx]
+                        let skey = self.storageKey(for: cam)
+                        self.probingKeys.remove(skey)
+                        if let online {
+                            if !skey.isEmpty { self.inconclusiveUntil.removeValue(forKey: skey) }
+                            if self.mark(cam, online: online, flushImmediately: false) {
+                                pendingChanges = true
+                                if online { discoveredOnline = true }
+                            }
+                        } else if !skey.isEmpty {
                             self.inconclusiveUntil[skey] = Date().addingTimeInterval(self.inconclusiveTTL)
                         }
                     }
-                    // Batch UI re-sorts every ~1.2s (or on completion) to avoid rapid row-jumping jitter while browsing
                     let now = Date()
-                    if completed >= tasks.count || now.timeIntervalSince(lastFlush) >= 1.2 {
+                    // Flush quickly (~400ms) or immediately when an online camera is found so progress never appears stuck
+                    if completed >= tasks.count || discoveredOnline || now.timeIntervalSince(lastFlush) >= 0.4 {
                         self.probedCount = completed
                         if pendingChanges {
                             self.revision &+= 1
@@ -642,8 +855,7 @@ final class CameraReachabilityStore: ObservableObject {
                         }
                         lastFlush = now
                     }
-                    let livePip = FloatingCameraPIPManager.shared.activeStream
-                    enqueueNext(activePipCameraID: livePip?.cameraID, pipNow: livePip != nil)
+                    enqueueNext()
                 }
             }
         }
@@ -659,7 +871,10 @@ final class CameraReachabilityStore: ObservableObject {
                 let response = try await Net.shared.queryJSON(
                     "SIPAIIS_Visual/work/camera/getCameraPreview.do",
                     ["indexCode": code, "type": "hikvision", "previewType": "rtsp"],
-                    background: true
+                    background: true,
+                    timeoutInterval: 4.5,
+                    allowSpeculativeRelogin: false,
+                    retryOnConnectionLost: false
                 )
                 try Task.checkCancellation()
                 let address = try CameraStreamAddress.fromResponse(response, liveFallback: liveFallback)
@@ -667,9 +882,10 @@ final class CameraReachabilityStore: ObservableObject {
                 rtspURL = address
             } catch is CancellationError {
                 return nil
-            } catch is URLError {
-                return nil
             } catch {
+                if Net.isUnconfirmedNetworkError(error) {
+                    return nil
+                }
                 let msg = error.localizedDescription.lowercased()
                 let explicitOffline = ["离线", "不在线", "未启用", "已停用", "不存在", "禁用", "通道关闭", "未配置", "无此设备", "0x"]
                     .contains(where: { msg.contains($0) })
@@ -678,7 +894,7 @@ final class CameraReachabilityStore: ObservableObject {
         }
         // Lightweight DESCRIBE-only RTSP probe (zero video stream bandwidth / zero NVR session contention).
         // Do NOT cache the probed URL in CameraLiveURLPrefetcher so single-use openUrl tokens are never reused.
-        switch await RTSPStreamProber.probe(url: rtspURL) {
+        switch await RTSPStreamProber.probe(url: rtspURL, overallTimeout: 3.5) {
         case .online:
             return true
         case .offline:
@@ -811,12 +1027,16 @@ struct VideoCatalogScreen: View {
     private static var sharedCatalogCache: [String: (rows: [GenericRow], total: Int?, savedAt: Date)] = [:]
 
     @MainActor
-    static func clearSessionCaches() {
+    static func clearSessionCaches(clearDisk: Bool = true) {
         sharedCatalogCache.removeAll()
         CameraLiveURLPrefetcher.shared.clear()
-        CameraReachabilityStore.shared.clear()
-        CameraThumbnailCache.shared.clear()
-        CameraVLCLogStore.shared.reset()
+        CameraReachabilityStore.shared.clear(clearDisk: clearDisk)
+        if clearDisk {
+            CameraThumbnailCache.shared.clear()
+        } else {
+            CameraThumbnailCache.shared.clearMemoryOnly()
+        }
+        CameraVLCLogStore.shared.reset(capture: false)
         CameraVLCLogStore.shared.setCapturing(false)
     }
 
@@ -829,7 +1049,9 @@ struct VideoCatalogScreen: View {
     private func openCamera(_ camera: GenericRow) {
         FloatingCameraPIPManager.shared.dismiss()
         reachability.pauseProbing()
-        CameraLiveURLPrefetcher.shared.prefetch(camera: camera)
+        let code = Net.str(camera.raw, "cameraIndexCode")
+        CameraLiveURLPrefetcher.shared.cancelSpeculativePrefetches(except: code)
+        CameraLiveURLPrefetcher.shared.prefetch(camera: camera, speculative: false)
         CameraUserPreferences.recordRecent(camera)
         lastViewedCameraID = camera.id
         lastSessionUsedFullscreen = false
@@ -877,6 +1099,7 @@ struct VideoCatalogScreen: View {
                 trailing: visibleRows.count >= 2 ? AnyView(
                     Button {
                         Haptics.selection()
+                        reachability.pauseProbing()
                         showQuadWall = true
                     } label: {
                         HeaderGlassPill(subtlePillOnLegacy: true) {
@@ -940,7 +1163,7 @@ struct VideoCatalogScreen: View {
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 1.5)
                                                 .background((onlineState ? C.okGreen : C.sub).opacity(0.12), in: Capsule())
-                                            } else if reachability.isProbing {
+                                            } else if reachability.isProbing(camera) {
                                                 Text("检测中")
                                                     .font(.caption2.weight(.medium))
                                                     .lineLimit(1)
@@ -1064,7 +1287,12 @@ struct VideoCatalogScreen: View {
             .refreshable { await load(first: true, forceProbe: true) }
             .dismissKeyboardOnDrag()
             .onChange(of: selectedCamera == nil) { isClosed in
-                guard isClosed, lastSessionUsedFullscreen, let targetID = lastViewedCameraID else { return }
+                guard isClosed else { return }
+                loadLocalPrefs()
+                if !rows.isEmpty && scenePhase == .active && !showQuadWall {
+                    reachability.probeCameras(rows, force: false)
+                }
+                guard lastSessionUsedFullscreen, let targetID = lastViewedCameraID else { return }
                 lastSessionUsedFullscreen = false
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                     scrollProxy.scrollTo(targetID, anchor: .center)
@@ -1107,6 +1335,12 @@ struct VideoCatalogScreen: View {
             await load(first: true)
         }
         .onAppear {
+            reachability.hydrateFromDiskIfNeeded()
+            if selectedUnitID == nil,
+               let savedUnit = CameraUserPreferences.lastSelectedUnitID,
+               app.orgUnits.contains(where: { $0.id == savedUnit }) {
+                selectedUnitID = savedUnit
+            }
             loadLocalPrefs()
             CameraThumbnailCache.shared.preload(cameras: rows)
             if !rows.isEmpty && scenePhase == .active && selectedCamera == nil && !showQuadWall {
@@ -1196,6 +1430,7 @@ struct VideoCatalogScreen: View {
                         guard activeUnitID != node.id else { return }
                         Haptics.selection()
                         selectedUnitID = node.id
+                        CameraUserPreferences.lastSelectedUnitID = node.id
                     } label: {
                         HStack(spacing: 4) {
                             if node.isAggregate {
@@ -1270,6 +1505,40 @@ struct VideoCatalogScreen: View {
         let query: String
     }
 
+    private nonisolated static func decodeCatalogRows(from data: [[String: Any]], startOffset: Int, existing: [GenericRow]) -> [GenericRow] {
+        var results = existing
+        var idToIndex: [String: Int] = [:]
+        var codeToIndex: [String: Int] = [:]
+        for (i, r) in results.enumerated() {
+            idToIndex[r.id] = i
+            let c = Net.str(r.raw, "cameraIndexCode").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !c.isEmpty { codeToIndex[c] = i }
+        }
+        for (index, item) in data.enumerated() {
+            let base = GenericRow.from(item, index: startOffset + index)
+            let code = Net.str(item, "cameraIndexCode").trimmingCharacters(in: .whitespacesAndNewlines)
+            let row = (base.id.hasPrefix("row-") && !code.isEmpty)
+                ? GenericRow(id: code, title: base.title, subtitle: base.subtitle, status: base.status, raw: base.raw)
+                : base
+            // Collapse duplicate rows sharing the same cameraIndexCode, preferring an online/non-offline entry over stale active=0 duplicates
+            if !code.isEmpty, let existingIdx = codeToIndex[code] {
+                let existingState = VideoCatalogScreen.resolveOnlineState(results[existingIdx])
+                let nextState = VideoCatalogScreen.resolveOnlineState(row)
+                if existingState == false && nextState != false {
+                    results[existingIdx] = row
+                    idToIndex[row.id] = existingIdx
+                }
+                continue
+            }
+            if idToIndex[row.id] != nil { continue }
+            let insertIdx = results.count
+            results.append(row)
+            idToIndex[row.id] = insertIdx
+            if !code.isEmpty { codeToIndex[code] = insertIdx }
+        }
+        return results
+    }
+
     private func load(first: Bool, forceProbe: Bool = false) async {
         guard first || !busy else { return }
         let id = UUID()
@@ -1281,6 +1550,9 @@ struct VideoCatalogScreen: View {
         let unit = activeUnitID
         let search = first ? query.trimmingCharacters(in: .whitespacesAndNewlines) : loadedQuery
         let cacheKey = "\(unit)|\(search)"
+        let diskNamespace = DiskSWRCache.currentNamespace()
+        let diskKey = "video_catalog|\(cacheKey)"
+        var diskFresh = false
         if first && (unit != loadedUnit || search != loadedQuery) {
             // Invalidate loaded markers immediately so an interrupted A -> B -> A switch still refreshes properly
             loadedUnit = nil
@@ -1294,6 +1566,23 @@ struct VideoCatalogScreen: View {
                 totalCount = sharedHit.total
                 catalogCache[cacheKey] = sharedHit.rows
                 if let total = sharedHit.total { totalCache[cacheKey] = total }
+            } else if search.isEmpty,
+                      let rawHit = await DiskSWRCache.shared.loadRawData(namespace: diskNamespace, key: diskKey, maxStaleTTL: 24 * 60 * 60),
+                      let parsed = (try? JSONSerialization.jsonObject(with: rawHit.data)) as? [String: Any],
+                      let rawRows = parsed["rows"] as? [[String: Any]], !rawRows.isEmpty {
+                guard loadID == id else { return }
+                let hydrated = Self.decodeCatalogRows(from: rawRows, startOffset: 0, existing: [])
+                let savedTotal = parsed["total"] as? Int
+                rows = hydrated
+                totalCount = savedTotal
+                catalogCache[cacheKey] = hydrated
+                if let savedTotal { totalCache[cacheKey] = savedTotal }
+                Self.sharedCatalogCache[cacheKey] = (rows: hydrated, total: savedTotal, savedAt: rawHit.savedAt)
+                diskFresh = Date().timeIntervalSince(rawHit.savedAt) < 300
+                CameraThumbnailCache.shared.preload(cameras: hydrated)
+                if scenePhase == .active && selectedCamera == nil && !showQuadWall {
+                    reachability.probeCameras(hydrated, force: false)
+                }
             } else {
                 rows = []
                 totalCount = nil
@@ -1301,8 +1590,10 @@ struct VideoCatalogScreen: View {
             hasMore = false
         }
         let hasInstantCache = first && (!rows.isEmpty || (loadedUnit == unit && loadedQuery == search && error == nil))
-        if first && !forceProbe, let sharedHit = Self.sharedCatalogCache[cacheKey],
-           !sharedHit.rows.isEmpty, Date().timeIntervalSince(sharedHit.savedAt) < 45 {
+        if first && !forceProbe,
+           let sharedHit = Self.sharedCatalogCache[cacheKey],
+           !sharedHit.rows.isEmpty,
+           (Date().timeIntervalSince(sharedHit.savedAt) < 300 || diskFresh) {
             loadedUnit = unit
             loadedQuery = search
             page = 1
@@ -1323,20 +1614,15 @@ struct VideoCatalogScreen: View {
             let response = Net.dict(raw)
             guard response["rows"] != nil else { throw APIError.message("服务未返回摄像头列表") }
             let data = Net.array(response, key: "rows")
-            var results = first ? [] : rows
-            var seen = Set(results.map(\.id))
-            for (index, item) in data.enumerated() {
-                let base = GenericRow.from(item, index: (next - 1) * 30 + index)
-                let code = Net.str(item, "cameraIndexCode")
-                let row = (base.id.hasPrefix("row-") && !code.isEmpty)
-                    ? GenericRow(id: code, title: base.title, subtitle: base.subtitle, status: base.status, raw: base.raw)
-                    : base
-                if seen.insert(row.id).inserted { results.append(row) }
-            }
+            let results = Self.decodeCatalogRows(from: data, startOffset: (next - 1) * 30, existing: first ? [] : rows)
             rows = results
             CameraThumbnailCache.shared.preload(cameras: results)
             if scenePhase == .active && selectedCamera == nil && !showQuadWall {
-                reachability.probeCameras(results, force: forceProbe)
+                if first {
+                    reachability.probeCameras(results, force: forceProbe)
+                } else {
+                    reachability.probeAdditionalCameras(results)
+                }
             }
             loadedUnit = unit
             loadedQuery = search
@@ -1349,6 +1635,13 @@ struct VideoCatalogScreen: View {
                     if let oldest = Self.sharedCatalogCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key,
                        oldest != cacheKey {
                         Self.sharedCatalogCache.removeValue(forKey: oldest)
+                    }
+                }
+                if search.isEmpty && !results.isEmpty {
+                    var payload: [String: Any] = ["rows": results.map(\.raw)]
+                    if let total { payload["total"] = total }
+                    if let encoded = try? JSONSerialization.data(withJSONObject: payload) {
+                        DiskSWRCache.shared.saveRawData(encoded, namespace: diskNamespace, key: diskKey)
                     }
                 }
                 catalogCache[cacheKey] = results
@@ -1395,6 +1688,7 @@ private struct StreamSession: Equatable {
     let url: URL
     let profile: StreamProfile
     let isLive: Bool
+    let allowFastDecodeFallback: Bool
     let revision: UUID
 }
 
@@ -1406,7 +1700,7 @@ private final class CameraVLCLogStore: NSObject, VLCLibraryLogReceiverProtocol {
     private let lock = NSLock()
     private var installStarted = false
     private var installed = false
-    private var capturing = true
+    private var capturing = false
     private var lines: [String] = []
 
     func installIfNeeded() {
@@ -1445,15 +1739,15 @@ private final class CameraVLCLogStore: NSObject, VLCLibraryLogReceiverProtocol {
         }
     }
 
-    func reset() {
+    func reset(capture: Bool = false) {
         lock.lock()
         let wasInstalled = installed
-        capturing = true
+        capturing = capture
         lines.removeAll(keepingCapacity: true)
         lock.unlock()
         if wasInstalled {
             Self.vlcLogQueue.async {
-                VLCLibrary.shared().debugLogging = true
+                VLCLibrary.shared().debugLogging = capture
             }
         }
     }
@@ -2282,6 +2576,7 @@ struct CameraDetail: View {
 
     // 纯净 MP4 录制状态
     @State private var isRecordingVideo = false
+    @State private var isStartingRecording = false
     @State private var activeRecorder: CameraMP4Recorder? = nil
     @State private var recordingAttachEventID: String? = nil
     @State private var recordLoopTask: Task<Void, Never>? = nil
@@ -2794,7 +3089,7 @@ struct CameraDetail: View {
                 prefsInitialized = true
                 if !Self.isCameraUITest {
                     controller.isMuted = CameraUserPreferences.isMuted
-                    preferredProfile = CameraUserPreferences.preferHardwareDecode ? .rtspTCPHardware : .rtspTCPSoftware
+                    preferredProfile = CameraUserPreferences.prefersSoftwareDecode(for: activeRow) ? .rtspTCPSoftware : .rtspTCPHardware
                     fillFullscreen = CameraUserPreferences.fillFullscreen
                     motionSensitivity = CameraUserPreferences.motionSensitivity
                     motionAlertSound = CameraUserPreferences.motionAlertSound
@@ -3174,9 +3469,9 @@ struct CameraDetail: View {
                 guard let current = request, current.revision == revision else { return }
                 if let failure {
                     let receivedAnyData = !(detail?.contains("收包 0 B") ?? true)
-                    // Transparent 1x fresh-token retry if a prefetched single-use URL failed with 0 B before rendering
+                    // Transparent 1x fresh-token retry if a genuinely cached prefetched single-use URL failed with 0 B before rendering (even if gateway sent RTSP EOF/ended)
                     if !hasRenderedCurrentRequest,
-                       !isEnded,
+                       !(current.mode == .replay && isEnded),
                        !receivedAnyData,
                        currentRequestUsedPrefetch,
                        current.mode == .live {
@@ -3193,7 +3488,7 @@ struct CameraDetail: View {
                     }
                     if current.allowFallback,
                        !hasRenderedCurrentRequest,
-                       !isEnded,
+                       !(current.mode == .replay && isEnded),
                        receivedAnyData,
                        let host = lastStreamURL?.host,
                        host != "127.0.0.1", host != "localhost" {
@@ -3204,6 +3499,7 @@ struct CameraDetail: View {
                         error = nil
                         diagnostic = nil
                         preferredProfile = fallbackProfile
+                        CameraVLCLogStore.shared.reset(capture: true)
                         request = Request(mode: current.mode, start: current.start, end: current.end,
                                           profile: fallbackProfile, allowFallback: false)
                         return
@@ -3252,7 +3548,12 @@ struct CameraDetail: View {
                     }
                     if current.mode == .live && !Self.isCameraUITest {
                         CameraReachabilityStore.shared.mark(activeRow, online: true)
-                        CameraUserPreferences.preferHardwareDecode = (current.profile == .rtspTCPHardware)
+                        if current.profile == .rtspTCPHardware {
+                            CameraUserPreferences.setPrefersSoftwareDecode(false, for: activeRow)
+                        } else if !current.allowFallback {
+                            // Only remember per-camera software fallback when hardware decode failed and software recovered
+                            CameraUserPreferences.setPrefersSoftwareDecode(true, for: activeRow)
+                        }
                     }
                     if transitionPoster != nil {
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
@@ -4773,64 +5074,75 @@ struct CameraDetail: View {
     }
 
     private func startVideoRecording(autoStopAfter maxSeconds: Int? = nil, attachToEventID: String? = nil) {
-        guard !isRecordingVideo, playing else {
+        guard !isRecordingVideo, !isStartingRecording, playing else {
             if !playing { showBanner("请先等待画面播放后再开始录屏") }
             return
         }
-        let recorder = CameraMP4Recorder()
-        recorder.onEncoderFailure = { err in
-            guard self.activeRecorder === recorder else { return }
-            self.stopVideoRecording(silent: true, saveManualToPhotos: false)
-            self.showBanner("录屏中断：\(err.localizedDescription)")
-        }
-        do {
-            _ = try recorder.start(videoSize: controller.currentVideoSize)
-        } catch {
-            showBanner(error.localizedDescription)
-            return
-        }
-        Haptics.light()
-        activeRecorder = recorder
-        recordingAttachEventID = attachToEventID
-        isRecordingVideo = true
-        controller.telemetry.recordingSeconds = 0
-        let targetW = Int32(recorder.targetSize.width)
-        let targetH = Int32(recorder.targetSize.height)
+        isStartingRecording = true
+        let videoSize = controller.currentVideoSize
         let capSeconds = maxSeconds ?? 180
-        if attachToEventID == nil {
-            showBanner("开始纯净录屏（无水印 MP4）")
-        }
+        Task { @MainActor in
+            defer { isStartingRecording = false }
+            guard !isRecordingVideo, playing else { return }
+            let recorder = CameraMP4Recorder()
+            recorder.onEncoderFailure = { err in
+                guard self.activeRecorder === recorder else { return }
+                self.stopVideoRecording(silent: true, saveManualToPhotos: false)
+                self.showBanner("录屏中断：\(err.localizedDescription)")
+            }
+            do {
+                _ = try await recorder.startAsync(videoSize: videoSize)
+            } catch {
+                showBanner(error.localizedDescription)
+                return
+            }
+            guard playing && !isRecordingVideo else {
+                recorder.finish { _ in }
+                return
+            }
+            Haptics.light()
+            activeRecorder = recorder
+            recordingAttachEventID = attachToEventID
+            isRecordingVideo = true
+            controller.telemetry.recordingSeconds = 0
+            let targetW = Int32(recorder.targetSize.width)
+            let targetH = Int32(recorder.targetSize.height)
+            if attachToEventID == nil {
+                showBanner("开始纯净录屏（无水印 MP4）")
+            }
 
-        recordTimerTask?.cancel()
-        recordTimerTask = Task { @MainActor in
-            while !Task.isCancelled && isRecordingVideo {
-                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
-                guard !Task.isCancelled && isRecordingVideo else { return }
-                if controller.isPaused { continue }
-                controller.telemetry.recordingSeconds += 1
-                if controller.telemetry.recordingSeconds >= capSeconds {
-                    stopVideoRecording(silent: attachToEventID != nil)
-                    return
+            recordTimerTask?.cancel()
+            recordTimerTask = Task { @MainActor in
+                while !Task.isCancelled && isRecordingVideo {
+                    do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+                    guard !Task.isCancelled && isRecordingVideo else { return }
+                    if controller.isPaused { continue }
+                    controller.telemetry.recordingSeconds += 1
+                    if controller.telemetry.recordingSeconds >= capSeconds {
+                        stopVideoRecording(silent: attachToEventID != nil)
+                        return
+                    }
                 }
             }
-        }
 
-        recordLoopTask?.cancel()
-        recordLoopTask = Task { @MainActor in
-            let minFrameInterval: CFTimeInterval = 0.10
-            while !Task.isCancelled && isRecordingVideo {
-                guard let currentRecorder = activeRecorder, currentRecorder.isActive else { return }
-                if controller.isPaused {
-                    do { try await Task.sleep(nanoseconds: 120_000_000) } catch { return }
-                    continue
+            recordLoopTask?.cancel()
+            recordLoopTask = Task { @MainActor in
+                let minFrameInterval: CFTimeInterval = 0.10
+                while !Task.isCancelled && isRecordingVideo {
+                    guard let currentRecorder = activeRecorder, currentRecorder.isActive else { return }
+                    if controller.isPaused {
+                        do { try await Task.sleep(nanoseconds: 120_000_000) } catch { return }
+                        continue
+                    }
+                    let tickStart = CACurrentMediaTime()
+                    if currentRecorder.canAcceptFrame,
+                       let img = await controller.captureFrameAsync(width: targetW, height: targetH) {
+                        currentRecorder.append(image: img, capturedAt: CACurrentMediaTime())
+                    }
+                    let elapsed = CACurrentMediaTime() - tickStart
+                    let remaining = max(0.015, minFrameInterval - elapsed)
+                    do { try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) } catch { return }
                 }
-                let tickStart = CACurrentMediaTime()
-                if let img = await controller.captureFrameAsync(width: targetW, height: targetH) {
-                    currentRecorder.append(image: img, capturedAt: CACurrentMediaTime())
-                }
-                let elapsed = CACurrentMediaTime() - tickStart
-                let remaining = max(0.015, minFrameInterval - elapsed)
-                do { try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) } catch { return }
             }
         }
     }
@@ -5332,11 +5644,13 @@ struct CameraDetail: View {
         adjacentPrefetchTask = Task { @MainActor in
             do { try await Task.sleep(nanoseconds: 1_200_000_000) } catch { return }
             guard playing && mode == .live else { return }
-            if nextCamera.id != activeRow.id {
-                CameraLiveURLPrefetcher.shared.prefetch(camera: nextCamera)
+            if nextCamera.id != activeRow.id,
+               CameraReachabilityStore.shared.effectiveOnlineState(for: nextCamera) != false {
+                CameraLiveURLPrefetcher.shared.prefetch(camera: nextCamera, speculative: true)
             }
-            if prevCamera.id != activeRow.id && prevCamera.id != nextCamera.id {
-                CameraLiveURLPrefetcher.shared.prefetch(camera: prevCamera)
+            if prevCamera.id != activeRow.id && prevCamera.id != nextCamera.id,
+               CameraReachabilityStore.shared.effectiveOnlineState(for: prevCamera) != false {
+                CameraLiveURLPrefetcher.shared.prefetch(camera: prevCamera, speculative: true)
             }
         }
     }
@@ -5927,7 +6241,8 @@ struct CameraDetail: View {
                 controller.telemetry.tourCountdown = interval
             }
         }
-        CameraLiveURLPrefetcher.shared.prefetch(camera: target)
+        CameraLiveURLPrefetcher.shared.cancelSpeculativePrefetches(except: Net.str(target.raw, "cameraIndexCode"))
+        CameraLiveURLPrefetcher.shared.prefetch(camera: target, speculative: false)
         let targetPoster = Self.isCameraUITest ? nil : CameraThumbnailCache.shared.cachedImage(for: target)
         reset(keepPoster: targetPoster != nil)
         transitionPoster = targetPoster
@@ -5936,6 +6251,9 @@ struct CameraDetail: View {
         lastStreamURL = nil
         lastStreamURLFetchedAt = nil
         currentRow = target
+        if !Self.isCameraUITest {
+            preferredProfile = CameraUserPreferences.prefersSoftwareDecode(for: target) ? .rtspTCPSoftware : .rtspTCPHardware
+        }
         onCameraContextChanged?(target.id, isFullscreen)
         isCurrentFavorite = CameraUserPreferences.isFavorite(target)
         showBanner(isAutoTour ? "轮巡切换：\(target.title)" : "切换至 \(target.title)")
@@ -5981,24 +6299,50 @@ struct CameraDetail: View {
         let targetRow = activeRow
         let cameraID = Net.str(targetRow.raw, "cameraIndexCode")
         let liveFallback = request.mode == .live ? CameraStreamAddress.parse(Net.str(targetRow.raw, "url")) : nil
+        CameraLiveURLPrefetcher.shared.cancelSpeculativePrefetches(except: cameraID)
         do {
             let address: URL
             let fetchedAt: Date
             var usedPrefetch = false
+            var prefetchFailedErr: Error? = nil
+            var prefetchedHit: (url: URL, at: Date, fromCache: Bool)? = nil
             if request.mode == .live,
                let cached = prefetchedLiveURL,
                let cachedAt = prefetchedLiveAt,
-               Date().timeIntervalSince(cachedAt) < 12 {
+               Date().timeIntervalSince(cachedAt) < 6 {
                 prefetchedLiveURL = nil
                 prefetchedLiveAt = nil
-                address = cached
-                fetchedAt = cachedAt
-                usedPrefetch = true
-            } else if request.mode == .live,
-                      let prefetched = await CameraLiveURLPrefetcher.shared.consume(cameraID: cameraID) {
-                address = prefetched.url
-                fetchedAt = prefetched.at
-                usedPrefetch = true
+                prefetchedHit = (cached, cachedAt, true)
+            } else if request.mode == .live, !cameraID.isEmpty {
+                switch await CameraLiveURLPrefetcher.shared.consume(cameraID: cameraID) {
+                case .hit(let url, let at, let fromCache):
+                    prefetchedHit = (url, at, fromCache)
+                case .failed(let err):
+                    prefetchFailedErr = err
+                case .miss:
+                    break
+                }
+            }
+            if let hit = prefetchedHit {
+                address = hit.url
+                fetchedAt = hit.at
+                usedPrefetch = hit.fromCache
+            } else if let prefetchFailedErr {
+                let msg = prefetchFailedErr.localizedDescription
+                let retryable = msg.contains("繁忙") || msg.contains("超时")
+                if !retryable {
+                    throw prefetchFailedErr
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                try Task.checkCancellation()
+                guard self.request == request else { return }
+                let response = try await Net.shared.queryJSON(
+                    "SIPAIIS_Visual/work/camera/getCameraPreview.do",
+                    ["indexCode": cameraID, "type": "hikvision", "previewType": "rtsp"],
+                    timeoutInterval: 8.0
+                )
+                address = try CameraStreamAddress.fromResponse(response, liveFallback: liveFallback)
+                fetchedAt = Date()
             } else if cameraID.isEmpty {
                 guard let liveFallback else { throw APIError.message("此摄像头缺少预览编号") }
                 address = liveFallback
@@ -6016,18 +6360,21 @@ struct CameraDetail: View {
                 var lastErr: Error?
                 for attempt in 1...maxAttempts {
                     do {
-                        let response = try await Net.shared.queryJSON("SIPAIIS_Visual/work/camera/\(endpoint).do", fields)
+                        let response = try await Net.shared.queryJSON(
+                            "SIPAIIS_Visual/work/camera/\(endpoint).do",
+                            fields,
+                            timeoutInterval: request.mode == .live ? 8.0 : 12.0
+                        )
                         resolved = try CameraStreamAddress.fromResponse(response, liveFallback: liveFallback)
                         break
                     } catch {
                         lastErr = error
                         let retryable = attempt < maxAttempts
                             && !(error is CancellationError)
-                            && (error.localizedDescription.contains("未返回可播放地址")
-                                || error.localizedDescription.contains("繁忙")
+                            && (error.localizedDescription.contains("繁忙")
                                 || error.localizedDescription.contains("超时"))
                         if retryable {
-                            try? await Task.sleep(nanoseconds: 350_000_000)
+                            try? await Task.sleep(nanoseconds: 250_000_000)
                             try Task.checkCancellation()
                             guard self.request == request else { return }
                             continue
@@ -6050,7 +6397,13 @@ struct CameraDetail: View {
             lastStreamURL = address
             lastStreamURLFetchedAt = fetchedAt
             currentRequestUsedPrefetch = usedPrefetch
-            session = StreamSession(url: address, profile: request.profile, isLive: request.mode == .live, revision: request.revision)
+            session = StreamSession(
+                url: address,
+                profile: request.profile,
+                isLive: request.mode == .live,
+                allowFastDecodeFallback: request.allowFallback,
+                revision: request.revision
+            )
             syncAudioSession()
         } catch {
             if !Task.isCancelled, self.request == request {
@@ -6725,6 +7078,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         private var activeQueue: DispatchQueue?
         private var timeoutTask: Task<Void, Never>?
         private var pictureConfirmed = false
+        private var firstBytesReceivedAt: Date?
         private var receivedBytes = 0
         private var decodedFrames = 0
         private var displayedFrames = 0
@@ -6988,6 +7342,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             let revision = session.revision
             activeRevision = revision
             pictureConfirmed = false
+            firstBytesReceivedAt = nil
             receivedBytes = 0
             decodedFrames = 0
             displayedFrames = 0
@@ -7026,6 +7381,8 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             let playerQueue = DispatchQueue(label: "com.patrol.checkin.camera-player.run.\(revision.uuidString.prefix(8))", qos: .userInitiated)
             activeQueue = playerQueue
 
+            CameraVLCLogStore.shared.setCapturing(!session.allowFastDecodeFallback)
+
             Self.setupQueue.async { [weak self] in
                 guard !stopFlag.isStopped else { return }
                 CameraVLCLogStore.shared.installIfNeeded()
@@ -7033,18 +7390,21 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 let media = VLCMedia(url: session.url)
                 media.addOption(":rtsp-tcp")
                 media.addOption(":no-rtsp-mcast")
-                media.addOption(":network-caching=\(session.isLive ? 280 : 520)")
+                media.addOption(":network-caching=\(session.isLive ? 200 : 320)")
                 media.addOption(":rtsp-frame-buffer-size=1000000")
+                media.addOption(":avcodec-fast")
                 if session.isLive {
-                    media.addOption(":live-caching=280")
-                    media.addOption(":avcodec-fast")
                     media.addOption(":drop-late-frames")
-                    media.addOption(":clock-jitter=0")
-                    media.addOption(":clock-synchro=0")
+                    media.addOption(":clock-jitter=500")
+                } else {
+                    media.addOption(":clock-jitter=300")
                 }
                 if session.profile == .rtspTCPSoftware {
+                    // MobileVLCKit 3.7.5 (libVLC 3.0.21) requires :no-videotoolbox to truly disable VideoToolbox
+                    media.addOption(":no-videotoolbox")
                     media.addOption(":avcodec-hw=none")
-                    media.addOption(":avcodec-threads=4")
+                    media.addOption(":avcodec-threads=2")
+                    media.addOption(":avcodec-skiploopfilter=1")
                 }
                 Task { @MainActor [weak self] in
                     guard let self, self.activeRevision == revision, !stopFlag.isStopped else {
@@ -7070,7 +7430,10 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 }
             }
 
-            let timeoutSeconds: UInt64 = session.profile == .rtspTCPSoftware ? 18 : 15
+            let timeoutSeconds: UInt64 = {
+                if !session.isLive { return 12 }
+                return session.allowFastDecodeFallback ? 8 : 11
+            }()
             timeoutTask = Task { @MainActor [weak self] in
                 do { try await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000) } catch { return }
                 guard let self, self.activeRevision == revision else { return }
@@ -7138,6 +7501,18 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                     self.decodedFrames = max(self.decodedFrames, decoded)
                     self.displayedFrames = max(self.displayedFrames, displayedCount)
                     self.trackCount = max(self.trackCount, tracks)
+                    if !self.pictureConfirmed {
+                        if self.receivedBytes >= 65_536 && self.firstBytesReceivedAt == nil {
+                            self.firstBytesReceivedAt = now
+                        }
+                        if let firstAt = self.firstBytesReceivedAt,
+                           self.currentSession?.allowFastDecodeFallback == true,
+                           self.decodedFrames == 0 && self.displayedFrames == 0,
+                           now.timeIntervalSince(firstAt) >= 3.0 {
+                            self.failPlayback(revision: revision, message: "解码器未输出画面，正在切换解码模式…")
+                            return
+                        }
+                    }
                     if videoSize.width.isFinite && videoSize.height.isFinite && videoSize.width > 1 && videoSize.height > 1 && self.naturalVideoSize != videoSize {
                         self.naturalVideoSize = videoSize
                         self.containerSurface?.setFillScreen(self.fillScreen, fillPreference: self.fillPreference, isFullscreen: self.isFullscreen, videoSize: videoSize)
@@ -8773,6 +9148,9 @@ private struct QuadCameraWallScreen: View {
     }
 
     private func openCameraDetail(_ camera: GenericRow) {
+        // Immediately stop all 4 quad streams & prefetch target RTSP URL in parallel with portrait rotation
+        CameraLiveURLPrefetcher.shared.cancelSpeculativePrefetches(except: Net.str(camera.raw, "cameraIndexCode"))
+        CameraLiveURLPrefetcher.shared.prefetch(camera: camera, speculative: false)
         performDismissWithPortraitSettle {
             onOpenDetail(camera)
         }
@@ -9135,6 +9513,11 @@ private struct QuadSlotPlayerContainer: View {
                 guard rev == playRevision else { return }
                 hasRenderedInAttempt = true
                 CameraReachabilityStore.shared.mark(camera, online: true)
+                if useSoftwareFallback {
+                    CameraUserPreferences.setPrefersSoftwareDecode(true, for: camera)
+                } else {
+                    CameraUserPreferences.setPrefersSoftwareDecode(false, for: camera)
+                }
                 onStatusChanged(.playing(resolution: res, bitrate: rate))
             },
             onThumbnailCaptured: { rev, snapshot in
@@ -9180,14 +9563,23 @@ private struct QuadSlotPlayerContainer: View {
                 onStatusChanged(.empty)
                 return
             }
-            useSoftwareFallback = false
+            if !allowOfflineProbe && CameraReachabilityStore.shared.effectiveOnlineState(for: camera) == false {
+                boundStream = nil
+                hasRenderedInAttempt = false
+                onStatusChanged(.failed("该点位当前离线"))
+                return
+            }
+            useSoftwareFallback = CameraUserPreferences.prefersSoftwareDecode(for: camera)
             hasRenderedInAttempt = false
             boundStream = nil
             onStatusChanged(.connecting)
-            // Lightly stagger NVR RTSP handshakes during 4-up batch loads without sluggish delay
+            // Stagger NVR RTSP handshakes 2-by-2 during 4-up batch loads to prevent NVR burst throttling
             if staggered && slotIndex > 0 {
-                do { try await Task.sleep(nanoseconds: UInt64(slotIndex) * 100_000_000) } catch { return }
-                guard !Task.isCancelled else { return }
+                let staggerMs: UInt64 = [0, 200, 750, 950][min(slotIndex, 3)]
+                if staggerMs > 0 {
+                    do { try await Task.sleep(nanoseconds: staggerMs * 1_000_000) } catch { return }
+                    guard !Task.isCancelled else { return }
+                }
             }
             await fetchStreamURL(expectedCameraID: camera.id, expectedRevision: revision)
         }
@@ -9202,8 +9594,22 @@ private struct QuadSlotPlayerContainer: View {
         let fallback = CameraStreamAddress.parse(Net.str(camera.raw, "url"))
         do {
             let url: URL
-            if let prefetched = await CameraLiveURLPrefetcher.shared.consume(cameraID: code) {
-                url = prefetched.url
+            var prefetchedHit: URL? = nil
+            var prefetchErr: Error? = nil
+            if !code.isEmpty {
+                switch await CameraLiveURLPrefetcher.shared.consume(cameraID: code) {
+                case .hit(let hitURL, _, _):
+                    prefetchedHit = hitURL
+                case .failed(let err):
+                    prefetchErr = err
+                case .miss:
+                    break
+                }
+            }
+            if let prefetchedHit {
+                url = prefetchedHit
+            } else if let prefetchErr {
+                throw prefetchErr
             } else if code.isEmpty {
                 guard let fallback else { throw APIError.message("缺少预览编号") }
                 url = fallback
@@ -9214,7 +9620,8 @@ private struct QuadSlotPlayerContainer: View {
                     do {
                         let response = try await Net.shared.queryJSON(
                             "SIPAIIS_Visual/work/camera/getCameraPreview.do",
-                            ["indexCode": code, "type": "hikvision", "previewType": "rtsp"]
+                            ["indexCode": code, "type": "hikvision", "previewType": "rtsp"],
+                            timeoutInterval: 6.5
                         )
                         resolved = try CameraStreamAddress.fromResponse(response, liveFallback: fallback)
                         break
@@ -9560,6 +9967,7 @@ private struct QuadSlotVLCView: UIViewRepresentable {
         private var activeQueue: DispatchQueue?
         private var timeoutTask: Task<Void, Never>?
         private var pictureConfirmed = false
+        private var firstBytesReceivedAt: Date?
         private var currentMuted = true
         private var receivedBytes = 0
         private var lastBytes = 0
@@ -9595,6 +10003,7 @@ private struct QuadSlotVLCView: UIViewRepresentable {
         private func start(url: URL, revision: UUID, softwareDecode: Bool) {
             guard let host = hostView else { return }
             pictureConfirmed = false
+            firstBytesReceivedAt = nil
             receivedBytes = 0
             lastBytes = 0
             lastDate = nil
@@ -9624,15 +10033,15 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                 let media = VLCMedia(url: url)
                 media.addOption(":rtsp-tcp")
                 media.addOption(":no-rtsp-mcast")
-                media.addOption(":network-caching=300")
-                media.addOption(":live-caching=300")
+                media.addOption(":network-caching=220")
                 media.addOption(":rtsp-frame-buffer-size=800000")
                 media.addOption(":avcodec-fast")
                 media.addOption(":avcodec-threads=2")
+                media.addOption(":avcodec-skiploopfilter=1")
                 media.addOption(":drop-late-frames")
-                media.addOption(":clock-jitter=0")
-                media.addOption(":clock-synchro=0")
+                media.addOption(":clock-jitter=500")
                 if softwareDecode {
+                    media.addOption(":no-videotoolbox")
                     media.addOption(":avcodec-hw=none")
                 }
                 Task { @MainActor [weak self] in
@@ -9660,7 +10069,7 @@ private struct QuadSlotVLCView: UIViewRepresentable {
             }
 
             timeoutTask = Task { @MainActor [weak self] in
-                do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: 8_500_000_000) } catch { return }
                 guard let self, self.activeRevision == revision, !self.pictureConfirmed else { return }
                 let bytesSeen = self.receivedBytes
                 self.stopActive()
@@ -9685,6 +10094,20 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                 Task { @MainActor [weak self] in
                     guard let self, self.activeRevision == revision, !flag.isStopped else { return }
                     self.receivedBytes = max(self.receivedBytes, bytes)
+                    if !self.pictureConfirmed {
+                        if self.receivedBytes >= 65_536 && self.firstBytesReceivedAt == nil {
+                            self.firstBytesReceivedAt = now
+                        }
+                        if !self.activeSoftware,
+                           let firstAt = self.firstBytesReceivedAt,
+                           decoded == 0 && !displayed,
+                           now.timeIntervalSince(firstAt) >= 3.0 {
+                            let bytesSeen = self.receivedBytes
+                            self.stopActive()
+                            self.onFailure?(revision, "正在切换解码模式…", bytesSeen)
+                            return
+                        }
+                    }
                     if let actualMuted, actualMuted != self.currentMuted {
                         self.setMuted(self.currentMuted)
                     }

@@ -182,22 +182,22 @@ private final class DownloadWaiterReleaseFlag: @unchecked Sendable {
 
 private final class URLTaskRegistry: @unchecked Sendable {
     private let lock = NSLock()
-    private var tasks: [String: (token: UUID, task: URLSessionDownloadTask)] = [:]
+    private var tasks: [String: (token: UUID, task: URLSessionTask)] = [:]
 
-    func set(_ task: URLSessionDownloadTask, forKey key: String, token: UUID) {
+    func set(_ task: URLSessionTask, forKey key: String, token: UUID) {
         lock.lock()
         tasks[key] = (token: token, task: task)
         lock.unlock()
     }
 
-    func get(forKey key: String) -> URLSessionDownloadTask? {
+    func get(forKey key: String) -> URLSessionTask? {
         lock.lock()
         let task = tasks[key]?.task
         lock.unlock()
         return task
     }
 
-    func remove(forKey key: String, token: UUID? = nil) -> URLSessionDownloadTask? {
+    func remove(forKey key: String, token: UUID? = nil) -> URLSessionTask? {
         lock.lock()
         defer { lock.unlock() }
         guard let entry = tasks[key] else { return nil }
@@ -206,7 +206,7 @@ private final class URLTaskRegistry: @unchecked Sendable {
         return entry.task
     }
 
-    func removeAll() -> [URLSessionDownloadTask] {
+    func removeAll() -> [URLSessionTask] {
         lock.lock()
         let all = tasks.values.map(\.task)
         tasks.removeAll()
@@ -223,46 +223,82 @@ final class AttachmentMediaCache: ObservableObject {
 
     /// 按 key 精准推送的下载进度流，彻底避免全局 @Published 字典每 4% 触发全屏无关列表重绘
     let progressDidChange = PassthroughSubject<(key: String, ratio: Double?), Never>()
+    /// 流式渐进解码（EXIF 首包 64KB 缩略图 / Progressive JPEG 扫描帧）按 key 精准推送
+    let progressivePreviewDidChange = PassthroughSubject<(key: String, image: UIImage), Never>()
     private(set) var progressByKey: [String: Double] = [:]
+
+    private final class InFlightDownloadEntry {
+        let token: UUID
+        let task: Task<URL, Error>
+        var waiters: [UUID: (priority: Float, continuation: CheckedContinuation<URL, Error>)] = [:]
+        var isFinished = false
+
+        init(token: UUID, task: Task<URL, Error>) {
+            self.token = token
+            self.task = task
+        }
+    }
+
+    private struct QueuedDownloadWaiter {
+        let id: UUID
+        let key: String
+        let priority: Float
+        /// 返回值：true 表示正常占用了后台并发槽，false 表示已被高优提权直通（释放时绝不扣减 activeBackgroundDownloads）
+        let continuation: CheckedContinuation<Bool, Error>
+    }
 
     private let cacheDirectory: URL
     private let thumbDirectory: URL
     private let maxDiskBytes: Int64
     private let thumbCache = NSCache<NSString, UIImage>()
+    private let previewCache = NSCache<NSString, UIImage>()
     private let fullCache = NSCache<NSString, UIImage>()
 
+    /// 有界并发解码队列，防止 9~20 张热缓存同屏解码打满 Swift 全局协作线程池
+    nonisolated private static let decodeQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.patrol.checkin.imageDecode"
+        q.maxConcurrentOperationCount = 4
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+
     private var cacheGeneration: UInt64 = 0
-    private var inFlightDownloads: [String: Task<URL, Error>] = [:]
-    private var inFlightTokens: [String: UUID] = [:]
-    private var activeDownloadRefCounts: [String: Int] = [:]
+    private var inFlightEntries: [String: InFlightDownloadEntry] = [:]
     private var desiredPriorityByKey: [String: Float] = [:]
     private var lastPublishedProgress: [String: Double] = [:]
     private var lastTouchByKey: [String: Date] = [:]
     private var pinnedFolderRefCounts: [String: Int] = [:]
+    private static let pinnedFoldersDefaultsKey = "com.patrol.checkin.attachmentPinnedFolders.v1"
+    private let persistsPinnedFolders: Bool
     private var cachedFileSizes: [String: Int64] = [:]
+    private var prewarmTasks: [String: Task<Void, Never>] = [:]
 
-    /// 跨线程同步保护的 URLSessionDownloadTask 映射（零 @MainActor 竞态）
+    /// 跨线程同步保护的 URLSessionTask 映射（零 @MainActor 竞态，同时兼容 DownloadTask 与流式 DataTask）
     nonisolated private let urlTasks = URLTaskRegistry()
 
     /// 并发解码去重（避免缩略图宫格与预加载对同一张图重复 ImageIO 解码）
     private var inFlightThumbDecodes: [String: Task<UIImage?, Never>] = [:]
     private var inFlightFullDecodes: [String: Task<UIImage, Error>] = [:]
 
-    /// 有界后台下载闸门：缩略图/预加载最多 2 路并发（防 6 路平分带宽导致前 10 秒零出图），高优大图/文档永远零排队直通且优先抢占带宽
-    private let maxConcurrentBackgroundDownloads = 2
+    /// 分级并发下载闸门：高优大图直通不阻塞；可见九宫格最高 6 路（与 6 连接池对齐，高优活跃时仍保留 4 路绝不饿死/死锁）；离屏低优预取最多 2 路
+    private let maxConcurrentVisibleDownloads = 6
+    private let maxConcurrentLowPrefetchDownloads = 2
     private var activeBackgroundDownloads = 0
     private var activeHighPriorityDownloads = 0
-    private var backgroundDownloadWaiters: [(id: UUID, priority: Float, continuation: CheckedContinuation<Void, Error>)] = []
+    private var backgroundDownloadWaiters: [QueuedDownloadWaiter] = []
 
     private var prefetchQueue: [(item: RemoteAttachmentItem, priority: Float, decodeFull: Bool)] = []
     private var queuedPrefetchKeys: Set<String> = []
     private var runningPrefetchTasks: [String: Task<Void, Never>] = [:]
     private var activePrefetchCount = 0
-    private let maxConcurrentPrefetches = 3
+    private let maxConcurrentPrefetches = 4
     private var pendingTrimTask: Task<Void, Never>?
     private var pendingClearTask: Task<Void, Never>?
+    private var lastDiskTrimUptime: TimeInterval = 0
 
     init(cacheDirectory: URL? = nil, maxDiskBytes: Int64 = 180 * 1024 * 1024) {
+        self.persistsPinnedFolders = (cacheDirectory == nil)
         if let cacheDirectory {
             self.cacheDirectory = cacheDirectory
         } else {
@@ -274,8 +310,16 @@ final class AttachmentMediaCache: ObservableObject {
         self.maxDiskBytes = maxDiskBytes
         thumbCache.countLimit = 260
         thumbCache.totalCostLimit = 36 * 1024 * 1024
+        previewCache.countLimit = 48
+        previewCache.totalCostLimit = 10 * 1024 * 1024
         fullCache.countLimit = 14
         fullCache.totalCostLimit = 84 * 1024 * 1024
+        if persistsPinnedFolders,
+           let saved = UserDefaults.standard.stringArray(forKey: Self.pinnedFoldersDefaultsKey) {
+            for prefix in saved where !prefix.isEmpty {
+                pinnedFolderRefCounts[prefix] = max(1, pinnedFolderRefCounts[prefix] ?? 0)
+            }
+        }
     }
 
     func diskFileURL(for item: RemoteAttachmentItem) -> URL {
@@ -321,32 +365,43 @@ final class AttachmentMediaCache: ObservableObject {
         return cachedFileSizes[item.cacheKey]
     }
 
-    private func getURLTask(forKey key: String) -> URLSessionDownloadTask? {
+    private func getURLTask(forKey key: String) -> URLSessionTask? {
         urlTasks.get(forKey: key)
     }
 
-    private func removeURLTask(forKey key: String, token: UUID? = nil) -> URLSessionDownloadTask? {
+    private func removeURLTask(forKey key: String, token: UUID? = nil) -> URLSessionTask? {
         urlTasks.remove(forKey: key, token: token)
     }
 
-    private func acquireBackgroundDownloadSlot(priority: Float) async throws {
-        if activeHighPriorityDownloads == 0 && activeBackgroundDownloads < maxConcurrentBackgroundDownloads {
+    private func allowedBackgroundConcurrency(for priority: Float) -> Int {
+        let isVisible = priority >= URLSessionTask.defaultPriority
+        if isVisible {
+            return activeHighPriorityDownloads > 0
+                ? max(2, maxConcurrentVisibleDownloads - 2)
+                : maxConcurrentVisibleDownloads
+        }
+        // 低优离屏预取在高优大图活跃时让路，其余时刻最多占 2 路
+        return activeHighPriorityDownloads > 0 ? 0 : maxConcurrentLowPrefetchDownloads
+    }
+
+    private func acquireBackgroundDownloadSlot(forKey key: String, priority: Float) async throws -> Bool {
+        if activeBackgroundDownloads < allowedBackgroundConcurrency(for: priority) {
             activeBackgroundDownloads += 1
-            return
+            return true
         }
         let waiterID = UUID()
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Bool, Error>) in
                 if Task.isCancelled {
                     cont.resume(throwing: CancellationError())
                     return
                 }
-                if activeHighPriorityDownloads == 0 && activeBackgroundDownloads < maxConcurrentBackgroundDownloads {
+                if activeBackgroundDownloads < allowedBackgroundConcurrency(for: priority) {
                     activeBackgroundDownloads += 1
-                    cont.resume()
+                    cont.resume(returning: true)
                     return
                 }
-                let entry = (id: waiterID, priority: priority, continuation: cont)
+                let entry = QueuedDownloadWaiter(id: waiterID, key: key, priority: priority, continuation: cont)
                 if let insertIdx = backgroundDownloadWaiters.firstIndex(where: { $0.priority < priority }) {
                     backgroundDownloadWaiters.insert(entry, at: insertIdx)
                 } else {
@@ -364,27 +419,66 @@ final class AttachmentMediaCache: ObservableObject {
         }
     }
 
+    /// 彻底根除优先级反转死锁：高优请求命中已在队列等待的同 key 任务时，直接原位提权唤醒直通，不占后台槽
+    private func promoteQueuedBackgroundWaiter(forKey key: String) {
+        if let idx = backgroundDownloadWaiters.firstIndex(where: { $0.key == key }) {
+            let promoted = backgroundDownloadWaiters.remove(at: idx)
+            promoted.continuation.resume(returning: false)
+        }
+    }
+
     private func releaseBackgroundDownloadSlot() {
         activeBackgroundDownloads = max(0, activeBackgroundDownloads - 1)
         pumpBackgroundDownloadWaiters()
     }
 
     private func pumpBackgroundDownloadWaiters() {
-        while activeHighPriorityDownloads == 0,
-              activeBackgroundDownloads < maxConcurrentBackgroundDownloads,
-              !backgroundDownloadWaiters.isEmpty {
-            let next = backgroundDownloadWaiters.removeFirst()
-            activeBackgroundDownloads += 1
-            next.continuation.resume()
+        var idx = 0
+        while idx < backgroundDownloadWaiters.count {
+            let candidate = backgroundDownloadWaiters[idx]
+            let limit = allowedBackgroundConcurrency(for: candidate.priority)
+            if activeBackgroundDownloads < limit {
+                backgroundDownloadWaiters.remove(at: idx)
+                activeBackgroundDownloads += 1
+                candidate.continuation.resume(returning: true)
+            } else {
+                idx += 1
+            }
         }
     }
 
-    /// 点图瞬间抢跑预热大图（在 250ms 全屏动画期间即刻开始磁盘解码或高优拉取）
+    /// 点图瞬间抢跑预热大图（可追踪、可取消、15 秒自动超时保护，绝不产生永久泄漏高优计数的孤儿任务）
     func prewarmFullImage(for item: RemoteAttachmentItem) {
-        if fullCache.object(forKey: item.cacheKey as NSString) != nil { return }
-        Task(priority: .userInitiated) { [weak self] in
-            _ = try? await self?.loadFullImage(for: item, priority: URLSessionTask.highPriority)
+        let key = item.cacheKey
+        if fullCache.object(forKey: key as NSString) != nil { return }
+        if prewarmTasks[key] != nil { return }
+        let task = Task(priority: .userInitiated) { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.prewarmTasks.removeValue(forKey: key)
+                }
+            }
+            guard let self else { return }
+            _ = try? await self.loadFullImage(for: item, priority: URLSessionTask.highPriority)
         }
+        prewarmTasks[key] = task
+        // 15 秒安全超时，防止极端场景下预热任务长期占用高优计数
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard let self, self.prewarmTasks[key] == task else { return }
+            task.cancel()
+            self.prewarmTasks.removeValue(forKey: key)
+        }
+    }
+
+    func cancelPrewarm(forKey key: String) {
+        if let t = prewarmTasks.removeValue(forKey: key) {
+            t.cancel()
+        }
+    }
+
+    func cachedProgressivePreview(for item: RemoteAttachmentItem) -> UIImage? {
+        previewCache.object(forKey: item.cacheKey as NSString)
     }
 
     func cachedThumbnail(for item: RemoteAttachmentItem) -> UIImage? {
@@ -394,13 +488,22 @@ final class AttachmentMediaCache: ObservableObject {
         return fullCache.object(forKey: item.cacheKey as NSString)
     }
 
+    /// 供全屏画廊同步零等待读取缩略图占位（优先 L1，其次已收到的流式渐进预览，不再黑屏等待）
+    func cachedPlaceholderImage(for item: RemoteAttachmentItem) -> UIImage? {
+        cachedThumbnail(for: item) ?? previewCache.object(forKey: item.cacheKey as NSString)
+    }
+
     func cachedFullImage(for item: RemoteAttachmentItem) -> UIImage? {
         fullCache.object(forKey: item.cacheKey as NSString)
     }
 
     func pinKey(_ cacheKey: String) {
         let prefix = String(cacheKey.prefix(24))
+        let wasAbsent = pinnedFolderRefCounts[prefix] == nil
         pinnedFolderRefCounts[prefix, default: 0] += 1
+        if wasAbsent && persistsPinnedFolders {
+            persistPinnedFolders()
+        }
     }
 
     func unpinKey(_ cacheKey: String) {
@@ -408,8 +511,21 @@ final class AttachmentMediaCache: ObservableObject {
         guard let count = pinnedFolderRefCounts[prefix] else { return }
         if count <= 1 {
             pinnedFolderRefCounts.removeValue(forKey: prefix)
+            if persistsPinnedFolders { persistPinnedFolders() }
         } else {
             pinnedFolderRefCounts[prefix] = count - 1
+        }
+    }
+
+    private func persistPinnedFolders() {
+        let keys = Array(pinnedFolderRefCounts.keys).sorted()
+        let defaultsKey = Self.pinnedFoldersDefaultsKey
+        DefaultsCacheIO.queue.async {
+            if keys.isEmpty {
+                UserDefaults.standard.removeObject(forKey: defaultsKey)
+            } else {
+                UserDefaults.standard.set(keys, forKey: defaultsKey)
+            }
         }
     }
 
@@ -503,7 +619,7 @@ final class AttachmentMediaCache: ObservableObject {
         thumbCache.setObject(image, forKey: key as NSString, cost: Self.imageMemoryCost(image))
     }
 
-    /// 下载或读取缓存文件（同路径请求合并 + 高优直通抢占 + 有界缩略图并发 + 离页真取消防僵尸占坑）
+    /// 下载或读取缓存文件（同路径请求合并 + 高优原位提权无死锁 + 6 路分级并发 + 流式图片渐进预览 + 单调用方 0ms 取消）
     func fetchFile(
         for item: RemoteAttachmentItem,
         priority: Float = URLSessionTask.highPriority
@@ -527,21 +643,26 @@ final class AttachmentMediaCache: ObservableObject {
         }
         defer { releaseHighPriority() }
 
-        let task: Task<URL, Error>
-        if let existing = inFlightDownloads[key] {
+        let entry: InFlightDownloadEntry
+        if let existing = inFlightEntries[key], !existing.isFinished {
+            // 若高优请求命中正在排队的同 key 后台任务，立即将其原位提权唤醒直通，彻底消除循环死锁
+            if isHighPriority {
+                promoteQueuedBackgroundWaiter(forKey: key)
+            }
             if let urlTask = getURLTask(forKey: key), currentDesired > urlTask.priority {
                 urlTask.priority = currentDesired
             }
-            task = existing
+            entry = existing
         } else {
             let destination = diskFileURL(for: item)
             let token = UUID()
-            let created = Task<URL, Error> { [weak self] in
+            let gen = cacheGeneration
+            let enableStreamingPreview = item.isImage
+            let createdTask = Task<URL, Error> { [weak self] in
                 guard let self else { throw CancellationError() }
                 var acquiredBgSlot = false
                 if !isHighPriority {
-                    try await self.acquireBackgroundDownloadSlot(priority: priority)
-                    acquiredBgSlot = true
+                    acquiredBgSlot = try await self.acquireBackgroundDownloadSlot(forKey: key, priority: priority)
                 }
                 defer {
                     if acquiredBgSlot {
@@ -555,11 +676,26 @@ final class AttachmentMediaCache: ObservableObject {
                 }
                 let effectivePriority = self.desiredPriorityByKey[key] ?? priority
                 let registry = self.urlTasks
+                let progressiveCallback: (@Sendable (Data) -> Void)? = enableStreamingPreview ? { [weak self] partialData in
+                    Self.decodeQueue.addOperation {
+                        guard let preview = autoreleasepool(invoking: {
+                            Self.decodeProgressivePreview(from: partialData, maxPixelSize: 360)
+                        }) else { return }
+                        Task { @MainActor [weak self] in
+                            guard let self, self.cacheGeneration == gen,
+                                  self.thumbCache.object(forKey: key as NSString) == nil else { return }
+                            self.previewCache.setObject(preview, forKey: key as NSString, cost: Self.imageMemoryCost(preview))
+                            self.progressivePreviewDidChange.send((key: key, image: preview))
+                        }
+                    }
+                } : nil
                 do {
                     let url = try await Net.shared.downloadAttachmentToFile(
                         source: item.source,
                         destinationURL: destination,
                         priority: effectivePriority,
+                        timeoutInterval: isHighPriority ? 30 : 15,
+                        streamingPreview: enableStreamingPreview,
                         onTaskCreated: { downloadTask in
                             registry.set(downloadTask, forKey: key, token: token)
                         },
@@ -567,7 +703,8 @@ final class AttachmentMediaCache: ObservableObject {
                             Task { @MainActor [weak self] in
                                 self?.recordProgress(ratio, forKey: key, token: token)
                             }
-                        }
+                        },
+                        onProgressiveData: progressiveCallback
                     )
                     self.finishDownload(forKey: key, token: token, succeeded: true)
                     return url
@@ -576,54 +713,93 @@ final class AttachmentMediaCache: ObservableObject {
                     throw error
                 }
             }
-            inFlightTokens[key] = token
-            inFlightDownloads[key] = created
+            let createdEntry = InFlightDownloadEntry(token: token, task: createdTask)
+            inFlightEntries[key] = createdEntry
             recordProgress(0.02, forKey: key, token: token)
-            task = created
+            Task { @MainActor [weak self] in
+                do {
+                    let url = try await createdTask.value
+                    self?.resolveInFlightEntry(createdEntry, forKey: key, result: .success(url))
+                } catch {
+                    self?.resolveInFlightEntry(createdEntry, forKey: key, result: .failure(error))
+                }
+            }
+            entry = createdEntry
         }
 
-        activeDownloadRefCounts[key, default: 0] += 1
-        let releaseState = DownloadWaiterReleaseFlag()
-        let releaseWaiter: @MainActor () -> Void = { [weak self] in
-            guard releaseState.claimOnce() else { return }
-            guard let self else { return }
-            let next = max(0, (self.activeDownloadRefCounts[key] ?? 1) - 1)
-            if next == 0 {
-                self.activeDownloadRefCounts.removeValue(forKey: key)
-                let progress = self.lastPublishedProgress[key] ?? 0
-                if progress < 0.65 {
-                    // 无人等待且进度未过 65%：立即真取消底层连接，杜绝退页僵尸下载拖死下一单照片
-                    if let urlTask = self.removeURLTask(forKey: key) {
-                        urlTask.cancel()
-                    }
-                    if let dlTask = self.inFlightDownloads.removeValue(forKey: key) {
-                        dlTask.cancel()
-                    }
-                    self.inFlightTokens.removeValue(forKey: key)
-                    self.desiredPriorityByKey.removeValue(forKey: key)
-                    self.lastPublishedProgress.removeValue(forKey: key)
-                    if self.progressByKey.removeValue(forKey: key) != nil {
-                        self.progressDidChange.send((key: key, ratio: nil))
-                    }
-                } else if let urlTask = self.getURLTask(forKey: key), urlTask.priority > URLSessionTask.lowPriority {
-                    urlTask.priority = URLSessionTask.lowPriority
-                }
-            } else {
-                self.activeDownloadRefCounts[key] = next
-            }
-        }
-        defer { releaseWaiter() }
+        let waiterID = UUID()
         return try await withTaskCancellationHandler {
-            try await task.value
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled || entry.isFinished {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                entry.waiters[waiterID] = (priority: priority, continuation: continuation)
+            }
         } onCancel: {
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 releaseHighPriority()
-                releaseWaiter()
+                guard let self else { return }
+                guard let removed = entry.waiters.removeValue(forKey: waiterID) else { return }
+                removed.continuation.resume(throwing: CancellationError())
+                self.reconcileAfterWaiterCancelled(entry: entry, key: key)
             }
         }
     }
 
-    /// 极速加载缩略图（L1 内存 -> L2 轻量缩略图盘缓存 2ms -> L3 原图盘缓存 ImageIO -> 有界并发下载 + 解码去重）
+    private func resolveInFlightEntry(_ entry: InFlightDownloadEntry, forKey key: String, result: Result<URL, Error>) {
+        guard !entry.isFinished else { return }
+        entry.isFinished = true
+        if inFlightEntries[key]?.token == entry.token {
+            inFlightEntries.removeValue(forKey: key)
+        }
+        let waiters = entry.waiters
+        entry.waiters.removeAll()
+        for (_, waiter) in waiters {
+            waiter.continuation.resume(with: result)
+        }
+    }
+
+    private func reconcileAfterWaiterCancelled(entry: InFlightDownloadEntry, key: String) {
+        guard !entry.isFinished, inFlightEntries[key]?.token == entry.token else { return }
+        if entry.waiters.isEmpty {
+            let progress = lastPublishedProgress[key] ?? 0
+            if progress < 0.72 {
+                // 校验 token 防止跨代误杀；无人等待且未到收尾阶段立即中止连接释放槽位
+                if let urlTask = removeURLTask(forKey: key, token: entry.token) {
+                    urlTask.cancel()
+                }
+                entry.isFinished = true
+                inFlightEntries.removeValue(forKey: key)
+                entry.task.cancel()
+                desiredPriorityByKey.removeValue(forKey: key)
+                lastPublishedProgress.removeValue(forKey: key)
+                if progressByKey.removeValue(forKey: key) != nil {
+                    progressDidChange.send((key: key, ratio: nil))
+                }
+            } else if let urlTask = getURLTask(forKey: key), urlTask.priority > URLSessionTask.lowPriority {
+                urlTask.priority = URLSessionTask.lowPriority
+            }
+        } else {
+            // 按剩余等待者动态重算任务优先级，避免旧页滑走后仍以 1.0 占满连接池
+            let maxRemaining = entry.waiters.values.map(\.priority).max() ?? URLSessionTask.lowPriority
+            desiredPriorityByKey[key] = maxRemaining
+            if let urlTask = getURLTask(forKey: key) {
+                urlTask.priority = maxRemaining
+            }
+        }
+    }
+
+    nonisolated private static func runOnDecodeQueue<T>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            decodeQueue.addOperation {
+                let result = autoreleasepool { work() }
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
+    /// 极速加载缩略图（L1 内存 -> L2 轻量缩略图盘缓存 2ms -> L3 原图盘缓存 ImageIO -> 6 路并发流式下载 + 异步写盘）
     func loadThumbnail(
         for item: RemoteAttachmentItem,
         maxPixelSize: CGFloat = 360,
@@ -633,24 +809,25 @@ final class AttachmentMediaCache: ObservableObject {
         let key = item.cacheKey
         let gen = cacheGeneration
         let thumbURL = diskThumbURL(for: item)
-        let isVisibleRequest = priority >= URLSessionTask.defaultPriority
+        let shouldPersistThumb = maxPixelSize >= 300
 
-        // 优先走 20KB 持久化缩略图磁盘缓存（冷启动免解 3~8MB 原图）
-        if FileManager.default.fileExists(atPath: thumbURL.path) {
-            if let existing = inFlightThumbDecodes[key] {
-                return await existing.value
-            }
-            let decodeTask = Task<UIImage?, Never> {
-                await Task.detached(priority: isVisibleRequest ? .userInitiated : .utility) {
-                    Self.downsampleImage(at: thumbURL, maxPixelSize: maxPixelSize)
-                }.value
-            }
-            inFlightThumbDecodes[key] = decodeTask
-            defer { inFlightThumbDecodes.removeValue(forKey: key) }
-            if let decoded = await decodeTask.value, cacheGeneration == gen {
-                thumbCache.setObject(decoded, forKey: key as NSString, cost: Self.imageMemoryCost(decoded))
+        // 优先走 20KB 持久化缩略图磁盘缓存（冷启动免解 3~8MB 原图，且在后台校验/续期/自愈损坏文件）
+        if let existing = inFlightThumbDecodes[key] {
+            return await existing.value
+        }
+        let diskThumbHit: UIImage? = await Self.runOnDecodeQueue {
+            guard FileManager.default.fileExists(atPath: thumbURL.path) else { return nil }
+            if let decoded = Self.downsampleImage(at: thumbURL, maxPixelSize: maxPixelSize) {
                 return decoded
             }
+            try? FileManager.default.removeItem(at: thumbURL)
+            return nil
+        }
+        if let diskThumbHit, cacheGeneration == gen {
+            touchAccessDateIfNeeded(of: thumbURL, forKey: "thumb|\(key)")
+            thumbCache.setObject(diskThumbHit, forKey: key as NSString, cost: Self.imageMemoryCost(diskThumbHit))
+            previewCache.removeObject(forKey: key as NSString)
+            return diskThumbHit
         }
 
         do {
@@ -661,19 +838,26 @@ final class AttachmentMediaCache: ObservableObject {
                 return await existing.value
             }
             let decodeTask = Task<UIImage?, Never> {
-                await Task.detached(priority: isVisibleRequest ? .userInitiated : .utility) {
-                    let img = Self.downsampleImage(at: fileURL, maxPixelSize: maxPixelSize)
-                    if let img {
-                        Self.persistThumbnailToDisk(img, to: thumbURL)
-                    }
-                    return img
-                }.value
+                await Self.runOnDecodeQueue {
+                    Self.downsampleImage(at: fileURL, maxPixelSize: maxPixelSize)
+                }
             }
             inFlightThumbDecodes[key] = decodeTask
             defer { inFlightThumbDecodes.removeValue(forKey: key) }
             let decoded = await decodeTask.value
             if let decoded, cacheGeneration == gen {
                 thumbCache.setObject(decoded, forKey: key as NSString, cost: Self.imageMemoryCost(decoded))
+                previewCache.removeObject(forKey: key as NSString)
+                // 异步持久化 360px 缩略图至磁盘，绝不阻塞 UI 关键路径出图（且避免 180px 胶片条污染 360px 缓存）
+                if shouldPersistThumb {
+                    Task.detached(priority: .utility) {
+                        Self.persistThumbnailToDisk(decoded, to: thumbURL)
+                    }
+                }
+            } else if decoded == nil, cacheGeneration == gen {
+                // 清理损坏的磁盘原图，确保下次重试可自愈
+                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: fileURL) }
+                cachedFileSizes.removeValue(forKey: key)
             }
             return decoded
         } catch {
@@ -702,9 +886,9 @@ final class AttachmentMediaCache: ObservableObject {
         }
         let thumbURL = diskThumbURL(for: item)
         let decodeTask = Task<UIImage, Error> {
-            let decoded = await Task.detached(priority: .userInitiated) {
+            let decoded = await Self.runOnDecodeQueue {
                 Self.downsampleImage(at: fileURL, maxPixelSize: maxPixelSize) ?? UIImage(contentsOfFile: fileURL.path)
-            }.value
+            }
             guard let decoded else {
                 Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: fileURL) }
                 throw APIError.message("图片解码失败，请重试")
@@ -716,13 +900,14 @@ final class AttachmentMediaCache: ObservableObject {
         let decoded = try await decodeTask.value
         if cacheGeneration == gen {
             fullCache.setObject(decoded, forKey: key as NSString, cost: Self.imageMemoryCost(decoded))
+            previewCache.removeObject(forKey: key as NSString)
             if thumbCache.object(forKey: key as NSString) == nil {
                 Task(priority: .utility) { [weak self] in
-                    let small = await Task.detached(priority: .utility) {
+                    let small = await Self.runOnDecodeQueue {
                         let s = Self.downsampleImage(at: fileURL, maxPixelSize: 360)
                         if let s { Self.persistThumbnailToDisk(s, to: thumbURL) }
                         return s
-                    }.value
+                    }
                     guard let self, self.cacheGeneration == gen, let small else { return }
                     if self.thumbCache.object(forKey: key as NSString) == nil {
                         self.thumbCache.setObject(small, forKey: key as NSString, cost: Self.imageMemoryCost(small))
@@ -785,7 +970,7 @@ final class AttachmentMediaCache: ObservableObject {
         drainPrefetchQueue()
     }
 
-    /// 关闭画廊或离开详情页时取消尚未完成的预取任务，立即释放网络与 CPU 带宽
+    /// 关闭画廊或离开详情页时取消尚未完成的预取与预热任务，立即释放网络与 CPU 带宽
     func cancelGalleryPrefetches(for items: [RemoteAttachmentItem]) {
         let keys = Set(items.map(\.cacheKey))
         guard !keys.isEmpty else { return }
@@ -795,15 +980,25 @@ final class AttachmentMediaCache: ObservableObject {
             if let t = runningPrefetchTasks.removeValue(forKey: key) {
                 t.cancel()
             }
+            if let pt = prewarmTasks.removeValue(forKey: key) {
+                pt.cancel()
+            }
+        }
+    }
+
+    /// 会话过期时仅清空内存与在途任务、保留 180MB 磁盘照片缓存；仅主动登出或清缓存时删除磁盘目录
+    func resetForNewSession(clearDisk: Bool) {
+        if clearDisk {
+            clearAllCache()
+        } else {
+            cancelAllWorkAndClearMemory()
         }
     }
 
     func clearMemoryCache() {
         thumbCache.removeAllObjects()
+        previewCache.removeAllObjects()
         fullCache.removeAllObjects()
-        progressByKey.removeAll()
-        lastPublishedProgress.removeAll()
-        cachedFileSizes.removeAll()
     }
 
     func clearAllCache() {
@@ -837,21 +1032,29 @@ final class AttachmentMediaCache: ObservableObject {
         pendingTrimTask = nil
         pendingClearTask?.cancel()
         pendingClearTask = nil
-        for task in inFlightDownloads.values {
-            task.cancel()
+        let entries = inFlightEntries
+        inFlightEntries.removeAll()
+        for (_, entry) in entries {
+            entry.isFinished = true
+            entry.task.cancel()
+            let waiters = entry.waiters
+            entry.waiters.removeAll()
+            for (_, w) in waiters {
+                w.continuation.resume(throwing: CancellationError())
+            }
         }
-        inFlightDownloads.removeAll()
-        inFlightTokens.removeAll()
-        activeDownloadRefCounts.removeAll()
+        for (_, pt) in prewarmTasks { pt.cancel() }
+        prewarmTasks.removeAll()
         desiredPriorityByKey.removeAll()
         let activeTasks = urlTasks.removeAll()
         for urlTask in activeTasks {
             urlTask.cancel()
         }
-        for waiter in backgroundDownloadWaiters {
+        let queued = backgroundDownloadWaiters
+        backgroundDownloadWaiters.removeAll()
+        for waiter in queued {
             waiter.continuation.resume(throwing: CancellationError())
         }
-        backgroundDownloadWaiters.removeAll()
         activeBackgroundDownloads = 0
         activeHighPriorityDownloads = 0
         for task in inFlightThumbDecodes.values { task.cancel() }
@@ -865,6 +1068,9 @@ final class AttachmentMediaCache: ObservableObject {
         prefetchQueue.removeAll()
         queuedPrefetchKeys.removeAll()
         lastTouchByKey.removeAll()
+        progressByKey.removeAll()
+        lastPublishedProgress.removeAll()
+        cachedFileSizes.removeAll()
         clearMemoryCache()
     }
 
@@ -924,7 +1130,7 @@ final class AttachmentMediaCache: ObservableObject {
     }
 
     private func recordProgress(_ ratio: Double, forKey key: String, token: UUID) {
-        guard inFlightTokens[key] == token, inFlightDownloads[key] != nil else { return }
+        guard inFlightEntries[key]?.token == token else { return }
         let clamped = min(1.0, max(0.0, ratio))
         let prev = lastPublishedProgress[key] ?? -1
         if clamped < prev { return }
@@ -935,9 +1141,7 @@ final class AttachmentMediaCache: ObservableObject {
     }
 
     private func finishDownload(forKey key: String, token: UUID, succeeded: Bool) {
-        guard inFlightTokens[key] == token else { return }
-        inFlightTokens.removeValue(forKey: key)
-        inFlightDownloads.removeValue(forKey: key)
+        guard inFlightEntries[key]?.token == token else { return }
         desiredPriorityByKey.removeValue(forKey: key)
         _ = removeURLTask(forKey: key, token: token)
         lastPublishedProgress.removeValue(forKey: key)
@@ -958,18 +1162,53 @@ final class AttachmentMediaCache: ObservableObject {
     }
 
     private func scheduleDiskTrim() {
+        let nowUp = ProcessInfo.processInfo.systemUptime
+        guard nowUp - lastDiskTrimUptime > 20 else { return }
         pendingTrimTask?.cancel()
         let dir = cacheDirectory
         let limit = maxDiskBytes
         pendingTrimTask = Task.detached(priority: .background) { [weak self] in
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled else { return }
             let pinned: Set<String> = await MainActor.run { [weak self] in
-                self?.currentPinnedFolderNames ?? []
+                self?.lastDiskTrimUptime = ProcessInfo.processInfo.systemUptime
+                return self?.currentPinnedFolderNames ?? []
             }
             guard !Task.isCancelled else { return }
             Self.trimDiskCache(at: dir, maxBytes: limit, pinnedFolderNames: pinned)
         }
+    }
+
+    /// 流式渐进解码：前 32~64KB 优先零整解码提取 EXIF APP1 嵌入式缩略图，否则用增量 CGImageSource 降采样渲染
+    nonisolated private static func decodeProgressivePreview(from partialData: Data, maxPixelSize: CGFloat) -> UIImage? {
+        guard partialData.count >= 24 * 1024 else { return nil }
+        let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        // 1. 优先极速抽取手机相册原图内置的 EXIF APP1 缩略图（仅需前 32~64KB 即可秒出全画面预览）
+        if let directSrc = CGImageSourceCreateWithData(partialData as CFData, srcOpts as CFDictionary) {
+            let exifThumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+                kCGImageSourceCreateThumbnailFromImageAlways: false,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize)
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(directSrc, 0, exifThumbOpts as CFDictionary),
+               cg.width >= 60, cg.height >= 60 {
+                return UIImage(cgImage: cg)
+            }
+        }
+        // 2. 无 EXIF 缩略图时，对 Progressive/Baseline JPEG 进行 1/4 降采样增量解码
+        let incSrc = CGImageSourceCreateIncremental(srcOpts as CFDictionary)
+        CGImageSourceUpdateData(incSrc, partialData as CFData, false)
+        let status = CGImageSourceGetStatusAtIndex(incSrc, 0)
+        guard status == .statusIncomplete || status == .statusComplete else { return nil }
+        let decOpts: [CFString: Any] = [
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceSubsampleFactor: 4
+        ]
+        guard let cg = CGImageSourceCreateImageAtIndex(incSrc, 0, decOpts as CFDictionary),
+              cg.width >= 40, cg.height >= 40 else { return nil }
+        return UIImage(cgImage: cg)
     }
 
     nonisolated private static func persistThumbnailToDisk(_ image: UIImage, to url: URL) {
@@ -1124,20 +1363,53 @@ struct AttachmentThumbnailGrid: View {
                     RemotePhotoThumbnailTile(
                         item: single,
                         cornerRadius: 10,
+                        tilePriority: 0.90,
                         onTap: { onTap(single) },
                         onDelete: deleteAction(for: single),
                         deleteDisabled: deleteDisabled
                     )
                     .id(single.id)
                     .frame(width: 196, height: 148)
-                } else {
+                } else if shown.count <= 12 {
+                    // 2~12 张常见九宫格使用非懒加载行列布局：杜绝详情页上方异步撑开或轻微滚动触发 LazyVGrid 回收并斩断在途下载，同时按序阶梯赋权优先渲染首排
                     let colCount = (shown.count == 2 || shown.count == 4) ? 2 : 3
-                    let cols = Array(repeating: GridItem(.flexible(), spacing: 6), count: colCount)
+                    let rowCount = (shown.count + colCount - 1) / colCount
+                    VStack(spacing: 6) {
+                        ForEach(0..<rowCount, id: \.self) { row in
+                            HStack(spacing: 6) {
+                                ForEach(0..<colCount, id: \.self) { col in
+                                    let idx = row * colCount + col
+                                    if idx < shown.count {
+                                        let item = shown[idx]
+                                        let prio = max(URLSessionTask.defaultPriority, 0.88 - Float(idx) * 0.04)
+                                        RemotePhotoThumbnailTile(
+                                            item: item,
+                                            cornerRadius: 9,
+                                            tilePriority: prio,
+                                            onTap: { onTap(item) },
+                                            onDelete: deleteAction(for: item),
+                                            deleteDisabled: deleteDisabled
+                                        )
+                                        .id(item.id)
+                                        .aspectRatio(1, contentMode: .fit)
+                                    } else {
+                                        Color.clear
+                                            .aspectRatio(1, contentMode: .fit)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: colCount == 2 ? 236 : 360, alignment: .leading)
+                } else {
+                    let cols = Array(repeating: GridItem(.flexible(), spacing: 6), count: 3)
                     LazyVGrid(columns: cols, spacing: 6) {
-                        ForEach(shown) { item in
+                        ForEach(Array(shown.enumerated()), id: \.element.id) { idx, item in
+                            let prio = max(URLSessionTask.defaultPriority, 0.88 - Float(min(idx, 9)) * 0.04)
                             RemotePhotoThumbnailTile(
                                 item: item,
                                 cornerRadius: 9,
+                                tilePriority: prio,
                                 onTap: { onTap(item) },
                                 onDelete: deleteAction(for: item),
                                 deleteDisabled: deleteDisabled
@@ -1145,15 +1417,8 @@ struct AttachmentThumbnailGrid: View {
                             .aspectRatio(1, contentMode: .fit)
                         }
                     }
-                    .frame(maxWidth: colCount == 2 ? 236 : 360, alignment: .leading)
+                    .frame(maxWidth: 360, alignment: .leading)
                 }
-
-                if showSwipeHint && shown.count >= 2 && false {
-                    EmptyView()
-                }
-            }
-            .onDisappear {
-                AttachmentMediaCache.shared.cancelGalleryPrefetches(for: shown)
             }
         }
     }
@@ -1162,19 +1427,24 @@ struct AttachmentThumbnailGrid: View {
 private struct RemotePhotoThumbnailTile: View {
     let item: RemoteAttachmentItem
     var cornerRadius: CGFloat = 9
+    var tilePriority: Float = URLSessionTask.defaultPriority
     let onTap: () -> Void
     var onDelete: (() -> Void)? = nil
     var deleteDisabled: Bool = false
 
     @State private var image: UIImage?
+    @State private var previewImage: UIImage?
+    @State private var downloadProgress: Double?
+    @State private var isLoading = false
     @State private var failed = false
     @State private var reloadToken = 0
 
     var body: some View {
-        let displayImage = image ?? AttachmentMediaCache.shared.cachedThumbnail(for: item)
+        let finalImage = image ?? AttachmentMediaCache.shared.cachedThumbnail(for: item)
+        let activePreview = finalImage == nil ? (previewImage ?? AttachmentMediaCache.shared.cachedProgressivePreview(for: item)) : nil
         ZStack(alignment: .topTrailing) {
             Button {
-                if failed {
+                if failed || (finalImage == nil && !isLoading) {
                     reloadToken += 1
                 }
                 Haptics.selection()
@@ -1185,28 +1455,53 @@ private struct RemotePhotoThumbnailTile: View {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .fill(C.cardBg)
 
-                    if let displayImage {
+                    if let finalImage {
                         Color.clear
                             .overlay {
-                                Image(uiImage: displayImage)
+                                Image(uiImage: finalImage)
                                     .resizable()
                                     .scaledToFill()
-                                    .transition(.opacity.animation(.easeOut(duration: 0.16)))
+                                    .transition(.opacity.animation(.easeOut(duration: 0.14)))
                             }
                             .clipped()
+                    } else if let activePreview {
+                        Color.clear
+                            .overlay {
+                                Image(uiImage: activePreview)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .transition(.opacity.animation(.easeOut(duration: 0.12)))
+                            }
+                            .clipped()
+                            .overlay(alignment: .bottomTrailing) {
+                                ProgressView()
+                                    .scaleEffect(0.55)
+                                    .tint(.white)
+                                    .padding(4)
+                                    .background(Color.black.opacity(0.45), in: Circle())
+                                    .padding(5)
+                            }
                     } else if failed {
                         VStack(spacing: 4) {
                             Image(systemName: "arrow.clockwise.circle")
                                 .font(.system(size: 20, weight: .medium))
                                 .foregroundColor(C.sub)
-                            Text("点图查看")
+                            Text("点图重试")
                                 .font(.system(size: 10.5))
                                 .foregroundColor(C.sub)
                         }
                     } else {
-                        ProgressView()
-                            .scaleEffect(0.75)
-                            .tint(C.sub)
+                        VStack(spacing: 4) {
+                            ProgressView()
+                                .scaleEffect(0.75)
+                                .tint(C.sub)
+                            if let pct = downloadProgress, pct >= 0.05 && pct < 0.99 {
+                                Text("\(Int(round(pct * 100)))%")
+                                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundColor(C.sub)
+                            }
+                        }
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
@@ -1240,19 +1535,51 @@ private struct RemotePhotoThumbnailTile: View {
                 .accessibilityLabel("删除附件 \(item.displayFilename)")
             }
         }
+        .onReceive(AttachmentMediaCache.shared.progressivePreviewDidChange) { event in
+            guard event.key == item.cacheKey, image == nil else { return }
+            previewImage = event.image
+        }
+        .onReceive(AttachmentMediaCache.shared.progressDidChange) { event in
+            guard event.key == item.cacheKey, image == nil else { return }
+            downloadProgress = event.ratio
+        }
+        .onAppear {
+            // 若上次 .task 因短暂取消退出而未完成，重新出现时自动自愈重拉，绝不永久停在空白转圈
+            if image == nil && !isLoading && !failed && AttachmentMediaCache.shared.cachedThumbnail(for: item) == nil {
+                reloadToken += 1
+            }
+        }
         .task(id: "\(item.cacheKey)|\(reloadToken)") {
-            image = AttachmentMediaCache.shared.cachedThumbnail(for: item)
-            if image != nil {
+            if let hit = AttachmentMediaCache.shared.cachedThumbnail(for: item) {
+                image = hit
+                previewImage = nil
+                downloadProgress = nil
                 failed = false
+                isLoading = false
                 return
             }
+            isLoading = true
             failed = false
-            if let loaded = await AttachmentMediaCache.shared.loadThumbnail(for: item, priority: URLSessionTask.defaultPriority) {
-                if !Task.isCancelled {
-                    image = loaded
-                    failed = false
+            defer { isLoading = false }
+            // 首次失败自动轻退避重试 1 次（应对偶发弱网抖动），不再直接卡死或报错
+            for attempt in 0..<2 {
+                if Task.isCancelled { return }
+                if let loaded = await AttachmentMediaCache.shared.loadThumbnail(for: item, priority: tilePriority) {
+                    if !Task.isCancelled {
+                        image = loaded
+                        previewImage = nil
+                        downloadProgress = nil
+                        failed = false
+                    }
+                    return
                 }
-            } else if !Task.isCancelled {
+                if Task.isCancelled { return }
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 650_000_000)
+                }
+            }
+            if !Task.isCancelled {
+                downloadProgress = nil
                 failed = true
             }
         }
@@ -2205,13 +2532,26 @@ private final class ZoomableRemotePhotoViewController: UIViewController, UIScrol
         setupScrollView()
         setupStatusOverlays()
         setupGestures()
-        startLoading()
+        // 仅在 viewDidLoad 同步绑定 L1/流式占位图，避免 UIPageViewController 预创建的屏幕外邻页抢发高优网络下载
+        bindCachedPlaceholderOnly()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         if !hasFullImage && loadTask == nil && errorCard.isHidden {
             startLoading()
+        }
+    }
+
+    private func bindCachedPlaceholderOnly() {
+        if let full = AttachmentMediaCache.shared.cachedFullImage(for: item) {
+            hasFullImage = true
+            imageView.image = full
+            progressContainer.isHidden = true
+            layoutImageViewToFit()
+        } else if let placeholder = AttachmentMediaCache.shared.cachedPlaceholderImage(for: item) {
+            imageView.image = placeholder
+            layoutImageViewToFit()
         }
     }
 
@@ -2394,8 +2734,8 @@ private final class ZoomableRemotePhotoViewController: UIViewController, UIScrol
             return
         }
 
-        // 2. 若缩略图已在内存，先立即垫底显示，杜绝黑屏等待
-        if let thumb = AttachmentMediaCache.shared.cachedThumbnail(for: item) {
+        // 2. 若缩略图或渐进预览已在内存，先立即垫底显示，杜绝黑屏等待
+        if let thumb = AttachmentMediaCache.shared.cachedPlaceholderImage(for: item) {
             imageView.image = thumb
             layoutImageViewToFit()
         }
@@ -2406,6 +2746,8 @@ private final class ZoomableRemotePhotoViewController: UIViewController, UIScrol
             progressContainer.isHidden = false
             updateProgressRing(AttachmentMediaCache.shared.progressByKey[item.cacheKey] ?? 0.06)
             startObservingProgress()
+        } else {
+            progressContainer.isHidden = true
         }
 
         let targetItem = item

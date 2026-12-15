@@ -14,7 +14,17 @@ final class FaultReportSectionCache {
 
     func sections(for unit: String) -> [FormOption]? {
         guard !unit.isEmpty else { return nil }
-        return sectionsByKey[cacheKey(for: unit)]
+        if let local = sectionsByKey[cacheKey(for: unit)], !local.isEmpty {
+            return local
+        }
+        if let shared = ProcessSectionStore.shared.peekCached(unitId: unit)?.value {
+            let mapped = shared.compactMap { item -> FormOption? in
+                guard !item.id.isEmpty, !item.name.isEmpty, FormOption.showsProcessItem(item.name) else { return nil }
+                return item.optionByID
+            }
+            if !mapped.isEmpty { return mapped }
+        }
+        return nil
     }
 
     func store(_ sections: [FormOption], for unit: String) {
@@ -32,6 +42,7 @@ struct FaultReportScreen: View {
     let unitOverride: String
     let unitNameOverride: String
     let initialSectionName: String
+    private let initialRawPhotos: [UIImage]
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
 
@@ -60,13 +71,14 @@ struct FaultReportScreen: View {
     @State private var showLibrary = false
     @State private var photoPickerDismissed = true
     @State private var importingPhotoCount = 0
+    @State private var didImportInitialPhotos = false
     @State private var uploadedPhotoIDs: Set<UUID> = []
     @State private var uploadProgressText: String?
     @State private var sectionsError: String?
     @State private var loadingSections = false
     @State private var loadedSectionsUnit = ""
     @State private var description: String
-    @State private var photos: [UploadPhotoDraft]
+    @State private var photos: [UploadPhotoDraft] = []
     @State private var busy = false
     @State private var message: String?
     @State private var showSectionPicker = false
@@ -89,12 +101,12 @@ struct FaultReportScreen: View {
         self.unitOverride = unitOverride
         self.unitNameOverride = unitNameOverride
         self.initialSectionName = initialSectionName
+        self.initialRawPhotos = initialPhotos
         _sectionId = State(initialValue: initialSectionId)
         _equipmentId = State(initialValue: initialEquipmentId)
         _equipmentName = State(initialValue: initialEquipmentName)
         _equipmentCode = State(initialValue: initialEquipmentCode)
         _description = State(initialValue: initialDescription)
-        _photos = State(initialValue: initialPhotos.map { UploadPhotoDraft(image: $0.normalizedUpForEditing(maxSide: 1600)) })
     }
 
     private var hasPendingUploadsAfterSave: Bool {
@@ -191,7 +203,7 @@ struct FaultReportScreen: View {
                     presentPendingReviewIfReady()
                 }) {
                     OrderedPhotoLibraryPicker(
-                        selectionLimit: 0,
+                        selectionLimit: 18,
                         quality: 0.72,
                         onStartImport: { count in importingPhotoCount = count },
                         onComplete: { imported in
@@ -241,6 +253,23 @@ struct FaultReportScreen: View {
                 reconcileSelectedSection()
             }
         }
+        .task {
+            guard !didImportInitialPhotos, !initialRawPhotos.isEmpty else { return }
+            didImportInitialPhotos = true
+            let rawList = initialRawPhotos
+            importingPhotoCount = rawList.count
+            defer { importingPhotoCount = 0 }
+            let normalized = await Task.detached(priority: .userInitiated) {
+                rawList.map { UploadPhotoDraft(image: $0.normalizedUpForEditing(maxSide: 1600)) }
+            }.value
+            guard !Task.isCancelled else { return }
+            if photos.isEmpty {
+                photos = normalized
+            } else {
+                let deduped = UploadPhotoDraft.deduplicate(incoming: normalized, existing: photos)
+                photos.insert(contentsOf: deduped.accepted, at: 0)
+            }
+        }
         .task(id: targetUnit) {
             if loadedSectionsUnit == targetUnit && !sections.isEmpty { return }
             if let cached = FaultReportSectionCache.shared.sections(for: targetUnit), !cached.isEmpty {
@@ -249,6 +278,22 @@ struct FaultReportScreen: View {
                 loadingSections = false
                 reconcileSelectedSection()
                 return
+            }
+            if let disk = await ProcessSectionStore.shared.loadCached(unitId: targetUnit) {
+                let mapped = disk.value.compactMap { item -> FormOption? in
+                    guard !item.id.isEmpty, !item.name.isEmpty, FormOption.showsProcessItem(item.name) else { return nil }
+                    return item.optionByID
+                }
+                if !mapped.isEmpty {
+                    sections = mapped
+                    loadedSectionsUnit = targetUnit
+                    loadingSections = false
+                    FaultReportSectionCache.shared.store(mapped, for: targetUnit)
+                    reconcileSelectedSection()
+                    if disk.isFresh { return }
+                    await loadSections(quiet: true)
+                    return
+                }
             }
             loadedSectionsUnit = targetUnit
             await loadSections()
@@ -330,7 +375,7 @@ struct FaultReportScreen: View {
                 }
                 if !photos.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
+                        LazyHStack(spacing: 4) {
                             ForEach(Array(photos.enumerated()), id: \.element.id) { index, draft in
                                 let isUploaded = uploadedPhotoIDs.contains(draft.id)
                                 ZStack(alignment: .topTrailing) {
@@ -470,33 +515,29 @@ struct FaultReportScreen: View {
         reviewPresentation = PhotoReviewPresentation(mode: .confirmBatch, drafts: batch, initialIndex: 0)
     }
 
-    private func loadSections() async {
-        loadingSections = true
-        sectionsError = nil
+    private func loadSections(quiet: Bool = false) async {
+        if !quiet {
+            loadingSections = true
+            sectionsError = nil
+        }
         defer { loadingSections = false }
         do {
-            let raw = try await Net.shared.query(
-                "SIPAIIS_DataCenter/work/processSection/getlist.do",
-                ["unitId": targetUnit, "page": "1", "rows": "1000"])
+            let items = try await ProcessSectionStore.shared.fetch(unitId: targetUnit, forceRefresh: !quiet && !sections.isEmpty)
             try Task.checkCancellation()
-            let root = Net.dict(raw)
-            let result = Net.dict(root["result"])
-            let entries: Any = root["rows"] ?? result["rows"] ?? result["list"] ?? raw
-            guard let records = Net.objectRows(entries) else {
-                throw APIError.message("未获取到工艺段列表")
+            let mapped = items.compactMap { item -> FormOption? in
+                guard !item.id.isEmpty, !item.name.isEmpty, FormOption.showsProcessItem(item.name) else { return nil }
+                return item.optionByID
             }
-            sections = records.compactMap {
-                let id = Net.str($0, "id"), name = Net.str($0, "name")
-                guard !id.isEmpty, !name.isEmpty, FormOption.showsProcessItem(name) else { return nil }
-                return FormOption(id: id, name: name)
-            }
+            sections = mapped
             if !sections.isEmpty {
                 FaultReportSectionCache.shared.store(sections, for: targetUnit)
             }
             reconcileSelectedSection()
-            if sections.isEmpty { sectionsError = "当前厂区暂无可选工艺段" }
+            if sections.isEmpty && !quiet { sectionsError = "当前厂区暂无可选工艺段" }
         } catch {
-            if !Task.isCancelled && !(error is CancellationError) { sectionsError = error.localizedDescription }
+            if !Task.isCancelled && !(error is CancellationError) && (!quiet || sections.isEmpty) {
+                sectionsError = error.localizedDescription
+            }
         }
     }
 
@@ -599,6 +640,11 @@ struct FaultReportScreen: View {
                     for await (draftID, err) in group {
                         if let err {
                             if firstUploadError == nil { firstUploadError = err }
+                            if err is APIError, case APIError.authenticationRequired = err {
+                                group.cancelAll()
+                            } else if Net.isUnconfirmedNetworkError(err) {
+                                group.cancelAll()
+                            }
                         } else {
                             uploadedPhotoIDs.insert(draftID)
                             uploadProgressText = "正在上传照片 \(min(total, uploadedPhotoIDs.count + 1))/\(total)…"

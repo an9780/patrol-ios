@@ -135,8 +135,10 @@ final class DispatchStore: ObservableObject {
     private static var detailCache: [String: CachedDetailSnapshot] = [:]
 
     static func clearDetailCache(orderId: String? = nil) {
+        let ns = DiskSWRCache.currentNamespace()
         if let orderId {
             detailCache.removeValue(forKey: orderId)
+            DiskSWRCache.shared.remove(namespace: ns, key: "dispatch_detail|\(orderId)")
         } else {
             detailCache.removeAll()
         }
@@ -175,7 +177,18 @@ final class DispatchStore: ObservableObject {
         cachedAllImageItems = snap.allImages
         cachedStepImagesByStepID = snap.stepImages
         detailRows = Self.fields(for: snap.entity, steps: snap.steps, userDirectory: UserDirectoryCache.shared.namesByID)
+        if !snap.allImages.isEmpty {
+            AttachmentMediaCache.shared.prefetchImages(snap.allImages, limit: 9)
+        }
         return true
+    }
+
+    func restoreDiskCachedDetailIfNeeded(_ id: String) async -> Bool {
+        guard !id.isEmpty, steps.isEmpty else { return false }
+        let ns = DiskSWRCache.currentNamespace()
+        guard let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: "dispatch_detail|\(id)", maxStaleTTL: 24 * 3600),
+              let raw = try? JSONSerialization.jsonObject(with: hit.data) else { return false }
+        return applyDetailPayload(raw, id: id, savedAt: hit.savedAt, persistToDisk: false)
     }
 
     func isDetailCacheFresh(_ id: String, maxAge: TimeInterval = 60) -> Bool {
@@ -205,6 +218,23 @@ final class DispatchStore: ObservableObject {
                 loadingMore = false
             }
         }
+        let ns = DiskSWRCache.currentNamespace()
+        if !nextPage && orders.isEmpty {
+            if let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: "dispatch_list", maxStaleTTL: 24 * 3600),
+               listGeneration == generation, orders.isEmpty,
+               let raw = try? JSONSerialization.jsonObject(with: hit.data) {
+                let root = Net.dict(raw)
+                let result = Net.dict(root["result"])
+                if let records = Net.objectRows(result["rows"]) ?? Net.objectRows(root["rows"]) {
+                    let cachedOrders = records.compactMap(DispatchOrder.init).filter { !deletedBusinessIDs.contains($0.businessId) }
+                    if !cachedOrders.isEmpty {
+                        orders = cachedOrders
+                        listPage = 1
+                        updatedAt = hit.savedAt
+                    }
+                }
+            }
+        }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/processAdjustment/getTaskList.do",
@@ -226,6 +256,10 @@ final class DispatchStore: ObservableObject {
             if !nextPage {
                 let serverIDs = Set(pageOrders.map(\.businessId))
                 deletedBusinessIDs = deletedBusinessIDs.intersection(serverIDs)
+                if JSONSerialization.isValidJSONObject(raw),
+                   let data = try? JSONSerialization.data(withJSONObject: raw) {
+                    DiskSWRCache.shared.saveRawData(data, namespace: ns, key: "dispatch_list")
+                }
             }
             var identifiers = Set(nextPage ? orders.map(\.id) : [])
             let newOrders = filteredPage.filter { identifiers.insert($0.id).inserted }
@@ -273,6 +307,68 @@ final class DispatchStore: ObservableObject {
     }
 
     // MARK: 详情
+    @discardableResult
+    private func applyDetailPayload(_ raw: Any, id: String, savedAt: Date, persistToDisk: Bool) -> Bool {
+        let res = Net.dict(Net.dict(raw)["result"])
+        let be = Net.dict(res["businessEntity"])
+        guard !be.isEmpty else { return false }
+        loadedEntity = be
+        contents = Net.str(be, "contents")
+        status = Net.str(be, "status")
+
+        let recordRows = Net.array(res["businessUnitRecords"])
+        UserDirectoryCache.shared.learn(from: [be] + recordRows)
+        var out: [FlowStep] = []
+        for r in recordRows {
+            let u = Net.dict(r["user"])
+            var s = FlowStep(
+                id: Net.str(r, "id"),
+                taskName: Net.str(r, "taskName"),
+                record: Net.str(r, "record"),
+                userName: Net.str(u, "caption"),
+                time: Net.str(r, "insdt"),
+                processid: Net.str(r, "processid"),
+                taskid: Net.str(r, "taskid"),
+                taskdefinitionkey: Net.str(r, "taskdefinitionkey"),
+                type: Net.str(r, "type"))
+            s.files = Net.array(r, key: "files").map {
+                FlowFileItem(id: Net.str($0, "id"),
+                             filename: Net.str($0, "filename"),
+                             filepath: Net.str($0, "filepath"))
+            }
+            out.append(s)
+        }
+        steps = out
+        let built = Self.buildAttachmentItems(from: out)
+        cachedAllImageItems = built.all
+        cachedStepImagesByStepID = built.byStep
+        detailRows = Self.fields(for: be, steps: out, userDirectory: UserDirectoryCache.shared.namesByID)
+        // Warm all visible SV30/detail thumbnails concurrently via the upgraded AttachmentMediaCache!
+        if !built.all.isEmpty {
+            AttachmentMediaCache.shared.prefetchImages(built.all, limit: 9)
+        }
+        Self.detailCache[id] = CachedDetailSnapshot(
+            contents: contents,
+            status: status,
+            entity: be,
+            steps: out,
+            allImages: built.all,
+            stepImages: built.byStep,
+            savedAt: savedAt
+        )
+        if Self.detailCache.count > 24 {
+            if let oldestKey = Self.detailCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key,
+               oldestKey != id {
+                Self.detailCache.removeValue(forKey: oldestKey)
+            }
+        }
+        if persistToDisk, JSONSerialization.isValidJSONObject(raw),
+           let data = try? JSONSerialization.data(withJSONObject: raw) {
+            DiskSWRCache.shared.saveRawData(data, namespace: DiskSWRCache.currentNamespace(), key: "dispatch_detail|\(id)")
+        }
+        return true
+    }
+
     func loadDetail(_ id: String) async {
         guard !loading else { return }
         loading = true
@@ -282,54 +378,8 @@ final class DispatchStore: ObservableObject {
             let raw = try await Net.shared.getQuery(
                 "SIPAIIS_DataCenter/work/processAdjustment/showView.do", ["id": id])
             try Task.checkCancellation()
-            let res = Net.dict(Net.dict(raw)["result"])
-            let be = Net.dict(res["businessEntity"])
-            guard !be.isEmpty else { throw APIError.message(Net.message(raw)) }
-            loadedEntity = be
-            contents = Net.str(be, "contents")
-            status = Net.str(be, "status")
-
-            let recordRows = Net.array(res["businessUnitRecords"])
-            UserDirectoryCache.shared.learn(from: [be] + recordRows)
-            var out: [FlowStep] = []
-            for r in recordRows {
-                let u = Net.dict(r["user"])
-                var s = FlowStep(
-                    id: Net.str(r, "id"),
-                    taskName: Net.str(r, "taskName"),
-                    record: Net.str(r, "record"),
-                    userName: Net.str(u, "caption"),
-                    time: Net.str(r, "insdt"),
-                    processid: Net.str(r, "processid"),
-                    taskid: Net.str(r, "taskid"),
-                    taskdefinitionkey: Net.str(r, "taskdefinitionkey"),
-                    type: Net.str(r, "type"))
-                s.files = Net.array(r, key: "files").map {
-                    FlowFileItem(id: Net.str($0, "id"),
-                                 filename: Net.str($0, "filename"),
-                                 filepath: Net.str($0, "filepath"))
-                }
-                out.append(s)
-            }
-            steps = out
-            let built = Self.buildAttachmentItems(from: out)
-            cachedAllImageItems = built.all
-            cachedStepImagesByStepID = built.byStep
-            detailRows = Self.fields(for: be, steps: out, userDirectory: UserDirectoryCache.shared.namesByID)
-            Self.detailCache[id] = CachedDetailSnapshot(
-                contents: contents,
-                status: status,
-                entity: be,
-                steps: out,
-                allImages: built.all,
-                stepImages: built.byStep,
-                savedAt: Date()
-            )
-            if Self.detailCache.count > 24 {
-                if let oldestKey = Self.detailCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key,
-                   oldestKey != id {
-                    Self.detailCache.removeValue(forKey: oldestKey)
-                }
+            guard applyDetailPayload(raw, id: id, savedAt: Date(), persistToDisk: true) else {
+                throw APIError.message(Net.message(raw))
             }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) { detailError = error.localizedDescription }
@@ -751,7 +801,10 @@ struct DispatchDetailScreen: View {
         .task(id: orderId) {
             Task { await userDirectory.ensureLoaded() }
             if store.steps.isEmpty && store.detailRows.isEmpty {
-                let hit = store.restoreCachedDetail(orderId)
+                var hit = store.restoreCachedDetail(orderId)
+                if !hit {
+                    hit = await store.restoreDiskCachedDetailIfNeeded(orderId)
+                }
                 if !hit || !store.isDetailCacheFresh(orderId, maxAge: 60) {
                     await store.loadDetail(orderId)
                 }
@@ -942,8 +995,13 @@ struct DispatchDetailScreen: View {
             if store.steps.isEmpty {
                 Text("暂无流程记录").font(.subheadline).foregroundColor(C.sub)
             }
-            ForEach(Array(store.steps.enumerated()), id: \.offset) { index, step in
-                let stepKey = step.id.isEmpty ? "step-\(index)" : step.id
+            let keyedSteps: [(index: Int, key: String, step: FlowStep)] = store.steps.enumerated().map { idx, s in
+                (idx, s.id.isEmpty ? "step-\(idx)" : s.id, s)
+            }
+            ForEach(keyedSteps, id: \.key) { entry in
+                let index = entry.index
+                let stepKey = entry.key
+                let step = entry.step
                 let stepImages = store.cachedStepImagesByStepID[stepKey] ?? []
                 let nonImageFiles: [(Int, FlowFileItem)] = step.files.enumerated().compactMap { idx, file in
                     if !file.filepath.isEmpty && RemoteAttachmentItem.isImageFile(filename: file.filename, path: file.filepath) {

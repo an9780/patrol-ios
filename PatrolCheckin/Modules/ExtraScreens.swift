@@ -14,7 +14,7 @@ struct RouteOption: Identifiable {
 
 @MainActor
 final class ScheduleOptionsCache {
-    struct Entry {
+    struct Entry: Codable {
         let plants: [FormOption]
         let reviewers: [FormOption]
         let types: [FormOption]
@@ -32,9 +32,27 @@ final class ScheduleOptionsCache {
         return entries[key(for: unit)]
     }
 
+    func loadDiskEntry(for unit: String) async -> Entry? {
+        guard !unit.isEmpty else { return nil }
+        if let mem = entry(for: unit) { return mem }
+        let hit = await DiskSWRCache.shared.load(
+            Entry.self,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: "schedule_options|\(unit)",
+            freshTTL: 30 * 60,
+            maxStaleTTL: 7 * 86400
+        )
+        if let val = hit?.value {
+            entries[key(for: unit)] = val
+            return val
+        }
+        return nil
+    }
+
     func store(_ entry: Entry, for unit: String) {
         guard !unit.isEmpty, !entry.plants.isEmpty, !entry.types.isEmpty, !entry.reviewers.isEmpty else { return }
         entries[key(for: unit)] = entry
+        DiskSWRCache.shared.save(entry, namespace: DiskSWRCache.currentNamespace(), key: "schedule_options|\(unit)")
     }
 
     func clear() {
@@ -61,6 +79,8 @@ struct ScheduleCreateScreen: View {
     @State private var loadedUnit = ""
     @State private var busy = false
     @State private var message: String?
+    @State private var showReviewerSheet = false
+    @State private var reviewerQuery = ""
 
     private var reviewer: String { selectedReviewer ?? app.currentUserOption?.id ?? "" }
 
@@ -120,9 +140,7 @@ struct ScheduleCreateScreen: View {
                 .listRowBackground(C.surface)
 
                 Section("审批人") {
-                    optionsRow("审核人", options: reviewerOptions, selection: Binding(
-                        get: { reviewer }, set: { selectedReviewer = $0 }
-                    ))
+                    reviewerPickerRow
                 }
                 .listRowBackground(C.surface)
             }
@@ -166,6 +184,9 @@ struct ScheduleCreateScreen: View {
             }
         }
         .onAppear { applyCachedOptionsIfAvailable() }
+        .sheet(isPresented: $showReviewerSheet) {
+            reviewerPickerSheet
+        }
         .task(id: app.unit) {
             if loadedUnit == app.unit && !plants.isEmpty && !types.isEmpty { return }
             if loadedUnit != app.unit {
@@ -174,7 +195,113 @@ struct ScheduleCreateScreen: View {
                 loadedUnit = ""
             }
             if applyCachedOptionsIfAvailable() { return }
+            if let diskHit = await ScheduleOptionsCache.shared.loadDiskEntry(for: app.unit) {
+                guard !Task.isCancelled else { return }
+                plants = diskHit.plants
+                reviewers = diskHit.reviewers
+                types = diskHit.types
+                loadedUnit = app.unit
+                if plant.isEmpty, plants.contains(where: { $0.id == app.unit }) { plant = app.unit }
+                if type.isEmpty { type = types.first?.id ?? "" }
+                return
+            }
             await loadOptions()
+        }
+    }
+
+    private var reviewerPickerRow: some View {
+        let selectedName = reviewerOptions.first { $0.id == reviewer }?.name
+        return Button {
+            Haptics.selection()
+            reviewerQuery = ""
+            showReviewerSheet = true
+        } label: {
+            HStack(spacing: 8) {
+                Text("审核人")
+                    .foregroundStyle(C.text)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 8)
+                Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
+                    .foregroundStyle(selectedName == nil ? C.sub : C.barAccent)
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 36)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(reviewerOptions.isEmpty)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("审核人")
+        .accessibilityValue(selectedName ?? "未选择")
+    }
+
+    private var reviewerPickerSheet: some View {
+        let trimmed = reviewerQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = trimmed.isEmpty
+            ? reviewerOptions
+            : reviewerOptions.filter { $0.name.localizedCaseInsensitiveContains(trimmed) }
+        return StackNavigation(lightStatusBar: false) {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("搜索审核人姓名", text: $reviewerQuery)
+                        .font(.subheadline)
+                        .submitLabel(.search)
+                        .disableAutocorrection(true)
+                    if !reviewerQuery.isEmpty {
+                        Button { reviewerQuery = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索")
+                    }
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, reviewerQuery.isEmpty ? 12 : 4)
+                .frame(minHeight: 38)
+                .adaptiveSearchField()
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+
+                List(filtered) { option in
+                    Button {
+                        Haptics.selection()
+                        selectedReviewer = option.id
+                        showReviewerSheet = false
+                    } label: {
+                        HStack {
+                            Text(option.name).foregroundStyle(C.text)
+                            Spacer()
+                            if reviewer == option.id {
+                                Image(systemName: "checkmark")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(C.barAccent)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .listRowBackground(C.surface)
+                }
+                .listStyle(.plain)
+                .hideScrollBackground()
+                .background(C.bg)
+                .dismissKeyboardOnDrag()
+            }
+            .background(C.bg)
+            .navigationTitle("选择审核人")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showReviewerSheet = false }
+                }
+            }
         }
     }
 
@@ -309,8 +436,8 @@ struct ScheduleCreateScreen: View {
             async let reviewerResult: Result<[FormOption], Error> = {
                 if !cachedUsers.isEmpty { return .success(cachedUsers) }
                 do {
-                    let directory = try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do", [:])
-                    return .success(FormOption.treeOptions(from: directory, users: true))
+                    let tree = try await UserDirectoryCache.shared.loadTreeIfNeeded()
+                    return .success(tree.users)
                 } catch {
                     return .failure(error)
                 }

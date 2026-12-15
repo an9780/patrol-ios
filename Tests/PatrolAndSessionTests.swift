@@ -321,18 +321,21 @@ final class PatrolAndSessionTests: XCTestCase {
 
     func testSCADALimitPresetsRecognizeGB18918Pollutants() {
         let cod = SCADALimitPresets.presets(for: "出水 COD")
-        XCTAssertEqual(cod.map(\.upper), [50, 60])
-        XCTAssertTrue(cod[0].isExceeded(by: 52.1))
-        XCTAssertFalse(cod[0].isExceeded(by: 49.9))
+        XCTAssertEqual(cod.map(\.upper), [40])
+        XCTAssertTrue(cod[0].isExceeded(by: 42.1))
+        XCTAssertFalse(cod[0].isExceeded(by: 39.9))
 
         let nh3 = SCADALimitPresets.presets(for: "出水氨氮")
-        XCTAssertEqual(nh3.map(\.upper), [5, 8])
+        XCTAssertEqual(nh3.map(\.upper), [5])
 
         let tp = SCADALimitPresets.presets(for: "出水总磷")
-        XCTAssertEqual(tp.map(\.upper), [0.5, 1.0])
+        XCTAssertEqual(tp.map(\.upper), [0.5])
 
         let tn = SCADALimitPresets.presets(for: "出水 TN")
-        XCTAssertEqual(tn.map(\.upper), [15, 20])
+        XCTAssertEqual(tn.map(\.upper), [15])
+
+        let ss = SCADALimitPresets.presets(for: "出水 SS")
+        XCTAssertEqual(ss.map(\.upper), [10])
 
         let ph = SCADALimitPresets.presets(for: "出水 PH")
         XCTAssertEqual(ph.first?.lower, 6.0)
@@ -1273,6 +1276,435 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertFalse(KnowledgeOfflineCache.isFavorite(docId: "doc-1", defaults: kbDefaults))
         KnowledgeOfflineCache.clear(forServer: Net.server, userID: Net.shared.userid, defaults: kbDefaults)
         XCTAssertTrue(KnowledgeOfflineCache.loadDocs(forTypeId: "cat-1", defaults: kbDefaults).isEmpty)
+    }
+
+    @MainActor
+    func testDataAnomalyDetectorAndPersistentMonthlyArchive() throws {
+        // 1. 恒值（连续多小时无变化）+ 自动识别恢复时刻与恢复读数
+        let base = Date(timeIntervalSince1970: 1_797_000_000)
+        let flatSamples: [HistorySample] = [
+            HistorySample(time: base, value: 18.42),
+            HistorySample(time: base.addingTimeInterval(3600), value: 18.42),
+            HistorySample(time: base.addingTimeInterval(7200), value: 18.42),
+            HistorySample(time: base.addingTimeInterval(12600), value: 18.42), // 3.5h unchanged
+            HistorySample(time: base.addingTimeInterval(16200), value: 21.15)  // recovered at +4.5h
+        ]
+        let flatEpisodes = DataAnomalyDetector.detectFlatlineEpisodes(samples: flatSamples, minDurationHours: 3.0)
+        XCTAssertEqual(flatEpisodes.count, 1)
+        XCTAssertEqual(flatEpisodes.first?.durationMinutes, 270)
+        XCTAssertEqual(flatEpisodes.first?.sampleCount, 4)
+        XCTAssertEqual(flatEpisodes.first?.recoveredAt, base.addingTimeInterval(16200))
+        XCTAssertEqual(flatEpisodes.first?.recoveredValue ?? 0, 21.15, accuracy: 0.001)
+
+        let shortFlat: [HistorySample] = [
+            HistorySample(time: base, value: 18.42),
+            HistorySample(time: base.addingTimeInterval(7200), value: 18.42) // only 2h < 3h
+        ]
+        XCTAssertTrue(DataAnomalyDetector.detectFlatlineEpisodes(samples: shortFlat, minDurationHours: 3.0).isEmpty)
+
+        // 2. 出水一级A（COD≤40、总氮≤15）超标 + 恢复时刻识别 + 同日两段独立超标分离
+        let outCODLimit = DataAnomalyDetector.effectiveStandardLimit(for: "出水 COD", customLimit: nil)
+        XCTAssertEqual(outCODLimit?.upper, 40)
+        XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "进水 COD", customLimit: nil))
+
+        let outTNLimit = try XCTUnwrap(DataAnomalyDetector.effectiveStandardLimit(for: "出水总氮", customLimit: nil))
+        XCTAssertEqual(outTNLimit.upper, 15)
+        let tnSamples: [HistorySample] = [
+            HistorySample(time: base, value: 12.1),                          // normal
+            HistorySample(time: base.addingTimeInterval(3600), value: 16.5), // ep1 start (+1h)
+            HistorySample(time: base.addingTimeInterval(7200), value: 13.8), // ep1 recovered (+2h)
+            HistorySample(time: base.addingTimeInterval(18000), value: 17.4),// ep2 start (+5h)
+            HistorySample(time: base.addingTimeInterval(21600), value: 18.2),// ep2 peak (+6h)
+            HistorySample(time: base.addingTimeInterval(25200), value: 14.0) // ep2 recovered (+7h)
+        ]
+        let tnEpisodes = DataAnomalyDetector.detectExceedanceEpisodes(samples: tnSamples, limit: outTNLimit)
+        XCTAssertEqual(tnEpisodes.count, 2)
+        XCTAssertEqual(tnEpisodes[0].startedAt, base.addingTimeInterval(3600))
+        XCTAssertEqual(tnEpisodes[0].recoveredAt, base.addingTimeInterval(7200))
+        XCTAssertEqual(tnEpisodes[0].recoveredValue ?? 0, 13.8, accuracy: 0.001)
+        XCTAssertEqual(tnEpisodes[0].durationMinutes, 60)
+        XCTAssertEqual(tnEpisodes[1].peakValue, 18.2, accuracy: 0.001)
+        XCTAssertEqual(tnEpisodes[1].recoveredAt, base.addingTimeInterval(25200))
+        XCTAssertEqual(tnEpisodes[1].durationMinutes, 120)
+
+        // 3. 实时监测自动建档 + 峰值更新 + 自动盖戳恢复时间 + 曲线导入去重补齐恢复 + 永久落盘
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PatrolDataAnomalyTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let limitSuite = "com.patrol.checkin.tests.anomaly.limits.\(UUID().uuidString)"
+        let limitDefaults = UserDefaults(suiteName: limitSuite)!
+        defer { limitDefaults.removePersistentDomain(forName: limitSuite) }
+        let isolatedLimitStore = SCADALimitStore(defaults: limitDefaults, storageKey: "limits", namespaceProvider: { "https://anomaly.test" })
+
+        let store = DataAnomalyStore(directory: tempDir, limitStore: isolatedLimitStore)
+        let monthKey = DataAnomalyRecord.monthKey(for: base)
+
+        // 3a. 模拟 18:00 实时刷到出水总氮 16.5 超标 -> 自动建档、触发报警且尚未恢复
+        let t1800 = base.addingTimeInterval(3600)
+        let t1830 = base.addingTimeInterval(5400)
+        let t1900 = base.addingTimeInterval(7200)
+        store.observeLiveReadings(
+            plantID: "p1",
+            plantName: "那霍镇",
+            readings: [(pointID: "tn-1", name: "出水总氮", valueText: "16.5 mg/L", digital: false)],
+            operatorName: "测试员",
+            now: t1800,
+            playFeedback: false
+        )
+        XCTAssertEqual(store.records.count, 1)
+        XCTAssertEqual(store.ongoingCount(plantID: "p1"), 1)
+        XCTAssertNil(store.records.first?.recoveredAt)
+        XCTAssertTrue(store.latestAlertEvent?.message.contains("超标报警") == true)
+        XCTAssertEqual(store.activeOngoingAlarms(plantID: "p1", now: t1800).count, 1)
+
+        // 3b. 18:30 刷新升至 17.6 -> 更新峰值且不重复建档
+        store.observeLiveReadings(
+            plantID: "p1",
+            plantName: "那霍镇",
+            readings: [(pointID: "tn-1", name: "出水总氮", valueText: "17.6 mg/L", digital: false)],
+            operatorName: "测试员",
+            now: t1830,
+            playFeedback: false
+        )
+        XCTAssertEqual(store.records.count, 1)
+        XCTAssertEqual(store.records.first?.peakNumeric ?? 0, 17.6, accuracy: 0.001)
+
+        // 3c. 19:00 回落至 13.8 -> 自动盖戳恢复时间与恢复读数，并退出实时报警横幅！
+        store.observeLiveReadings(
+            plantID: "p1",
+            plantName: "那霍镇",
+            readings: [(pointID: "tn-1", name: "出水总氮", valueText: "13.8 mg/L", digital: false)],
+            operatorName: "测试员",
+            now: t1900,
+            playFeedback: false
+        )
+        XCTAssertEqual(store.records.count, 1)
+        XCTAssertEqual(store.ongoingCount(plantID: "p1"), 0)
+        XCTAssertEqual(store.activeOngoingAlarms(plantID: "p1", now: t1900).count, 0)
+        XCTAssertEqual(store.records.first?.recoveredAt, t1900)
+        XCTAssertEqual(store.records.first?.recoveredValue, "13.8 mg/L")
+        XCTAssertEqual(store.records.first?.durationMinutes, 60)
+
+        // 3d. 连续 3 小时实时同值监测 -> 自动建档 + 同值报警 + 数值恢复变化后自动解除报警并记录恢复读数
+        let flatStart = base.addingTimeInterval(36_000) // +10h (distinct from TN)
+        for step in 0...6 { // every 30min across 3 hours (0m..180m)
+            store.observeLiveReadings(
+                plantID: "p1",
+                plantName: "那霍镇",
+                readings: [(pointID: "nh3-live", name: "进水氨氮", valueText: "24.5 mg/L", digital: false)],
+                operatorName: "测试员",
+                now: flatStart.addingTimeInterval(Double(step) * 1800),
+                playFeedback: false
+            )
+        }
+        let liveFlat = store.records.first { $0.pointID == "nh3-live" && $0.kind == .flatline }
+        XCTAssertNotNil(liveFlat)
+        XCTAssertNil(liveFlat?.recoveredAt)
+        XCTAssertTrue(store.latestAlertEvent?.message.contains("同值报警") == true)
+        XCTAssertEqual(store.activeOngoingAlarms(plantID: "p1", now: flatStart.addingTimeInterval(10_800)).count, 1)
+
+        // 第 3.5 小时数值变化为 26.8 -> 自动记录恢复时刻与恢复读数，解除实时报警
+        let flatRecoverTime = flatStart.addingTimeInterval(12_600)
+        store.observeLiveReadings(
+            plantID: "p1",
+            plantName: "那霍镇",
+            readings: [(pointID: "nh3-live", name: "进水氨氮", valueText: "26.8 mg/L", digital: false)],
+            operatorName: "测试员",
+            now: flatRecoverTime,
+            playFeedback: false
+        )
+        let recoveredFlat = store.records.first { $0.pointID == "nh3-live" && $0.kind == .flatline }
+        XCTAssertEqual(recoveredFlat?.recoveredAt, flatRecoverTime)
+        XCTAssertEqual(recoveredFlat?.recoveredValue, "26.8 mg/L")
+        XCTAssertEqual(store.activeOngoingAlarms(plantID: "p1", now: flatRecoverTime).count, 0)
+
+        // 3e. 历史曲线导入一段新的恒值异常（已恢复事件不应触发新的实时报警）
+        let analyzedFlat = DataAnomalyDetector.analyzeSeries(
+            samples: flatSamples,
+            pointID: "cod-1",
+            pointName: "出水 COD",
+            unitText: "mg/L",
+            plantID: "p1",
+            plantName: "那霍镇",
+            customLimit: nil,
+            flatlineHours: 3.0,
+            source: .curveImport,
+            operatorName: "测试员",
+            now: t1900
+        )
+        let impRes = store.importCurveRecords(analyzedFlat)
+        XCTAssertEqual(impRes.inserted, 1)
+        XCTAssertEqual(store.records.count, 3)
+
+        // 3f. 添加一条误报排除记录，验证月报总份数自动剔除误报
+        let fp = DataAnomalyRecord(
+            id: "rec-fp-1",
+            dedupKey: "flatline|p1|m3|fp",
+            kind: .flatline,
+            source: .autoScan,
+            status: .falsePositive,
+            plantID: "p1",
+            plantName: "那霍镇",
+            pointID: "m3",
+            pointName: "进水流量",
+            unitText: "m³/h",
+            startedAt: base.addingTimeInterval(3600),
+            endedAt: base.addingTimeInterval(18000),
+            recoveredAt: base.addingTimeInterval(18000),
+            recoveredValue: "45 m³/h",
+            detectedAt: base,
+            durationMinutes: 240,
+            sampleCount: 5,
+            observedValue: "0 m³/h",
+            thresholdText: "连续 ≥3 小时同值无变化",
+            reason: "停水检修",
+            operatorName: "测试员"
+        )
+        XCTAssertEqual(store.upsert(fp), .inserted)
+
+        let summary = store.monthlySummary(monthKey: monthKey, plantID: "p1")
+        XCTAssertEqual(summary.effectiveTotal, 3)
+        XCTAssertEqual(summary.exceedanceCount, 1)
+        XCTAssertEqual(summary.flatlineCount, 2)
+        XCTAssertEqual(summary.ongoingCount, 0)
+        XCTAssertEqual(summary.falsePositiveCount, 1)
+
+        let reportText = store.formatMonthlyReportText(monthKey: monthKey, plantID: "p1", plantLabel: "那霍镇")
+        XCTAssertTrue(reportText.contains("有效异常报告总计：3 份"))
+        XCTAssertTrue(reportText.contains("恢复值：13.8 mg/L"))
+        XCTAssertTrue(reportText.contains("恢复值：26.8 mg/L"))
+
+        // 3g. 刷盘后使用全新 Store 实例重新加载，验证退出账号/重登/重启均永久保留恢复时间与读数
+        store.flushPendingWritesForTesting()
+        let reloaded = DataAnomalyStore(directory: tempDir, limitStore: isolatedLimitStore)
+        XCTAssertEqual(reloaded.records.count, 4)
+        XCTAssertEqual(reloaded.effectiveCount(forMonth: monthKey, plantID: "p1"), 3)
+        let reloadedTN = reloaded.records.first { $0.pointID == "tn-1" }
+        XCTAssertEqual(reloadedTN?.recoveredAt, t1900)
+        XCTAssertEqual(reloadedTN?.recoveredValue, "13.8 mg/L")
+    }
+
+    func testLiveActivityCompactTagCoversMetricsWordBoundariesAndInflowAliases() {
+        let now = Date(timeIntervalSince1970: 1_797_000_000)
+        func makeRec(_ name: String, kind: DataAnomalyRecord.Kind) -> DataAnomalyRecord {
+            DataAnomalyRecord(
+                id: UUID().uuidString,
+                dedupKey: UUID().uuidString,
+                kind: kind,
+                source: .autoScan,
+                status: .pending,
+                plantID: "p1",
+                plantName: "那霍镇",
+                pointID: "pt1",
+                pointName: name,
+                unitText: "",
+                startedAt: now,
+                endedAt: now,
+                detectedAt: now,
+                durationMinutes: 10,
+                sampleCount: 1,
+                observedValue: "",
+                thresholdText: "",
+                reason: "",
+                operatorName: ""
+            )
+        }
+
+        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("出水 COD", kind: .exceedance)), "COD超标")
+        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("出水化学需氧量", kind: .flatline)), "COD同值")
+        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("出水总氮", kind: .exceedance)), "总氮超标")
+        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("出水 TN", kind: .exceedance)), "总氮超标")
+        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("进水 NH3-N", kind: .flatline)), "氨氮同值")
+        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("出水 TP", kind: .exceedance)), "总磷超标")
+        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("出水 SS", kind: .exceedance)), "SS超标")
+        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("出水 pH", kind: .exceedance)), "pH超标")
+        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("进水流量", kind: .flatline)), "流量同值")
+        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("好氧池 DO", kind: .exceedance)), "溶氧超标")
+
+        // 词边界与误匹配防护
+        XCTAssertNotEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("好氧池MLSS", kind: .exceedance)), "SS超标")
+        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("Output流量", kind: .exceedance)), "流量超标")
+        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("Bypass流量", kind: .exceedance)), "流量超标")
+        XCTAssertNotEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("ThreePhase电压", kind: .exceedance)), "pH超标")
+        XCTAssertNotEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("Partner指标", kind: .exceedance)), "总氮超标")
+        XCTAssertNotEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("DO通道1", kind: .exceedance)), "溶氧超标")
+
+        // 前缀剥离（出水 / 进水 / 入水）
+        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("出水浊度", kind: .exceedance)), "浊度超标")
+        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("进水浊度", kind: .flatline)), "浊度同值")
+        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("入水浊度", kind: .exceedance)), "浊度超标")
+    }
+
+    func testDataAnomalyRecordAndConfigBackwardCompatibleDecoding() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        let minimalJSON = """
+        {
+          "id": "legacy-1",
+          "dedupKey": "exceed|p1|pt1|hi|2026-12-11-1800",
+          "kind": "exceedance",
+          "plantName": "正在加载…",
+          "startedAt": "2026-12-11T10:00:00Z",
+          "endedAt": "2026-12-11T09:00:00Z",
+          "recoveredAt": "2026-12-11T08:00:00Z",
+          "durationMinutes": -10,
+          "sampleCount": 0
+        }
+        """.data(using: .utf8)!
+        let rec = try decoder.decode(DataAnomalyRecord.self, from: minimalJSON)
+        XCTAssertEqual(rec.source, .autoScan)
+        XCTAssertEqual(rec.status, .pending)
+        XCTAssertEqual(rec.plantName, "")
+        XCTAssertEqual(rec.endedAt, rec.startedAt)
+        XCTAssertEqual(rec.recoveredAt, rec.startedAt)
+        XCTAssertEqual(rec.durationMinutes, 0)
+        XCTAssertEqual(rec.sampleCount, 1)
+        XCTAssertEqual(rec.violatedUpper, true)
+        XCTAssertEqual(rec.monthKey, "2026-12")
+
+        let cfg = try decoder.decode(DataAnomalyConfig.self, from: "{}".data(using: .utf8)!)
+        XCTAssertTrue(cfg.autoScanEnabled)
+        XCTAssertTrue(cfg.alarmAlertEnabled)
+        XCTAssertTrue(cfg.liveActivityEnabled)
+        XCTAssertEqual(cfg.flatlineHours, 3)
+        XCTAssertTrue(cfg.syncServerAlarms)
+        XCTAssertTrue(cfg.inflowOutflowOnly)
+        XCTAssertTrue(cfg.ignoreZeroFlowFlatline)
+    }
+
+    func testCurveAnomalyImportPickableDownsampling() {
+        let base = Date(timeIntervalSince1970: 1_797_000_000)
+        let limit = SCADALimitRange(lower: nil, upper: 15, label: "一级A")
+
+        // 1. 300 点单段超标：保留首尾、极值与全部越限边界，总数 <= 40
+        var singleExcursion: [HistorySample] = []
+        for i in 0..<300 {
+            let v: Double = (100...140).contains(i) ? (i == 120 ? 22.5 : 16.5) : (i == 200 ? 4.2 : 10.0)
+            singleExcursion.append(HistorySample(time: base.addingTimeInterval(Double(i) * 300), value: v))
+        }
+        let picked = CurveAnomalyImportSheet.buildPickableSamples(from: singleExcursion, limit: limit, maxCount: 40)
+        XCTAssertLessThanOrEqual(picked.count, 40)
+        XCTAssertEqual(picked.first?.time, singleExcursion.first?.time)
+        XCTAssertEqual(picked.last?.time, singleExcursion.last?.time)
+        XCTAssertTrue(picked.contains { $0.value == 22.5 })
+        XCTAssertTrue(picked.contains { $0.value == 4.2 })
+        XCTAssertTrue(picked.contains { $0.time == singleExcursion[100].time })
+        XCTAssertTrue(picked.contains { $0.time == singleExcursion[141].time })
+
+        // 2. 144 点 24h 曲线下采样到 120 点：尾部最后 4 小时（索引 118...142）必须被均匀覆盖，无尾部盲区
+        let daily = (0..<144).map { i in
+            HistorySample(time: base.addingTimeInterval(Double(i) * 600), value: 10.0 + Double(i % 5) * 0.1)
+        }
+        let dailyPicked = CurveAnomalyImportSheet.buildPickableSamples(from: daily, limit: nil, maxCount: 120)
+        XCTAssertLessThanOrEqual(dailyPicked.count, 120)
+        let tailStart = daily[118].time
+        let tailEnd = daily[142].time
+        let tailHits = dailyPicked.filter { $0.time >= tailStart && $0.time <= tailEnd }
+        XCTAssertGreaterThan(tailHits.count, 10)
+
+        // 3. 高频抖动（300 点反复跨越警戒线）：仍严格遵守 maxCount 上限
+        let noisy = (0..<300).map { i in
+            HistorySample(time: base.addingTimeInterval(Double(i) * 60), value: i.isMultiple(of: 2) ? 14.5 : 15.5)
+        }
+        let noisyPicked = CurveAnomalyImportSheet.buildPickableSamples(from: noisy, limit: limit, maxCount: 40)
+        XCTAssertLessThanOrEqual(noisyPicked.count, 40)
+    }
+
+    func testInflowOutflowAliasExclusionZeroFlowAndGapSafety() {
+        let base = Date(timeIntervalSince1970: 1_797_000_000)
+
+        // 1. 进水/入水/中段工艺/工艺参考DO/累计/试剂绝不自动套用出水一级A
+        XCTAssertTrue(DataAnomalyDetector.isInflowPoint("入水 COD"))
+        XCTAssertTrue(DataAnomalyDetector.isInflowPoint("进水氨氮"))
+        XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "入水 COD", customLimit: nil))
+        XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "好氧池 COD", customLimit: nil))
+        XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "出水溶解氧", customLimit: nil))
+        XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "出水COD试剂余量", customLimit: nil))
+        XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "COD", customLimit: nil))
+        XCTAssertEqual(DataAnomalyDetector.effectiveStandardLimit(for: "总排口 COD", customLimit: nil)?.upper, 40)
+
+        // 2. 词边界 + 入水累计图标识别
+        XCTAssertTrue(DataAnomalyDetector.isInflowOutflowMonitoredPoint("入水氨氮"))
+        XCTAssertTrue(DataAnomalyDetector.isInflowOutflowMonitoredPoint("出水TN浓度"))
+        XCTAssertFalse(DataAnomalyDetector.isInflowOutflowMonitoredPoint("好氧池MLSS"))
+        XCTAssertFalse(DataAnomalyDetector.isInflowOutflowMonitoredPoint("DO通道1"))
+        XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "今日入水累计", isWaterVolume: false).kind, .waterVolume)
+
+        // 3. 10 小时通讯断档（仅有 10:00 和 20:00 两点同值）不误报同值；NaN/Inf 安全过滤
+        let outageSamples = [
+            HistorySample(time: base, value: 7.2),
+            HistorySample(time: base.addingTimeInterval(3600), value: .nan),
+            HistorySample(time: base.addingTimeInterval(10 * 3600), value: 7.2)
+        ]
+        XCTAssertTrue(DataAnomalyDetector.detectFlatlineEpisodes(samples: outageSamples, minDurationHours: 3.0).isEmpty)
+
+        // 4. 夜间停泵零流量（0.0 m³/h）忽略同值误报，而出水 COD 恒定 0.0 必须检出断流故障
+        let zeroRun = (0...4).map { HistorySample(time: base.addingTimeInterval(Double($0) * 3600), value: 0.0) }
+        let flowRecs = DataAnomalyDetector.analyzeSeries(
+            samples: zeroRun, pointID: "f1", pointName: "进水流量", unitText: "m³/h",
+            plantID: "p1", plantName: "那霍镇", customLimit: nil, flatlineHours: 3.0,
+            source: .autoScan, operatorName: "测试", now: base
+        )
+        XCTAssertTrue(flowRecs.isEmpty)
+        let codZeroRecs = DataAnomalyDetector.analyzeSeries(
+            samples: zeroRun, pointID: "c1", pointName: "出水 COD", unitText: "mg/L",
+            plantID: "p1", plantName: "那霍镇", customLimit: nil, flatlineHours: 3.0,
+            source: .autoScan, operatorName: "测试", now: base
+        )
+        XCTAssertEqual(codZeroRecs.filter { $0.kind == .flatline }.count, 1)
+
+        // 5. pH 下限→上限极性翻转（5.5 -> 9.5）自动拆分为独立两段且前段正确闭合
+        let phLimit = SCADALimitRange(lower: 6.0, upper: 9.0, label: "国标 pH")
+        let phSamples = [
+            HistorySample(time: base, value: 5.5),
+            HistorySample(time: base.addingTimeInterval(1800), value: 9.5),
+            HistorySample(time: base.addingTimeInterval(3600), value: 7.2)
+        ]
+        let phEps = DataAnomalyDetector.detectExceedanceEpisodes(samples: phSamples, limit: phLimit)
+        XCTAssertEqual(phEps.count, 2)
+        XCTAssertFalse(phEps[0].violatedUpper)
+        XCTAssertNotNil(phEps[0].recoveredAt)
+        XCTAssertTrue(phEps[1].violatedUpper)
+        XCTAssertEqual(phEps[1].recoveredAt, base.addingTimeInterval(3600))
+    }
+
+    @MainActor
+    func testDataAnomalyAccountIsolationAndCrossMonthOngoing() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PatrolDataAnomalyIso-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let limitSuite = "com.patrol.checkin.tests.iso.limits.\(UUID().uuidString)"
+        let limitDefaults = UserDefaults(suiteName: limitSuite)!
+        defer { limitDefaults.removePersistentDomain(forName: limitSuite) }
+        let isolatedLimitStore = SCADALimitStore(defaults: limitDefaults, storageKey: "limits", namespaceProvider: { "https://iso.test" })
+
+        let store = DataAnomalyStore(directory: tempDir, limitStore: isolatedLimitStore)
+        let mar31 = Date(timeIntervalSince1970: 1_774_969_200) // 2026-03-31 23:00 CST
+
+        // 账号 A（厂区 pA）记录一条未恢复异常
+        store.updateAuthorizedPlants(["pA"])
+        store.observeLiveReadings(
+            plantID: "pA",
+            plantName: "厂区A",
+            readings: [(pointID: "tn-a", name: "出水总氮", valueText: "18.5 mg/L", digital: false)],
+            operatorName: "用户A",
+            now: mar31,
+            playFeedback: false
+        )
+        XCTAssertEqual(store.allOngoingRecords().count, 1)
+        XCTAssertEqual(store.activeOngoingAlarms(plantID: nil, now: mar31.addingTimeInterval(3600)).count, 1)
+
+        // 切换到账号 B（厂区 pB）：绝不泄漏厂区 A 的报警与报告，且空 plantID "" 不得视作通配符
+        store.updateAuthorizedPlants(["pB"])
+        XCTAssertEqual(store.allOngoingRecords().count, 0)
+        XCTAssertEqual(store.activeOngoingAlarms(plantID: nil, now: mar31.addingTimeInterval(3600)).count, 0)
+        XCTAssertEqual(store.activeOngoingAlarms(plantID: "", now: mar31.addingTimeInterval(3600)).count, 0)
+
+        // 账号 A 重新登录：永久档案毫发无损立即恢复可见，且跨月仍保留在 allOngoingRecords 中
+        store.updateAuthorizedPlants(["pA"])
+        XCTAssertEqual(store.allOngoingRecords().count, 1)
+        XCTAssertEqual(store.records(forMonth: "2026-03", plantID: "pA").count, 1)
     }
 }
 

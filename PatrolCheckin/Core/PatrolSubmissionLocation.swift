@@ -150,6 +150,103 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
     /// 跨次打卡复用 25 秒内的高精度定位，连打多点或打卡后立即提交班次实现 0ms 秒签
     private static var lastFreshFix: (fix: PatrolLocationFix, accuracy: CLLocationAccuracy)?
 
+    /// 供管网地图等已有定位追踪器同步最新有效坐标，免去切回打卡/提交时冷等 GPS 锁星
+    static func recordExternalFix(_ location: CLLocation) {
+        guard CLLocationCoordinate2DIsValid(location.coordinate),
+              location.horizontalAccuracy >= 0,
+              !(location.coordinate.latitude == 0 && location.coordinate.longitude == 0),
+              (73.66...135.05).contains(location.coordinate.longitude),
+              (3.86...53.55).contains(location.coordinate.latitude),
+              abs(location.timestamp.timeIntervalSinceNow) <= 30 else { return }
+        if let existing = lastFreshFix,
+           abs(existing.fix.timestamp.timeIntervalSinceNow) <= 15,
+           existing.accuracy < location.horizontalAccuracy,
+           location.timestamp.timeIntervalSince(existing.fix.timestamp) < 5 {
+            return
+        }
+        lastFreshFix = (PatrolLocationFix(coordinate: location.coordinate, timestamp: location.timestamp), location.horizontalAccuracy)
+    }
+
+    @MainActor
+    private final class WarmUpTracker: NSObject, CLLocationManagerDelegate {
+        nonisolated(unsafe) private let manager = CLLocationManager()
+        nonisolated(unsafe) private var stopTask: Task<Void, Never>?
+        private var running = false
+
+        override init() {
+            super.init()
+            manager.delegate = self
+            manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+        }
+
+        deinit {
+            stopTask?.cancel()
+            manager.stopUpdatingLocation()
+            manager.delegate = nil
+        }
+
+        func warmUp() {
+            guard !running else { return }
+            let status = manager.authorizationStatus
+            guard status == .authorizedWhenInUse || status == .authorizedAlways else { return }
+            if let existing = PatrolSubmissionLocation.lastFreshFix,
+               existing.accuracy <= 65,
+               abs(existing.fix.timestamp.timeIntervalSinceNow) <= 12 {
+                return
+            }
+            if let cached = manager.location {
+                PatrolSubmissionLocation.recordExternalFix(cached)
+                if let existing = PatrolSubmissionLocation.lastFreshFix,
+                   existing.accuracy <= 65,
+                   abs(existing.fix.timestamp.timeIntervalSinceNow) <= 12 {
+                    return
+                }
+            }
+            running = true
+            manager.startUpdatingLocation()
+            stopTask?.cancel()
+            stopTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                self?.stop()
+            }
+        }
+
+        func stop() {
+            stopTask?.cancel()
+            stopTask = nil
+            guard running else { return }
+            running = false
+            manager.stopUpdatingLocation()
+        }
+
+        nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+            guard let latest = locations.last else { return }
+            Task { @MainActor [weak self] in
+                PatrolSubmissionLocation.recordExternalFix(latest)
+                if latest.horizontalAccuracy >= 0 && latest.horizontalAccuracy <= 50 {
+                    self?.stop()
+                }
+            }
+        }
+
+        nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+            if let clError = error as? CLError, clError.code == .locationUnknown { return }
+            Task { @MainActor [weak self] in self?.stop() }
+        }
+    }
+
+    private static var warmUpTracker: WarmUpTracker?
+
+    /// 仅在已授权时静默预热 GPS（最多 6 秒，拿到 <=50m 精度即停），不弹权限框
+    static func warmUpIfAuthorized() {
+        let tracker = warmUpTracker ?? {
+            let t = WarmUpTracker()
+            warmUpTracker = t
+            return t
+        }()
+        tracker.warmUp()
+    }
+
     private var maxHorizontalAccuracy: CLLocationAccuracy {
         requirePreciseAccuracy ? 35 : 100
     }
@@ -225,23 +322,54 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
             }
             if let recent = Self.lastFreshFix,
                isValidChinaCoordinate(recent.fix.coordinate),
-               recent.accuracy >= 0, recent.accuracy <= maxHorizontalAccuracy,
+               recent.accuracy >= 0,
                abs(recent.fix.timestamp.timeIntervalSinceNow) <= 25 {
-                finish(.success(recent.fix))
-                return
+                if recent.accuracy <= maxHorizontalAccuracy {
+                    finish(.success(recent.fix))
+                    return
+                }
+                if recent.accuracy <= timeoutFallbackMaxAccuracy {
+                    bestCandidateFix = LocationSample(
+                        coordinate: recent.fix.coordinate,
+                        horizontalAccuracy: recent.accuracy,
+                        timestamp: recent.fix.timestamp
+                    )
+                }
             }
             if let cached = manager.location,
                isValidChinaCoordinate(cached.coordinate),
-               cached.horizontalAccuracy >= 0, cached.horizontalAccuracy <= maxHorizontalAccuracy,
+               cached.horizontalAccuracy >= 0,
                abs(cached.timestamp.timeIntervalSinceNow) <= 25 {
-                let fix = PatrolLocationFix(coordinate: cached.coordinate, timestamp: cached.timestamp)
-                Self.lastFreshFix = (fix, cached.horizontalAccuracy)
-                finish(.success(fix))
-                return
+                if cached.horizontalAccuracy <= maxHorizontalAccuracy {
+                    let fix = PatrolLocationFix(coordinate: cached.coordinate, timestamp: cached.timestamp)
+                    Self.lastFreshFix = (fix, cached.horizontalAccuracy)
+                    finish(.success(fix))
+                    return
+                }
+                if cached.horizontalAccuracy <= timeoutFallbackMaxAccuracy,
+                   bestCandidateFix == nil || cached.horizontalAccuracy < (bestCandidateFix?.horizontalAccuracy ?? .greatestFiniteMagnitude) {
+                    bestCandidateFix = LocationSample(
+                        coordinate: cached.coordinate,
+                        horizontalAccuracy: cached.horizontalAccuracy,
+                        timestamp: cached.timestamp
+                    )
+                }
             }
             timeout?.cancel()
             fallbackSettleTask?.cancel()
             manager.startUpdatingLocation()
+            if let seededBest = bestCandidateFix, seededBest.horizontalAccuracy <= timeoutFallbackMaxAccuracy {
+                fallbackSettleTask = Task { [weak self] in
+                    do { try await Task.sleep(nanoseconds: 3_000_000_000) }
+                    catch { return }
+                    guard let self, self.result != nil, let currentBest = self.bestCandidateFix,
+                          self.isValidChinaCoordinate(currentBest.coordinate),
+                          currentBest.horizontalAccuracy <= self.timeoutFallbackMaxAccuracy else { return }
+                    let fix = PatrolLocationFix(coordinate: currentBest.coordinate, timestamp: currentBest.timestamp)
+                    Self.lastFreshFix = (fix, currentBest.horizontalAccuracy)
+                    self.finish(.success(fix))
+                }
+            }
             timeout = Task { [weak self] in
                 do { try await Task.sleep(nanoseconds: 15_000_000_000) }
                 catch { return }

@@ -122,7 +122,7 @@ struct EquipmentCardScreen: View {
             )
             MonitoringTabs(titles: tabTitles, selection: $tab)
 
-            PullRefreshScrollView(updatedAt: updatedAt, softEdges: .vertical, refresh: { await reload() }) {
+            PullRefreshScrollView(updatedAt: updatedAt, softEdges: .vertical, refresh: { await reload(forceRefresh: true) }) {
                 LazyVStack(spacing: 10) {
                     switch tab {
                     case 0: detailTab
@@ -532,6 +532,59 @@ struct EquipmentCardScreen: View {
         }
     }
 
+    private static let propLabelMap: [String: String] = [
+        "flow": "额定流量",
+        "flow1": "主流量",
+        "flow2": "副流量",
+        "frequency": "额定频率",
+        "ratedfrequency": "额定频率",
+        "freq": "额定频率",
+        "rateda": "额定电流",
+        "ratedcurrent": "额定电流",
+        "current": "额定电流",
+        "ratedv": "额定电压",
+        "ratedvoltage": "额定电压",
+        "voltage": "额定电压",
+        "ratedp": "额定功率",
+        "ratedpower": "额定功率",
+        "power": "额定功率",
+        "motorpower": "电机功率",
+        "ratedrspeed": "额定转速",
+        "ratedspeed": "额定转速",
+        "rspeed": "额定转速",
+        "speed": "额定转速",
+        "ratedrspeed2": "副额定转速",
+        "ratedspeed2": "副额定转速",
+        "rspeed2": "副额定转速",
+        "head": "额定扬程",
+        "ratedhead": "额定扬程",
+        "lift": "额定扬程",
+        "ratedlift": "额定扬程",
+        "pressure": "额定压力",
+        "ratedpressure": "额定压力",
+        "workpressure": "工作压力",
+        "caliber": "口径",
+        "diameter": "口径",
+        "dn": "公称直径",
+        "inletdn": "进水口径",
+        "outletdn": "出水口径",
+        "capacity": "容积",
+        "volume": "容积",
+        "weight": "重量",
+        "temperature": "工作温度",
+        "temp": "工作温度",
+        "efficiency": "效率",
+        "protection": "防护等级",
+        "ip": "防护等级",
+        "iplevel": "防护等级",
+        "insulation": "绝缘等级",
+        "material": "材质",
+        "phase": "相数",
+        "poles": "极数",
+        "size": "外形尺寸",
+        "dimension": "外形尺寸"
+    ]
+
     private func localizedPropLabel(_ property: [String: Any], unit: String) -> String {
         for key in ["propDesc", "propCnName", "propTitle", "propLabel", "cnName", "displayName", "title", "label", "remark"] {
             let candidate = value(property, key)
@@ -543,61 +596,11 @@ struct EquipmentCardScreen: View {
             .replacingOccurrences(of: "_", with: "")
             .replacingOccurrences(of: "-", with: "")
             .replacingOccurrences(of: " ", with: "")
-        let unitLower = unit.lowercased()
-        let map: [String: String] = [
-            "flow": "额定流量",
-            "flow1": "主流量",
-            "flow2": "副流量",
-            "ratedflow": (unitLower == "kw" || unitLower == "w") ? "额定功率" : "额定流量",
-            "frequency": "额定频率",
-            "ratedfrequency": "额定频率",
-            "freq": "额定频率",
-            "rateda": "额定电流",
-            "ratedcurrent": "额定电流",
-            "current": "额定电流",
-            "ratedv": "额定电压",
-            "ratedvoltage": "额定电压",
-            "voltage": "额定电压",
-            "ratedp": "额定功率",
-            "ratedpower": "额定功率",
-            "power": "额定功率",
-            "motorpower": "电机功率",
-            "ratedrspeed": "额定转速",
-            "ratedspeed": "额定转速",
-            "rspeed": "额定转速",
-            "speed": "额定转速",
-            "ratedrspeed2": "副额定转速",
-            "ratedspeed2": "副额定转速",
-            "rspeed2": "副额定转速",
-            "head": "额定扬程",
-            "ratedhead": "额定扬程",
-            "lift": "额定扬程",
-            "ratedlift": "额定扬程",
-            "pressure": "额定压力",
-            "ratedpressure": "额定压力",
-            "workpressure": "工作压力",
-            "caliber": "口径",
-            "diameter": "口径",
-            "dn": "公称直径",
-            "inletdn": "进水口径",
-            "outletdn": "出水口径",
-            "capacity": "容积",
-            "volume": "容积",
-            "weight": "重量",
-            "temperature": "工作温度",
-            "temp": "工作温度",
-            "efficiency": "效率",
-            "protection": "防护等级",
-            "ip": "防护等级",
-            "iplevel": "防护等级",
-            "insulation": "绝缘等级",
-            "material": "材质",
-            "phase": "相数",
-            "poles": "极数",
-            "size": "外形尺寸",
-            "dimension": "外形尺寸"
-        ]
-        return map[normalized] ?? rawName
+        if normalized == "ratedflow" {
+            let unitLower = unit.lowercased()
+            return (unitLower == "kw" || unitLower == "w") ? "额定功率" : "额定流量"
+        }
+        return Self.propLabelMap[normalized] ?? rawName
     }
 
     private func statusPill(_ title: String, color: Color) -> some View {
@@ -875,7 +878,7 @@ struct EquipmentCardScreen: View {
                 )
             } else {
                 let hasLimits = !limitStore.limits.isEmpty
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(Array(stablePoints.enumerated()), id: \.element.id) { idx, item in
                         let point = item.data
                         let name = value(point, "parmname")
@@ -990,31 +993,31 @@ struct EquipmentCardScreen: View {
         return updated.isEmpty ? Net.array(equipment, key: key) : updated
     }
 
-    private func reload(includeRecords: Bool? = nil) async {
+    private func reload(includeRecords: Bool? = nil, forceRefresh: Bool = false) async {
         let shouldLoadRecords = includeRecords ?? (tab == 1 || hasLoadedRecords)
         if app.isAggregateUnit && reportTargetUnitId.isEmpty {
-            await loadDetail()
+            await loadDetail(forceRefresh: forceRefresh)
             guard !Task.isCancelled else { return }
             if shouldLoadRecords {
                 async let repair: Void = loadRecords()
-                async let spareParts: Void = loadParts()
+                async let spareParts: Void = loadParts(forceRefresh: forceRefresh)
                 async let users: Void = userDirectory.ensureLoaded()
                 _ = await (repair, spareParts, users)
             } else {
-                async let spareParts: Void = loadParts()
+                async let spareParts: Void = loadParts(forceRefresh: forceRefresh)
                 async let users: Void = userDirectory.ensureLoaded()
                 _ = await (spareParts, users)
             }
         } else {
             if shouldLoadRecords {
-                async let card: Void = loadDetail()
+                async let card: Void = loadDetail(forceRefresh: forceRefresh)
                 async let repair: Void = loadRecords()
-                async let spareParts: Void = loadParts()
+                async let spareParts: Void = loadParts(forceRefresh: forceRefresh)
                 async let users: Void = userDirectory.ensureLoaded()
                 _ = await (card, repair, spareParts, users)
             } else {
-                async let card: Void = loadDetail()
-                async let spareParts: Void = loadParts()
+                async let card: Void = loadDetail(forceRefresh: forceRefresh)
+                async let spareParts: Void = loadParts(forceRefresh: forceRefresh)
                 async let users: Void = userDirectory.ensureLoaded()
                 _ = await (card, spareParts, users)
             }
@@ -1024,7 +1027,7 @@ struct EquipmentCardScreen: View {
         }
     }
 
-    private func loadDetail() async {
+    private func loadDetail(forceRefresh: Bool = false) async {
         guard !equipmentId.isEmpty else {
             loadingDetail = false
             hasLoadedDetail = true
@@ -1032,8 +1035,31 @@ struct EquipmentCardScreen: View {
         }
         let reqID = UUID()
         detailRequestID = reqID
-        loadingDetail = true
-        detailError = nil
+        var quiet = false
+        let diskKey = "eq_detail_v1|\(equipmentId)"
+        if !forceRefresh && detail.isEmpty,
+           let cached = await DiskSWRCache.shared.loadRawData(
+                namespace: DiskSWRCache.currentNamespace(),
+                key: diskKey,
+                freshTTL: 120,
+                maxStaleTTL: 24 * 3600
+           ) {
+            let parsed = await Task.detached(priority: .userInitiated) {
+                (try? JSONSerialization.jsonObject(with: cached.value)) as? [String: Any]
+            }.value
+            if let parsed, !parsed.isEmpty, detailRequestID == reqID {
+                detail = parsed
+                hasLoadedDetail = true
+                loadingDetail = false
+                detailError = nil
+                if cached.isFresh { return }
+                quiet = true
+            }
+        }
+        if !quiet {
+            loadingDetail = true
+            detailError = nil
+        }
         defer { if detailRequestID == reqID { loadingDetail = false } }
         do {
             let raw = try await Net.shared.query(
@@ -1050,21 +1076,36 @@ struct EquipmentCardScreen: View {
                     || returnedId.isEmpty && !value(row, "equipmentname").isEmpty {
                     detail = row
                     hasLoadedDetail = true
+                    if JSONSerialization.isValidJSONObject(row),
+                       let data = try? JSONSerialization.data(withJSONObject: row) {
+                        DiskSWRCache.shared.saveRawData(data, namespace: DiskSWRCache.currentNamespace(), key: diskKey)
+                    }
                     return
                 }
             }
             throw APIError.message(Net.message(raw, fallback: "未获取到设备档案"))
         } catch {
-            if detailRequestID == reqID && !Task.isCancelled && !(error is CancellationError) {
+            if detailRequestID == reqID && !Task.isCancelled && !(error is CancellationError) && (!quiet || detail.isEmpty) {
                 detailError = error.localizedDescription
             }
         }
     }
 
-    private func loadParts() async {
+    private func loadParts(forceRefresh: Bool = false) async {
         guard !equipmentId.isEmpty else { return }
         let reqID = UUID()
         partsRequestID = reqID
+        if !forceRefresh, let cached = await EquipmentPartsCatalogCache.shared.load(equipmentId: equipmentId) {
+            guard !Task.isCancelled, partsRequestID == reqID else { return }
+            parts = cached.value.map { option in
+                let specParts = [
+                    option.partsId.isEmpty ? "" : "编码 \(option.partsId)",
+                    option.partsSpecification
+                ].filter { !$0.isEmpty }
+                return PartItem(id: option.id, name: option.partsName, spec: specParts.joined(separator: " · "), stock: "")
+            }
+            if cached.isFresh { return }
+        }
         var rows: [[String: Any]] = []
         var succeeded = false
         if let raw = try? await Net.shared.getQuery(
@@ -1079,7 +1120,8 @@ struct EquipmentCardScreen: View {
             }
         }
         guard !Task.isCancelled, partsRequestID == reqID else { return }
-        if rows.isEmpty {
+        // 仅当主接口失败/未返回数组时才回退 getList.do，避免无备件设备每次白发第 2 次串行请求
+        if !succeeded {
             let unitId = reportTargetUnitId.isEmpty ? app.unit : reportTargetUnitId
             if let listRaw = try? await Net.shared.getQuery(
                 "SIPAIIS_Equipment/equipment/equipmentParts/getList.do",
@@ -1095,6 +1137,7 @@ struct EquipmentCardScreen: View {
             }
         }
         guard !Task.isCancelled, partsRequestID == reqID, succeeded else { return }
+        EquipmentPartsCatalogCache.shared.save(EquipmentPartOption.decodeRows(rows), equipmentId: equipmentId)
         var seen = Set<String>()
         parts = rows.enumerated().compactMap { idx, row in
             let pid = value(row, "partsId").isEmpty ? value(row, "id") : value(row, "partsId")

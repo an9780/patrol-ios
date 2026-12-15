@@ -502,11 +502,34 @@ enum KnowledgeOfflineCache {
     private static var cachedFavoritesNamespace: String?
     private static var cachedFavoritesList: [CachedDoc]?
     private static var cachedFavoriteIDSet: Set<String>?
+    private static var treeFetchedAtByNS: [String: Date] = [:]
+    private static var docsFetchedAtByKey: [String: Date] = [:]
 
     static func clearMemory() {
         cachedFavoritesNamespace = nil
         cachedFavoritesList = nil
         cachedFavoriteIDSet = nil
+        treeFetchedAtByNS.removeAll()
+        docsFetchedAtByKey.removeAll()
+    }
+
+    static func isTreeFresh(ttl: TimeInterval = 300) -> Bool {
+        guard let t = treeFetchedAtByNS[namespace] else { return false }
+        return Date().timeIntervalSince(t) < ttl
+    }
+
+    static func markTreeFetched() {
+        treeFetchedAtByNS[namespace] = Date()
+    }
+
+    static func isDocsFresh(forTypeId typeId: String, ttl: TimeInterval = 120) -> Bool {
+        let key = "\(namespace)|\(typeId)"
+        guard let t = docsFetchedAtByKey[key] else { return false }
+        return Date().timeIntervalSince(t) < ttl
+    }
+
+    static func markDocsFetched(forTypeId typeId: String) {
+        docsFetchedAtByKey["\(namespace)|\(typeId)"] = Date()
     }
 
     static func favoriteDocs(defaults: UserDefaults = .standard) -> [CachedDoc] {
@@ -728,7 +751,13 @@ struct KnowledgeTreeScreen: View {
             }
         }
         .task {
-            if !hasLoaded { await load(quiet: !types.isEmpty) }
+            if !hasLoaded {
+                if !types.isEmpty && KnowledgeOfflineCache.isTreeFresh() {
+                    hasLoaded = true
+                } else {
+                    await load(quiet: !types.isEmpty)
+                }
+            }
         }
     }
 
@@ -769,6 +798,7 @@ struct KnowledgeTreeScreen: View {
             }
             types = flattened
             KnowledgeOfflineCache.saveCategories(flattened)
+            KnowledgeOfflineCache.markTreeFetched()
             hasLoaded = true
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && loadRequestID == reqID {
@@ -1114,7 +1144,13 @@ struct KnowledgeDocScreen: View {
             }
         }
         .task {
-            if !hasLoaded { await load(quiet: !docs.isEmpty) }
+            if !hasLoaded {
+                if !docs.isEmpty && KnowledgeOfflineCache.isDocsFresh(forTypeId: typeId) {
+                    hasLoaded = true
+                } else {
+                    await load(quiet: !docs.isEmpty)
+                }
+            }
         }
     }
 
@@ -1189,6 +1225,7 @@ struct KnowledgeDocScreen: View {
                 docs = unique
                 if trimmed.isEmpty {
                     KnowledgeOfflineCache.saveDocs(unique, forTypeId: typeId)
+                    KnowledgeOfflineCache.markDocsFetched(forTypeId: typeId)
                 }
                 updatedAt = Date()
             }
@@ -1247,6 +1284,7 @@ struct EquipmentSearchScreen: View {
     @State private var equipmentClass = ""
     @State private var classes: [FormOption] = []
     @State private var rows: [[String: Any]] = []
+    @State private var indexedRows: [IdentifiableEquipmentRow] = []
     @State private var totalCount = 0
     @State private var page = 0
     @State private var hasMore = false
@@ -1274,9 +1312,9 @@ struct EquipmentSearchScreen: View {
         let data: [String: Any]
     }
 
-    private var indexedRows: [IdentifiableEquipmentRow] {
+    private func rebuildIndexedRows(from list: [[String: Any]]) -> [IdentifiableEquipmentRow] {
         var seen = Set<String>()
-        return rows.enumerated().map { idx, row in
+        return list.enumerated().map { idx, row in
             let rawID = Net.str(row, "id")
             let stableID = (!rawID.isEmpty && seen.insert(rawID).inserted) ? rawID : "eq-\(idx)"
             return IdentifiableEquipmentRow(id: stableID, index: idx, data: row)
@@ -1593,6 +1631,17 @@ struct EquipmentSearchScreen: View {
             classes = cached.classes
             return
         }
+        if let disk = await DiskSWRCache.shared.load(
+            [FormOption].self,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: "eq_class_tree_v1",
+            freshTTL: 12 * 3600,
+            maxStaleTTL: 7 * 86400
+        ), !disk.value.isEmpty {
+            classes = disk.value
+            Self.cachedClassesEntry = (server, disk.value, disk.savedAt)
+            if disk.isFresh { return }
+        }
         do {
             let data = try await Net.shared.getQuery(
                 "SIPAIIS_Equipment/equipment/equipmentClass/getEquipmentClassTree.do", [:], background: true)
@@ -1601,6 +1650,7 @@ struct EquipmentSearchScreen: View {
             classes = parsed
             if !parsed.isEmpty {
                 Self.cachedClassesEntry = (server, parsed, Date())
+                DiskSWRCache.shared.save(parsed, namespace: DiskSWRCache.currentNamespace(), key: "eq_class_tree_v1")
             }
         } catch {
             // 保留已加载的设备分类，避免瞬时网络抖动清空筛选项
@@ -1617,13 +1667,49 @@ struct EquipmentSearchScreen: View {
         let requestedPage = requestedNextPage ? page + 1 : 1
         let query = requestedNextPage ? activeKeyword : keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         let filterChanged = query != activeKeyword || targetClass != activeClass || targetUnit != activeUnit
-        if !requestedNextPage && (!quiet || filterChanged) {
+        let defaultDiskKey = (requestedPage == 1 && query.isEmpty && targetClass.isEmpty)
+            ? "eq_search_p1_v1|\(targetUnit)|\(sectionId)"
+            : nil
+        var effectiveQuiet = quiet
+        if let diskKey = defaultDiskKey, (rows.isEmpty || filterChanged) {
+            if let hit = await DiskSWRCache.shared.loadRawData(
+                namespace: DiskSWRCache.currentNamespace(),
+                key: diskKey,
+                freshTTL: 60,
+                maxStaleTTL: 24 * 3600
+            ) {
+                let decoded: (rows: [[String: Any]], total: Int)? = await Task.detached(priority: .userInitiated) {
+                    guard let obj = try? JSONSerialization.jsonObject(with: hit.value) as? [String: Any],
+                          let list = Net.objectRows(obj["rows"]) else { return nil }
+                    return (list, Net.int(obj, "total"))
+                }.value
+                if let decoded, searchRequestID == reqID {
+                    rows = decoded.rows
+                    indexedRows = rebuildIndexedRows(from: decoded.rows)
+                    page = 1
+                    activeKeyword = ""
+                    activeClass = ""
+                    activeUnit = targetUnit
+                    totalCount = decoded.total > 0 ? decoded.total : decoded.rows.count
+                    hasMore = !decoded.rows.isEmpty && (decoded.total > 0 ? pageSize < decoded.total : decoded.rows.count == pageSize)
+                    updatedAt = hit.savedAt
+                    error = nil
+                    effectiveQuiet = true
+                    if hit.isFresh && !quiet {
+                        loading = false
+                        return
+                    }
+                }
+            }
+        }
+        if !requestedNextPage && (!effectiveQuiet || (filterChanged && rows.isEmpty)) {
             rows = []
+            indexedRows = []
             page = 0
             hasMore = false
             updatedAt = nil
         }
-        loading = true
+        if !effectiveQuiet || requestedNextPage { loading = true }
         loadingMore = requestedNextPage
         error = nil
         lastFailedWasNextPage = false
@@ -1657,6 +1743,7 @@ struct EquipmentSearchScreen: View {
                     && ids.insert(id).inserted
             })
             rows = current
+            indexedRows = rebuildIndexedRows(from: current)
             page = requestedPage
             activeKeyword = query
             activeClass = targetClass
@@ -1665,9 +1752,18 @@ struct EquipmentSearchScreen: View {
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
             totalCount = total > 0 ? total : current.count
             hasMore = !received.isEmpty && (total > 0 ? page * pageSize < total : received.count == pageSize)
+            if let diskKey = defaultDiskKey {
+                let payload: [String: Any] = ["rows": current, "total": totalCount]
+                if JSONSerialization.isValidJSONObject(payload),
+                   let data = try? JSONSerialization.data(withJSONObject: payload) {
+                    DiskSWRCache.shared.saveRawData(data, namespace: DiskSWRCache.currentNamespace(), key: diskKey)
+                }
+            }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && searchRequestID == reqID {
-                self.error = error.localizedDescription
+                if !effectiveQuiet || rows.isEmpty {
+                    self.error = error.localizedDescription
+                }
                 self.lastFailedWasNextPage = requestedNextPage
             }
         }

@@ -9,8 +9,8 @@ options:
 
 settings:
   base:
-    MARKETING_VERSION: "1.27"
-    CURRENT_PROJECT_VERSION: "50"
+    MARKETING_VERSION: "1.28"
+    CURRENT_PROJECT_VERSION: "51"
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
     ENABLE_BITCODE: "NO"
@@ -21,6 +21,11 @@ targets:
     platform: iOS
     sources:
       - path: PatrolCheckin
+    dependencies:
+      - target: PatrolAlarmWidgets
+        embed: true
+      - sdk: ActivityKit.framework
+        weak: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.patrol.checkin
@@ -37,6 +42,13 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         CADisableMinimumFrameDurationOnPhone: true
+        NSSupportsLiveActivities: true
+        NSSupportsLiveActivitiesFrequentUpdates: true
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.patrol.checkin.deeplink
+            CFBundleURLSchemes:
+              - patrolcheckin
         UILaunchScreen:
           UIColorName: LaunchBackground
         UISupportedInterfaceOrientations:
@@ -53,6 +65,29 @@ targets:
         LSApplicationQueriesSchemes:
           - iosamap
           - baidumap
+  PatrolAlarmWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.2"
+    sources:
+      - path: PatrolAlarmWidgets
+      - path: PatrolCheckin/Core/PatrolAlarmActivityAttributes.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.patrol.checkin.widgets
+        PRODUCT_NAME: PatrolAlarmWidgets
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        SKIP_INSTALL: YES
+    info:
+      path: PatrolAlarmWidgets/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: zh_CN
+        CFBundleDisplayName: 运营管理实时报警
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
   PatrolCheckinTests:
     type: bundle.unit-test
     platform: iOS

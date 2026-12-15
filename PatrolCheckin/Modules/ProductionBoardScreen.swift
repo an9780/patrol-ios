@@ -39,12 +39,12 @@ enum ProductionBoardKind: String, CaseIterable, Identifiable {
     }
 }
 
-struct ProductionBoardGroup: Identifiable {
+struct ProductionBoardGroup: Identifiable, Codable, Sendable {
     let id: Int
     let title: String
     let rows: [Row]
 
-    struct Row: Identifiable {
+    struct Row: Identifiable, Codable, Sendable {
         let id: Int
         let label: String
         let value: String
@@ -198,6 +198,12 @@ struct ProductionBoardGroup: Identifiable {
 
 struct ProductionBoardScreen: View {
     var embedded = false
+    var isTabActive: Bool = true
+
+    private struct BoardCacheEntry: Codable {
+        let groups: [ProductionBoardGroup]
+        let snapshot: Bool
+    }
 
     private struct HistoryTarget: Identifiable {
         let id = UUID()
@@ -398,14 +404,14 @@ struct ProductionBoardScreen: View {
                         .hideTabBar()
                 }
         }
-        .task(id: [app.unit, kind.rawValue, kind == .flow ? fromDay : "", kind == .flow ? throughDay : "", String(app.foregroundRefresh), String(!embedded || app.tabRouter.selected == 2)]) {
-            if embedded && app.tabRouter.selected != 2 { return }
+        .task(id: [app.unit, kind.rawValue, kind == .flow ? fromDay : "", kind == .flow ? throughDay : "", String(app.foregroundRefresh), String(!embedded || isTabActive)]) {
+            if embedded && !isTabActive { return }
             let rangeKey = kind == .flow ? "\(fromDay)|\(throughDay)" : "fixed"
             let key = "\(app.unit)|\(kind.rawValue)|\(rangeKey)|\(app.foregroundRefresh)"
             if message == nil && lastLoadedKey == key { return }
-            let rangeChanged = (kind == .flow && !lastLoadedRange.isEmpty && lastLoadedRange != rangeKey)
-            let keepVisible = !rangeChanged && !groups.isEmpty && lastLoadedKey.hasPrefix("\(app.unit)|\(kind.rawValue)|")
-            let ok = await load(quiet: keepVisible)
+            // 「水量概况」本身不随日期变化；切换日期仅影响点进历史曲线的查询范围，无需清空画面转圈！
+            let sameUnitAndKind = !groups.isEmpty && lastLoadedKey.hasPrefix("\(app.unit)|\(kind.rawValue)|")
+            let ok = await load(quiet: sameUnitAndKind)
             if ok && !Task.isCancelled && message == nil {
                 lastLoadedKey = key
                 lastLoadedRange = rangeKey
@@ -545,22 +551,38 @@ struct ProductionBoardScreen: View {
     private func load(quiet: Bool = false) async -> Bool {
         let id = UUID()
         loadID = id
-        if !quiet {
-            groups = []
-            snapshot = false
-        }
-        message = nil
         let unit = app.unit
         let selectedKind = kind
         let from = fromDay
         let through = throughDay
+        let ns = DiskSWRCache.currentNamespace()
+        let cacheKey = "prod_board|\(unit)|\(selectedKind.rawValue)"
+        var hydratedFromCache = false
+        if !quiet && !unit.isEmpty {
+            if let hit = await DiskSWRCache.shared.load(BoardCacheEntry.self, namespace: ns, key: cacheKey, freshTTL: 60), !hit.value.groups.isEmpty {
+                guard loadID == id else { return false }
+                groups = hit.value.groups
+                snapshot = hit.value.snapshot
+                hydratedFromCache = true
+            } else {
+                groups = []
+                snapshot = false
+            }
+        }
+        let effectiveQuiet = quiet || hydratedFromCache
+        message = nil
         let validInput = !unit.isEmpty && (selectedKind != .flow || from <= through)
-        if !quiet { loading = validInput }
+        if !effectiveQuiet { loading = validInput }
         defer { if loadID == id { loading = false } }
         guard validInput else {
             groups = []
             message = unit.isEmpty ? "请选择厂区" : "结束日期需等于或晚于开始日期"
             return false
+        }
+        func persistIfNonEmpty() {
+            if !groups.isEmpty {
+                DiskSWRCache.shared.save(BoardCacheEntry(groups: groups, snapshot: snapshot), namespace: ns, key: cacheKey)
+            }
         }
         do {
             var qualityReadError: String?
@@ -571,21 +593,23 @@ struct ProductionBoardScreen: View {
                     try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
                 } catch {
                     qualityReadError = error.localizedDescription
+                    if Net.isUnconfirmedNetworkError(error) { throw error }
                 }
                 try Task.checkCancellation()
                 guard loadID == id else { return false }
-                if !groups.isEmpty && qualityReadError == nil { return true }
-                if quiet && !groups.isEmpty && qualityReadError != nil {
+                if !groups.isEmpty && qualityReadError == nil {
+                    persistIfNonEmpty()
+                    return true
+                }
+                if effectiveQuiet && !groups.isEmpty && qualityReadError != nil {
                     // 静默刷新失败时保留现有单厂水质，不回退到多厂接口覆盖当前厂区快照
                     return false
                 }
             }
             if selectedKind == .flow {
-                let cachedHomeReadings = !aggregate ? HomePlantReadings.cachedMemoryReadings(unit: unit, maxAge: 120) : nil
                 async let plantReadingsTask: [HomePlantReadings.Category: [HomePlantReadings.Reading]]? = {
                     guard !aggregate else { return nil }
-                    if let cachedHomeReadings { return cachedHomeReadings }
-                    return try? await HomePlantReadings.fetch(unit: unit)
+                    return try? await HomePlantReadings.fetchOrCached(unit: unit, maxAge: 120)
                 }()
                 var visualGroups: [ProductionBoardGroup] = []
                 var visualError: Error?
@@ -601,6 +625,7 @@ struct ProductionBoardScreen: View {
                 if !visualGroups.isEmpty {
                     groups = ProductionBoardGroup.enrichFlowGroups(visualGroups, with: flowReadings)
                     snapshot = false
+                    persistIfNonEmpty()
                     return true
                 }
                 if let readings = plantReadings {
@@ -608,6 +633,7 @@ struct ProductionBoardScreen: View {
                     if !fallback.isEmpty {
                         groups = fallback
                         snapshot = true
+                        persistIfNonEmpty()
                         return true
                     }
                 }
@@ -624,6 +650,7 @@ struct ProductionBoardScreen: View {
             } catch let error as ProductionBoardPayloadError {
                 if selectedKind != .quality && !aggregate {
                     try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
+                    persistIfNonEmpty()
                 }
                 if loadID == id && groups.isEmpty { message = error.localizedDescription; return false }
                 return !groups.isEmpty
@@ -632,15 +659,17 @@ struct ProductionBoardScreen: View {
             guard loadID == id else { return false }
             if result.isEmpty, selectedKind != .quality, !aggregate {
                 try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
+                persistIfNonEmpty()
             } else {
                 groups = result
                 snapshot = false
+                persistIfNonEmpty()
                 if result.isEmpty { message = qualityReadError }
             }
             return message == nil
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && loadID == id {
-                if !quiet || groups.isEmpty {
+                if !effectiveQuiet || groups.isEmpty {
                     message = error.localizedDescription
                 }
             }
@@ -649,12 +678,7 @@ struct ProductionBoardScreen: View {
     }
 
     private func loadSnapshot(unit: String, kind: ProductionBoardKind, id: UUID) async throws {
-        let readings: [HomePlantReadings.Category: [HomePlantReadings.Reading]]
-        if let cached = HomePlantReadings.cachedMemoryReadings(unit: unit, maxAge: 90) {
-            readings = cached
-        } else {
-            readings = try await HomePlantReadings.fetch(unit: unit)
-        }
+        let readings = try await HomePlantReadings.fetchOrCached(unit: unit, maxAge: 90)
         try Task.checkCancellation()
         guard loadID == id else { return }
         groups = ProductionBoardGroup.snapshot(readings, kind: kind)

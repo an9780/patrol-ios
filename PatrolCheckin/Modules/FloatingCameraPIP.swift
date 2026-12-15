@@ -121,6 +121,8 @@ final class FloatingCameraPIPManager: ObservableObject {
     private var resolveToken = UUID()
     private let audioToken = UUID()
     private var midStreamReconnectCount = 0
+    /// Synchronous teardown hook bound by `FloatingPIPVLCView.Coordinator` so `dismiss()` releases NVR channel immediately (0ms).
+    var stopCurrentPlayerImmediately: (() -> Void)?
 
     @Published var activeStream: ActiveStream? = nil
     @Published var returnTarget: ReturnTarget? = nil
@@ -197,7 +199,8 @@ final class FloatingCameraPIPManager: ObservableObject {
         isMuted = true
         isPlaying = false
         hasTriedDecodeFallbackForCurrentStream = false
-        softwareDecode = preferSoftwareDecode
+        let effectiveSoft = preferSoftwareDecode || CameraUserPreferences.prefersSoftwareDecode(for: camera)
+        softwareDecode = effectiveSoft
         statusText = "正在连接…"
         CameraAudioSessionCoordinator.shared.register(token: audioToken, wantsAudio: false)
         activeStream = ActiveStream(
@@ -209,7 +212,7 @@ final class FloatingCameraPIPManager: ObservableObject {
             unitId: unitId,
             url: code.isEmpty ? url : nil,
             urlFetchedAt: urlFetchedAt,
-            preferSoftwareDecode: preferSoftwareDecode,
+            preferSoftwareDecode: effectiveSoft,
             revision: UUID()
         )
         Haptics.light()
@@ -231,12 +234,14 @@ final class FloatingCameraPIPManager: ObservableObject {
         }
         Haptics.light()
         ProMotion120Hz.shared.boost(duration: 0.9)
+        CameraReachabilityStore.shared.pauseProbing()
         let code = Net.str(stream.camera.raw, "cameraIndexCode").trimmingCharacters(in: .whitespacesAndNewlines)
         // Hikvision ISC tokens are single-use: never hand an already-played token back to CameraDetail;
         // prefetch a brand-new URL in parallel while dismissing PiP.
         let freshURL: URL? = code.isEmpty ? stream.url : nil
         if !code.isEmpty {
-            CameraLiveURLPrefetcher.shared.prefetch(camera: stream.camera)
+            CameraLiveURLPrefetcher.shared.cancelSpeculativePrefetches(except: code)
+            CameraLiveURLPrefetcher.shared.prefetch(camera: stream.camera, speculative: false)
         }
         let target = ReturnTarget(
             camera: stream.camera,
@@ -286,6 +291,8 @@ final class FloatingCameraPIPManager: ObservableObject {
         reconnectTask = nil
         resolveToken = UUID()
         midStreamReconnectCount = 0
+        // Synchronously tear down VLC BEFORE SwiftUI's spring exit animation so the NVR channel is freed in 0ms
+        stopCurrentPlayerImmediately?()
         activeStream = nil
         isPlaying = false
         isResolvingURL = false
@@ -328,8 +335,11 @@ final class FloatingCameraPIPManager: ObservableObject {
     }
 
     func markPlaybackStable(for revision: UUID) {
-        guard activeStream?.revision == revision else { return }
+        guard let cur = activeStream, cur.revision == revision else { return }
         midStreamReconnectCount = 0
+        if hasTriedDecodeFallbackForCurrentStream && softwareDecode {
+            CameraUserPreferences.setPrefersSoftwareDecode(true, for: cur.camera)
+        }
     }
 
     func requestDecodeFallback(for revision: UUID) {
@@ -411,7 +421,8 @@ final class FloatingCameraPIPManager: ObservableObject {
             do {
                 let response = try await Net.shared.queryJSON(
                     "SIPAIIS_Visual/work/camera/getCameraPreview.do",
-                    ["indexCode": code, "type": "hikvision", "previewType": "rtsp"]
+                    ["indexCode": code, "type": "hikvision", "previewType": "rtsp"],
+                    timeoutInterval: 8.0
                 )
                 try Task.checkCancellation()
                 let fresh = try CameraStreamAddress.fromResponse(response, liveFallback: fallback)
@@ -678,8 +689,8 @@ struct FloatingCameraPIPOverlay: View {
                     FloatingPIPVLCView(
                         url: streamURL,
                         revision: stream.revision,
-                        isActive: scenePhase == .active && !wasBackgrounded && !manager.isResolvingURL,
-                        isPausedForBackground: scenePhase != .active || wasBackgrounded,
+                        isActive: !wasBackgrounded && !manager.isResolvingURL,
+                        isPausedForBackground: wasBackgrounded,
                         softwareDecode: manager.softwareDecode,
                         hasTriedFallback: manager.hasTriedDecodeFallbackForCurrentStream,
                         muted: manager.isMuted || scenePhase != .active,
@@ -1099,6 +1110,8 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
         private var didFallback = false
         private var stopFlag = StopFlag()
         private var hasReceivedPicture = false
+        private var firstBytesReceivedAt: Date?
+        private var receivedBytes = 0
         private var stableTicks = 0
         private var lastWatchdogFrames = 0
         private var lastWatchdogBytes = 0
@@ -1119,6 +1132,9 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
 
         func attach(to view: PIPVideoHostView) {
             containerView = view
+            FloatingCameraPIPManager.shared.stopCurrentPlayerImmediately = { [weak self] in
+                self?.teardownPlayerOnly()
+            }
         }
 
         func configure(url: URL, revision: UUID, isActive: Bool, isPausedForBackground: Bool, softwareDecode: Bool, hasTriedFallback: Bool, muted: Bool) {
@@ -1160,6 +1176,8 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             currentSoftware = softwareDecode
             currentMuted = muted
             hasReceivedPicture = false
+            firstBytesReceivedAt = nil
+            receivedBytes = 0
             stableTicks = 0
             lastWatchdogFrames = 0
             lastWatchdogBytes = 0
@@ -1185,19 +1203,18 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                 guard !flag.isCancelled else { return }
                 let p = VLCMediaPlayer()
                 let media = VLCMedia(url: url)
-                // 与主播放器一致的高稳低卡顿 RTSP 参数：充足帧缓冲 + 关闭时钟抢占 + 禁用激进跳帧
                 media.addOption(":rtsp-tcp")
                 media.addOption(":no-rtsp-mcast")
-                media.addOption(":network-caching=380")
-                media.addOption(":live-caching=380")
+                media.addOption(":network-caching=220")
                 media.addOption(":rtsp-frame-buffer-size=1000000")
+                media.addOption(":avcodec-fast")
                 media.addOption(":drop-late-frames")
-                media.addOption(":clock-jitter=0")
-                media.addOption(":clock-synchro=0")
+                media.addOption(":clock-jitter=500")
                 if softwareDecode {
+                    media.addOption(":no-videotoolbox")
                     media.addOption(":avcodec-hw=none")
                     media.addOption(":avcodec-threads=2")
-                    media.addOption(":avcodec-fast")
+                    media.addOption(":avcodec-skiploopfilter=1")
                 }
                 Task { @MainActor [weak self] in
                     guard let self, self.currentRevision == revision, !flag.isCancelled else {
@@ -1226,12 +1243,17 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             if !didFallback {
                 let timer = DispatchWorkItem { @MainActor [weak self] in
                     guard let self, self.currentRevision == revision, !flag.isCancelled, !self.hasReceivedPicture, !self.didFallback else { return }
-                    self.didFallback = true
-                    self.teardownPlayerOnly()
-                    self.onRequestDecodeFallback()
+                    if self.receivedBytes > 0 {
+                        self.didFallback = true
+                        self.teardownPlayerOnly()
+                        self.onRequestDecodeFallback()
+                    } else {
+                        self.teardownPlayerOnly()
+                        self.onStateChange(false, "视频流已断开")
+                    }
                 }
                 fallbackTimer = timer
-                DispatchQueue.main.asyncAfter(deadline: .now() + 7.5, execute: timer)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 6.5, execute: timer)
             } else {
                 let timer = DispatchWorkItem { @MainActor [weak self] in
                     guard let self, self.currentRevision == revision, !flag.isCancelled, !self.hasReceivedPicture else { return }
@@ -1239,7 +1261,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                     self.onStateChange(false, "视频流已断开")
                 }
                 fallbackTimer = timer
-                DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: timer)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 9.0, execute: timer)
             }
         }
 
@@ -1272,12 +1294,25 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                         self.containerView?.videoSize = videoSize
                     }
                     if !self.hasReceivedPicture {
+                        self.receivedBytes = max(self.receivedBytes, received)
+                        let now = Date()
+                        if self.receivedBytes >= 65_536 && self.firstBytesReceivedAt == nil {
+                            self.firstBytesReceivedAt = now
+                        }
                         if ready {
                             self.lastWatchdogFrames = decoded
                             self.lastWatchdogBytes = received
                             self.stallTicks = 0
                             self.stableTicks = 0
                             self.markPictureReady()
+                        } else if !self.didFallback,
+                                  let firstAt = self.firstBytesReceivedAt,
+                                  decoded == 0 && !displayed,
+                                  now.timeIntervalSince(firstAt) >= 3.0 {
+                            self.didFallback = true
+                            self.teardownPlayerOnly()
+                            self.onRequestDecodeFallback()
+                            return
                         }
                         self.scheduleReadyPoll(player: player, media: media, queue: queue, flag: flag, revision: revision)
                     } else {
@@ -1329,7 +1364,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                                 p.audio?.isMuted = desiredMuted
                             }
                         case .error, .ended, .stopped:
-                            if !self.hasReceivedPicture && !self.didFallback {
+                            if !self.hasReceivedPicture && !self.didFallback && self.receivedBytes > 0 {
                                 self.didFallback = true
                                 self.teardownPlayerOnly()
                                 self.onRequestDecodeFallback()
@@ -1412,6 +1447,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
         func teardown() {
             teardownPlayerOnly()
             containerView = nil
+            FloatingCameraPIPManager.shared.stopCurrentPlayerImmediately = nil
         }
     }
 }

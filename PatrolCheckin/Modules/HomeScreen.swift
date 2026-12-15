@@ -117,6 +117,7 @@ final class HomeStore: ObservableObject {
                 throw APIError.message(Net.message(raw, fallback: "服务未返回今日任务"))
             }
             total = arr.count
+            PatrolStore.seedFromHome(rows: arr, unit: unit, date: date)
             var done = 0
             for t in arr {
                 let st = Net.str(t, "status")
@@ -323,6 +324,7 @@ final class HomeStore: ObservableObject {
 }
 
 struct HomeScreen: View {
+    var isTabActive: Bool = true
     @EnvironmentObject var app: AppState
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -383,7 +385,7 @@ struct HomeScreen: View {
                                 showsRunOverview: app.showsRunOverview,
                                 foregroundRefresh: app.foregroundRefresh,
                                 refreshTrigger: pullRefreshTick,
-                                isTabActive: app.tabRouter.selected == 0,
+                                isTabActive: isTabActive,
                                 selectablePlantIDs: Set(app.orgUnits.map(\.id))
                             ) { plantID in
                                 Haptics.selection()
@@ -418,7 +420,8 @@ struct HomeScreen: View {
                                 if let alerts = readingsSnapshot?.alerts, !alerts.isEmpty {
                                     SCADALimitAlarmBanner(alerts: alerts) { alert in
                                         if !alert.pointID.isEmpty {
-                                            app.pushRoot(.pointHistory(id: alert.pointID, name: alert.name))
+                                            let unitText = PlantReadingValue.splitNumberAndUnit(PlantReadingValue.displayValue(alert.valueText)).unit
+                                            app.pushRoot(.pointHistory(id: alert.pointID, name: alert.name, unit: unitText))
                                         }
                                     }
                                     .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -433,6 +436,24 @@ struct HomeScreen: View {
                                     .padding(.top, (readingsSnapshot?.alerts.isEmpty ?? true) ? -12 : 0)
                                     .padding(.bottom, 10)
 
+                                DataAnomalyOngoingBanner(
+                                    plantID: app.unit,
+                                    excludingExceedancePointIDs: Set((readingsSnapshot?.alerts ?? []).map(\.pointID)),
+                                    excludingExceedancePointNames: Set((readingsSnapshot?.alerts ?? []).map { DataAnomalyDetector.normalizedPointName($0.name) }),
+                                    onTapRecord: { rec in
+                                        if !rec.pointID.isEmpty {
+                                            let start = rec.startedAt.addingTimeInterval(-2 * 3600)
+                                            let end = Date()
+                                            app.pushRoot(.pointHistory(id: rec.pointID, name: rec.pointName, interval: DateInterval(start: start, end: max(start.addingTimeInterval(3600), end)), unit: rec.unitText))
+                                        } else {
+                                            app.pushRoot(.dataAnomaly)
+                                        }
+                                    },
+                                    onOpenReport: {
+                                        app.pushRoot(.dataAnomaly)
+                                    }
+                                )
+
                                 moduleGrid
                                     .padding(.vertical, 10)
                                     .padding(.horizontal, 6)
@@ -444,9 +465,13 @@ struct HomeScreen: View {
                                 HomePlantReadings(
                                     unit: app.unit,
                                     refreshTrigger: pullRefreshTick,
+                                    isTabActive: isTabActive,
                                     showsInlineAlertBanner: false,
                                     onSnapshotChange: { snapshot in
                                         readingsSnapshot = snapshot
+                                    },
+                                    onOpenDataAnomaly: {
+                                        app.pushRoot(.dataAnomaly)
                                     }
                                 ) { row in
                                     let unitText = PlantReadingValue.splitNumberAndUnit(PlantReadingValue.displayValue(row.value)).unit
@@ -472,8 +497,8 @@ struct HomeScreen: View {
         .onChange(of: app.unit) { _ in
             readingsSnapshot = nil
         }
-        .task(id: [app.unit, String(app.foregroundRefresh), String(app.patrolRevision), String(app.isAggregateUnit), String(app.tabRouter.selected == 0)]) {
-            guard !app.isAggregateUnit, app.tabRouter.selected == 0 else { return }
+        .task(id: [app.unit, String(app.foregroundRefresh), String(app.patrolRevision), String(app.isAggregateUnit), String(isTabActive)]) {
+            guard !app.isAggregateUnit, isTabActive else { return }
             let key = "\(app.unit)|\(app.foregroundRefresh)|\(app.patrolRevision)|\(app.date)"
             if lastLoadedHomeKey == key && store.hasLoaded && store.loadError == nil
                 && store.loadedUnit == app.unit && store.loadedDate == app.date { return }
@@ -514,6 +539,23 @@ struct HomeScreen: View {
                     .padding(.horizontal, 12)
                     .padding(.top, isDark ? 2 : -18)
                     .padding(.bottom, 8)
+
+                DataAnomalyOngoingBanner(
+                    plantID: nil,
+                    onTapRecord: { _ in
+                        app.pushRoot(.dataAnomaly)
+                    },
+                    onOpenReport: {
+                        app.pushRoot(.dataAnomaly)
+                    }
+                )
+
+                HomeDataAnomalyFooterRow(plantID: nil) {
+                    app.pushRoot(.dataAnomaly)
+                }
+                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
             }
             .background(isDark ? Color.clear : C.bg)
         }
@@ -1271,15 +1313,22 @@ private struct HomeAggregateOverview: View {
         error = nil
         defer { if loadID == reqID { loading = false } }
 
-        async let monitorTask: [PlantSummary] = fetchMonitorList(for: requestedUnit)
-        async let runTask: RunOverview? = showsRunOverview ? fetchRunOverview(for: requestedUnit) : nil
+        // Stream plants & runOverview independently so slow runInfo4Visual.do NEVER blocks plant list rendering!
+        let runTask: Task<RunOverview?, Never>? = showsRunOverview
+            ? Task { await fetchRunOverview(for: requestedUnit) }
+            : nil
+        defer { runTask?.cancel() }
 
         do {
-            let (list, overview) = try await (monitorTask, runTask)
+            let list = try await fetchMonitorList(for: requestedUnit)
             try Task.checkCancellation()
             guard loadID == reqID, displayedUnit == requestedUnit else { return }
             plants = list
-            if let overview { runOverview = overview }
+            loading = false
+            if let runTask, let overview = await runTask.value {
+                guard !Task.isCancelled, loadID == reqID, displayedUnit == requestedUnit else { return }
+                runOverview = overview
+            }
             let payload = CachePayload(runOverview: runOverview, plants: list)
             let key = Self.cacheKey(unit: requestedUnit)
             if !Net.shared.userid.isEmpty {
