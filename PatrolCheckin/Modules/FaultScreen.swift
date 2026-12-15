@@ -222,9 +222,6 @@ struct FaultScreen: View {
     @State private var appliedSearch = ""
     @State private var lastLoadedKey = ""
     @State private var tabLoadTask: Task<Void, Never>?
-    @State private var crossTypeCounts: [FaultTab: Int] = [:]
-    @State private var crossTypeLoading = false
-    @State private var crossTypeReqID = UUID()
 
     private func openFaultReport() {
         Haptics.selection()
@@ -379,20 +376,18 @@ struct FaultScreen: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                TextField("跨类搜索异常 / 检修 / 维修 / 处置 / 调度", text: $search)
+                TextField("搜索\(tab.rawValue)", text: $search)
                     .font(.system(size: 15))
                     .submitLabel(.search)
                     .onSubmit {
                         appliedSearch = search.trimmingCharacters(in: .whitespacesAndNewlines)
                         Task { await reload(force: true) }
-                        Task { await refreshCrossTypeSummary() }
                     }
                 if !search.isEmpty {
                     Button {
                         search = ""
                         appliedSearch = ""
                         Task { await reload(force: true) }
-                        Task { await refreshCrossTypeSummary() }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
@@ -410,9 +405,6 @@ struct FaultScreen: View {
             .padding(.horizontal, 12)
             .padding(.top, 8)
             .padding(.bottom, 4)
-
-            // ── 跨类型全局统计与检索速览（Feature 【11】）──
-            crossTypeSummaryBar
 
             // ── 5 个页签：原生系统 UISegmentedControl（iOS 26/27 真正 120Hz 可拖动液态玻璃放大镜，无裁切）──
             Picker("工单分类", selection: $tab) {
@@ -465,7 +457,6 @@ struct FaultScreen: View {
         .onDisappear { tabLoadTask?.cancel() }
         .task(id: [app.unit, String(app.foregroundRefresh), String(app.faultListRevision)]) {
             Task { await userDirectory.ensureLoaded() }
-            Task { await refreshCrossTypeSummary() }
             guard tab != .dispatch else { return }
             let key = "\(app.unit)|\(app.foregroundRefresh)|\(app.faultListRevision)"
             if store.hasLoadedCurrent && store.error == nil && lastLoadedKey == key { return }
@@ -473,125 +464,6 @@ struct FaultScreen: View {
             if !Task.isCancelled && store.error == nil {
                 lastLoadedKey = key
             }
-        }
-    }
-
-    private var crossTypeSummaryBar: some View {
-        let total = FaultTab.allCases.reduce(0) { $0 + (crossTypeCounts[$1] ?? 0) }
-        let overdueInCurrent = store.rows.filter { row in
-            let entity = Net.dict(row.raw["businessEntity"])
-            let due = PlantReadingValue.clean(Net.str(entity, "plannedenddt")).isEmpty
-                ? PlantReadingValue.clean(Net.str(row.raw, "plannedenddt"))
-                : PlantReadingValue.clean(Net.str(entity, "plannedenddt"))
-            return (WorkOrderIssuerInfo.overdueDays(deadlineRaw: due) ?? 0) > 0
-        }.count
-        let isSearching = !appliedSearch.isEmpty
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                HStack(spacing: 4) {
-                    Image(systemName: isSearching ? "magnifyingglass" : "chart.bar.fill")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(C.barAccent)
-                    Text(isSearching ? "跨类命中 \(total)" : "待办总计 \(total)")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(C.text)
-                }
-                .padding(.horizontal, 9)
-                .frame(minHeight: 28)
-                .background(C.surface, in: Capsule())
-                .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.6))
-
-                if overdueInCurrent > 0 && tab != .dispatch {
-                    HStack(spacing: 3) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text("本栏超期 \(overdueInCurrent)")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                    }
-                    .foregroundStyle(C.dangerRed)
-                    .padding(.horizontal, 9)
-                    .frame(minHeight: 28)
-                    .background(C.dangerRed.opacity(0.11), in: Capsule())
-                }
-
-                ForEach(FaultTab.allCases) { item in
-                    let count = crossTypeCounts[item]
-                    let selected = tab == item
-                    Button {
-                        if tab != item {
-                            tab = item
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(item.shortTitle)
-                                .font(.caption2.weight(selected ? .semibold : .medium))
-                            Text(count.map(String.init) ?? (crossTypeLoading ? "…" : "0"))
-                                .font(.caption2.weight(.bold).monospacedDigit())
-                                .foregroundStyle(selected ? .white : ((count ?? 0) > 0 ? C.barAccent : C.sub))
-                        }
-                        .foregroundStyle(selected ? .white : C.text)
-                        .padding(.horizontal, 9)
-                        .frame(minHeight: 28)
-                        .liquidGlassChip(selected: selected, tint: C.bar)
-                    }
-                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 3)
-        }
-    }
-
-    private func refreshCrossTypeSummary() async {
-        let reqID = UUID()
-        crossTypeReqID = reqID
-        crossTypeLoading = true
-        defer { if crossTypeReqID == reqID { crossTypeLoading = false } }
-        let unit = app.unit
-        let kw = appliedSearch
-        let net = Net.shared
-        let results = await withTaskGroup(of: (FaultTab, Int?).self) { group -> [FaultTab: Int] in
-            for item in FaultTab.allCases {
-                let path = item.path
-                let pageSize = (item == .dispatch && !kw.isEmpty) ? 50 : 1
-                let params = item.params(unit: unit, search: kw, page: 1, pageSize: pageSize)
-                group.addTask {
-                    do {
-                        let raw = try await net.query(path, params)
-                        let root = Net.dict(raw)
-                        let nested = Net.dict(root["result"])
-                        if item == .dispatch && !kw.isEmpty {
-                            let rows = Net.objectRows(root["rows"]) ?? Net.objectRows(nested["rows"]) ?? Net.objectRows(raw) ?? []
-                            let matched = rows.filter { row in
-                                let entity = Net.dict(row["businessEntity"])
-                                let text = [
-                                    Net.str(entity, "contents"),
-                                    Net.str(entity, "typeName"),
-                                    Net.str(Net.dict(entity["targetCompany"]), "name"),
-                                    Net.str(Net.dict(row["task"]), "name")
-                                ].joined(separator: " ")
-                                return text.localizedCaseInsensitiveContains(kw)
-                            }.count
-                            return (item, matched)
-                        }
-                        let total = max(Net.int(root, "total"), Net.int(nested, "total"))
-                        if total > 0 { return (item, total) }
-                        let arr = Net.objectRows(root["rows"]) ?? Net.objectRows(nested["rows"]) ?? Net.objectRows(raw) ?? []
-                        return (item, arr.count)
-                    } catch {
-                        return (item, nil)
-                    }
-                }
-            }
-            var counts: [FaultTab: Int] = [:]
-            for await (item, val) in group {
-                if let val { counts[item] = val }
-            }
-            return counts
-        }
-        guard !Task.isCancelled, crossTypeReqID == reqID else { return }
-        for (k, v) in results {
-            crossTypeCounts[k] = v
         }
     }
 

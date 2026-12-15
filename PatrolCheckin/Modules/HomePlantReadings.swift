@@ -1109,67 +1109,67 @@ struct PlantReadingIcon: View, Equatable {
             return Spec(kind: isInstantFlow ? .flowRate : .waterVolume, content: .symbol(sym), palette: .ocean)
         }
 
-        // 3) 水质参数（精准化学缩写 + 专属语义色）
+        // 3) 水质参数（精准化学缩写 + 统一品牌蓝，避免多色杂乱）
         if text.contains("cod") || text.contains("化学需氧量") {
-            return Spec(kind: .cod, content: .glyph("COD"), palette: .amber)
+            return Spec(kind: .cod, content: .glyph("COD"), palette: .ocean)
         }
         if text.contains("bod") || text.contains("生化需氧量") {
-            return Spec(kind: .bod, content: .glyph("BOD"), palette: .coral)
+            return Spec(kind: .bod, content: .glyph("BOD"), palette: .ocean)
         }
         if text.contains("氨氮") || text.contains("nh3") || text.contains("nh4") {
-            return Spec(kind: .nh3, content: .glyph("NH₃"), palette: .sky)
+            return Spec(kind: .nh3, content: .glyph("NH₃"), palette: .ocean)
         }
         if text.contains("酸碱") || containsASCIIWord("ph", in: text) {
-            return Spec(kind: .ph, content: .glyph("pH"), palette: .teal)
+            return Spec(kind: .ph, content: .glyph("pH"), palette: .ocean)
         }
         if text.contains("总氮") || text.contains("硝态氮") || text.contains("no3") || containsASCIIWord("tn", in: text) {
-            return Spec(kind: .tn, content: .glyph("TN"), palette: .indigo)
+            return Spec(kind: .tn, content: .glyph("TN"), palette: .ocean)
         }
         if text.contains("总磷") || containsASCIIWord("tp", in: text) {
-            return Spec(kind: .tp, content: .glyph("TP"), palette: .violet)
+            return Spec(kind: .tp, content: .glyph("TP"), palette: .ocean)
         }
         if text.contains("溶解氧") || text.contains("溶氧") || (!text.contains("通道") && containsASCIIWord("do", in: text)) {
-            return Spec(kind: .doValue, content: .glyph("DO"), palette: .aqua)
+            return Spec(kind: .doValue, content: .glyph("DO"), palette: .ocean)
         }
         if text.contains("污泥浓度") || text.contains("mlss") || text.contains("悬浮物") || text.contains("浊度") || containsASCIIWord("ss", in: text) {
-            return Spec(kind: .ss, content: .glyph("SS"), palette: .ochre)
+            return Spec(kind: .ss, content: .glyph("SS"), palette: .ocean)
         }
         if text.contains("余氯") || text.contains("总氯") || text.contains("cl2") {
-            return Spec(kind: .chlorine, content: .glyph("Cl₂"), palette: .emerald)
+            return Spec(kind: .chlorine, content: .glyph("Cl₂"), palette: .ocean)
         }
         if text.contains("氧化还原") || containsASCIIWord("orp", in: text) {
-            return Spec(kind: .orp, content: .glyph("ORP"), palette: .rose)
+            return Spec(kind: .orp, content: .glyph("ORP"), palette: .ocean)
         }
         if text.contains("电导") || text.contains("盐度") || containsASCIIWord("ec", in: text) || containsASCIIWord("tds", in: text) {
-            return Spec(kind: .conductivity, content: .glyph("EC"), palette: .teal)
+            return Spec(kind: .conductivity, content: .glyph("EC"), palette: .ocean)
         }
 
-        // 4) 仪表与工艺遥测（先检查电/风/温/压/液/频，避免「电度累计量」「风量累计量」误入水量）
+        // 4) 仪表与工艺遥测（冷静钢灰克制配色，先检查电/风/温/压/液/频，避免「电度累计量」「风量累计量」误入水量）
         if text.contains("电流") || text.contains("电压") || text.contains("电度") || text.contains("电表")
             || text.contains("电耗") || text.contains("单耗") || text.contains("功率")
             || text.contains("用电") || text.contains("电量") || text.contains("电能") || text.contains("能耗")
             || text.contains("kwh") || text.contains("三相") || text.contains("扭矩") || text.contains("负荷") {
-            return Spec(kind: .electrical, content: .symbol("bolt.fill"), palette: .gold)
+            return Spec(kind: .electrical, content: .symbol("bolt.fill"), palette: .slate)
         }
         if text.contains("风量") || text.contains("气量") || text.contains("风速") {
-            return Spec(kind: .airflow, content: .symbol("wind"), palette: .aqua)
+            return Spec(kind: .airflow, content: .symbol("wind"), palette: .slate)
         }
         if text.contains("温度") || text.contains("水温") || text.contains("室温") || text.contains("油温") || text.contains("绕组") || text.contains("轴承温") {
-            return Spec(kind: .temperature, content: .symbol("thermometer"), palette: .coral)
+            return Spec(kind: .temperature, content: .symbol("thermometer"), palette: .slate)
         }
         if text.contains("压力") || text.contains("压差") || text.contains("压强") || text.contains("真空")
             || text.contains("风压") || text.contains("水压") || text.contains("油压") || text.contains("气压") || text.contains("扬程")
             || containsASCIIWord("mpa", in: text) || containsASCIIWord("kpa", in: text) {
-            return Spec(kind: .pressure, content: .symbol("gauge"), palette: .indigo)
+            return Spec(kind: .pressure, content: .symbol("gauge"), palette: .slate)
         }
         if text.contains("液位") || text.contains("水位") || text.contains("泥位") || text.contains("料位") || text.contains("池位") {
-            return Spec(kind: .level, content: .symbol("humidity.fill"), palette: .sky)
+            return Spec(kind: .level, content: .symbol("humidity.fill"), palette: .ocean)
         }
         if text.contains("频率") || text.contains("转速") || containsASCIIWord("hz", in: text) {
-            return Spec(kind: .frequency, content: .glyph("Hz"), palette: .violet)
+            return Spec(kind: .frequency, content: .glyph("Hz"), palette: .slate)
         }
         if text.contains("开度") || text.contains("阀位") || text.contains("闸位") || text.contains("导叶") || text.contains("行程") {
-            return Spec(kind: .valveOpening, content: .symbol("dial.max.fill"), palette: .ocean)
+            return Spec(kind: .valveOpening, content: .symbol("dial.max.fill"), palette: .slate)
         }
         if text.contains("运行时间") || text.contains("运行时长") || text.contains("累计时间")
             || text.contains("累计运行") || text.contains("运行小时") || text.contains("启停次数") || text.contains("时长") {
@@ -1203,10 +1203,10 @@ struct PlantReadingIcon: View, Equatable {
             || equipText.contains("离心机") || equipText.contains("压滤") || equipText.contains("叠螺")
             || equipText.contains("板框") || equipText.contains("滗水器") || equipText.contains("砂水分离")
             || equipText.contains("输送") || equipText.contains("螺旋") || equipText.contains("浓缩") || equipText.contains("除砂") {
-            return Spec(kind: .mechanical, content: .symbol("gearshape.2.fill"), palette: .indigo)
+            return Spec(kind: .mechanical, content: .symbol("gearshape.2.fill"), palette: .ocean)
         }
         if equipText.contains("阀") || equipText.contains("闸") || equipText.contains("启闭") {
-            return Spec(kind: .valve, content: .symbol("slider.horizontal.3"), palette: .indigo)
+            return Spec(kind: .valve, content: .symbol("slider.horizontal.3"), palette: .ocean)
         }
         if equipText.contains("风机") || equipText.contains("鼓风") || equipText.contains("罗茨")
             || equipText.contains("空压机") || equipText.contains("磁悬浮") || equipText.contains("空气悬浮")
@@ -1215,23 +1215,23 @@ struct PlantReadingIcon: View, Equatable {
                 if #available(iOS 16.0, *) { return "fanblades.fill" }
                 return "wind"
             }()
-            return Spec(kind: .blower, content: .symbol(sym), palette: .teal)
+            return Spec(kind: .blower, content: .symbol(sym), palette: .ocean)
         }
         if equipText.contains("泵") {
-            return Spec(kind: .pump, content: .symbol("arrow.triangle.2.circlepath"), palette: .sky)
+            return Spec(kind: .pump, content: .symbol("arrow.triangle.2.circlepath"), palette: .ocean)
         }
         if equipText.contains("加药") || equipText.contains("消毒") || equipText.contains("紫外")
             || equipText.contains("臭氧") || equipText.contains("除臭") || equipText.contains("碳源")
             || equipText.contains("次氯酸") || containsASCIIWord("pac", in: equipText) || containsASCIIWord("pam", in: equipText) {
-            return Spec(kind: .dosing, content: .symbol("eyedropper.halffull"), palette: .violet)
+            return Spec(kind: .dosing, content: .symbol("eyedropper.halffull"), palette: .ocean)
         }
         if equipText.contains("远程") || equipText.contains("就地") || equipText.contains("自动")
             || equipText.contains("手动") || equipText.contains("联锁") || equipText.contains("开关") || equipText.contains("控制") {
-            return Spec(kind: .controlMode, content: .symbol("switch.2"), palette: .ocean)
+            return Spec(kind: .controlMode, content: .symbol("switch.2"), palette: .slate)
         }
 
         // 6) 其余通用设备默认矢量图标
-        return Spec(kind: .genericEquipment, content: .symbol("gearshape.fill"), palette: .emerald)
+        return Spec(kind: .genericEquipment, content: .symbol("gearshape.fill"), palette: .ocean)
     }
 
     var body: some View {

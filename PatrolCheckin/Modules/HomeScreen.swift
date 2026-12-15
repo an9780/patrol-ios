@@ -100,11 +100,6 @@ final class HomeStore: ObservableObject {
             loadError = nil
         }
 
-        // 并行获取当日巡检任务 + 单厂水量概览 + 报警中条数 + 待办工单数（辅助指标失败不阻断首页）
-        async let flowTask = Self.fetchSinglePlantFlow(unit: unit)
-        async let alarmTask = Self.fetchActiveAlarmCount(unit: unit)
-        async let orderTask = Self.fetchPendingWorkOrderCount(unit: unit)
-
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Patrol/timeEfficiency/patrolRecord/getPatrolRecord4APP.do",
@@ -154,15 +149,6 @@ final class HomeStore: ObservableObject {
                     duration = String(s.dropFirst(11).prefix(5)) + " — " + String(e.dropFirst(11).prefix(5))
                 }
             }
-            let (flowData, alarmCount, orderCount) = await (flowTask, alarmTask, orderTask)
-            guard !Task.isCancelled, loadID == reqID, loadedUnit == unit, loadedDate == date else { return }
-            if let flowData {
-                flowInstant = flowData.instant
-                flowYesterday = flowData.yesterday
-                flowMonth = flowData.month
-            }
-            if let alarmCount { activeAlarmCount = alarmCount }
-            if let orderCount { pendingOrderCount = orderCount }
 
             if let key = Self.cacheKey(unit: unit, date: date) {
                 let snap = Snapshot(
@@ -411,10 +397,10 @@ struct HomeScreen: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.98))
-                                .padding(.top, 4)
-                                .padding(.bottom, 20)
+                                .padding(.top, 6)
+                                .padding(.bottom, 22)
                             }
-                            .frame(minHeight: isCompactH ? 66 : 78, alignment: .top)
+                            .frame(minHeight: isCompactH ? 76 : 90, alignment: .top)
                             .background { HeaderArtwork(asset: "moudle_main_title_bg", bottomCornerRadius: 14) }
 
                             VStack(spacing: 0) {
@@ -439,10 +425,6 @@ struct HomeScreen: View {
                                     .padding(.horizontal, 6)
                                     .frame(maxWidth: .infinity)
                                     .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
-                                    .padding(.horizontal, 12)
-                                    .padding(.bottom, 10)
-
-                                opsPulseCard
                                     .padding(.horizontal, 12)
                                     .padding(.bottom, 10)
 
@@ -490,188 +472,6 @@ struct HomeScreen: View {
         }
     }
 
-    private var opsPulseCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    app.pushRoot(.productionBoard)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "drop.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(C.barAccent)
-                            .accessibilityHidden(true)
-                        Text("水量与值班概览")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(C.text)
-                    }
-                }
-                .buttonStyle(.plain)
-                Spacer(minLength: 4)
-                Button {
-                    let brief = HomeStore.formatShiftBrief(
-                        plantName: app.unitName,
-                        date: app.date,
-                        flowInstant: store.flowInstant,
-                        flowYesterday: store.flowYesterday,
-                        flowMonth: store.flowMonth,
-                        submitted: store.submitted,
-                        total: store.total,
-                        activeAlarmCount: store.activeAlarmCount,
-                        pendingOrderCount: store.pendingOrderCount,
-                        snapshot: readingsSnapshot
-                    )
-                    UIPasteboard.general.string = brief
-                    Haptics.success()
-                    app.show("已复制当班水质水量快报", style: .success)
-                } label: {
-                    Label("复制快报", systemImage: "doc.on.doc")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(C.barAccent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(C.barAccent.opacity(0.12), in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
-            }
-
-            if let snap = readingsSnapshot {
-                let alertCount = snap.alerts.count
-                let rates = snap.removalRates
-                HStack(spacing: 6) {
-                    Image(systemName: alertCount > 0 ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(alertCount > 0 ? C.dangerRed : C.okGreen)
-                    Text(alertCount > 0 ? "出水水质 \(alertCount) 项超限" : "水质达标速览：监测正常")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(alertCount > 0 ? C.dangerRed : C.okGreen)
-                        .lineLimit(1)
-                    if !rates.isEmpty {
-                        Spacer(minLength: 4)
-                        Text(rates.prefix(2).map { "\($0.label) \($0.percentText)" }.joined(separator: " · "))
-                            .font(.caption2.weight(.medium).monospacedDigit())
-                            .foregroundStyle(C.sub)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    (alertCount > 0 ? C.dangerRed : C.okGreen).opacity(colorScheme == .dark ? 0.14 : 0.08),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
-            }
-
-            let cols = Array(
-                repeating: GridItem(.flexible(), spacing: 6),
-                count: dynamicTypeSize >= .xxLarge ? 1 : 3
-            )
-            Button {
-                app.pushRoot(.productionBoard)
-            } label: {
-                LazyVGrid(columns: cols, spacing: 6) {
-                    pulseFlowCell(title: "实时流量", value: store.flowInstant, tint: C.barAccent)
-                    pulseFlowCell(title: "昨日水量", value: store.flowYesterday, tint: C.infoTeal)
-                    pulseFlowCell(title: "本月累计", value: store.flowMonth, tint: PlantReadingIcon.PaletteToken.violet.color)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("查看生产看板水量趋势")
-
-            HStack(spacing: 8) {
-                Button {
-                    app.pushRoot(.alarm)
-                } label: {
-                    let count = store.activeAlarmCount
-                    let hasAlarm = (count ?? 0) > 0
-                    HStack(spacing: 5) {
-                        Image(systemName: hasAlarm ? "bell.badge.fill" : "bell.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(hasAlarm ? C.dangerRed : C.sub)
-                            .accessibilityHidden(true)
-                        Text("报警中")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(C.sub)
-                        Text(count.map(String.init) ?? "—")
-                            .font(.subheadline.weight(.bold).monospacedDigit())
-                            .foregroundStyle(hasAlarm ? C.dangerRed : C.text)
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                            .accessibilityHidden(true)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(
-                        hasAlarm ? C.dangerRed.opacity(colorScheme == .dark ? 0.14 : 0.08) : C.cardBg,
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    )
-                }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
-
-                Button {
-                    Haptics.selection()
-                    app.tab = 1
-                } label: {
-                    let count = store.pendingOrderCount
-                    let hasOrders = (count ?? 0) > 0
-                    HStack(spacing: 5) {
-                        Image(systemName: "wrench.and.screwdriver.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(hasOrders ? C.barAccent : C.sub)
-                            .accessibilityHidden(true)
-                        Text("待办工单")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(C.sub)
-                        Text(count.map(String.init) ?? "—")
-                            .font(.subheadline.weight(.bold).monospacedDigit())
-                            .foregroundStyle(hasOrders ? C.barAccent : C.text)
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                            .accessibilityHidden(true)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(
-                        hasOrders ? C.barAccent.opacity(colorScheme == .dark ? 0.14 : 0.08) : C.cardBg,
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    )
-                }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
-            }
-        }
-        .padding(12)
-        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
-    }
-
-    private func pulseFlowCell(title: String, value: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(C.sub)
-                .lineLimit(1)
-            Text(value)
-                .font(.footnote.weight(.bold).monospacedDigit())
-                .foregroundStyle(value == "—" ? C.sub : C.text)
-                .lineLimit(1)
-                .minimumScaleFactor(0.76)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
-        .background(tint.opacity(colorScheme == .dark ? 0.12 : 0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-
     private var aggregateHeaderAndModules: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
@@ -708,88 +508,106 @@ struct HomeScreen: View {
             repeating: GridItem(.flexible(), spacing: 6),
             count: dynamicTypeSize.isAccessibilitySize ? 2 : 4
         ), spacing: 7) {
-            module("巡检任务", systemName: "checklist", accent: C.bar, target: .patrol)
-            module("异常上报", systemName: "exclamationmark.triangle.fill", accent: PlantReadingIcon.PaletteToken.coral.color, target: .faultReport)
-            module("调度申请", systemName: "arrow.triangle.branch", accent: PlantReadingIcon.PaletteToken.indigo.color, target: .schedule)
-            module("设备查询", systemName: "gearshape.2.fill", accent: PlantReadingIcon.PaletteToken.teal.color, target: .equipment)
-            module("历史报警", systemName: "bell.badge.fill", accent: C.dangerRed, target: .alarm)
-            module("保养工单", systemName: "wrench.and.screwdriver.fill", accent: C.okGreen, target: .maintain)
-            module("管网巡检", systemName: "map.fill", accent: PlantReadingIcon.PaletteToken.sky.color, target: .pipeline)
-            module("视频监控", systemName: "video.fill", accent: PlantReadingIcon.PaletteToken.violet.color, target: .video)
+            module("巡检任务", systemName: "checklist", accent: C.barAccent, target: .patrol)
+            module("异常上报", systemName: "exclamationmark.triangle.fill", accent: C.barAccent, target: .faultReport)
+            module("调度申请", systemName: "arrow.triangle.branch", accent: C.barAccent, target: .schedule)
+            module("设备查询", systemName: "gearshape.2.fill", accent: C.barAccent, target: .equipment)
+            module("历史报警", systemName: "bell.badge.fill", accent: C.barAccent, target: .alarm)
+            module("保养工单", systemName: "wrench.and.screwdriver.fill", accent: C.barAccent, target: .maintain)
+            module("管网巡检", systemName: "map.fill", accent: C.barAccent, target: .pipeline)
+            module("视频监控", systemName: "video.fill", accent: C.barAccent, target: .video)
         }
     }
 
-    private var plantHeader: some View {
-        AdaptiveGlassContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                Menu {
-                    if !app.orgUnits.isEmpty {
-                        ForEach(app.orgUnits) { node in
-                            Button {
-                                if app.unit != node.id {
-                                    Haptics.selection()
-                                    app.unit = node.id
-                                }
-                            } label: {
-                                let indent = String(repeating: "　", count: min(node.depth, 3))
-                                let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                                let title = "\(indent)\(prefix)\(node.name)"
-                                if app.unit == node.id { Label(title, systemImage: "checkmark") }
-                                else { Text(title) }
-                            }
-                        }
-                    } else {
-                        ForEach(app.plants) { plant in
-                            Button {
-                                if app.unit != plant.id {
-                                    Haptics.selection()
-                                    app.unit = plant.id
-                                }
-                            } label: {
-                                if app.unit == plant.id { Label(plant.name, systemImage: "checkmark") }
-                                else { Text(plant.name) }
-                            }
-                        }
-                    }
-                    if app.orgUnits.isEmpty && app.plants.isEmpty {
-                        Text(app.loadingPlants ? "正在读取厂区" : app.plantError ?? "暂无可选厂区")
-                        if !app.loadingPlants { Button("重新读取") { Task { await app.loadPlants() } } }
-                    }
-                } label: {
-                    HeaderGlassPill(subtlePillOnLegacy: true) {
-                        HStack(spacing: 6) {
-                            Image(systemName: app.isAggregateUnit ? "building.2.fill" : "building.fill")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.88))
-                                .accessibilityHidden(true)
-                            Text(app.unitName)
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.84)
-                            if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
-                                Text(badge)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.white.opacity(0.22), in: Capsule())
-                            }
-                            if app.orgUnits.count > 1 || app.plants.count > 1 {
-                                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.white.opacity(0.90))
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                    }
-                    .frame(minHeight: 44)
+    private var plantPillLabel: some View {
+        let canSwitchPlant = app.orgUnits.count > 1 || app.plants.count > 1
+        return HeaderGlassPill(subtlePillOnLegacy: true) {
+            HStack(spacing: 6) {
+                Image(systemName: app.isAggregateUnit ? "building.2.fill" : "building.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .accessibilityHidden(true)
+                Text(app.unitName)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.84)
+                if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
+                    Text(badge)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.22), in: Capsule())
                 }
-                .accessibilityLabel("切换厂区")
-                .accessibilityValue(app.unitName)
+                if canSwitchPlant {
+                    Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.90))
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .frame(minHeight: 44)
+    }
+
+    private var plantHeader: some View {
+        let canSwitchPlant = app.orgUnits.count > 1 || app.plants.count > 1
+        let needsPlantRetry = app.orgUnits.isEmpty && app.plants.isEmpty && !app.loadingPlants
+        return AdaptiveGlassContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                if canSwitchPlant {
+                    Menu {
+                        if !app.orgUnits.isEmpty {
+                            ForEach(app.orgUnits) { node in
+                                Button {
+                                    if app.unit != node.id {
+                                        Haptics.selection()
+                                        app.unit = node.id
+                                    }
+                                } label: {
+                                    let indent = String(repeating: "　", count: min(node.depth, 3))
+                                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                    let title = "\(indent)\(prefix)\(node.name)"
+                                    if app.unit == node.id { Label(title, systemImage: "checkmark") }
+                                    else { Text(title) }
+                                }
+                            }
+                        } else {
+                            ForEach(app.plants) { plant in
+                                Button {
+                                    if app.unit != plant.id {
+                                        Haptics.selection()
+                                        app.unit = plant.id
+                                    }
+                                } label: {
+                                    if app.unit == plant.id { Label(plant.name, systemImage: "checkmark") }
+                                    else { Text(plant.name) }
+                                }
+                            }
+                        }
+                    } label: {
+                        plantPillLabel
+                    }
+                    .accessibilityLabel("切换厂区")
+                    .accessibilityValue(app.unitName)
+                } else if needsPlantRetry {
+                    Button {
+                        Haptics.selection()
+                        Task { await app.loadPlants() }
+                    } label: {
+                        plantPillLabel
+                    }
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                    .accessibilityLabel("重新读取厂区")
+                } else {
+                    plantPillLabel
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("当前厂区 \(app.unitName)")
+                }
                 if !app.isAggregateUnit, let topAggregate = app.topAggregateUnit {
                     Button {
                         Haptics.selection()
@@ -890,29 +708,33 @@ struct HomeScreen: View {
     }
 
     private func stat(_ title: String, systemName: String, value: Int) -> some View {
-        HStack(spacing: 6) {
-            VStack(spacing: 3) {
+        HStack(spacing: 8) {
+            VStack(spacing: 4) {
                 Image(systemName: systemName)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .frame(width: 26, height: 26)
-                    .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.6)
+                    )
                     .accessibilityHidden(true)
                 Text(title)
-                    .font(.system(size: 11.5, weight: .medium)).foregroundColor(.white.opacity(0.88))
+                    .font(.system(size: 12, weight: .medium)).foregroundColor(.white.opacity(0.92))
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
             }
             .frame(maxWidth: .infinity)
             Text(store.hasLoaded ? String(value) : "—")
-                .font(.system(size: 24, weight: .bold))
+                .font(.system(size: 26, weight: .bold))
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(minHeight: 48)
+        .frame(minHeight: 60)
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(title) \(store.hasLoaded ? "\(value) 项" : "加载中")")

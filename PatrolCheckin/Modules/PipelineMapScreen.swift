@@ -1025,7 +1025,14 @@ struct PipelineMapScreen: View {
             }
         }
         .padding(12)
-        .liquidGlassChrome(in: RoundedRectangle(cornerRadius: 16, style: .continuous), tint: C.surface.opacity(0.32), interactive: false, shadowOpacity: 0.16)
+        .liquidGlassChrome(
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+            tint: isImageryMap ? Color.black.opacity(0.16) : nil,
+            interactive: false,
+            clear: true,
+            shadowOpacity: 0.12
+        )
+        .environment(\.colorScheme, isImageryMap ? .dark : colorScheme)
     }
 
     private func calloutNavButton(coord: CLLocationCoordinate2D, title: String) -> some View {
@@ -1223,7 +1230,14 @@ struct PipelineMapScreen: View {
             .padding(.horizontal, 12)
             .padding(.top, locationOnly ? 12 : 6)
             .padding(.bottom, 12)
-            .liquidGlassChrome(in: RoundedRectangle(cornerRadius: 20, style: .continuous), tint: C.surface.opacity(0.32), interactive: false, shadowOpacity: 0.16)
+            .liquidGlassChrome(
+                in: RoundedRectangle(cornerRadius: 22, style: .continuous),
+                tint: isImageryMap ? Color.black.opacity(0.14) : nil,
+                interactive: false,
+                clear: true,
+                shadowOpacity: 0.12
+            )
+            .environment(\.colorScheme, isImageryMap ? .dark : colorScheme)
             .padding(.horizontal, 10)
             .padding(.bottom, 8)
         } else {
@@ -1237,15 +1251,16 @@ struct PipelineMapScreen: View {
             .padding(.bottom, 12)
             .legacyFrostedChromeSurface(
                 in: RoundCorners(corners: [.topLeft, .topRight], radius: 20),
-                tintOpacity: colorScheme == .dark ? 0.72 : 0.60
+                tintOpacity: isImageryMap ? 0.24 : (colorScheme == .dark ? 0.42 : 0.26)
             )
+            .environment(\.colorScheme, isImageryMap ? .dark : colorScheme)
             .overlay(alignment: .top) {
-                if colorScheme == .dark {
+                if isImageryMap || colorScheme == .dark {
                     RoundCorners(corners: [.topLeft, .topRight], radius: 20)
-                        .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+                        .stroke(Color.white.opacity(0.14), lineWidth: 0.6)
                 }
             }
-            .shadow(color: colorScheme == .dark ? .clear : .black.opacity(0.12), radius: 14, y: -3)
+            .shadow(color: colorScheme == .dark ? .clear : .black.opacity(0.10), radius: 12, y: -2)
             .ignoresSafeArea(edges: .bottom)
         }
     }
@@ -1303,9 +1318,9 @@ struct PipelineMapScreen: View {
                     .disabled(isBusyWithSubmission || DateRangeBar.calendar.isDateInToday(selectedDate))
                     .accessibilityLabel("后一天")
                 }
-                .foregroundColor(C.bodyText)
+                .foregroundColor(isImageryMap ? .white : C.bodyText)
                 .padding(.horizontal, 2)
-                .background(C.cardBg, in: Capsule())
+                .background(isImageryMap ? Color.white.opacity(0.14) : C.cardBg.opacity(0.72), in: Capsule())
 
                 if let map, map.lines.contains(where: { $0.editable != nil }) || map.points.contains(where: { $0.editable != nil }) {
                     Button {
@@ -1313,9 +1328,9 @@ struct PipelineMapScreen: View {
                     } label: {
                         Image(systemName: "slider.horizontal.3")
                             .font(.subheadline.weight(.medium))
-                            .foregroundColor(C.barAccent)
+                            .foregroundColor(isImageryMap ? .white : C.barAccent)
                             .frame(width: 36, height: 36)
-                            .background(C.bar.opacity(0.12), in: Circle())
+                            .background(isImageryMap ? Color.white.opacity(0.14) : C.bar.opacity(0.12), in: Circle())
                     }
                     .buttonStyle(.plain)
                     .disabled(isBusyWithSubmission)
@@ -1329,9 +1344,9 @@ struct PipelineMapScreen: View {
                 } label: {
                     Image(systemName: panelExpanded ? "chevron.down" : "chevron.up")
                         .font(.caption.weight(.semibold))
-                        .foregroundColor(C.sub)
+                        .foregroundColor(isImageryMap ? .white.opacity(0.92) : C.sub)
                         .frame(width: 36, height: 36)
-                        .background(C.cardBg, in: Circle())
+                        .background(isImageryMap ? Color.white.opacity(0.14) : C.cardBg.opacity(0.72), in: Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(panelExpanded ? "收起面板" : "展开面板")

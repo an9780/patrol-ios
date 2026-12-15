@@ -425,19 +425,13 @@ struct FaultReportScreen: View {
         .disabled(busy)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             let trimmedDesc = description.trimmingCharacters(in: .whitespacesAndNewlines)
-            let missingHint: String? = {
-                if saved || busy || importingPhotoCount > 0 { return nil }
-                if sectionId.isEmpty { return "请先选择工艺段" }
-                if trimmedDesc.isEmpty { return "请填写异常描述" }
-                return nil
-            }()
             WorkOrderSubmitBar(
                 title: uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : (saved ? "重试上传附件" : "提交上报")),
                 busy: busy || importingPhotoCount > 0,
                 busyTitle: uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : "提交中…"),
                 disabled: busy || importingPhotoCount > 0 || (!saved && (trimmedDesc.isEmpty || sectionId.isEmpty)),
-                notice: message ?? missingHint,
-                noticeIsError: message != nil
+                notice: message,
+                noticeIsError: true
             ) {
                 Task { await submit() }
             }

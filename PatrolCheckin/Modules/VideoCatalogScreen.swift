@@ -647,15 +647,13 @@ final class CameraReachabilityStore: ObservableObject {
             } catch is URLError {
                 return nil
             } catch {
-                let msg = error.localizedDescription
-                if msg.contains("超时") || msg.contains("繁忙") || msg.contains("网络") || msg.contains("登录") {
-                    return nil
-                }
-                return false
+                let msg = error.localizedDescription.lowercased()
+                let explicitOffline = ["离线", "不在线", "未启用", "已停用", "不存在", "禁用", "通道关闭", "未配置", "无此设备", "0x"]
+                    .contains(where: { msg.contains($0) })
+                return explicitOffline ? false : nil
             }
         }
-        // Hikvision ISC returns signed `rtsp://.../openUrl/...` URLs even for physically offline cameras!
-        // Run a real zero-decoder RTSP DESCRIBE -> SETUP -> PLAY -> 1st video RTP packet -> TEARDOWN check.
+        // Lightweight DESCRIBE-only RTSP probe (zero video stream bandwidth / zero NVR session contention).
         // Do NOT cache the probed URL in CameraLiveURLPrefetcher so single-use openUrl tokens are never reused.
         switch await RTSPStreamProber.probe(url: rtspURL) {
         case .online:
@@ -690,8 +688,6 @@ struct VideoCatalogScreen: View {
     @State private var loadID = UUID()
     @State private var favoriteKeys: Set<String> = []
     @State private var recentKeys: [String] = []
-    @State private var showFavoritesOnly = false
-    @State private var showOnlineOnly = false
     @State private var catalogCache: [String: [GenericRow]] = [:]
     @State private var catalogCacheOrder: [String] = []
     @State private var totalCache: [String: Int] = [:]
@@ -715,9 +711,8 @@ struct VideoCatalogScreen: View {
         favoriteKeys.contains(cameraKey(camera))
     }
 
-    /// Single-pass partition so `body` never runs 6× filter passes per render.
-    /// Computes accurate `onlineCount` / `offlineCount` across all rows matching `showFavoritesOnly`
-    /// BEFORE hiding offline rows when `showOnlineOnly` is enabled.
+    /// Single-pass partition so `body` never runs multiple filter passes per render.
+    /// Keeps online cameras first, then unknown, then offline at the bottom (with favorites pinned within each group).
     private func computeDisplayedSnapshot() -> (items: [GenericRow], onlineCount: Int, offlineCount: Int) {
         _ = reachability.revision
         var onlineFavs: [GenericRow] = []
@@ -728,7 +723,6 @@ struct VideoCatalogScreen: View {
         var offlineRest: [GenericRow] = []
         for cam in rows {
             let fav = isFavorite(cam)
-            if showFavoritesOnly && !fav { continue }
             switch cameraOnlineState(cam) {
             case true?:
                 if fav { onlineFavs.append(cam) } else { onlineRest.append(cam) }
@@ -740,12 +734,7 @@ struct VideoCatalogScreen: View {
         }
         let onlineTotal = onlineFavs.count + onlineRest.count
         let offlineTotal = offlineFavs.count + offlineRest.count
-        let ordered: [GenericRow]
-        if showOnlineOnly {
-            ordered = onlineFavs + onlineRest
-        } else {
-            ordered = onlineFavs + onlineRest + unknownFavs + unknownRest + offlineFavs + offlineRest
-        }
+        let ordered = onlineFavs + onlineRest + unknownFavs + unknownRest + offlineFavs + offlineRest
         return (ordered, onlineTotal, offlineTotal)
     }
 
@@ -755,18 +744,13 @@ struct VideoCatalogScreen: View {
 
     private var recentCameras: [GenericRow] {
         _ = reachability.revision
-        guard query.isEmpty && !showFavoritesOnly else { return [] }
+        guard query.isEmpty else { return [] }
         let lookup = Dictionary(rows.map { (cameraKey($0), $0) }, uniquingKeysWith: { first, _ in first })
         let matched = recentKeys.compactMap { lookup[$0] }
         let online = matched.filter { cameraOnlineState($0) == true }
-        if showOnlineOnly { return online }
         let unknown = matched.filter { cameraOnlineState($0) == nil }
         let offline = matched.filter { cameraOnlineState($0) == false }
         return online + unknown + offline
-    }
-
-    private var loadedFavoriteCount: Int {
-        rows.reduce(0) { $0 + (isFavorite($1) ? 1 : 0) }
     }
 
     private func loadLocalPrefs() {
@@ -961,7 +945,7 @@ struct VideoCatalogScreen: View {
                         }
                         .id(camera.id)
                         .onAppear {
-                            if !showFavoritesOnly && hasMore && !busy && camera.id == visibleRows.last?.id {
+                            if hasMore && !busy && camera.id == visibleRows.last?.id {
                                 Task { await load(first: false) }
                             }
                         }
@@ -974,32 +958,19 @@ struct VideoCatalogScreen: View {
                             Button("重试") { Task { await load(first: !lastFailedWasNextPage) } }
                         }
                     } else if visibleRows.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label(
-                                showOnlineOnly
-                                    ? (reachability.isProbing ? "正在检测在线点位，请稍候…" : "当前暂无在线摄像头")
-                                    : (showFavoritesOnly ? "暂无收藏的摄像头，点击列表右侧星标即可置顶"
-                                        : (query.isEmpty ? "暂无摄像头" : "未找到匹配的摄像头")),
-                                systemImage: showOnlineOnly ? "wifi.slash" : (showFavoritesOnly ? "star.slash" : "video.slash")
-                            )
-                            .foregroundStyle(.secondary)
-                            if showOnlineOnly && !rows.isEmpty {
-                                Button("显示全部点位") {
-                                    Haptics.selection()
-                                    showOnlineOnly = false
-                                }
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(C.barAccent)
-                            }
-                        }
+                        Label(
+                            query.isEmpty ? "暂无摄像头" : "未找到匹配的摄像头",
+                            systemImage: "video.slash"
+                        )
+                        .foregroundStyle(.secondary)
                     }
-                    if hasMore && !rows.isEmpty && !showFavoritesOnly && !busy {
+                    if hasMore && !rows.isEmpty && !busy {
                         Button("加载更多") { Task { await load(first: false) } }
                     }
                 } header: {
                     if !rows.isEmpty {
                         HStack(spacing: 6) {
-                            Text(showOnlineOnly ? "在线监控" : (showFavoritesOnly ? "已收藏监控" : "监控点位"))
+                            Text("监控点位")
                             if reachability.isProbing {
                                 ProgressView()
                                     .scaleEffect(0.65)
@@ -1012,7 +983,7 @@ struct VideoCatalogScreen: View {
                             } else if onlineCnt > 0 || offlineCnt > 0 {
                                 Text("在线 \(onlineCnt) · 离线 \(offlineCnt)")
                                     .monospacedDigit()
-                            } else if let totalCount, totalCount > rows.count && !showFavoritesOnly {
+                            } else if let totalCount, totalCount > rows.count {
                                 Text("已加载 \(rows.count) / 共 \(totalCount) 路").monospacedDigit()
                             } else {
                                 Text("共 \(visibleRows.count) 路").monospacedDigit()
@@ -1214,75 +1185,28 @@ struct VideoCatalogScreen: View {
     }
 
     private var searchBar: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("搜索摄像头", text: $query)
-                    .submitLabel(.search)
-                    .disableAutocorrection(true)
-                if !query.isEmpty {
-                    Button {
-                        query = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                            .frame(width: 32, height: 32)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清除搜索")
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .adaptiveSearchField()
-
-            HStack(spacing: 8) {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField("搜索摄像头", text: $query)
+                .submitLabel(.search)
+                .disableAutocorrection(true)
+            if !query.isEmpty {
                 Button {
-                    Haptics.selection()
-                    showOnlineOnly.toggle()
+                    query = ""
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: showOnlineOnly ? "checkmark.circle.fill" : "wifi")
-                            .font(.caption.weight(.semibold))
-                        Text("只看在线")
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .foregroundStyle(showOnlineOnly ? .white : C.okGreen)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 36)
-                    .liquidGlassChip(selected: showOnlineOnly, tint: C.okGreen)
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-                .accessibilityLabel(showOnlineOnly ? "显示全部摄像头" : "只看在线摄像头")
-
-                Button {
-                    Haptics.selection()
-                    showFavoritesOnly.toggle()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: showFavoritesOnly ? "star.fill" : "star")
-                            .font(.caption.weight(.semibold))
-                        Text(loadedFavoriteCount > 0 ? "收藏 \(loadedFavoriteCount)" : "收藏")
-                            .font(.caption.weight(.semibold))
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .foregroundStyle(showFavoritesOnly ? .white : C.partialText)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 36)
-                    .liquidGlassChip(selected: showFavoritesOnly, tint: C.warnOrangeSolid)
-                }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-                .accessibilityLabel(showFavoritesOnly ? "显示全部摄像头" : "只看收藏摄像头")
-
-                Spacer(minLength: 0)
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
             }
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .adaptiveSearchField()
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(C.bg)
@@ -5991,7 +5915,7 @@ struct CameraDetail: View {
                                 || error.localizedDescription.contains("繁忙")
                                 || error.localizedDescription.contains("超时"))
                         if retryable {
-                            try? await Task.sleep(nanoseconds: 750_000_000)
+                            try? await Task.sleep(nanoseconds: 350_000_000)
                             try Task.checkCancellation()
                             guard self.request == request else { return }
                             continue
@@ -6997,10 +6921,11 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 let media = VLCMedia(url: session.url)
                 media.addOption(":rtsp-tcp")
                 media.addOption(":no-rtsp-mcast")
-                media.addOption(":network-caching=\(session.isLive ? 380 : 600)")
+                media.addOption(":network-caching=\(session.isLive ? 280 : 520)")
                 media.addOption(":rtsp-frame-buffer-size=1000000")
                 if session.isLive {
-                    media.addOption(":live-caching=380")
+                    media.addOption(":live-caching=280")
+                    media.addOption(":avcodec-fast")
                     media.addOption(":drop-late-frames")
                     media.addOption(":clock-jitter=0")
                     media.addOption(":clock-synchro=0")
@@ -7066,7 +6991,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         private func scheduleStatsPoll(player: VLCMediaPlayer, media: VLCMedia, queue: DispatchQueue, stopFlag: StopFlag, revision: UUID) {
             let interval: DispatchTimeInterval
             if !pictureConfirmed {
-                interval = .milliseconds(100)
+                interval = .milliseconds(60)
             } else if currentSession?.isLive == true {
                 interval = .seconds(2)
             } else {
@@ -7676,7 +7601,7 @@ private struct QuadCameraWallScreen: View {
                     rotateGuardTask?.cancel()
                     rotateGuardTask = Task { @MainActor in
                         // Allow fullScreenCover transition to settle before requesting landscape geometry
-                        do { try await Task.sleep(nanoseconds: 220_000_000) } catch { return }
+                        do { try await Task.sleep(nanoseconds: 60_000_000) } catch { return }
                         guard !wallDismissing else { return }
                         if !latestWindowLandscape {
                             AppOrientationDelegate.enterLandscape()
@@ -8885,18 +8810,32 @@ private struct QuadSlotTileView: View {
                 let showTopRightButtons = showControls && (wideLayout || isExpanded)
                 VStack(spacing: 0) {
                     HStack(alignment: .top, spacing: 4) {
-                        HStack(spacing: 4) {
-                            Image(systemName: statusSymbolName(model.status))
-                                .font(.system(size: isExpanded ? 9 : 7.5, weight: .bold))
-                                .foregroundStyle(statusDotColor(model.status))
-                            Text(camera.title)
-                                .font(.system(size: isExpanded ? 13 : 10.5, weight: .semibold))
-                                .foregroundStyle(.white.opacity(showControls ? 0.98 : 0.84))
-                                .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 4) {
+                                Image(systemName: statusSymbolName(model.status))
+                                    .font(.system(size: isExpanded ? 9 : 7.5, weight: .bold))
+                                    .foregroundStyle(statusDotColor(model.status))
+                                Text(camera.title)
+                                    .font(.system(size: isExpanded ? 13 : 10.5, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(showControls ? 0.98 : 0.84))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(Color.black.opacity(showControls ? 0.56 : 0.34), in: Capsule())
+
+                            if showControls, case let .playing(res, rate) = model.status {
+                                let info = [res, rate].filter { !$0.isEmpty }.joined(separator: " · ")
+                                if !info.isEmpty {
+                                    Text(info)
+                                        .font(.system(size: isExpanded ? 10.5 : 9, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(.white.opacity(0.86))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.black.opacity(0.46), in: Capsule())
+                                }
+                            }
                         }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3.5)
-                        .background(Color.black.opacity(showControls ? 0.56 : 0.34), in: Capsule())
                         .allowsHitTesting(false)
 
                         Spacer(minLength: 2)
@@ -8932,20 +8871,8 @@ private struct QuadSlotTileView: View {
 
                     Spacer(minLength: 0)
 
-                    if showControls || model.zoomScale > 1.05 {
+                    if model.zoomScale > 1.05 || (showControls && isExpanded && !wideLayout) {
                         HStack(spacing: 6) {
-                            if showControls, case let .playing(res, rate) = model.status {
-                                let info = [res, rate].filter { !$0.isEmpty }.joined(separator: " · ")
-                                if !info.isEmpty {
-                                    Text(info)
-                                        .font(.system(size: isExpanded ? 11 : 9.5, weight: .medium).monospacedDigit())
-                                        .foregroundStyle(.white.opacity(0.88))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2.5)
-                                        .background(Color.black.opacity(0.50), in: Capsule())
-                                        .allowsHitTesting(false)
-                                }
-                            }
                             Spacer()
                             if model.zoomScale > 1.05 {
                                 Button {
@@ -9135,19 +9062,13 @@ private struct QuadSlotPlayerContainer: View {
                 onStatusChanged(.empty)
                 return
             }
-            if !allowOfflineProbe && CameraReachabilityStore.shared.effectiveOnlineState(for: camera) == false {
-                boundStream = nil
-                hasRenderedInAttempt = false
-                onStatusChanged(.failed("该点位当前离线"))
-                return
-            }
             useSoftwareFallback = false
             hasRenderedInAttempt = false
             boundStream = nil
             onStatusChanged(.connecting)
-            // Stagger NVR RTSP handshakes ONLY during batch loads so single-slot retry/swap starts immediately
+            // Lightly stagger NVR RTSP handshakes during 4-up batch loads without sluggish delay
             if staggered && slotIndex > 0 {
-                do { try await Task.sleep(nanoseconds: UInt64(slotIndex) * 350_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: UInt64(slotIndex) * 100_000_000) } catch { return }
                 guard !Task.isCancelled else { return }
             }
             await fetchStreamURL(expectedCameraID: camera.id, expectedRevision: revision)
@@ -9498,7 +9419,7 @@ private struct QuadSlotVLCView: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, VLCMediaPlayerDelegate {
-        private static let setupQueue = DispatchQueue(label: "com.patrol.checkin.quad-wall.setup", qos: .userInitiated)
+        private static let setupQueue = DispatchQueue(label: "com.patrol.checkin.quad-wall.setup", qos: .userInitiated, attributes: .concurrent)
         private static let stopQueue = DispatchQueue(label: "com.patrol.checkin.quad-wall.stop", qos: .userInitiated, attributes: .concurrent)
         private static let snapshotPollQueue = DispatchQueue(label: "com.patrol.checkin.quad-wall.snappoll", qos: .utility)
 
@@ -9585,8 +9506,8 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                 let media = VLCMedia(url: url)
                 media.addOption(":rtsp-tcp")
                 media.addOption(":no-rtsp-mcast")
-                media.addOption(":network-caching=420")
-                media.addOption(":live-caching=420")
+                media.addOption(":network-caching=300")
+                media.addOption(":live-caching=300")
                 media.addOption(":rtsp-frame-buffer-size=800000")
                 media.addOption(":avcodec-fast")
                 media.addOption(":avcodec-threads=2")

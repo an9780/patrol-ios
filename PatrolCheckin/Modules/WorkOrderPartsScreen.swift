@@ -82,16 +82,13 @@ struct WorkOrderPartsScreen: View {
             .dismissKeyboardOnDrag()
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let equipment {
-                    let missingHint: String? = (!canSave && !saving && error == nil && hasLoaded)
-                        ? "请填写备件名称与编号"
-                        : nil
                     WorkOrderSubmitBar(
                         title: saving ? "正在保存…" : "保存备件",
                         busy: saving,
                         busyTitle: "正在保存…",
                         disabled: !canSave,
-                        notice: error ?? missingHint,
-                        noticeIsError: error != nil,
+                        notice: error,
+                        noticeIsError: true,
                         noticeActionTitle: (!hasLoaded && error != nil && !loading) ? "重新读取" : nil,
                         noticeAction: (!hasLoaded && error != nil && !loading) ? { Task { await load(equipment.id) } } : nil
                     ) {

@@ -2135,8 +2135,10 @@ enum RTSPStreamProber {
         case failed
     }
 
-    /// Probes an `rtsp://` or `rtsps://` URL end-to-end and tears down the session immediately
-    /// upon receiving the very first video RTP packet (typically 0.3–0.8s for online cameras).
+    /// Lightweight zero-video-bandwidth RTSP `DESCRIBE` probe (no `SETUP`/`PLAY` stream opened so plant NVRs
+    /// and 4G uplinks are never saturated, and live camera playback stays instant).
+    /// Returns `.online` on 200 OK with media SDP, `.offline` only on explicit server offline status codes,
+    /// and `.inconclusive` on transient network/timeout/dialect responses so online cameras are never misflagged.
     static func probe(url: URL, overallTimeout: TimeInterval = 10.0) async -> RTSPProbeOutcome {
         guard let scheme = url.scheme?.lowercased(),
               scheme == "rtsp" || scheme == "rtsps",
@@ -2150,7 +2152,7 @@ enum RTSPStreamProber {
 
         for _ in 0...2 {
             if Task.isCancelled { return .inconclusive }
-            if Date() >= overallDeadline { return .offline }
+            if Date() >= overallDeadline { return .inconclusive }
             switch await probeSingleHop(
                 url: currentURL,
                 fallbackUser: originalUser,
@@ -2164,7 +2166,7 @@ enum RTSPStreamProber {
                 continue
             }
         }
-        return .offline
+        return .inconclusive
     }
 
     private enum HopResult {
@@ -2200,8 +2202,6 @@ enum RTSPStreamProber {
         let cleanURI = cleanRequestURI(from: url)
 
         let client = AsyncTCPClient(host: host, port: port, isTLS: isTLS)
-        var sessionID: String? = nil
-        var activeBaseURI = cleanURI
         var cseq = 1
         var lastWWWAuth: String? = nil
         var digestNC = 0
@@ -2224,25 +2224,18 @@ enum RTSPStreamProber {
             )
         }
 
-        func finishWithTeardown(_ outcome: RTSPProbeOutcome) async -> HopResult {
-            if let sid = sessionID {
-                var teardown = "TEARDOWN \(activeBaseURI) RTSP/1.0\r\nCSeq: \(cseq)\r\nSession: \(sid)\r\nUser-Agent: PatrolCheckin\r\n"
-                if let header = nextAuthHeader(method: "TEARDOWN", uri: activeBaseURI) {
-                    teardown += "Authorization: \(header)\r\n"
-                }
-                teardown += "\r\n"
-                await client.sendBestEffort(Data(teardown.utf8), timeout: 0.25)
-            }
+        func finish(_ outcome: RTSPProbeOutcome) -> HopResult {
             client.cancel()
             return .outcome(outcome)
         }
 
         do {
-            // 1. TCP/TLS connect
-            let connectTimeout = min(3.5, max(0.5, overallDeadline.timeIntervalSinceNow))
+            // 1. TCP/TLS connect (generous 5.0s for rural 4G/VPN plant gateways)
+            let connectTimeout = min(5.0, max(0.8, overallDeadline.timeIntervalSinceNow))
             try await client.connect(timeout: connectTimeout)
 
-            // 2. DESCRIBE (with optional 401 Basic/Digest auth retry)
+            // 2. DESCRIBE only (with optional 301/302 redirect & 401 Basic/Digest auth retry).
+            // Never sends SETUP/PLAY so zero video stream bandwidth or NVR session slots are consumed.
             var describeResp: ParsedResponse?
             var authHeader: String? = nil
             for attempt in 0..<2 {
@@ -2254,10 +2247,10 @@ enum RTSPStreamProber {
                     authorization: authHeader
                 )
                 cseq += 1
-                try await client.send(Data(req.utf8), deadline: min(overallDeadline, Date().addingTimeInterval(2.5)))
+                try await client.send(Data(req.utf8), deadline: min(overallDeadline, Date().addingTimeInterval(3.0)))
                 let (resp, _) = try await readRTSPResponse(
                     client: client,
-                    deadline: min(overallDeadline, Date().addingTimeInterval(3.5)),
+                    deadline: min(overallDeadline, Date().addingTimeInterval(6.0)),
                     videoRTPChannel: nil
                 )
                 if resp.statusCode == 301 || resp.statusCode == 302 {
@@ -2266,7 +2259,7 @@ enum RTSPStreamProber {
                         client.cancel()
                         return .redirect(next)
                     }
-                    return await finishWithTeardown(.offline)
+                    return finish(.inconclusive)
                 }
                 if resp.statusCode == 401 && attempt == 0,
                    let www = resp.headers["www-authenticate"],
@@ -2278,136 +2271,19 @@ enum RTSPStreamProber {
                 break
             }
 
-            guard let describeResp else { return await finishWithTeardown(.offline) }
-            if describeResp.statusCode == 401 { return await finishWithTeardown(.inconclusive) }
-            if describeResp.statusCode == 453 || describeResp.statusCode == 429 { return await finishWithTeardown(.inconclusive) }
-            guard describeResp.statusCode == 200 else { return await finishWithTeardown(.offline) }
-
-            let baseURLForSDP: URL = {
-                if let cb = describeResp.headers["content-base"], let parsed = URL(string: cb) { return parsed }
-                if let cl = describeResp.headers["content-location"], let parsed = URL(string: cl) { return parsed }
-                return URL(string: cleanURI) ?? url
-            }()
-            activeBaseURI = cleanRequestURI(from: baseURLForSDP)
-
-            let trackInfo = extractVideoTrackControl(fromSDP: describeResp.body, baseURL: baseURLForSDP)
-            guard trackInfo.hasVideo else { return await finishWithTeardown(.offline) }
-            let setupURI = cleanRequestURI(from: trackInfo.trackURL)
-
-            // 3. SETUP video track over TCP interleaved (0-1)
-            var setupAuth = nextAuthHeader(method: "SETUP", uri: setupURI)
-            var setupResp: ParsedResponse?
-            for attempt in 0..<2 {
-                let req = buildRequest(
-                    method: "SETUP",
-                    uri: setupURI,
-                    cseq: cseq,
-                    extraHeaders: ["Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"],
-                    authorization: setupAuth
-                )
-                cseq += 1
-                try await client.send(Data(req.utf8), deadline: min(overallDeadline, Date().addingTimeInterval(2.5)))
-                let (resp, _) = try await readRTSPResponse(
-                    client: client,
-                    deadline: min(overallDeadline, Date().addingTimeInterval(3.0)),
-                    videoRTPChannel: nil
-                )
-                if resp.statusCode == 401 && attempt == 0,
-                   let www = resp.headers["www-authenticate"],
-                   let built = nextAuthHeader(method: "SETUP", uri: setupURI, www: www) {
-                    setupAuth = built
-                    continue
-                }
-                setupResp = resp
-                break
-            }
-
-            guard let setupResp else { return await finishWithTeardown(.offline) }
-            if setupResp.statusCode == 401 || setupResp.statusCode == 453 || setupResp.statusCode == 429 || setupResp.statusCode == 461 {
-                return await finishWithTeardown(.inconclusive)
-            }
-            if setupResp.statusCode == 404 || setupResp.statusCode == 454 {
+            guard let describeResp else { return finish(.inconclusive) }
+            if describeResp.statusCode == 200 {
                 let sdpLow = describeResp.body.lowercased()
-                if sdpLow.contains("sprop-parameter-sets") || sdpLow.contains("sprop-sps") || sdpLow.contains("sprop-vps") {
-                    return await finishWithTeardown(.inconclusive)
-                }
+                let hasMedia = sdpLow.contains("m=video") || sdpLow.contains("m=")
+                return finish(hasMedia ? .online : .inconclusive)
             }
-            guard setupResp.statusCode == 200 else { return await finishWithTeardown(.offline) }
-
-            sessionID = parseSessionID(from: setupResp.headers["session"])
-            let videoRTPChannel = parseInterleavedRTPChannel(from: setupResp.headers["transport"])
-
-            // 4. PLAY (omit Range header on live streams so Hikvision gateways never reject with 457 Invalid Range)
-            var playHeaders: [String: String] = [:]
-            if let sid = sessionID { playHeaders["Session"] = sid }
-            var playAuth = nextAuthHeader(method: "PLAY", uri: activeBaseURI)
-            var playResp: ParsedResponse?
-            var sawVideoBeforeReply = false
-            for attempt in 0..<2 {
-                let playReq = buildRequest(
-                    method: "PLAY",
-                    uri: activeBaseURI,
-                    cseq: cseq,
-                    extraHeaders: playHeaders,
-                    authorization: playAuth
-                )
-                cseq += 1
-                try await client.send(Data(playReq.utf8), deadline: min(overallDeadline, Date().addingTimeInterval(2.5)))
-                let (resp, sawVideo) = try await readRTSPResponse(
-                    client: client,
-                    deadline: min(overallDeadline, Date().addingTimeInterval(3.0)),
-                    videoRTPChannel: videoRTPChannel
-                )
-                sawVideoBeforeReply = sawVideoBeforeReply || sawVideo
-                if resp.statusCode == 401 && attempt == 0,
-                   let www = resp.headers["www-authenticate"],
-                   let built = nextAuthHeader(method: "PLAY", uri: activeBaseURI, www: www) {
-                    playAuth = built
-                    continue
-                }
-                playResp = resp
-                break
+            // Only mark offline on explicit server-side channel/device unavailability codes.
+            if [404, 410, 454, 500, 502, 503, 504].contains(describeResp.statusCode) {
+                return finish(.offline)
             }
-            guard let playResp else { return await finishWithTeardown(.offline) }
-            if playResp.statusCode == 401 || playResp.statusCode == 453 || playResp.statusCode == 429 {
-                return await finishWithTeardown(.inconclusive)
-            }
-            guard playResp.statusCode == 200 else {
-                return await finishWithTeardown(.offline)
-            }
-            if sawVideoBeforeReply {
-                return await finishWithTeardown(.online)
-            }
-
-            // 5. Wait up to 4.5s (bounded by overallDeadline) for the very first real video RTP packet
-            let mediaDeadline = min(overallDeadline, Date().addingTimeInterval(4.5))
-            while Date() < mediaDeadline {
-                if Task.isCancelled { return await finishWithTeardown(.inconclusive) }
-                if let pkt = consumeInterleavedPacket(from: &client.buffer) {
-                    if pkt.channel == videoRTPChannel && pkt.payloadLength >= 12 {
-                        return await finishWithTeardown(.online)
-                    }
-                    continue
-                }
-                if client.buffer.count > 256 * 1024 {
-                    return await finishWithTeardown(.inconclusive)
-                }
-                try await client.receiveMore(deadline: mediaDeadline)
-            }
-            return await finishWithTeardown(.offline)
-        } catch is CancellationError {
-            return await finishWithTeardown(.inconclusive)
-        } catch ProbeIOError.localNetworkBlocked {
-            return await finishWithTeardown(.inconclusive)
-        } catch ProbeIOError.timeout {
-            // 仅在尚未建立 RTSP 会话时因蜂窝/弱网超时返回 inconclusive；已 PLAY 200 OK 后无 RTP 包仍判定离线
-            if sessionID == nil {
-                return await finishWithTeardown(.inconclusive)
-            }
-            return await finishWithTeardown(.offline)
+            return finish(.inconclusive)
         } catch {
-            if Task.isCancelled { return await finishWithTeardown(.inconclusive) }
-            return await finishWithTeardown(.offline)
+            return finish(.inconclusive)
         }
     }
 
@@ -2429,7 +2305,7 @@ enum RTSPStreamProber {
         extraHeaders: [String: String],
         authorization: String?
     ) -> String {
-        var req = "\(method) \(uri) RTSP/1.0\r\nCSeq: \(cseq)\r\nUser-Agent: PatrolCheckin\r\n"
+        var req = "\(method) \(uri) RTSP/1.0\r\nCSeq: \(cseq)\r\nUser-Agent: LibVLC/3.0.21 (LIVE555 Streaming Media v2016.11.28)\r\n"
         for (k, v) in extraHeaders {
             req += "\(k): \(v)\r\n"
         }

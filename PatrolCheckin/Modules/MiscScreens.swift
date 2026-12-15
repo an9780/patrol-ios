@@ -289,17 +289,17 @@ struct AboutScreen: View {
     }
 
     private let features: [FeatureItem] = [
-        FeatureItem(icon: "checkmark.seal.fill", color: PlantReadingIcon.PaletteToken.indigo.color,
+        FeatureItem(icon: "checkmark.seal.fill", color: C.barAccent,
                     title: "巡检打卡", detail: "查看日常与临时巡检任务，支持现场定位打卡、设备巡检记录、图片补充及任务备注。"),
-        FeatureItem(icon: "video.fill", color: PlantReadingIcon.PaletteToken.ocean.color,
+        FeatureItem(icon: "video.fill", color: C.barAccent,
                     title: "视频监控", detail: "支持厂区摄像头实时预览与历史录像回放，内置拉伸全屏、双指缩放平移、快进倍速与一键截图。"),
-        FeatureItem(icon: "waveform.path.ecg", color: PlantReadingIcon.PaletteToken.teal.color,
+        FeatureItem(icon: "waveform.path.ecg", color: C.barAccent,
                     title: "生产监视", detail: "实时查看各厂区水质、水量、仪表与设备运行指标，点击测点可追溯历史趋势曲线。"),
-        FeatureItem(icon: "wrench.and.screwdriver.fill", color: PlantReadingIcon.PaletteToken.amber.color,
+        FeatureItem(icon: "wrench.and.screwdriver.fill", color: C.barAccent,
                     title: "异常与工单", detail: "现场异常一键上报并生成缺陷，支持维修/保养工单审批、备件登记与附件即时预览。"),
-        FeatureItem(icon: "arrow.triangle.branch", color: PlantReadingIcon.PaletteToken.violet.color,
+        FeatureItem(icon: "arrow.triangle.branch", color: C.barAccent,
                     title: "调度管理", detail: "随时发起和审核生产调度申请，完整记录审批节点与现场照片凭证。"),
-        FeatureItem(icon: "bell.badge.fill", color: PlantReadingIcon.PaletteToken.coral.color,
+        FeatureItem(icon: "bell.badge.fill", color: C.barAccent,
                     title: "报警与知识库", detail: "按时段与级别检索、确认历史报警，随时查阅工艺文档、操作规程与设备档案。")
     ]
 

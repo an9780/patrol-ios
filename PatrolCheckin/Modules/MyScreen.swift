@@ -66,15 +66,15 @@ struct MyScreen: View {
                             .padding(.top, -12)
 
                         VStack(spacing: 0) {
-                            menuRow("关于软件", systemName: "info.circle.fill", accent: C.bar, showArrow: true) {
+                            menuRow("关于软件", systemName: "info.circle.fill", accent: C.barAccent, showArrow: true) {
                                 app.pushRoot(.about)
                             }
                             rowDivider
-                            menuRow("知识库", systemName: "book.closed.fill", accent: C.infoTeal, showArrow: true) {
+                            menuRow("知识库", systemName: "book.closed.fill", accent: C.barAccent, showArrow: true) {
                                 app.pushRoot(.knowledge)
                             }
                             rowDivider
-                            menuRow("修改密码", systemName: "key.fill", accent: C.warnOrange, showArrow: true) {
+                            menuRow("修改密码", systemName: "key.fill", accent: C.barAccent, showArrow: true) {
                                 app.pushRoot(.changePwd)
                             }
                         }
@@ -283,7 +283,7 @@ struct MyScreen: View {
 
     private var alarmSoundRow: some View {
         HStack(spacing: 12) {
-            AdaptiveIconBadge(content: .symbol("speaker.wave.2.fill"), accent: C.warnOrange, size: 28)
+            AdaptiveIconBadge(content: .symbol("speaker.wave.2.fill"), accent: C.barAccent, size: 28)
             Text("报警声音")
                 .font(.system(size: 16))
                 .foregroundColor(C.text)

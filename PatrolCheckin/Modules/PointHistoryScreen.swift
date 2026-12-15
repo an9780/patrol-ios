@@ -2010,25 +2010,22 @@ private struct HistorySummaryBar: View {
         PlantReadingValue.displayValue(String(value))
     }
 
-    private var trendColor: Color {
-        guard let delta = metrics.trendDelta else { return C.sub }
-        if abs(delta) < 1e-6 { return C.sub }
-        return delta > 0 ? C.warnOrange : C.okGreen
-    }
-
     var body: some View {
         let first = samples.first?.value ?? 0
         let last = samples.last?.value ?? 0
-        let (minVal, maxVal, peakTime): (Double, Double, Date?) = {
-            guard let head = samples.first else { return (0, 0, nil) }
+        let (minVal, maxVal, avgVal, peakTime): (Double, Double, Double, Date?) = {
+            guard let head = samples.first else { return (0, 0, 0, nil) }
             var lo = head.value
             var hi = head.value
             var hiDate = head.time
+            var sum = 0.0
             for s in samples {
                 if s.value < lo { lo = s.value }
                 if s.value > hi { hi = s.value; hiDate = s.time }
+                sum += s.value
             }
-            return (lo, hi, hiDate)
+            let avg = sum / Double(samples.count)
+            return (lo, hi, avg.isFinite ? avg : 0, hiDate)
         }()
         let spanSeconds: TimeInterval = {
             guard let f = samples.first?.time, let l = samples.last?.time else { return 0 }
@@ -2045,12 +2042,12 @@ private struct HistorySummaryBar: View {
                         metric("起始", formatted(first))
                         metric("结束", formatted(last))
                         metric("时段累计", delta >= 0 ? formatted(delta) : "表计重置", highlight: delta >= 0)
-                        metric("较起始", metrics.formattedTrend, customColor: trendColor)
+                        metric("平均", formatted(avgVal))
                     } else {
                         metric("最新", formatted(last), highlight: true)
                         metric(peakTimeText.isEmpty ? "最大" : "峰值 \(peakTimeText)", formatted(maxVal))
                         metric("最小", formatted(minVal))
-                        metric("较起始", metrics.formattedTrend, customColor: trendColor)
+                        metric("平均", formatted(avgVal))
                     }
                 }
                 .padding(.horizontal, 8)
@@ -2065,7 +2062,7 @@ private struct HistorySummaryBar: View {
                         Divider().frame(height: 26)
                         metric("时段累计", delta >= 0 ? formatted(delta) : "表计重置", highlight: delta >= 0)
                         Divider().frame(height: 26)
-                        metric("较起始", metrics.formattedTrend, customColor: trendColor)
+                        metric("平均", formatted(avgVal))
                     } else {
                         metric("最新", formatted(last), highlight: true)
                         Divider().frame(height: 26)
@@ -2073,7 +2070,7 @@ private struct HistorySummaryBar: View {
                         Divider().frame(height: 26)
                         metric("最小", formatted(minVal))
                         Divider().frame(height: 26)
-                        metric("较起始", metrics.formattedTrend, customColor: trendColor)
+                        metric("平均", formatted(avgVal))
                     }
                 }
                 .padding(.vertical, 6)

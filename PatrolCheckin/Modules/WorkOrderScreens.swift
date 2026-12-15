@@ -143,8 +143,8 @@ struct FaultDetailScreen: View {
                     busy: busy,
                     busyTitle: "生成中…",
                     disabled: solver == nil || busy,
-                    notice: message ?? (solver == nil ? "请先选择接收人" : nil),
-                    noticeIsError: message != nil
+                    notice: message,
+                    noticeIsError: true
                 ) {
                     Task { await createDefect() }
                 }
@@ -610,8 +610,8 @@ struct FaultAuditScreen: View {
             busy: busy || importingPhotoCount > 0,
             busyTitle: uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : (canClaim ? "领取中…" : "提交中…")),
             disabled: isDisabled,
-            notice: actionError ?? workflowSubmitHint,
-            noticeIsError: actionError != nil
+            notice: actionError,
+            noticeIsError: true
         ) {
             Task {
                 if canClaim { await act(receiver: nil) }
@@ -2270,8 +2270,8 @@ private struct MaintainResultScreen: View {
                     title: "提交保养结果",
                     busy: busy,
                     disabled: busy || emptyResult,
-                    notice: error ?? (emptyResult ? "请先填写保养结果说明" : nil),
-                    noticeIsError: error != nil
+                    notice: error,
+                    noticeIsError: true
                 ) {
                     Task { await submit() }
                 }
@@ -2405,19 +2405,12 @@ struct MaintainFillScreen: View {
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                let missingHint: String? = {
-                    if equipment == nil { return "请先选择保养设备" }
-                    if staff.isEmpty { return "请先选择保养人员" }
-                    if start > end { return "预计完成时间不能早于开始时间" }
-                    if instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "请填写具体保养工作要求" }
-                    return nil
-                }()
                 WorkOrderSubmitBar(
                     title: "提交保养明细",
                     busy: busy,
                     disabled: busy || !ready,
-                    notice: error ?? missingHint,
-                    noticeIsError: error != nil
+                    notice: error,
+                    noticeIsError: true
                 ) {
                     Task { await submit() }
                 }
