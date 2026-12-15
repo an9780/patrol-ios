@@ -5,21 +5,42 @@ permissions:
   contents: read
 jobs:
   ios:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v6
+      - name: Select Xcode 26+
+        run: |
+          DEFAULT_VER="$(xcodebuild -version | head -n 1 | awk '{print $2}')"
+          DEFAULT_MAJOR="${DEFAULT_VER%%.*}"
+          echo "Default Xcode: $DEFAULT_VER"
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          if [ "${DEFAULT_MAJOR:-0}" -lt 26 ]; then
+            LATEST_XCODE="$(ls -d /Applications/Xcode_2*.app /Applications/Xcode.app 2>/dev/null | grep -viE 'beta|rc' | sort -V | tail -n 1 || true)"
+            if [ -n "$LATEST_XCODE" ]; then
+              echo "Switching to $LATEST_XCODE"
+              sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+            fi
+          fi
+          xcodebuild -version
+          xcrun simctl list runtimes
       - name: Build device IPA
-        run: bash ci/build-ipa.sh
+        run: |
+          mkdir -p dist
+          set -o pipefail
+          bash -x ci/build-ipa.sh 2>&1 | tee dist/build.log
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
           name: PatrolCheckin-unsigned
           path: |
+            dist/Operations-Management-*.zip
             dist/PatrolCheckin-unsigned.ipa
             dist/SHA256.txt
             dist/commit.txt
             dist/XcodeProject.zip
-          if-no-files-found: error
+            dist/build.log
+          if-no-files-found: warn
       - name: Test the local patrol flow on an iPhone simulator
         run: bash ci/simulator.sh
       - uses: actions/upload-artifact@v7
@@ -27,7 +48,7 @@ jobs:
         with:
           name: Simulator-results
           path: |
+            dist/simulator.log
             dist/Smoke.xcresult
             dist/screenshots
           if-no-files-found: warn
-
