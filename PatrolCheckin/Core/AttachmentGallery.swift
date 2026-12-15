@@ -710,7 +710,7 @@ final class AttachmentMediaCache: ObservableObject {
         key: String,
         destination: URL,
         token: UUID,
-        gen: Int,
+        gen: UInt64,
         priority: Float,
         isHighPriority: Bool,
         enableStreamingPreview: Bool
@@ -734,16 +734,16 @@ final class AttachmentMediaCache: ObservableObject {
         let progressiveCallback: (@Sendable (Data) -> Void)?
         if enableStreamingPreview {
             progressiveCallback = { [weak self] partialData in
+                guard let owner = self else { return }
                 Self.decodeQueue.addOperation {
                     guard let preview = autoreleasepool(invoking: {
                         Self.decodeProgressivePreview(from: partialData, maxPixelSize: 360)
                     }) else { return }
                     Task { @MainActor in
-                        guard let strongSelf = self,
-                              strongSelf.cacheGeneration == gen,
-                              strongSelf.thumbCache.object(forKey: key as NSString) == nil else { return }
-                        strongSelf.previewCache.setObject(preview, forKey: key as NSString, cost: Self.imageMemoryCost(preview))
-                        strongSelf.progressivePreviewDidChange.send((key: key, image: preview))
+                        guard owner.cacheGeneration == gen,
+                              owner.thumbCache.object(forKey: key as NSString) == nil else { return }
+                        owner.previewCache.setObject(preview, forKey: key as NSString, cost: Self.imageMemoryCost(preview))
+                        owner.progressivePreviewDidChange.send((key: key, image: preview))
                     }
                 }
             }
@@ -761,8 +761,9 @@ final class AttachmentMediaCache: ObservableObject {
                     registry.set(downloadTask, forKey: key, token: token)
                 },
                 onProgress: { [weak self] ratio in
+                    guard let owner = self else { return }
                     Task { @MainActor in
-                        self?.recordProgress(ratio, forKey: key, token: token)
+                        owner.recordProgress(ratio, forKey: key, token: token)
                     }
                 },
                 onProgressiveData: progressiveCallback
