@@ -176,7 +176,8 @@ struct PipelineEditorScreen: View {
                         .accessibilityLabel("清除搜索")
                     }
                 }
-                .padding(.horizontal, 12)
+                .padding(.leading, 12)
+                .padding(.trailing, query.isEmpty ? 12 : 4)
                 .frame(minHeight: 38)
                 .adaptiveSearchField()
                 if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -212,7 +213,7 @@ struct PipelineEditorScreen: View {
                                 HStack(spacing: 10) {
                                     AdaptiveIconBadge(
                                         content: .symbol(asset.kind == .line ? "point.topleft.down.curvedto.point.bottomright.up" : "mappin.circle.fill"),
-                                        accent: saved.contains(asset.id) ? C.okGreen : C.bar,
+                                        accent: saved.contains(asset.id) ? C.okGreen : C.barAccent,
                                         size: 34,
                                         cornerRatio: 0.28
                                     )
@@ -394,8 +395,8 @@ struct PipelineAssetForm: View {
                                     VStack(alignment: .leading, spacing: 6) {
                                         HStack(spacing: 6) {
                                             Text(field.label)
-                                                .font(.subheadline.weight(changed ? .semibold : .regular))
-                                                .foregroundColor(changed ? C.barAccent : C.sub)
+                                                .font(.body.weight(changed ? .semibold : .regular))
+                                                .foregroundColor(changed ? C.barAccent : C.text)
                                             if changed {
                                                 changedTag(for: field.key)
                                             }
@@ -406,8 +407,9 @@ struct PipelineAssetForm: View {
                                     HStack(spacing: 8) {
                                         HStack(spacing: 4) {
                                             Text(field.label)
-                                                .font(.subheadline.weight(changed ? .semibold : .regular))
-                                                .foregroundColor(changed ? C.barAccent : C.sub)
+                                                .font(.body.weight(changed ? .semibold : .regular))
+                                                .foregroundColor(changed ? C.barAccent : C.text)
+                                                .fixedSize(horizontal: true, vertical: false)
                                             if changed {
                                                 changedTag(for: field.key)
                                             }
@@ -452,6 +454,7 @@ struct PipelineAssetForm: View {
                         focusedFieldKey = nil
                     }
                     .font(.body.weight(.semibold))
+                    .tint(C.barAccent)
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -504,10 +507,14 @@ struct PipelineAssetForm: View {
                 Image(systemName: "arrow.uturn.backward")
                     .font(.system(size: 9, weight: .bold))
             }
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundColor(C.barAccent)
             .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(C.bar.opacity(0.12), in: Capsule())
+            .padding(.vertical, 3)
+            .background(C.barAccent.opacity(0.16), in: Capsule())
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .accessibilityLabel("撤销此项修改")

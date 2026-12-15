@@ -231,14 +231,31 @@ final class PatrolStore: ObservableObject {
     @Published private(set) var checkingInRecords = Set<String>()
     @Published private(set) var submittingShiftID: String?
     @Published private(set) var locatingForSubmission = false
-    private var pointRefreshes: [String: Task<Void, Never>] = [:]
+    nonisolated(unsafe) private var pointRefreshes: [String: Task<Void, Never>] = [:]
 
     let demonstration: Bool
     private var loadedUnit = ""
     private var loadedDate = ""
     private var loadRequestID = UUID()
+
+    private static var sharedShiftsCache: [String: (shifts: [Shift], savedAt: Date)] = [:]
+
+    static func clearCache() {
+        sharedShiftsCache.removeAll()
+    }
+
+    private static func cacheKey(unit: String, date: String) -> String {
+        "\(Net.server)|\(Net.shared.userid)|\(unit)|\(date)"
+    }
+
     init(demonstration: Bool) {
         self.demonstration = demonstration
+    }
+
+    deinit {
+        for task in pointRefreshes.values {
+            task.cancel()
+        }
     }
 
     func load(unit: String, date: String, isAggregate: Bool = false) async {
@@ -250,13 +267,20 @@ final class PatrolStore: ObservableObject {
         guard !unit.isEmpty else { return }
         let reqID = UUID()
         loadRequestID = reqID
+        let ckey = Self.cacheKey(unit: unit, date: date)
         if loadedUnit != unit || loadedDate != date {
-            shifts = []
-            updatedAt = nil
+            if let cached = Self.sharedShiftsCache[ckey] {
+                shifts = cached.shifts
+                updatedAt = cached.savedAt
+            } else {
+                shifts = []
+                updatedAt = nil
+            }
             loadedUnit = unit
             loadedDate = date
         }
-        loading = true
+        let hasCached = !shifts.isEmpty
+        if !hasCached { loading = true }
         error = nil
         defer { if loadRequestID == reqID { loading = false } }
         do {
@@ -306,7 +330,15 @@ final class PatrolStore: ObservableObject {
                 out.append(s)
             }
             shifts = out
-            updatedAt = Date()
+            let now = Date()
+            updatedAt = now
+            Self.sharedShiftsCache[ckey] = (shifts: out, savedAt: now)
+            if Self.sharedShiftsCache.count > 12 {
+                if let oldest = Self.sharedShiftsCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key,
+                   oldest != ckey {
+                    Self.sharedShiftsCache.removeValue(forKey: oldest)
+                }
+            }
             Task { await UserDirectoryCache.shared.ensureLoaded() }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && loadRequestID == reqID {
@@ -865,7 +897,7 @@ struct PatrolScreen: View {
             }
 
             VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
                     Text(s.name)
                         .font(.system(size: 16.5, weight: .semibold))
                         .foregroundColor(C.text)
@@ -970,7 +1002,17 @@ struct PatrolDetailScreen: View {
 
     private var shift: Shift? { store.shifts.first { $0.id == shiftId } }
     private var submittingShift: Bool { store.submittingShiftID == shiftId }
-    private let cols = [GridItem(.adaptive(minimum: 158), spacing: 0)]
+    private let cols = [GridItem(.adaptive(minimum: 158), spacing: 10)]
+
+    private func phaseColor(_ phase: Shift.Phase) -> Color {
+        switch phase {
+        case .done: return C.doneText
+        case .partial: return C.partialText
+        case .expired: return C.expiredText
+        case .active: return C.barAccent
+        default: return C.sub
+        }
+    }
 
     var body: some View {
         patrolDetailWithPresentations
@@ -1047,7 +1089,7 @@ struct PatrolDetailScreen: View {
                         submissionMessage = nil
                     }
                     .environmentObject(app)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    .transition(.opacity)
                 }
             }
     }
@@ -1148,7 +1190,7 @@ struct PatrolDetailScreen: View {
                 if !isLandscapeCompact {
                     shiftHeaderMetadata(shift: s, displayedRemarks: displayedRemarks)
                 } else {
-                    Spacer(minLength: 0).frame(height: 16)
+                    Spacer(minLength: 0).frame(height: 24)
                 }
             }
             .background(
@@ -1162,7 +1204,8 @@ struct PatrolDetailScreen: View {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 8) {
                             TimelineView(.everyMinute) { clock in
-                                StatusPill(text: s.phase(at: clock.date).rawValue, color: C.barAccent)
+                                let phase = s.phase(at: clock.date)
+                                StatusPill(text: phase.rawValue, color: phaseColor(phase))
                             }
                             Text("任务时间：" + s.rangeText)
                                 .font(.caption.monospacedDigit())
@@ -1198,10 +1241,14 @@ struct PatrolDetailScreen: View {
                                 } label: {
                                     Text(showUncheckedOnly ? "显示全部" : "仅看未检")
                                         .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundStyle(showUncheckedOnly ? .white : C.barAccent)
                                         .padding(.horizontal, 10)
-                                        .padding(.vertical, 4)
+                                        .frame(minHeight: 30)
                                         .liquidGlassChip(selected: showUncheckedOnly)
+                                        .frame(minHeight: 36)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                             }
@@ -1210,7 +1257,7 @@ struct PatrolDetailScreen: View {
                             ZStack(alignment: .leading) {
                                 Capsule().fill(C.trackBg)
                                 Capsule()
-                                    .fill(remaining == 0 ? C.okGreen : C.bar)
+                                    .fill(remaining == 0 ? C.okGreen : C.barAccent)
                                     .frame(width: max(ratio > 0 ? 6 : 0, barGeo.size.width * CGFloat(max(0, min(1, ratio)))))
                             }
                         }
@@ -1243,15 +1290,14 @@ struct PatrolDetailScreen: View {
                 let allPoints = s?.points ?? []
                 let filteredPoints = showUncheckedOnly ? allPoints.filter { !$0.isDone } : allPoints
                 let displayedPoints = filteredPoints.isEmpty ? allPoints : filteredPoints
-                LazyVGrid(columns: cols, spacing: 0) {
+                LazyVGrid(columns: cols, spacing: 10) {
                     ForEach(displayedPoints) { p in
                         pointCard(p)
-                            .padding(.leading, 5).padding(.trailing, 5)
-                            .padding(.top, 7).padding(.bottom, 3)
                     }
                 }
-                .padding(.horizontal, 5)
-                .padding(.top, 6)
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 12)
             }
             .softScrollEdges(.bottom)
             .background(
@@ -1263,6 +1309,14 @@ struct PatrolDetailScreen: View {
                 if colorScheme == .dark {
                     RoundCorners(corners: [.topLeft, .topRight], radius: 14)
                         .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+                        .frame(height: 28)
+                        .mask(
+                            LinearGradient(
+                                colors: [.white, .clear],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
                         .allowsHitTesting(false)
                 }
             }
@@ -1457,20 +1511,14 @@ struct PatrolDetailScreen: View {
                 .padding(.horizontal, 6)
                 .frame(maxWidth: .infinity)
 
-                HStack(spacing: 4) {
-                    Text(p.area.isEmpty ? "—" : p.area)
-                        .font(.system(size: 12)).foregroundColor(C.pointArea)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                    if p.isDone && !p.worker.isEmpty {
-                        Text(p.worker)
-                            .font(.system(size: 12)).foregroundColor(C.pointArea)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity)
-                    }
-                }
-                .frame(minHeight: 18)
-                .padding(.horizontal, 4)
+                let areaText = p.area.isEmpty ? "—" : p.area
+                let metaLine = (p.isDone && !p.worker.isEmpty) ? "\(areaText) · \(p.worker)" : areaText
+                Text(metaLine)
+                    .font(.system(size: 12))
+                    .foregroundColor(C.pointArea)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, minHeight: 18)
+                    .padding(.horizontal, 4)
 
                 HStack(spacing: 5) {
                     if submitting { ProgressView().scaleEffect(0.65) }
@@ -1494,10 +1542,11 @@ struct PatrolDetailScreen: View {
                 }
             }
             .padding(6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .elevatedCard(
                 fill: p.isDone ? C.pointCom : submitting ? C.doingBg : C.surface,
                 cornerRadius: 14,
-                borderColor: p.isDone ? C.bar.opacity(0.32) : C.cardHairline,
+                borderColor: p.isDone ? C.barAccent.opacity(0.35) : C.cardHairline,
                 borderWidth: 0.75,
                 shadowOpacity: 0.04,
                 shadowRadius: 5
@@ -1563,6 +1612,8 @@ struct PatrolDetailScreen: View {
                     Task { await uploadSupplementPhotos(retryBatch) }
                 }
                 .font(.footnote.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundColor(.white)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -1711,51 +1762,55 @@ struct PatrolDetailScreen: View {
             }
             .floatingBottomFadeScrim()
         } else {
-            // iOS 15–25: 经典全宽贴底磨砂工具栏（顶部 0.5pt 细分隔线 + 右侧圆角主按钮）
-            VStack(spacing: 0) {
+            // iOS 15–25: 经典全宽贴底磨砂工具栏（仅背景延伸进底部安全区，按钮绝不掉入 Home Indicator）
+            VStack(spacing: 6) {
                 photoUploadStatusBanner
-                    .padding(.bottom, (importingPhotoCount > 0 || uploadingPhotos || !failedUploadPhotos.isEmpty) ? 6 : 0)
-                if let submissionMessage {
-                    Text(submissionMessage)
-                        .font(.footnote)
-                        .foregroundColor(s?.isSubmitted == true ? C.text : C.errorText)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(C.surface)
-                }
-                Rectangle()
-                    .fill(C.line)
-                    .frame(height: 0.5)
-                HStack(spacing: 8) {
-                    HStack(spacing: 2) {
-                        patrolActionTools
+                VStack(spacing: 0) {
+                    if let submissionMessage {
+                        Text(submissionMessage)
+                            .font(.footnote)
+                            .foregroundColor(s?.isSubmitted == true ? C.text : C.errorText)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(C.surface)
                     }
-                    .frame(maxWidth: .infinity)
+                    Rectangle()
+                        .fill(C.line)
+                        .frame(height: 0.5)
+                    HStack(spacing: 8) {
+                        HStack(spacing: 2) {
+                            patrolActionTools
+                        }
+                        .frame(maxWidth: .infinity)
 
-                    AdaptiveSubmitButton(
-                        title: s?.isSubmitted == true ? "已提交" : "完成",
-                        busy: submittingShift,
-                        busyTitle: store.locatingForSubmission ? "定位中…" : "提交中…",
-                        disabled: submittingShift || s?.isSubmitted == true,
-                        height: 44,
-                        legacyHeight: 42,
-                        font: .system(size: 15, weight: .semibold),
-                        fullWidth: false,
-                        minWidth: 108,
-                        horizontalPadding: 14,
-                        legacyCornerRadius: 11
-                    ) {
-                        prepareSubmission()
+                        AdaptiveSubmitButton(
+                            title: s?.isSubmitted == true ? "已提交" : "完成",
+                            busy: submittingShift,
+                            busyTitle: store.locatingForSubmission ? "定位中…" : "提交中…",
+                            disabled: submittingShift || s?.isSubmitted == true,
+                            height: 44,
+                            legacyHeight: 42,
+                            font: .system(size: 15, weight: .semibold),
+                            fullWidth: false,
+                            minWidth: 108,
+                            horizontalPadding: 14,
+                            legacyCornerRadius: 11
+                        ) {
+                            prepareSubmission()
+                        }
+                        .accessibilityIdentifier("submit-patrol")
                     }
-                    .accessibilityIdentifier("submit-patrol")
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: 58)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .frame(minHeight: 58)
+                .background {
+                    Color.clear
+                        .legacyFrostedChromeSurface(in: Rectangle(), tintOpacity: colorScheme == .dark ? 0.68 : 0.50)
+                        .ignoresSafeArea(edges: .bottom)
+                }
             }
-            .legacyFrostedChromeSurface(in: Rectangle(), tintOpacity: colorScheme == .dark ? 0.68 : 0.50)
-            .ignoresSafeArea(edges: .bottom)
         }
     }
 
@@ -1766,6 +1821,8 @@ struct PatrolDetailScreen: View {
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
         .disabled(store.demonstration)
+        .opacity(store.demonstration ? 0.38 : 1)
+        let photoToolDisabled = store.demonstration || uploadingPhotos || importingPhotoCount > 0
         Menu {
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
                 Button {
@@ -1796,10 +1853,10 @@ struct PatrolDetailScreen: View {
                     ProgressView().scaleEffect(0.75).frame(height: 20)
                     Text(importingPhotoCount > 0 ? "导入中…" : "上传中…")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(C.bar)
+                        .foregroundColor(C.barAccent)
                         .lineLimit(1)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .contentShape(Capsule())
             } else if !failedUploadPhotos.isEmpty {
                 bottomItem(
@@ -1815,10 +1872,12 @@ struct PatrolDetailScreen: View {
                 )
             }
         }
-        .disabled(store.demonstration || uploadingPhotos || importingPhotoCount > 0)
+        .disabled(photoToolDisabled)
+        .opacity(store.demonstration ? 0.38 : 1)
         let remarksSaved = !((shift?.workResult.isEmpty == false ? shift?.workResult : nil) ?? draftRemarksPreview)
             .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let shiftSubmitted = shift?.isSubmitted == true
+        let remarksDisabled = store.demonstration || shiftSubmitted
         Button {
             if reduceMotion { showRemarks = true }
             else { withAnimation(.easeInOut(duration: 0.18)) { showRemarks = true } }
@@ -1830,7 +1889,8 @@ struct PatrolDetailScreen: View {
             )
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
-        .disabled(store.demonstration || shiftSubmitted)
+        .disabled(remarksDisabled)
+        .opacity(remarksDisabled ? 0.38 : 1)
     }
 
     private func bottomItem(_ title: String, systemName: String, highlight: Bool = false, accentColor: Color? = nil) -> some View {

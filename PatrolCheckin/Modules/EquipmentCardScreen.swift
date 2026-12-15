@@ -26,7 +26,7 @@ struct EquipmentCardScreen: View {
     @State private var recordKind = 0 // 0 维修记录, 1 保养记录
     @State private var repairError: String?
     @State private var maintainError: String?
-    @State private var loadingRecords = true
+    @State private var loadingRecords = false
     @State private var hasLoadedRecords = false
     @State private var parts: [PartItem] = []
     @State private var pointQuery = ""
@@ -88,8 +88,8 @@ struct EquipmentCardScreen: View {
     }
     private var tabTitles: [String] {
         let recTotal = records.count + maintainRecords.count
-        let recTitle = hasLoadedRecords && recTotal > 0 ? "维保记录(\(recTotal))" : "维保记录"
-        let ptTitle = hasLoadedDetail && visiblePointsCount > 0 ? "测量点(\(visiblePointsCount))" : "测量点"
+        let recTitle = hasLoadedRecords && recTotal > 0 ? "维保(\(recTotal))" : "维保记录"
+        let ptTitle = hasLoadedDetail && visiblePointsCount > 0 ? "测点(\(visiblePointsCount))" : "测量点"
         return ["基本档案", recTitle, ptTitle]
     }
 
@@ -122,7 +122,7 @@ struct EquipmentCardScreen: View {
             )
             MonitoringTabs(titles: tabTitles, selection: $tab)
 
-            PullRefreshScrollView(updatedAt: updatedAt, refresh: { await reload() }) {
+            PullRefreshScrollView(updatedAt: updatedAt, softEdges: .vertical, refresh: { await reload() }) {
                 LazyVStack(spacing: 10) {
                     switch tab {
                     case 0: detailTab
@@ -134,7 +134,6 @@ struct EquipmentCardScreen: View {
                 .padding(.top, 10)
                 .padding(.bottom, 20)
             }
-            .softScrollEdges(.bottom)
             .background(C.bg)
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
@@ -169,6 +168,7 @@ struct EquipmentCardScreen: View {
                 .environmentObject(app)
         }
         .task(id: [equipmentId, String(app.foregroundRefresh), String(app.faultListRevision)]) {
+            let revisionChanged = lastLoadedKey != "\(equipmentId)|\(app.foregroundRefresh)|\(app.faultListRevision)"
             if loadedEquipmentID != equipmentId {
                 loadedEquipmentID = equipmentId
                 detail = [:]
@@ -181,13 +181,22 @@ struct EquipmentCardScreen: View {
                 repairError = nil
                 maintainError = nil
                 lastLoadedKey = ""
+            } else if revisionChanged && tab != 1 {
+                // 切到维保页签时再按需拉取最新维保记录，避免在基本档案页白发 2 条 50 行查询
+                hasLoadedRecords = false
             }
             let key = "\(equipmentId)|\(app.foregroundRefresh)|\(app.faultListRevision)"
-            if (!detail.isEmpty || !records.isEmpty) && detailError == nil && repairError == nil && maintainError == nil && lastLoadedKey == key { return }
-            await reload()
-            if !Task.isCancelled && detailError == nil && repairError == nil && maintainError == nil {
+            if hasLoadedDetail && detailError == nil && (tab != 1 || (hasLoadedRecords && repairError == nil && maintainError == nil)) && lastLoadedKey == key {
+                return
+            }
+            await reload(includeRecords: tab == 1)
+            if !Task.isCancelled && detailError == nil && (tab != 1 || (repairError == nil && maintainError == nil)) {
                 lastLoadedKey = key
             }
+        }
+        .task(id: "\(equipmentId)|\(tab)") {
+            guard tab == 1, !hasLoadedRecords, !loadingRecords else { return }
+            await loadRecords()
         }
     }
 
@@ -236,9 +245,9 @@ struct EquipmentCardScreen: View {
                             .foregroundStyle(C.text)
                             .lineLimit(1)
                     }
+                    .padding(.horizontal, 6)
                     .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(C.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(C.cardHairline, lineWidth: 0.6))
+                    .elevatedCard(cornerRadius: 11, shadowRadius: 4)
                 }
                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
 
@@ -255,9 +264,9 @@ struct EquipmentCardScreen: View {
                             .foregroundStyle(C.text)
                             .lineLimit(1)
                     }
+                    .padding(.horizontal, 6)
                     .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(C.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(C.cardHairline, lineWidth: 0.6))
+                    .elevatedCard(cornerRadius: 11, shadowRadius: 4)
                 }
                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
 
@@ -275,9 +284,9 @@ struct EquipmentCardScreen: View {
                             .foregroundStyle(C.text)
                             .lineLimit(1)
                     }
+                    .padding(.horizontal, 6)
                     .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(C.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(C.cardHairline, lineWidth: 0.6))
+                    .elevatedCard(cornerRadius: 11, shadowRadius: 4)
                 }
                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
             }
@@ -294,7 +303,7 @@ struct EquipmentCardScreen: View {
                         statusPill(runningLabel, color: runningStatusColor(running))
                     }
                     if !statusLabel.isEmpty {
-                        statusPill(statusLabel, color: status == "1" ? C.infoTeal : .secondary)
+                        statusPill(statusLabel, color: status == "1" ? C.infoTeal : C.sub)
                     }
                 }
                 .padding(12)
@@ -324,15 +333,16 @@ struct EquipmentCardScreen: View {
                                     .foregroundColor(C.barAccent)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
-                                    .background(C.bar.opacity(0.10), in: Capsule())
-                                    .frame(minHeight: 40)
+                                    .background(C.barAccent.opacity(0.14), in: Capsule())
+                                    .frame(minHeight: 44)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
                     }
+                    .frame(minHeight: 44)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+                    .padding(.vertical, 4)
                     Divider().padding(.leading, 12)
                 }
 
@@ -405,7 +415,7 @@ struct EquipmentCardScreen: View {
                             .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
-                            .background(C.bar.opacity(0.10), in: Capsule())
+                            .background(C.barAccent.opacity(0.14), in: Capsule())
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
@@ -599,7 +609,7 @@ struct EquipmentCardScreen: View {
         case "1": return C.okGreen
         case "2": return C.dangerRed
         case "3": return C.warnOrange
-        default:  return .secondary
+        default:  return C.sub
         }
     }
 
@@ -752,12 +762,14 @@ struct EquipmentCardScreen: View {
         let statusCode = value(record, "status")
         let statusMap = ["0": "处理中", "1": "已完成", "2": "待处理", "3": "已关闭", "4": "已退回"]
         let statusText = statusMap[statusCode] ?? ""
-        let statusColor: Color = statusCode == "1" || statusCode == "3" ? C.okGreen : (statusCode == "0" ? C.bar : C.warnOrange)
+        let statusColor: Color = statusCode == "1" || statusCode == "3" ? C.okGreen : (statusCode == "0" ? C.barAccent : C.warnOrange)
         let money = value(record, "actualMoney")
+        let hasMoney = !money.isEmpty && (Double(money).map { $0.isFinite && $0 > 0 } ?? false)
         let issuer = WorkOrderIssuerInfo.resolve(dicts: [record], userDirectory: userDirectory.namesByID)
+        let showFallbackTime = !timeText.isEmpty && issuer.time.isEmpty
 
         return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
                 Text(problem.isEmpty ? (isMaintain ? "设备保养记录" : "设备维修记录") : problem)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(C.text)
@@ -766,6 +778,13 @@ struct EquipmentCardScreen: View {
                 Spacer(minLength: 4)
                 if !statusText.isEmpty {
                     statusPill(statusText, color: statusColor)
+                }
+                if showChevron {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .padding(.top, 4)
+                        .accessibilityHidden(true)
                 }
             }
             if !result.isEmpty {
@@ -778,22 +797,19 @@ struct EquipmentCardScreen: View {
             if !issuer.isEmpty {
                 WorkOrderIssuerLine(label: isMaintain ? "下发" : "报障", info: issuer)
             }
-            HStack(spacing: 10) {
-                if !timeText.isEmpty && issuer.time.isEmpty {
-                    Label(timeText, systemImage: "clock")
-                        .font(.caption.monospacedDigit())
-                        .foregroundColor(C.sub)
-                }
-                if !money.isEmpty, let numericMoney = Double(money), numericMoney.isFinite, numericMoney > 0 {
-                    Text("¥\(PlantReadingValue.displayValue(money))")
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundColor(C.barAccent)
-                }
-                Spacer()
-                if showChevron {
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+            if showFallbackTime || hasMoney {
+                HStack(spacing: 10) {
+                    if showFallbackTime {
+                        Label(timeText, systemImage: "clock")
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(C.sub)
+                    }
+                    if hasMoney {
+                        Text("¥\(PlantReadingValue.displayValue(money))")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundColor(C.barAccent)
+                    }
+                    Spacer(minLength: 0)
                 }
             }
         }
@@ -844,7 +860,8 @@ struct EquipmentCardScreen: View {
                         .accessibilityLabel("清除搜索")
                     }
                 }
-                .padding(.horizontal, 12)
+                .padding(.leading, 12)
+                .padding(.trailing, pointQuery.isEmpty ? 12 : 4)
                 .frame(minHeight: 38)
                 .adaptiveSearchField()
             }
@@ -895,7 +912,7 @@ struct EquipmentCardScreen: View {
                             } label: {
                                 row
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                             .accessibilityHint("查看历史曲线")
                         }
                     }
@@ -918,7 +935,7 @@ struct EquipmentCardScreen: View {
                         Text(violation.detailText)
                             .font(.system(size: 10.5, weight: .semibold))
                             .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .minimumScaleFactor(0.80)
                             .foregroundColor(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -931,7 +948,7 @@ struct EquipmentCardScreen: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .frame(minHeight: 44)
-            .background(violation != nil ? C.dangerRed.opacity(0.08) : Color.clear)
+            .background(violation != nil ? C.dangerRed.opacity(0.11) : Color.clear)
             if showDivider {
                 Divider().padding(.leading, 50)
             }
@@ -944,13 +961,12 @@ struct EquipmentCardScreen: View {
         if loading {
             ProgressView().frame(maxWidth: .infinity).padding(.vertical, 36)
         } else {
-            VStack(spacing: 10) {
-                EmptyHint(text: error ?? empty)
-                if let onRetry {
-                    Button("重试", action: onRetry)
-                        .buttonStyle(.bordered)
-                }
-            }
+            EmptyHint(
+                text: error ?? empty,
+                isError: error != nil,
+                actionTitle: onRetry != nil ? "重试" : nil,
+                action: onRetry
+            )
             .frame(maxWidth: .infinity)
             .padding(.vertical, 24)
         }
@@ -974,20 +990,34 @@ struct EquipmentCardScreen: View {
         return updated.isEmpty ? Net.array(equipment, key: key) : updated
     }
 
-    private func reload() async {
+    private func reload(includeRecords: Bool? = nil) async {
+        let shouldLoadRecords = includeRecords ?? (tab == 1 || hasLoadedRecords)
         if app.isAggregateUnit && reportTargetUnitId.isEmpty {
             await loadDetail()
             guard !Task.isCancelled else { return }
-            async let repair: Void = loadRecords()
-            async let spareParts: Void = loadParts()
-            async let users: Void = userDirectory.ensureLoaded()
-            _ = await (repair, spareParts, users)
+            if shouldLoadRecords {
+                async let repair: Void = loadRecords()
+                async let spareParts: Void = loadParts()
+                async let users: Void = userDirectory.ensureLoaded()
+                _ = await (repair, spareParts, users)
+            } else {
+                async let spareParts: Void = loadParts()
+                async let users: Void = userDirectory.ensureLoaded()
+                _ = await (spareParts, users)
+            }
         } else {
-            async let card: Void = loadDetail()
-            async let repair: Void = loadRecords()
-            async let spareParts: Void = loadParts()
-            async let users: Void = userDirectory.ensureLoaded()
-            _ = await (card, repair, spareParts, users)
+            if shouldLoadRecords {
+                async let card: Void = loadDetail()
+                async let repair: Void = loadRecords()
+                async let spareParts: Void = loadParts()
+                async let users: Void = userDirectory.ensureLoaded()
+                _ = await (card, repair, spareParts, users)
+            } else {
+                async let card: Void = loadDetail()
+                async let spareParts: Void = loadParts()
+                async let users: Void = userDirectory.ensureLoaded()
+                _ = await (card, spareParts, users)
+            }
         }
         if !Task.isCancelled {
             updatedAt = Date()

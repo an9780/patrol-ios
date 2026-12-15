@@ -62,7 +62,7 @@ enum C {
     // Semantic status accents (WCAG AA >= 4.5:1 on both C.surface & C.cardBg in Light and OLED Dark Mode)
     static let okGreen = adaptive(light: 0x086837, dark: 0x32D74B)
     static let infoTeal = adaptive(light: 0x00635A, dark: 0x40C8E0)
-    static let warnOrange = adaptive(light: 0x944700, dark: 0xFF9F0A)
+    static let warnOrange = adaptive(light: 0xB45309, dark: 0xFF9F0A)
     static let dangerRed = adaptive(light: 0xB91C1C, dark: 0xFF746B)
     // Solid-badge fills guaranteed >= 4.9:1 with pure white foreground text in BOTH Light & Dark Mode
     static let okGreenSolid = adaptive(light: 0x0A703B, dark: 0x1E7E3E)
@@ -194,6 +194,15 @@ final class ToastCenter: ObservableObject {
             case .warning: return C.warnOrange
             case .error: return C.dangerRed
             case .info: return C.barAccent
+            }
+        }
+
+        var darkSurfaceTintColor: Color {
+            switch self {
+            case .success: return Color(hex: 0x32D74B)
+            case .warning: return Color(hex: 0xFF9F0A)
+            case .error: return Color(hex: 0xFF746B)
+            case .info: return Color(hex: 0x60A5FA)
             }
         }
 
@@ -383,18 +392,31 @@ final class AppState: ObservableObject {
         AlarmHiddenStore.shared.syncNamespaceIfNeeded()
         FaultReportSectionCache.shared.clear()
         ScheduleOptionsCache.shared.clear()
+        HomePlantReadings.clearMemoryCache()
+        DispatchStore.clearDetailCache()
+        PatrolStore.clearCache()
+        UserPickerScreen.clearCache()
+        PointHistoryScreen.clearCompareOptionsCache()
+        EquipmentSearchScreen.clearClassCache()
+        PipelineMapScreen.clearCache()
+        KnowledgeOfflineCache.clearMemory()
         MaintainStore.clearCache()
         if sendServerLogout {
-            KnowledgeOfflineCache.clear(forServer: Net.server, userID: previousUserID)
-            if !previousUserID.isEmpty {
+            let server = Net.server
+            let uid = previousUserID
+            Task.detached(priority: .utility) {
+                let defaults = UserDefaults.standard
+                let allKeys = Array(defaults.dictionaryRepresentation().keys)
+                let kbPrefix = "com.patrol.checkin.kb."
                 let homePrefixes = [
                     "com.patrol.checkin.homeSummary.",
                     "com.patrol.checkin.homeReadings.",
                     "com.patrol.checkin.aggregateOverview."
                 ]
-                let defaults = UserDefaults.standard
-                for key in defaults.dictionaryRepresentation().keys {
-                    if homePrefixes.contains(where: { key.hasPrefix($0) }) && key.contains(previousUserID) {
+                for key in allKeys {
+                    if key.hasPrefix(kbPrefix) && key.contains("\(server)|\(uid)") {
+                        defaults.removeObject(forKey: key)
+                    } else if !uid.isEmpty && homePrefixes.contains(where: { key.hasPrefix($0) }) && key.contains(uid) {
                         defaults.removeObject(forKey: key)
                     }
                 }
@@ -436,9 +458,13 @@ final class AppState: ObservableObject {
     }
 
     private static func saveCachedOrgUnits(_ units: [OrgUnit], userid: String) {
-        guard !userid.isEmpty, !units.isEmpty,
-              let data = try? JSONEncoder().encode(units) else { return }
-        UserDefaults.standard.set(data, forKey: orgUnitsCacheKey(userid: userid))
+        guard !userid.isEmpty, !units.isEmpty else { return }
+        let key = orgUnitsCacheKey(userid: userid)
+        DispatchQueue.global(qos: .utility).async {
+            if let data = try? JSONEncoder().encode(units) {
+                UserDefaults.standard.set(data, forKey: key)
+            }
+        }
     }
 
     private static let dayFormatter: DateFormatter = {
@@ -535,7 +561,18 @@ final class AppState: ObservableObject {
             UserDirectoryCache.shared.resetForNewSession()
             SCADALimitStore.shared.resetForNewSession()
             AlarmHiddenStore.shared.syncNamespaceIfNeeded()
-            await loadPlants(force: true)
+            // 优先命中本地缓存厂区树（或登录返回的 bizid）立刻放行进首页，免去登录态串行阻塞等待第 2 个 RTT
+            let cachedUnits = Self.loadCachedOrgUnits(userid: r.userid)
+            if !cachedUnits.isEmpty {
+                orgUnits = cachedUnits
+                let leaf = cachedUnits.filter(\.isPlant).map { FormOption(id: $0.id, name: $0.name) }
+                plants = leaf.isEmpty ? cachedUnits.map { FormOption(id: $0.id, name: $0.name) } : leaf
+                hasFreshPlantsInSession = false
+            } else if r.bizid.isEmpty {
+                await loadPlants(force: true)
+            } else {
+                hasFreshPlantsInSession = false
+            }
             try Task.checkCancellation()
             guard !Net.shared.token.isEmpty, Net.shared.userid == r.userid else { return }
             let initialUnitID = OrgUnit.defaultUnit(in: orgUnits, bizid: r.bizid)?.id
@@ -556,11 +593,7 @@ final class AppState: ObservableObject {
             totalLoginHours = r.totalLoginHours
             lastLogin = r.lastLogin
             if rememberPassword {
-                if !RememberedLogin.save(user: account, password: password) {
-                    RememberedLogin.clear(user: account)
-                    setAutoLogin(false)
-                    show("登录成功，密码未能保存到钥匙串。", style: .warning)
-                }
+                RememberedLogin.saveAsync(user: account, password: password)
             } else {
                 RememberedLogin.clear(user: account)
             }
@@ -569,7 +602,7 @@ final class AppState: ObservableObject {
             UserDefaults.standard.set(recentAccounts, forKey: "recentAccounts")
             UserDefaults.standard.set(rememberPassword, forKey: "rememberPassword")
             UserDefaults.standard.set(account, forKey: "user")
-            PersistedSession.save(PersistedSession(
+            PersistedSession.saveAsync(PersistedSession(
                 server: Net.server,
                 user: account,
                 password: "",
@@ -622,7 +655,7 @@ final class AppState: ObservableObject {
                     if !parsedTree.isEmpty {
                         Self.saveCachedOrgUnits(parsedTree, userid: Net.shared.userid)
                     }
-                    let leafPlants = FormOption.treeOptions(from: data, users: false)
+                    let leafPlants = parsedTree.filter(\.isPlant).map { FormOption(id: $0.id, name: $0.name) }
                     self.plants = leafPlants.isEmpty ? parsedTree.map { FormOption(id: $0.id, name: $0.name) } : leafPlants
                     let unitStillValid = !self.unit.isEmpty && (parsedTree.contains { $0.id == self.unit } || self.plants.contains { $0.id == self.unit })
                     if !unitStillValid, let fallback = OrgUnit.defaultUnit(in: parsedTree, bizid: Net.shared.bizid) {
@@ -663,7 +696,9 @@ final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
         AttachmentMediaCache.shared.clearMemoryCache()
         VideoCatalogScreen.clearMemoryCaches()
         CameraMotionEventStore.shared.clearMemoryCache()
-        URLCache.shared.removeAllCachedResponses()
+        DispatchQueue.global(qos: .utility).async {
+            URLCache.shared.removeAllCachedResponses()
+        }
     }
 
     static var isAnySceneLandscape: Bool {
@@ -993,10 +1028,15 @@ struct RootView: View {
 
     private func applyWindowAppearance() {
         let style: UIUserInterfaceStyle
-        switch AppAppearanceMode(rawValue: appearanceModeRaw) ?? .system {
-        case .system: style = .unspecified
-        case .light: style = .light
-        case .dark: style = .dark
+        if !app.loggedIn {
+            // 登录页采用深蓝背景配深色视觉体系，未登录时保持窗口暗色避免状态栏与系统弹窗反差错乱
+            style = .dark
+        } else {
+            switch AppAppearanceMode(rawValue: appearanceModeRaw) ?? .system {
+            case .system: style = .unspecified
+            case .light: style = .light
+            case .dark: style = .dark
+            }
         }
         for scene in UIApplication.shared.connectedScenes {
             guard let ws = scene as? UIWindowScene else { continue }
@@ -1067,11 +1107,8 @@ struct RootView: View {
                     if elapsed >= 25 || dayChanged {
                         foregroundResumeTask?.cancel()
                         foregroundResumeTask = Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 250_000_000)
-                            guard !Task.isCancelled else { return }
-                            if elapsed >= 300 && app.loggedIn {
-                                await Net.shared.ensureSessionFreshAfterIdle(minIdleSeconds: 300)
-                            }
+                            // 仅短暂让出 40ms 等网卡就绪后直接刷新当前可见页，不再串行阻塞等待弃用组织树接口
+                            try? await Task.sleep(nanoseconds: 40_000_000)
                             guard !Task.isCancelled else { return }
                             app.refreshAfterReturningToForeground()
                         }
@@ -1114,10 +1151,14 @@ private struct ToastOverlay: View {
     @ViewBuilder
     private func toastBanner(_ item: ToastCenter.Item) -> some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let usesDarkSurface: Bool = {
+            if #available(iOS 26.0, *) { return !loggedIn }
+            return true
+        }()
         let row = HStack(alignment: .center, spacing: 8) {
             Image(systemName: item.style.iconName)
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(item.style.tintColor)
+                .foregroundStyle(usesDarkSurface ? item.style.darkSurfaceTintColor : item.style.tintColor)
                 .accessibilityHidden(true)
             Text(item.message)
                 .font(.subheadline.weight(.medium))
@@ -1128,9 +1169,15 @@ private struct ToastOverlay: View {
         .padding(.vertical, 11)
 
         if #available(iOS 26.0, *) {
-            row
-                .foregroundStyle(.primary)
-                .liquidGlassChrome(in: shape, shadowOpacity: 0.14)
+            if loggedIn {
+                row
+                    .foregroundStyle(.primary)
+                    .liquidGlassChrome(in: shape, shadowOpacity: 0.14)
+            } else {
+                row
+                    .foregroundStyle(.white)
+                    .liquidGlassMedia(in: shape, tint: Color.black.opacity(0.42), interactive: false)
+            }
         } else {
             row
                 .foregroundStyle(.white)
@@ -1138,7 +1185,7 @@ private struct ToastOverlay: View {
                     in: shape,
                     tint: Color.black.opacity(reduceTransparency ? 0.88 : 0.68),
                     interactive: false,
-                    fallbackFill: Color(white: 0.16)
+                    fallbackFill: reduceTransparency ? Color(white: 0.14) : Color.black.opacity(0.68)
                 )
                 .shadow(color: .black.opacity(0.20), radius: 12, y: 4)
         }
@@ -1261,7 +1308,7 @@ struct LoginView: View {
                 RadialGradient(colors: [Color.white.opacity(0.18), .clear],
                                center: .top, startRadius: 12, endRadius: 340)
             }
-            .ignoresSafeArea(.container)
+            .ignoresSafeArea()
         }
         .preferredColorScheme(.dark)
         .task {
@@ -1592,6 +1639,7 @@ private struct LabeledContentRowView: View {
 
 struct MainTabView: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var tabRouter: TabRouter
 
     var body: some View {
@@ -1601,7 +1649,7 @@ struct MainTabView: View {
                 .environmentObject(app)
             FloatingCameraPIPOverlay()
         }
-        .tint(C.bar)
+        .tint(C.barAccent)
         .onChange(of: tabRouter.selected) { _ in
                 Haptics.selection()
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
@@ -1614,9 +1662,10 @@ struct MainTabView: View {
                 } else if !app.hasFreshPlantsInSession {
                     Task { await app.loadPlants() }
                 }
-                // 延迟 800ms 预热人员目录，把冷启动首屏网络与主线程让给首页实时数据
+                // 延迟 800ms 后台预热人员目录（走低优后台连接池）与 VLC 引擎，把冷启动首屏网络与主线程完全让给首页实时数据
                 try? await Task.sleep(nanoseconds: 800_000_000)
                 guard !Task.isCancelled else { return }
+                VideoCatalogScreen.prewarmPlayer()
                 await UserDirectoryCache.shared.ensureLoaded()
             }
     }
@@ -1663,7 +1712,8 @@ struct MainTabView: View {
             tabBarRoot
                 .hideSystemNavBar()
                 .background(alignment: .top) {
-                    Color.clear.frame(height: 1).background(C.headerTop, ignoresSafeAreaEdges: .top)
+                    Color.clear.frame(height: 1)
+                        .background(colorScheme == .dark ? C.bg : C.headerTop, ignoresSafeAreaEdges: .top)
                 }
                 .push(item: $tabRouter.rootDestination) { target in
                     rootDestinationView(for: target)
@@ -2090,6 +2140,8 @@ struct HeaderArtwork: View {
     @Environment(\.colorScheme) private var colorScheme
     let asset: String
     var bottomCornerRadius: CGFloat = 0
+    var topFadeEnd: CGFloat = 0.42
+    var bottomFadeStart: CGFloat? = nil
 
     var body: some View {
         GeometryReader { bounds in
@@ -2105,15 +2157,24 @@ struct HeaderArtwork: View {
                         .scaledToFill()
                         .frame(width: bounds.size.width, height: bounds.size.height)
                         .clipped()
-                        .mask(LinearGradient(stops: [
-                            .init(color: .clear, location: 0),
-                            .init(color: .black, location: 0.42)
-                        ], startPoint: .top, endPoint: .bottom))
+                        .mask(LinearGradient(stops: maskStops, startPoint: .top, endPoint: .bottom))
                 }
             }
             .clipShape(RoundCorners(corners: [.bottomLeft, .bottomRight], radius: colorScheme == .dark ? 0 : bottomCornerRadius))
         }
         .accessibilityHidden(true)
+    }
+
+    private var maskStops: [Gradient.Stop] {
+        var stops: [Gradient.Stop] = [
+            .init(color: .clear, location: 0),
+            .init(color: .black, location: max(0.05, min(0.65, topFadeEnd)))
+        ]
+        if let bottomFadeStart, bottomFadeStart > topFadeEnd && bottomFadeStart < 1 {
+            stops.append(.init(color: .black, location: bottomFadeStart))
+            stops.append(.init(color: .clear, location: 1))
+        }
+        return stops
     }
 }
 
@@ -2146,25 +2207,34 @@ struct BlueHeader: View {
         let hasLeading = back != nil || leading != nil
         let hasTrailing = trailing != nil
         let fallbackPad: CGFloat = (hasLeading && hasTrailing) ? 98 : ((hasLeading || hasTrailing) ? 62 : 20)
-        let measuredSideMax = max(leadingW, trailingW)
-        // 当左右控件总宽偏大（如 375pt iPhone SE 上厂区切换 + 刷新）时自动切换为非重叠横向布局，彻底杜绝标题重叠
-        let useInlineStack = (leadingW + trailingW) > 196
+        // 右侧包含 .padding(.trailing, 10) 与安全间距 8pt，避免 375pt 屏上标题贴撞右侧玻璃胶囊
+        let effectiveTrailing = trailingW > 0 ? (trailingW + 10) : 0
+        let measuredSideMax = max(leadingW, effectiveTrailing)
+        let useInlineStack = (leadingW + effectiveTrailing) > 192
 
         Group {
             if useInlineStack {
                 AdaptiveGlassContainer(spacing: 6) {
                     HStack(spacing: 6) {
                         leadingView
+                            .background(GeometryReader { g in
+                                Color.clear.preference(key: HeaderLeadingWidthKey.self, value: g.size.width)
+                            })
+                            .onPreferenceChange(HeaderLeadingWidthKey.self) { leadingW = $0 }
                         titleBlock
                             .frame(maxWidth: .infinity, alignment: .center)
                         trailingView
+                            .background(GeometryReader { g in
+                                Color.clear.preference(key: HeaderTrailingWidthKey.self, value: g.size.width)
+                            })
+                            .onPreferenceChange(HeaderTrailingWidthKey.self) { trailingW = $0 }
                     }
                     .padding(.trailing, 10)
                 }
             } else {
                 ZStack {
                     titleBlock
-                        .padding(.horizontal, measuredSideMax > 0 ? (measuredSideMax + 10) : fallbackPad)
+                        .padding(.horizontal, measuredSideMax > 0 ? (measuredSideMax + 8) : fallbackPad)
                     AdaptiveGlassContainer(spacing: 8) {
                         HStack(spacing: 0) {
                             leadingView
@@ -2188,13 +2258,14 @@ struct BlueHeader: View {
         .frame(minHeight: Self.standardHeight)
         .background(
             C.headerGradient,
-            ignoresSafeAreaEdges: .top
+            ignoresSafeAreaEdges: [.top, .horizontal]
         )
         .overlay(alignment: .bottom) {
             if colorScheme == .dark {
                 Rectangle()
                     .fill(Color.white.opacity(0.08))
                     .frame(height: 0.5)
+                    .ignoresSafeArea(edges: .horizontal)
             }
         }
     }
@@ -2276,7 +2347,7 @@ struct SearchBlueHeader: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.white.opacity(0.85))
-                                .frame(width: 44, height: 44)
+                                .frame(width: 34, height: 34)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -2284,9 +2355,9 @@ struct SearchBlueHeader: View {
                     }
                 }
                 .padding(.leading, 12)
-                .padding(.trailing, text.isEmpty ? 12 : 2)
-                .frame(minHeight: 38)
-                .liquidGlassVividHeader(in: Capsule(), interactive: false, fillOpacity: 0.16, applyDarkSchemeToContent: false)
+                .padding(.trailing, text.isEmpty ? 12 : 4)
+                .frame(height: 36)
+                .liquidGlassVividHeader(in: Capsule(), interactive: false, fillOpacity: 0.16, applyDarkSchemeToContent: true)
 
                 Button {
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
@@ -2299,7 +2370,7 @@ struct SearchBlueHeader: View {
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
+                            .frame(minHeight: 36)
                     }
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
@@ -2311,12 +2382,13 @@ struct SearchBlueHeader: View {
         }
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .frame(minHeight: BlueHeader.standardHeight + 4)
-        .background(C.headerGradient, ignoresSafeAreaEdges: .top)
+        .background(C.headerGradient, ignoresSafeAreaEdges: [.top, .horizontal])
         .overlay(alignment: .bottom) {
             if colorScheme == .dark {
                 Rectangle()
                     .fill(Color.white.opacity(0.08))
                     .frame(height: 0.5)
+                    .ignoresSafeArea(edges: .horizontal)
             }
         }
     }
@@ -2388,7 +2460,7 @@ struct EmptyHint: View {
                 Button(actionTitle, action: action)
                     .font(.footnote.weight(.medium))
                     .buttonStyle(.bordered)
-                    .tint(C.bar)
+                    .tint(C.barAccent)
                     .padding(.top, 2)
             }
         }

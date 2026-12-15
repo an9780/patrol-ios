@@ -283,6 +283,8 @@ struct FaultAuditScreen: View {
     @State private var pendingTransfer: FormOption?
     @State private var transfer: FormOption?
     @State private var routeOptions: [[String: Any]] = []
+    @State private var cachedRoutesByDecision: [Bool: [[String: Any]]] = [:]
+    @State private var lastLoadedRouteKey = ""
     @State private var selectedRoute = ""
     @State private var routeError: String?
     @State private var readingRoutes = false
@@ -364,7 +366,13 @@ struct FaultAuditScreen: View {
     private var mayEdit: Bool { isMine || canClaim }
     private var routeRequest: String? { showsForm && mayEdit ? "\(passed)|\(isMine)" : nil }
     private var workflow: [String: Any] { Net.dict(detail[audit ? "businessUnitAudit" : "businessUnitHandle"]) }
-    private var recordID: String { Net.str(Net.dict(detail["maintenanceDetail"]), "id") }
+    private var recordID: String {
+        let fromDetail = Net.str(Net.dict(detail["maintenanceDetail"]), "id")
+        if !fromDetail.isEmpty { return fromDetail }
+        let fromEntity = Net.str(Net.dict(order.raw["businessEntity"]), "id")
+        if !fromEntity.isEmpty { return fromEntity }
+        return Net.str(order.raw, "businessId")
+    }
     private var orderUnitID: String {
         let record = Net.dict(detail["maintenanceDetail"])
         let entity = Net.dict(order.raw["businessEntity"])
@@ -435,8 +443,8 @@ struct FaultAuditScreen: View {
                 if !linkedAbnormalID.isEmpty {
                     WorkOrderAttachments(masterID: linkedAbnormalID, abnormal: true, title: "原异常上报附件")
                 }
-                if showsForm {
-                    workflowForm.disabled(busy || !mayEdit)
+                if showsForm && mayEdit {
+                    workflowForm.disabled(busy)
                     if isMine && node == .commonHandle {
                         Section("关联登记") {
                             Button { choosingParts = true } label: {
@@ -481,7 +489,7 @@ struct FaultAuditScreen: View {
             .background(C.bg)
             .softScrollEdges(.bottom)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if showsForm { workflowSubmitBar }
+                if showsForm && mayEdit { workflowSubmitBar }
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
@@ -495,7 +503,14 @@ struct FaultAuditScreen: View {
             loadedOrderID = order.id
             await load()
         }
-        .task(id: routeRequest) { if routeRequest != nil { await readRoutes() } }
+        .task(id: routeRequest) {
+            guard let reqKey = routeRequest else { return }
+            if lastLoadedRouteKey == reqKey && !routeOptions.isEmpty && routeError == nil { return }
+            await readRoutes()
+            if !Task.isCancelled && routeError == nil && !routeOptions.isEmpty {
+                lastLoadedRouteKey = reqKey
+            }
+        }
         .task(id: recordID) {
             if !recordID.isEmpty, flow.isEmpty { await loadFlow() }
         }
@@ -641,21 +656,22 @@ struct FaultAuditScreen: View {
     @ViewBuilder
     private var workOrderActions: some View {
         if !loading, loadError == nil, supportsWorkflow {
+            let showingEditableForm = showsForm && mayEdit
             let canTransfer = supportsHandoff && isMine && !Net.str(workflow, "taskid").isEmpty
-            if canTransfer || (!showsForm && (canClaim || !isMine || workflow.isEmpty || actionError != nil)) {
+            if canTransfer || (!showingEditableForm && (canClaim || !isMine || workflow.isEmpty || actionError != nil)) {
                 Section("工单操作") {
                     if canTransfer {
                         Button { activeSheet = .transfer } label: { Label("转派工单", systemImage: "person.2") }
-                    } else if !showsForm && canClaim {
+                    } else if !showingEditableForm && canClaim {
                         Button { Task { await act(receiver: nil) } } label: {
                             Label("领取工单", systemImage: "tray.and.arrow.down")
                         }
-                    } else if !showsForm && !isMine {
+                    } else if !showingEditableForm && !isMine {
                         Text(isUnassigned ? "等待工单分配" : "该工单由其他人员办理").foregroundStyle(.secondary)
-                    } else if !showsForm && workflow.isEmpty {
+                    } else if !showingEditableForm && workflow.isEmpty {
                         Text("该节点暂无可填写表单").foregroundStyle(.secondary)
                     }
-                    if !showsForm, let actionError { Text(actionError).font(.footnote).foregroundStyle(C.dangerRed) }
+                    if !showingEditableForm, let actionError { Text(actionError).font(.footnote).foregroundStyle(C.dangerRed) }
                 }
                 .listRowBackground(C.surface)
                 .disabled(busy)
@@ -697,13 +713,14 @@ struct FaultAuditScreen: View {
                             .foregroundStyle(.secondary)
                         ZStack(alignment: .topLeading) {
                             TextEditor(text: $evaluationOpinion)
+                                .font(.body)
                                 .frame(minHeight: 84)
                                 .hideScrollBackground()
                                 .accessibilityLabel("评价意见")
                             if evaluationOpinion.isEmpty {
                                 Text("请填写维修评价意见…")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.tertiary)
+                                    .font(.body)
+                                    .foregroundStyle(C.sub)
                                     .padding(.top, 8)
                                     .padding(.leading, 5)
                                     .allowsHitTesting(false)
@@ -727,13 +744,14 @@ struct FaultAuditScreen: View {
                             .foregroundStyle(.secondary)
                         ZStack(alignment: .topLeading) {
                             TextEditor(text: $opinion)
+                                .font(.body)
                                 .frame(minHeight: 84)
                                 .hideScrollBackground()
                                 .accessibilityLabel("驳回意见")
                             if opinion.isEmpty {
                                 Text("请填写驳回原因或整改说明…")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.tertiary)
+                                    .font(.body)
+                                    .foregroundStyle(C.sub)
                                     .padding(.top, 8)
                                     .padding(.leading, 5)
                                     .allowsHitTesting(false)
@@ -749,13 +767,14 @@ struct FaultAuditScreen: View {
                         .foregroundStyle(.secondary)
                     ZStack(alignment: .topLeading) {
                         TextEditor(text: $outcome)
+                            .font(.body)
                             .frame(minHeight: 88)
                             .hideScrollBackground()
                             .accessibilityLabel("维修内容")
                         if outcome.isEmpty {
                             Text("请填写具体维修处理情况…")
-                                .font(.subheadline)
-                                .foregroundStyle(.tertiary)
+                                .font(.body)
+                                .foregroundStyle(C.sub)
                                 .padding(.top, 8)
                                 .padding(.leading, 5)
                                 .allowsHitTesting(false)
@@ -774,11 +793,20 @@ struct FaultAuditScreen: View {
             ForEach(Array(workflowFields.enumerated()), id: \.offset) { index, row in
                 let title = Net.str(row, "formDesc")
                 if !title.isEmpty {
-                    TextField(title, text: Binding(get: { fieldValues[index] ?? Net.str(row, "formValue") },
-                                                  set: { fieldValues[index] = $0 }))
+                    LabeledContentRow(title) {
+                        TextField("请输入\(title)", text: Binding(get: { fieldValues[index] ?? Net.str(row, "formValue") },
+                                                              set: { fieldValues[index] = $0 }))
+                    }
                 }
             }
-            if readingRoutes { ProgressView("正在读取下一节点…") }
+            if readingRoutes {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在读取下一节点…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
             if let routeError {
                 Text(routeError).font(.footnote).foregroundStyle(C.dangerRed)
                 Button("重新读取下一节点") { Task { await readRoutes() } }
@@ -786,7 +814,7 @@ struct FaultAuditScreen: View {
                 Button("重新读取下一节点") { Task { await readRoutes() } }
             }
             Picker("下一节点", selection: $selectedRoute) {
-                if availableRoutes.isEmpty { Text("暂无可选节点").tag("") }
+                if availableRoutes.isEmpty { Text(readingRoutes ? "加载中…" : "暂无可选节点").tag("") }
                 ForEach(availableRoutes.map { (id: Net.str($0, "routeNum"), name: routeName($0)) }, id: \.id) { route in
                     Text(route.name).tag(route.id)
                 }
@@ -809,11 +837,13 @@ struct FaultAuditScreen: View {
                 }
             }
             ForEach(attachments) { item in
-                HStack {
+                HStack(spacing: 8) {
                     Label(item.url.lastPathComponent, systemImage: "paperclip")
-                    Spacer()
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
                     Button("移除", role: .destructive) { attachments.removeAll { $0.id == item.id } }
                         .buttonStyle(.borderless)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
             if importingPhotoCount > 0 {
@@ -826,7 +856,7 @@ struct FaultAuditScreen: View {
             }
             ForEach(Array(photos.enumerated()), id: \.element.id) { index, photo in
                 let isUploaded = uploadedPhotoIDs.contains(photo.id)
-                HStack {
+                HStack(spacing: 8) {
                     Button {
                         reviewPresentation = PhotoReviewPresentation(
                             mode: .browseExisting,
@@ -834,21 +864,23 @@ struct FaultAuditScreen: View {
                             initialIndex: index
                         )
                     } label: {
-                        HStack {
-                            Image(uiImage: photo.image).resizable().scaledToFill()
+                        HStack(spacing: 8) {
+                            Image(uiImage: photo.displayThumbnail).resizable().scaledToFill()
                                 .frame(width: 38, height: 38)
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             Text(isUploaded ? "已上传照片" : (photo.isEdited ? "查看 / 编辑照片（已编辑）" : "查看 / 编辑照片"))
+                                .lineLimit(1)
                         }
                     }
                     .buttonStyle(.borderless)
-                    Spacer()
+                    Spacer(minLength: 6)
                     if isUploaded {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(C.okGreen)
                     } else {
                         Button("移除", role: .destructive) { photos.removeAll { $0.id == photo.id } }
                             .buttonStyle(.borderless)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }
@@ -899,7 +931,7 @@ struct FaultAuditScreen: View {
             if !elapsed.isEmpty { workOrderValue("已耗时 / 待办", elapsed) }
             if let overdueDays, overdueDays > 0 {
                 HStack {
-                    Text("时效状态").foregroundStyle(.secondary)
+                    Text("时效状态")
                     Spacer()
                     StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
                 }
@@ -935,7 +967,10 @@ struct FaultAuditScreen: View {
             }
             try Task.checkCancellation()
             detail = loaded
-            flow = WorkOrderFlowEntry.decode(loaded)
+            let decodedFlow = WorkOrderFlowEntry.decode(loaded)
+            if !decodedFlow.isEmpty || flow.isEmpty {
+                flow = decodedFlow
+            }
             userDirectory.learn(from: [loaded, Net.dict(loaded["maintenanceDetail"]), order.raw] + Net.array(loaded, key: "businessUnitRecords"))
             flowError = nil
         } catch {
@@ -976,6 +1011,9 @@ struct FaultAuditScreen: View {
         routeOptions = (next.isEmpty ? Net.array(detail, key: "workTasks") : next).filter {
             !Net.str($0, "routeNum").isEmpty && !routeName($0).isEmpty
         }
+        if availableRoutes.isEmpty, let cached = cachedRoutesByDecision[decision], !cached.isEmpty {
+            routeOptions = cached
+        }
         if !availableRoutes.contains(where: { Net.str($0, "routeNum") == selectedRoute }) {
             selectedRoute = availableRoutes.first.map { Net.str($0, "routeNum") } ?? ""
         }
@@ -989,7 +1027,7 @@ struct FaultAuditScreen: View {
             guard requestID == routeRequestID, passed == decision else { return }
             let rows = Net.objectRows(response) ?? Net.objectRows(Net.dict(response)["result"])
             guard let rows else { throw APIError.message(Net.message(response, fallback: "未获取到下一节点")) }
-            routeOptions = rows.compactMap { row in
+            let mapped: [[String: Any]] = rows.compactMap { row in
                 guard !routeName(row).isEmpty else { return nil }
                 var route = row
                 if Net.str(row, "routeNum").isEmpty { route["routeNum"] = Net.str(row, "id") }
@@ -997,6 +1035,8 @@ struct FaultAuditScreen: View {
                 route.removeValue(forKey: "passFlag")
                 return route
             }
+            routeOptions = mapped
+            cachedRoutesByDecision[decision] = mapped
             if !availableRoutes.contains(where: { Net.str($0, "routeNum") == selectedRoute }) {
                 selectedRoute = availableRoutes.first.map { Net.str($0, "routeNum") } ?? ""
             }
@@ -1054,13 +1094,54 @@ struct FaultAuditScreen: View {
             }
             let pendingPhotos = photos.filter { !uploadedPhotoIDs.contains($0.id) }
             let totalPhotos = photos.count
-            for photo in pendingPhotos {
-                try Task.checkCancellation()
-                let step = uploadedPhotoIDs.count + 1
-                uploadProgressText = "正在上传照片 \(step)/\(totalPhotos)…"
-                try await uploadPhoto(photo, taskID: taskID)
-                uploadedPhotoIDs.insert(photo.id)
-                uploadedCount += 1
+            if !pendingPhotos.isEmpty {
+                var firstPhotoError: Error?
+                var nextIdx = 0
+                let concurrency = min(3, pendingPhotos.count)
+                uploadProgressText = "正在上传照片 \(uploadedPhotoIDs.count + 1)/\(totalPhotos)…"
+                await withTaskGroup(of: (UUID, Error?).self) { group in
+                    func enqueueNext() {
+                        guard firstPhotoError == nil, nextIdx < pendingPhotos.count else { return }
+                        let photo = pendingPhotos[nextIdx]
+                        nextIdx += 1
+                        group.addTask {
+                            do {
+                                try Task.checkCancellation()
+                                let image: Data
+                                if let cached = photo.jpegData {
+                                    image = cached
+                                } else {
+                                    let data = try await UIImage.uploadJPEGs([photo.image], quality: 0.75)
+                                    guard let first = data.first else { throw APIError.message("无法读取所选照片") }
+                                    image = first
+                                }
+                                try await Net.shared.uploadWorkOrderAttachmentData(
+                                    image,
+                                    filename: "工单照片-\(photo.id.uuidString).jpg",
+                                    identifier: photo.id,
+                                    taskID: taskID
+                                )
+                                return (photo.id, nil)
+                            } catch {
+                                return (photo.id, error)
+                            }
+                        }
+                    }
+                    for _ in 0..<concurrency { enqueueNext() }
+                    for await (photoID, err) in group {
+                        if let err {
+                            if firstPhotoError == nil { firstPhotoError = err }
+                        } else {
+                            uploadedPhotoIDs.insert(photoID)
+                            uploadedCount += 1
+                            uploadProgressText = "正在上传照片 \(min(totalPhotos, uploadedPhotoIDs.count + 1))/\(totalPhotos)…"
+                            enqueueNext()
+                        }
+                    }
+                }
+                if let firstPhotoError {
+                    throw firstPhotoError
+                }
             }
             uploadProgressText = nil
             let extra = workflowFields.enumerated().map { index, row in
@@ -1148,12 +1229,12 @@ struct FaultAuditScreen: View {
             guard let first = data.first else { throw APIError.message("无法读取所选照片") }
             image = first
         }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("工单照片-\(photo.id.uuidString).jpg")
-        try await Task.detached(priority: .userInitiated) {
-            try image.write(to: url, options: .atomic)
-        }.value
-        defer { try? FileManager.default.removeItem(at: url) }
-        try await Net.shared.uploadWorkOrderAttachment(url, identifier: photo.id, taskID: taskID)
+        try await Net.shared.uploadWorkOrderAttachmentData(
+            image,
+            filename: "工单照片-\(photo.id.uuidString).jpg",
+            identifier: photo.id,
+            taskID: taskID
+        )
     }
 
     private func act(receiver: FormOption?) async {
@@ -1328,14 +1409,15 @@ struct WorkOrderAttachments: View {
             await load()
         }
         .onChange(of: mayDelete) { _ in rebuildCachedItems() }
-        .task(id: prefetchKey) {
-            if !imageItems.isEmpty {
-                AttachmentMediaCache.shared.prefetchImages(imageItems)
+        .onDisappear {
+            if !cachedImageItems.isEmpty {
+                AttachmentMediaCache.shared.cancelGalleryPrefetches(for: cachedImageItems)
             }
         }
         .background {
             Color.clear.sheet(item: $previewDoc) { doc in
                 DarkAdaptedQuickLookSheet(url: doc.url)
+                    .ignoresSafeArea()
             }
         }
         .background {
@@ -1717,7 +1799,7 @@ struct MaintainDetailScreen: View {
 
     private func statusColor(_ code: String) -> Color {
         switch code {
-        case "1": return C.bar
+        case "1": return C.barAccent
         case "2": return C.warnOrange
         case "3": return C.okGreen
         default:  return C.sub
@@ -1741,7 +1823,7 @@ struct MaintainDetailScreen: View {
                         return (m.statusText, statusColor(m.statusCode))
                     }()
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 8) {
+                        HStack(alignment: .top, spacing: 8) {
                             Text(m.plantName)
                                 .font(.system(size: 17, weight: .semibold))
                                 .foregroundColor(C.text)
@@ -1766,7 +1848,7 @@ struct MaintainDetailScreen: View {
                                     ZStack(alignment: .leading) {
                                         Capsule().fill(C.trackBg)
                                         Capsule()
-                                            .fill(pendingCount == 0 ? C.okGreen : C.bar)
+                                            .fill(pendingCount == 0 ? C.okGreen : C.barAccent)
                                             .frame(width: max(ratio > 0 ? 5 : 0, barGeo.size.width * CGFloat(max(0, min(1, ratio)))))
                                     }
                                 }
@@ -1793,11 +1875,11 @@ struct MaintainDetailScreen: View {
                                 }
                                 let rawDue = MaintainOrderMeta.firstClean([Net.str(order.raw, "plannedenddt"), Net.str(order.raw, "endDate"), Net.str(order.raw, "endTime")])
                                 if let overdue = WorkOrderIssuerInfo.overdueDays(deadlineRaw: rawDue), overdue > 0 {
-                                    HStack {
+                                    HStack(alignment: .center, spacing: 10) {
                                         Text("时效状态")
-                                            .font(.footnote)
+                                            .font(.system(size: 13.5))
                                             .foregroundColor(C.sub)
-                                            .frame(minWidth: 68, alignment: .leading)
+                                            .frame(width: 68, alignment: .leading)
                                         StatusPill(text: "已超期 \(overdue) 天", color: C.dangerRed)
                                         Spacer()
                                     }
@@ -1873,13 +1955,13 @@ struct MaintainDetailScreen: View {
                     if loading && !hasLoaded && entries.isEmpty {
                         WorkOrderSkeletonList(count: 3, horizontalPadding: 0, topPadding: 0)
                     } else if let error, entries.isEmpty {
-                        VStack(spacing: 8) {
-                            Text(error).font(.footnote).foregroundColor(C.sub).multilineTextAlignment(.center)
-                            Button("重试") { Task { await load() } }
-                                .buttonStyle(.bordered)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 24)
+                        EmptyHint(
+                            text: error,
+                            isError: true,
+                            actionTitle: "重试",
+                            action: { Task { await load() } }
+                        )
+                        .elevatedCard(cornerRadius: 14, shadowRadius: 5)
                     } else if filteredEntries.isEmpty {
                         EmptyHint(text: entries.isEmpty ? "暂无保养明细" : "当前筛选条件下暂无保养项")
                     } else {
@@ -1955,10 +2037,12 @@ struct MaintainDetailScreen: View {
                     Image(systemName: "doc.on.doc")
                         .font(.caption)
                         .foregroundColor(C.barAccent)
-                        .frame(width: 32, height: 28)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .padding(.vertical, -10)
+                .padding(.trailing, -8)
                 .accessibilityLabel("复制工单编号")
             }
         }
@@ -1998,7 +2082,7 @@ struct MaintainDetailScreen: View {
         let hasValidActualMoney = !actualMoney.isEmpty && (Double(actualMoney) ?? 0) > 0
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(device.isEmpty ? "设备保养项" : device)
                         .font(.system(size: 16, weight: .semibold))
@@ -2010,13 +2094,14 @@ struct MaintainDetailScreen: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                if let overdueDays, overdueDays > 0 {
-                    StatusPill(text: "超期 \(overdueDays) 天", color: C.dangerRed)
-                }
                 StatusPill(
                     text: isPending ? "待保养" : "已完成",
                     color: isPending ? C.warnOrange : C.okGreen
                 )
+            }
+
+            if let overdueDays, overdueDays > 0 {
+                StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
             }
 
             if !sectionName.isEmpty || !worker.isEmpty || !issued.isEmpty || !due.isEmpty || hasValidPlanMoney || hasValidActualMoney || !materialOpinion.isEmpty {
@@ -2083,7 +2168,7 @@ struct MaintainDetailScreen: View {
                                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
                                 .foregroundColor(C.barAccent)
                                 .frame(width: 18, height: 18)
-                                .background(C.bar.opacity(0.12), in: Circle())
+                                .background(C.barAccent.opacity(0.14), in: Circle())
                                 .padding(.top, 1)
                             Text(item)
                                 .font(.system(size: 14))
@@ -2137,8 +2222,10 @@ struct MaintainDetailScreen: View {
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundColor(.white)
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
+                            .frame(minHeight: 36)
                             .background(C.bar, in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                 }
@@ -2208,7 +2295,7 @@ private struct MaintainResultScreen: View {
                             HStack(alignment: .top, spacing: 6) {
                                 Text("\(idx + 1).")
                                     .font(.footnote.weight(.semibold).monospacedDigit())
-                                    .foregroundColor(C.bar)
+                                    .foregroundColor(C.barAccent)
                                 Text(item)
                                     .font(.footnote)
                                     .foregroundColor(C.bodyText)
@@ -2235,22 +2322,25 @@ private struct MaintainResultScreen: View {
                                         .foregroundColor(C.barAccent)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 7)
-                                        .background(C.bar.opacity(0.11), in: Capsule())
+                                        .background(C.barAccent.opacity(0.14), in: Capsule())
                                 }
                                 .buttonStyle(.borderless)
                             }
                         }
+                        .padding(.horizontal, 16)
                         .padding(.vertical, 2)
                     }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     ZStack(alignment: .topLeading) {
                         TextEditor(text: $result)
+                            .font(.body)
                             .frame(minHeight: 100)
                             .hideScrollBackground()
                             .accessibilityLabel("保养结果")
                         if result.isEmpty {
                             Text("请填写本次保养实施情况、检测数据或更换耗材说明…")
-                                .font(.subheadline)
-                                .foregroundStyle(.tertiary)
+                                .font(.body)
+                                .foregroundStyle(C.sub)
                                 .padding(.top, 8)
                                 .padding(.leading, 5)
                                 .allowsHitTesting(false)
@@ -2385,12 +2475,14 @@ struct MaintainFillScreen: View {
                 Section("工作要求") {
                     ZStack(alignment: .topLeading) {
                         TextEditor(text: $instructions)
+                            .font(.body)
                             .frame(minHeight: 96)
                             .hideScrollBackground()
                             .accessibilityLabel("工作要求")
                         if instructions.isEmpty {
                             Text("请填写具体保养工作要求")
-                                .foregroundStyle(.secondary)
+                                .font(.body)
+                                .foregroundStyle(C.sub)
                                 .padding(.top, 8)
                                 .padding(.leading, 5)
                                 .allowsHitTesting(false)
@@ -2481,14 +2573,16 @@ private struct LabeledContentRow<Content: View>: View {
     }
 
     var body: some View {
-        if dynamicTypeSize.isAccessibilitySize {
+        if dynamicTypeSize >= .xxLarge {
             VStack(alignment: .leading, spacing: 6) {
                 Text(title).foregroundStyle(.secondary)
                 content().multilineTextAlignment(.leading)
             }
         } else {
-            HStack {
+            HStack(spacing: 8) {
                 Text(title)
+                    .layoutPriority(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 8)
                 content().multilineTextAlignment(.trailing)
             }
@@ -2503,7 +2597,7 @@ private struct WorkOrderValueRow: View {
 
     var body: some View {
         Group {
-            if dynamicTypeSize.isAccessibilitySize {
+            if dynamicTypeSize >= .xxLarge {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(name)
                     Text(value.isEmpty ? "—" : value)
@@ -2513,6 +2607,8 @@ private struct WorkOrderValueRow: View {
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Text(name)
+                        .layoutPriority(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     Spacer(minLength: 4)
                     Text(value.isEmpty ? "—" : value)
                         .foregroundStyle(.secondary)
@@ -2537,19 +2633,21 @@ private struct StarRatingRowView: View {
         if dynamicTypeSize >= .xLarge {
             VStack(alignment: .leading, spacing: 8) {
                 Text(title)
-                starsView(size: 40, spacing: 4)
+                starsView(size: 38, height: 44, spacing: 4)
             }
             .padding(.vertical, 2)
         } else {
             HStack(spacing: 8) {
                 Text(title)
+                    .layoutPriority(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 4)
-                starsView(size: 36, spacing: 2)
+                starsView(size: 32, height: 36, spacing: 2)
             }
         }
     }
 
-    private func starsView(size: CGFloat, spacing: CGFloat) -> some View {
+    private func starsView(size: CGFloat, height: CGFloat, spacing: CGFloat) -> some View {
         HStack(spacing: spacing) {
             ForEach(1...5, id: \.self) { star in
                 Button {
@@ -2559,7 +2657,7 @@ private struct StarRatingRowView: View {
                     Image(systemName: star <= rating ? "star.fill" : "star")
                         .font(.system(size: 19))
                         .foregroundStyle(star <= rating ? C.warnOrange : C.sub.opacity(0.45))
-                        .frame(width: size, height: 44)
+                        .frame(width: size, height: height)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)

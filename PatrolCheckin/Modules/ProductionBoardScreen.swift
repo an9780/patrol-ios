@@ -209,6 +209,8 @@ struct ProductionBoardScreen: View {
 
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject private var limitStore = SCADALimitStore.shared
     @State private var kind = ProductionBoardKind.overview
     @State private var start = DateRangeBar.calendar.dateInterval(of: .month, for: Date())?.start ?? Date()
@@ -239,7 +241,12 @@ struct ProductionBoardScreen: View {
             .padding(.vertical, 6)
             .onChange(of: kind) { _ in Haptics.selection() }
             if kind == .flow {
-                Text("历史曲线与累计差值查询时段").font(.footnote).foregroundStyle(.secondary)
+                Text("历史曲线与累计差值查询时段")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 2)
                 DateRangeBar(start: $start, end: $end, includesTime: false)
                     .padding(.bottom, 4)
             }
@@ -249,7 +256,7 @@ struct ProductionBoardScreen: View {
                         HStack(spacing: 10) {
                             AdaptiveIconBadge(
                                 content: .symbol(app.isAggregateUnit ? "building.2.fill" : "building.fill"),
-                                accent: C.bar,
+                                accent: C.barAccent,
                                 size: 34,
                                 cornerRatio: 0.28
                             )
@@ -269,7 +276,7 @@ struct ProductionBoardScreen: View {
                                             .fixedSize(horizontal: true, vertical: false)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
-                                            .background(C.bar.opacity(0.11), in: Capsule())
+                                            .background(C.barAccent.opacity(0.14), in: Capsule())
                                     }
                                 }
                             }
@@ -302,7 +309,7 @@ struct ProductionBoardScreen: View {
                             Text(message).foregroundStyle(.secondary)
                             Button("重试") { Task { await load() } }
                                 .buttonStyle(.bordered)
-                                .tint(C.bar)
+                                .tint(C.barAccent)
                         }
                     }
                     .listRowBackground(C.surface)
@@ -313,7 +320,7 @@ struct ProductionBoardScreen: View {
                                 .foregroundStyle(.secondary)
                             Button("重试") { Task { await load() } }
                                 .buttonStyle(.bordered)
-                                .tint(C.bar)
+                                .tint(C.barAccent)
                         }
                     }
                     .listRowBackground(C.surface)
@@ -328,90 +335,42 @@ struct ProductionBoardScreen: View {
                                 name: row.label
                             )
                             let extractedUnit = PlantReadingValue.splitNumberAndUnit(row.value).unit
-                            if let pointID = row.pointID {
-                                Button {
-                                    Haptics.selection()
-                                    let iv = kind == .flow ? historyInterval : nil
-                                    if embedded {
-                                        app.pushRootView {
-                                            PointHistoryScreen(pointId: pointID, pointName: row.label, unit: extractedUnit, initialInterval: iv)
-                                        }
-                                    } else {
-                                        selectedHistory = HistoryTarget(
-                                            pointID: pointID,
-                                            label: row.label,
-                                            unit: extractedUnit,
-                                            interval: iv
-                                        )
-                                    }
-                                } label: {
-                                    HStack(spacing: 9) {
-                                        PlantReadingIcon(name: row.label, isWaterVolume: kind == .flow, size: 26).equatable()
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(row.label)
-                                                .font(.system(size: 15, weight: violation != nil ? .semibold : .medium))
-                                                .foregroundStyle(violation != nil ? C.dangerRed : C.text)
-                                            if let violation {
-                                                Text(violation.detailText)
-                                                    .font(.caption2.weight(.semibold))
-                                                    .foregroundColor(.white)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 1.5)
-                                                    .background(C.dangerRedSolid, in: Capsule())
+                            let rowContent = boardRowContent(row: row, violation: violation, clickable: row.pointID != nil)
+                            Group {
+                                if let pointID = row.pointID {
+                                    Button {
+                                        Haptics.selection()
+                                        let iv = kind == .flow ? historyInterval : nil
+                                        if embedded {
+                                            app.pushRootView {
+                                                PointHistoryScreen(pointId: pointID, pointName: row.label, unit: extractedUnit, initialInterval: iv)
                                             }
+                                        } else {
+                                            selectedHistory = HistoryTarget(
+                                                pointID: pointID,
+                                                label: row.label,
+                                                unit: extractedUnit,
+                                                interval: iv
+                                            )
                                         }
-                                        Spacer(minLength: 10)
-                                        PlantReadingValue(
-                                            name: row.label,
-                                            value: row.value,
-                                            digital: false,
-                                            valueColor: violation != nil ? C.dangerRed : C.text,
-                                            numberSize: 15.5,
-                                            unitSize: 11.5,
-                                            numberWeight: violation != nil ? .bold : .semibold
-                                        )
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.tertiary)
+                                    } label: {
+                                        rowContent
                                     }
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
+                                } else {
+                                    rowContent
+                                        .listRowSeparatorTint(Color(uiColor: .separator))
                                 }
-                            } else {
-                                HStack(spacing: 9) {
-                                    PlantReadingIcon(name: row.label, isWaterVolume: kind == .flow, size: 26).equatable()
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(row.label)
-                                            .font(.system(size: 15, weight: violation != nil ? .semibold : .medium))
-                                            .foregroundStyle(violation != nil ? C.dangerRed : C.text)
-                                        if let violation {
-                                            Text(violation.detailText)
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundColor(.white)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1.5)
-                                                .background(C.dangerRedSolid, in: Capsule())
-                                        }
-                                    }
-                                    Spacer(minLength: 8)
-                                    PlantReadingValue(
-                                        name: row.label,
-                                        value: row.value,
-                                        digital: false,
-                                        valueColor: violation != nil ? C.dangerRed : ((row.value.isEmpty || row.value == "—") ? C.sub : C.text),
-                                        numberSize: 15.5,
-                                        unitSize: 11.5,
-                                        numberWeight: violation != nil ? .bold : .semibold
-                                    )
-                                    .fixedSize(horizontal: true, vertical: false)
-                                }
-                                .frame(minHeight: 40)
-                                .listRowSeparatorTint(Color(uiColor: .separator))
                             }
+                            .listRowBackground(
+                                ZStack {
+                                    C.surface
+                                    if violation != nil {
+                                        C.dangerRed.opacity(colorScheme == .dark ? 0.15 : 0.08)
+                                    }
+                                }
+                            )
                         }
                     }
-                    .listRowBackground(C.surface)
                 }
                 if kind == .flow && !loading && !groups.isEmpty {
                     let hasHistoryPoints = groups.flatMap(\.rows).contains { $0.pointID != nil }
@@ -439,10 +398,11 @@ struct ProductionBoardScreen: View {
                         .hideTabBar()
                 }
         }
-        .task(id: [app.unit, kind.rawValue, fromDay, throughDay, String(app.foregroundRefresh)]) {
-            let rangeKey = "\(fromDay)|\(throughDay)"
+        .task(id: [app.unit, kind.rawValue, kind == .flow ? fromDay : "", kind == .flow ? throughDay : "", String(app.foregroundRefresh), String(!embedded || app.tabRouter.selected == 2)]) {
+            if embedded && app.tabRouter.selected != 2 { return }
+            let rangeKey = kind == .flow ? "\(fromDay)|\(throughDay)" : "fixed"
             let key = "\(app.unit)|\(kind.rawValue)|\(rangeKey)|\(app.foregroundRefresh)"
-            if !groups.isEmpty && message == nil && lastLoadedKey == key { return }
+            if message == nil && lastLoadedKey == key { return }
             let rangeChanged = (kind == .flow && !lastLoadedRange.isEmpty && lastLoadedRange != rangeKey)
             let keepVisible = !rangeChanged && !groups.isEmpty && lastLoadedKey.hasPrefix("\(app.unit)|\(kind.rawValue)|")
             let ok = await load(quiet: keepVisible)
@@ -475,15 +435,97 @@ struct ProductionBoardScreen: View {
                     Text(app.unitName)
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
+                        .frame(maxWidth: 88, alignment: .leading)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 9, weight: .semibold))
+                        .accessibilityHidden(true)
                 }
                 .foregroundColor(.white)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 6)
             }
-            .frame(maxWidth: 112, minHeight: 44, alignment: .leading)
+            .frame(minHeight: 44)
         }
+        .accessibilityLabel("切换厂区")
+        .accessibilityValue(app.unitName)
+    }
+
+    @ViewBuilder
+    private func boardRowContent(row: ProductionBoardGroup.Row, violation: SCADALimitViolation?, clickable: Bool) -> some View {
+        let valueColor: Color = violation != nil ? C.dangerRed : ((!clickable && (row.value.isEmpty || row.value == "—")) ? C.sub : C.text)
+        let readingValue = PlantReadingValue(
+            name: row.label,
+            value: row.value,
+            digital: false,
+            valueColor: valueColor,
+            numberSize: 15.5,
+            unitSize: 11.5,
+            numberWeight: violation != nil ? .bold : .semibold
+        )
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 9) {
+                        PlantReadingIcon(name: row.label, isWaterVolume: kind == .flow, size: 26).equatable()
+                        Text(row.label)
+                            .font(.system(size: 15, weight: violation != nil ? .semibold : .medium))
+                            .foregroundStyle(violation != nil ? C.dangerRed : C.text)
+                        Spacer(minLength: 4)
+                        if clickable {
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        if let violation {
+                            Text(violation.detailText)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(C.dangerRedSolid, in: Capsule())
+                        }
+                        Spacer(minLength: 4)
+                        readingValue
+                    }
+                }
+                .padding(.vertical, 4)
+            } else {
+                HStack(spacing: 9) {
+                    PlantReadingIcon(name: row.label, isWaterVolume: kind == .flow, size: 26).equatable()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(row.label)
+                            .font(.system(size: 15, weight: violation != nil ? .semibold : .medium))
+                            .foregroundStyle(violation != nil ? C.dangerRed : C.text)
+                        if let violation {
+                            Text(violation.detailText)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(C.dangerRedSolid, in: Capsule())
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    readingValue
+                        .fixedSize(horizontal: true, vertical: false)
+                    if clickable {
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                }
+            }
+        }
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
     }
 
     private var fromDay: String { Self.dateFormat.string(from: start) }
@@ -539,8 +581,10 @@ struct ProductionBoardScreen: View {
                 }
             }
             if selectedKind == .flow {
+                let cachedHomeReadings = !aggregate ? HomePlantReadings.cachedMemoryReadings(unit: unit, maxAge: 120) : nil
                 async let plantReadingsTask: [HomePlantReadings.Category: [HomePlantReadings.Reading]]? = {
                     guard !aggregate else { return nil }
+                    if let cachedHomeReadings { return cachedHomeReadings }
                     return try? await HomePlantReadings.fetch(unit: unit)
                 }()
                 var visualGroups: [ProductionBoardGroup] = []
@@ -605,7 +649,12 @@ struct ProductionBoardScreen: View {
     }
 
     private func loadSnapshot(unit: String, kind: ProductionBoardKind, id: UUID) async throws {
-        let readings = try await HomePlantReadings.fetch(unit: unit)
+        let readings: [HomePlantReadings.Category: [HomePlantReadings.Reading]]
+        if let cached = HomePlantReadings.cachedMemoryReadings(unit: unit, maxAge: 90) {
+            readings = cached
+        } else {
+            readings = try await HomePlantReadings.fetch(unit: unit)
+        }
         try Task.checkCancellation()
         guard loadID == id else { return }
         groups = ProductionBoardGroup.snapshot(readings, kind: kind)

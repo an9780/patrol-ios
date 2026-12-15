@@ -167,12 +167,17 @@ struct HistoryListScreen: View {
                 text: $draftQuery,
                 onBack: { dismiss() },
                 onSubmit: {
-                    appliedQuery = draftQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-                    Task { await reload() }
+                    let trimmed = draftQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if appliedQuery == trimmed {
+                        Task { await reload() }
+                    } else {
+                        appliedQuery = trimmed
+                    }
                 },
                 onClear: {
-                    appliedQuery = ""
-                    Task { await reload() }
+                    if !appliedQuery.isEmpty {
+                        appliedQuery = ""
+                    }
                 }
             )
 
@@ -196,15 +201,17 @@ struct HistoryListScreen: View {
                             }
                             .foregroundStyle(selected ? .white : .primary)
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
+                            .frame(minHeight: 32)
                             .liquidGlassChip(selected: selected)
+                            .frame(minHeight: 40)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                         .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .padding(.vertical, 2)
             }
             .padding(.top, 2)
 
@@ -334,7 +341,7 @@ struct HistoryListScreen: View {
         let statusMap = ["0": "处理中", "1": "已完成", "2": "待处理", "3": "已关闭", "4": "已退回"]
         let statusLabel = statusMap[rawStatus] ?? (rawStatus.isEmpty ? "已完成" : rawStatus)
         let statusColor: Color = (rawStatus == "1" || rawStatus == "3" || rawStatus.isEmpty) ? C.okGreen
-            : (rawStatus == "4" ? C.dangerRed : (rawStatus == "2" ? C.warnOrange : C.bar))
+            : (rawStatus == "4" ? C.dangerRed : (rawStatus == "2" ? C.warnOrange : C.barAccent))
 
         let content = PlantReadingValue.clean(Net.str(row, "problemcontent")).isEmpty
             ? PlantReadingValue.clean(Net.str(row, "contents"))
@@ -381,7 +388,7 @@ struct HistoryListScreen: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
                 Text(content.isEmpty ? (number.isEmpty ? "缺陷记录" : number) : content)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.callout.weight(.semibold))
                     .foregroundStyle(C.text)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
@@ -407,31 +414,35 @@ struct HistoryListScreen: View {
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(C.sub)
                             .lineLimit(1)
+                            .truncationMode(.middle)
+                            .layoutPriority(1)
                     }
                 }
             }
-            if !wayName.isEmpty || scheduleTag != nil || !duration.isEmpty || !moneyText.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        if let scheduleTag {
-                            StatusPill(text: scheduleTag.text, color: scheduleTag.color)
-                        }
-                        if !wayName.isEmpty {
-                            StatusPill(text: wayName, color: C.barAccent)
-                        }
-                        if !duration.isEmpty {
-                            Text("耗时 \(duration)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(C.sub)
-                        }
-                        if !moneyText.isEmpty {
-                            Text(moneyText)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(C.sub)
+            if scheduleTag != nil || !wayName.isEmpty || !duration.isEmpty || !moneyText.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    if scheduleTag != nil || !wayName.isEmpty {
+                        HStack(spacing: 6) {
+                            if let scheduleTag {
+                                StatusPill(text: scheduleTag.text, color: scheduleTag.color)
+                            }
+                            if !wayName.isEmpty {
+                                StatusPill(text: wayName, color: C.barAccent)
+                            }
+                            Spacer(minLength: 0)
                         }
                     }
+                    if !duration.isEmpty || !moneyText.isEmpty {
+                        let summaryLine = [duration.isEmpty ? "" : "耗时 \(duration)", moneyText]
+                            .filter { !$0.isEmpty }
+                            .joined(separator: "  ·  ")
+                        Text(summaryLine)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(C.sub)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                .allowsHitTesting(false)
             }
             if !result.isEmpty {
                 Text("处理：\(result)")
@@ -472,7 +483,7 @@ struct HistoryListScreen: View {
         let statusMap = ["0": "工单处理中", "1": "已完成", "2": "待处理", "3": "已关闭", "4": "已退回"]
         let statusLabel = statusMap[rawStatus] ?? ""
         let statusColor: Color = (rawStatus == "1" || rawStatus == "3") ? C.okGreen
-            : (rawStatus == "4" ? C.dangerRed : (rawStatus == "2" ? C.warnOrange : C.bar))
+            : (rawStatus == "4" ? C.dangerRed : (rawStatus == "2" ? C.warnOrange : C.barAccent))
         let contextMeta = [unit.isEmpty ? app.unitName : unit, location, equipment]
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
@@ -480,7 +491,7 @@ struct HistoryListScreen: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
                 Text(headline)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.callout.weight(.semibold))
                     .foregroundStyle(C.text)
                     .lineLimit(3)
                     .multilineTextAlignment(.leading)

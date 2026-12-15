@@ -171,7 +171,7 @@ struct HomePlantReadings: View {
     }
 
     var body: some View {
-        let alerts = displayedUnit == unit ? activeThresholdAlerts : []
+        let alerts = (showsInlineAlertBanner && displayedUnit == unit) ? activeThresholdAlerts : []
         let waitingInitial = loading || (displayedUnit != unit && error == nil && !unit.isEmpty)
         let currentCategory = selectedCategory
         let removalRates = currentCategory == .quality ? Self.computeRemovalRates(from: readings[.quality] ?? []) : []
@@ -194,7 +194,7 @@ struct HomePlantReadings: View {
             }
             if waitingInitial && readings.isEmpty {
                 let placeholderAlpha: Double = colorScheme == .dark ? 0.13 : 0.08
-                VStack(spacing: 10) {
+                VStack(spacing: 0) {
                     ForEach(0..<4, id: \.self) { idx in
                         HStack(spacing: 10) {
                             RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -209,11 +209,12 @@ struct HomePlantReadings: View {
                                 .frame(width: 56, height: 13)
                         }
                         .frame(minHeight: 46)
-                        if idx < 3 { Divider().padding(.leading, 40) }
+                        .padding(.vertical, 3)
+                        .padding(.horizontal, 12)
+                        if idx < 3 { Divider().padding(.leading, 52) }
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.vertical, 4)
                 .allowsHitTesting(false)
             } else if let error = error, readings.isEmpty {
                 VStack(spacing: 8) {
@@ -223,6 +224,7 @@ struct HomePlantReadings: View {
                         .multilineTextAlignment(.center)
                     Button("重试") { Task { await load() } }
                         .buttonStyle(.bordered)
+                        .tint(C.barAccent)
                         .frame(minHeight: 44)
                 }
                 .frame(maxWidth: .infinity)
@@ -303,6 +305,8 @@ struct HomePlantReadings: View {
                                 Label("刷新失败，点击重试", systemImage: "exclamationmark.triangle.fill")
                                     .font(.caption2.weight(.medium))
                                     .foregroundStyle(C.warnOrange)
+                                    .frame(minHeight: 44, alignment: .leading)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityHint(error)
@@ -353,7 +357,8 @@ struct HomePlantReadings: View {
         .onChange(of: limitStore.limits) { _ in
             publishSnapshot()
         }
-        .task(id: [unit, String(app.foregroundRefresh), String(refreshTrigger)]) {
+        .task(id: [unit, String(app.foregroundRefresh), String(refreshTrigger), String(app.tabRouter.selected == 0)]) {
+            guard app.tabRouter.selected == 0 else { return }
             let key = "\(unit)|\(app.foregroundRefresh)|\(refreshTrigger)"
             if displayedUnit == unit && lastLoadedKey == key && error == nil && !isFromCache { return }
             let ok = await load(quiet: displayedUnit == unit && !readings.isEmpty)
@@ -367,7 +372,7 @@ struct HomePlantReadings: View {
     private func removalRateStrip(_ items: [RemovalRateItem]) -> some View {
         let cols = Array(
             repeating: GridItem(.flexible(), spacing: 6),
-            count: dynamicTypeSize.isAccessibilitySize ? 2 : min(4, items.count)
+            count: dynamicTypeSize >= .xLarge ? 2 : min(4, items.count)
         )
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 4) {
@@ -400,7 +405,7 @@ struct HomePlantReadings: View {
                             .minimumScaleFactor(0.75)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 6)
                     .padding(.vertical, 6)
                     .background(color.opacity(colorScheme == .dark ? 0.14 : 0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .accessibilityElement(children: .combine)
@@ -408,7 +413,7 @@ struct HomePlantReadings: View {
                 }
             }
         }
-        .padding(10)
+        .padding(8)
         .background(C.cardBg.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .padding(.horizontal, 12)
         .padding(.top, 4)
@@ -487,6 +492,7 @@ struct HomePlantReadings: View {
                         Text(violation.detailText)
                             .font(.system(size: 10.5, weight: .semibold))
                             .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                            .minimumScaleFactor(0.80)
                     }
                     .foregroundColor(.white)
                     .padding(.horizontal, 6.5)
@@ -523,21 +529,36 @@ struct HomePlantReadings: View {
                 .multilineTextAlignment(.trailing)
                 .frame(minWidth: 64, alignment: .trailing)
             }
-            if !row.pointId.isEmpty {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
-            }
+            Image(systemName: "chevron.right")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.tertiary)
+                .opacity(row.pointId.isEmpty ? 0 : 1)
+                .accessibilityHidden(true)
         }
         .frame(minHeight: 46)
         .padding(.vertical, 3)
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 6)
         .background(
-            violation != nil ? C.dangerRed.opacity(colorScheme == .dark ? 0.14 : 0.08) : Color.clear,
+            violation != nil ? C.dangerRed.opacity(colorScheme == .dark ? 0.15 : 0.08) : Color.clear,
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
+        .padding(.horizontal, 6)
         .contentShape(Rectangle())
+    }
+
+    @MainActor
+    private static var memoryCache: [String: (readings: [Category: [Reading]], savedAt: Date)] = [:]
+
+    @MainActor
+    static func cachedMemoryReadings(unit: String, maxAge: TimeInterval = 300) -> [Category: [Reading]]? {
+        guard let key = readingsCacheKey(unit: unit), let hit = memoryCache[key] else { return nil }
+        guard Date().timeIntervalSince(hit.savedAt) <= maxAge else { return nil }
+        return hit.readings
+    }
+
+    @MainActor
+    static func clearMemoryCache() {
+        memoryCache.removeAll()
     }
 
     @MainActor
@@ -549,8 +570,11 @@ struct HomePlantReadings: View {
 
     @MainActor
     static func loadCachedReadings(unit: String) -> (readings: [Category: [Reading]], savedAt: Date?)? {
-        guard let key = readingsCacheKey(unit: unit),
-              let data = UserDefaults.standard.data(forKey: key) else {
+        guard let key = readingsCacheKey(unit: unit) else { return nil }
+        if let mem = memoryCache[key] {
+            return (mem.readings, mem.savedAt)
+        }
+        guard let data = UserDefaults.standard.data(forKey: key) else {
             return nil
         }
         if let env = try? JSONDecoder().decode(CachedEnvelope.self, from: data) {
@@ -558,14 +582,22 @@ struct HomePlantReadings: View {
             for (k, v) in env.readings {
                 if let cat = Category(rawValue: k) { mapped[cat] = v }
             }
-            return mapped.isEmpty ? nil : (mapped, env.savedAt)
+            if !mapped.isEmpty {
+                memoryCache[key] = (mapped, env.savedAt)
+                return (mapped, env.savedAt)
+            }
+            return nil
         }
         if let raw = try? JSONDecoder().decode([String: [Reading]].self, from: data) {
             var mapped: [Category: [Reading]] = [:]
             for (k, v) in raw {
                 if let cat = Category(rawValue: k) { mapped[cat] = v }
             }
-            return mapped.isEmpty ? nil : (mapped, nil)
+            if !mapped.isEmpty {
+                memoryCache[key] = (mapped, Date.distantPast)
+                return (mapped, nil)
+            }
+            return nil
         }
         return nil
     }
@@ -573,6 +605,7 @@ struct HomePlantReadings: View {
     @MainActor
     private static func saveCachedReadings(_ map: [Category: [Reading]], unit: String, savedAt: Date) {
         guard !map.isEmpty, let key = readingsCacheKey(unit: unit) else { return }
+        memoryCache[key] = (map, savedAt)
         DefaultsCacheIO.queue.async {
             var raw: [String: [Reading]] = [:]
             for (k, v) in map { raw[k.rawValue] = v }
@@ -623,6 +656,8 @@ struct HomePlantReadings: View {
             error = nil
             if changed {
                 Self.saveCachedReadings(next, unit: unit, savedAt: now)
+            } else if let key = Self.readingsCacheKey(unit: unit) {
+                Self.memoryCache[key] = (next, now)
             }
             publishSnapshot()
             let flat = next.values.flatMap { $0 }.map { (pointID: $0.pointId, name: $0.name, valueText: $0.value, digital: $0.digital) }
@@ -1015,7 +1050,7 @@ struct PlantReadingIcon: View, Equatable {
             })
         }
 
-        private static let amberColor = makeColor(light: 0x9A4B00, dark: 0xFF9F0A)
+        private static let amberColor = makeColor(light: 0xB45309, dark: 0xFF9F0A)
         private static let tealColor = makeColor(light: 0x0D605A, dark: 0x2DD4BF)
         private static let skyColor = makeColor(light: 0x0369A1, dark: 0x38BDF8)
         private static let indigoColor = makeColor(light: 0x4338CA, dark: 0x818CF8)

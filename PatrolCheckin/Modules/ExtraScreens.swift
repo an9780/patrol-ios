@@ -45,6 +45,7 @@ final class ScheduleOptionsCache {
 struct ScheduleCreateScreen: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     var onCreated: () -> Void = {}
     @State private var plants: [FormOption] = []
     @State private var reviewers: [FormOption] = []
@@ -132,6 +133,7 @@ struct ScheduleCreateScreen: View {
             .disabled(busy)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 let needsReload = plants.isEmpty || types.isEmpty || reviewerOptions.isEmpty
+                let canShowRetry = message != nil && needsReload && !loadingOptions
                 WorkOrderSubmitBar(
                     title: busy ? "提交中…" : (loadingOptions ? "正在读取选项…" : "提交申请"),
                     busy: busy || loadingOptions,
@@ -139,8 +141,8 @@ struct ScheduleCreateScreen: View {
                     disabled: busy || loadingOptions,
                     notice: message,
                     noticeIsError: true,
-                    noticeActionTitle: needsReload && !loadingOptions ? "重试" : nil,
-                    noticeAction: needsReload && !loadingOptions ? { Task { await loadOptions() } } : nil
+                    noticeActionTitle: canShowRetry ? "重试" : nil,
+                    noticeAction: canShowRetry ? { Task { await loadOptions() } } : nil
                 ) {
                     Task { await submit() }
                 }
@@ -197,37 +199,50 @@ struct ScheduleCreateScreen: View {
 
     private func optionsRow(_ title: String, options: [FormOption], selection: Binding<String>) -> some View {
         let selectedName = options.first { $0.id == selection.wrappedValue }?.name
-        return HStack(spacing: 8) {
-            Text(title)
-                .foregroundStyle(C.text)
-            Spacer(minLength: 8)
-            Menu {
-                ForEach(options) { option in
-                    Button {
-                        Haptics.selection()
-                        selection.wrappedValue = option.id
-                    } label: {
-                        if selection.wrappedValue == option.id {
-                            Label(option.name, systemImage: "checkmark")
-                        } else {
-                            Text(option.name)
-                        }
+        let menuControl = Menu {
+            ForEach(options) { option in
+                Button {
+                    Haptics.selection()
+                    selection.wrappedValue = option.id
+                } label: {
+                    if selection.wrappedValue == option.id {
+                        Label(option.name, systemImage: "checkmark")
+                    } else {
+                        Text(option.name)
                     }
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
-                        .foregroundColor(selectedName == nil ? C.sub : C.barAccent)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundColor(C.sub)
-                        .accessibilityHidden(true)
-                }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
             }
-            .disabled(options.isEmpty)
+        } label: {
+            HStack(spacing: 4) {
+                Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
+                    .foregroundColor(selectedName == nil ? C.sub : C.barAccent)
+                    .lineLimit(1)
+                    .multilineTextAlignment(.trailing)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(C.sub)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 36)
+            .contentShape(Rectangle())
+        }
+        .disabled(options.isEmpty)
+
+        return Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).foregroundStyle(C.text)
+                    menuControl
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Text(title)
+                        .foregroundStyle(C.text)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 8)
+                    menuControl
+                }
+            }
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(title)
@@ -240,10 +255,7 @@ struct ScheduleCreateScreen: View {
         invalidMessage: String = "请选择有效日期",
         isValid: @escaping (Date) -> Bool = { _ in true }
     ) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .foregroundStyle(C.text)
-            Spacer(minLength: 8)
+        let pickerControl = HStack(spacing: 5) {
             BusinessDateButton(
                 title: title,
                 date: selection.wrappedValue,
@@ -252,7 +264,35 @@ struct ScheduleCreateScreen: View {
             ) {
                 selection.wrappedValue = $0
             }
+            Image(systemName: "calendar")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(C.sub)
+                .accessibilityHidden(true)
         }
+        .frame(minHeight: 36)
+
+        return Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).foregroundStyle(C.text)
+                    pickerControl
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Text(title)
+                        .foregroundStyle(C.text)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 8)
+                    pickerControl
+                }
+            }
+        }
+    }
+
+    private func fetchPlantsIfNeeded(cached: [FormOption]) async throws -> [FormOption] {
+        if !cached.isEmpty { return cached }
+        let data = try await Net.shared.getQuery("SIPAIIS_Base/user/getUnitForTree_Workshop.do", [:])
+        return FormOption.treeOptions(from: data, users: false)
     }
 
     private func loadOptions() async {
@@ -262,14 +302,22 @@ struct ScheduleCreateScreen: View {
         message = nil
         defer { loadingOptions = false }
         do {
-            async let plantData = Net.shared.getQuery("SIPAIIS_Base/user/getUnitForTree_Workshop.do", [:])
-            async let reviewerResult: Result<Any, Error> = {
-                do { return .success(try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do", [:])) }
-                catch { return .failure(error) }
+            let cachedPlants = app.plants
+            let cachedUsers = UserDirectoryCache.shared.cachedTreeUsers
+
+            async let plantTask = fetchPlantsIfNeeded(cached: cachedPlants)
+            async let reviewerResult: Result<[FormOption], Error> = {
+                if !cachedUsers.isEmpty { return .success(cachedUsers) }
+                do {
+                    let directory = try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do", [:])
+                    return .success(FormOption.treeOptions(from: directory, users: true))
+                } catch {
+                    return .failure(error)
+                }
             }()
             async let typeData = Net.shared.query("SIPAIIS_Base/base/dict/data.do",
                                                 ["dictType": "Business_ProcessAdjustment", "unitId": targetUnit])
-            let fetchedPlants = try FormOption.treeOptions(from: await plantData, users: false)
+            let fetchedPlants = try await plantTask
             let revOutcome = await reviewerResult
             let fetchedTypes = try Net.array(await typeData, key: "result").compactMap { row -> FormOption? in
                 let id = Net.str(row, "value")
@@ -283,9 +331,11 @@ struct ScheduleCreateScreen: View {
             types = fetchedTypes
             var reviewerErr: String?
             switch revOutcome {
-            case .success(let directory):
-                reviewers = FormOption.treeOptions(from: directory, users: true)
-                UserDirectoryCache.shared.learn(pairs: reviewers.map { (id: $0.id, name: $0.name) })
+            case .success(let fetchedReviewers):
+                reviewers = fetchedReviewers
+                if cachedUsers.isEmpty {
+                    UserDirectoryCache.shared.learn(pairs: fetchedReviewers.map { (id: $0.id, name: $0.name) })
+                }
             case .failure(let err):
                 if !(err is CancellationError) {
                     reviewerErr = err.localizedDescription

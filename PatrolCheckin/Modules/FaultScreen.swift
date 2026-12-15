@@ -70,13 +70,38 @@ final class FaultStore: ObservableObject {
     private var requestNumber = 0
     private var inFlight = false
     private var filter: Filter?
-    private var cache: [Filter: [GenericRow]] = [:]
-    private var cacheDates: [Filter: Date] = [:]
+    private var cache: [Filter: (rows: [GenericRow], hasMore: Bool, page: Int, date: Date)] = [:]
 
     private struct Filter: Equatable, Hashable {
         let tab: FaultTab
         let unit: String
         let search: String
+
+        init(tab: FaultTab, unit: String, search: String) {
+            self.tab = tab
+            // 仅「上报」接口按厂区过滤；检修/维修/处置/调度按账号角色返回，切厂区时不破坏缓存
+            self.unit = tab == .abnormity ? unit : ""
+            self.search = search
+        }
+    }
+
+    func invalidateCache(except active: (tab: FaultTab, unit: String, search: String)? = nil) {
+        if let active {
+            let keep = Filter(tab: active.tab, unit: active.unit, search: active.search)
+            if let entry = cache[keep] {
+                cache = [keep: entry]
+            } else {
+                cache.removeAll()
+            }
+        } else {
+            cache.removeAll()
+        }
+    }
+
+    func isCacheFresh(tab: FaultTab, unit: String, search: String, maxAge: TimeInterval = 45) -> Bool {
+        let key = Filter(tab: tab, unit: unit, search: search)
+        guard let entry = cache[key] else { return false }
+        return Date().timeIntervalSince(entry.date) <= maxAge
     }
 
     /// 切换页签时同步应用缓存或骨架态，避免异步 Task 启动前出现 1 帧空态闪烁
@@ -90,25 +115,29 @@ final class FaultStore: ObservableObject {
         error = nil
         lastFailedWasNextPage = false
         if let cached = cache[next] {
-            rows = cached
+            rows = cached.rows
             hasLoadedCurrent = true
-            updatedAt = cacheDates[next]
-            page = cached.isEmpty ? 0 : 1
+            updatedAt = cached.date
+            page = cached.page
+            hasMore = cached.hasMore
             loading = false
         } else {
             rows = []
             hasLoadedCurrent = false
             updatedAt = nil
             page = 0
+            hasMore = false
             loading = true
         }
-        hasMore = false
     }
 
     func removeRow(id: String) {
         rows.removeAll { $0.id == id }
-        if let filter {
-            cache[filter]?.removeAll { $0.id == id }
+        for key in Array(cache.keys) {
+            if var entry = cache[key] {
+                entry.rows.removeAll { $0.id == id }
+                cache[key] = entry
+            }
         }
     }
 
@@ -146,6 +175,7 @@ final class FaultStore: ObservableObject {
                 throw APIError.message(Net.message(raw, fallback: "工单列表刷新失败"))
             }
             let decoded = parsed.rows
+            let now = Date()
             if nextPage {
                 var seen = Set(rows.map(\.id))
                 rows.append(contentsOf: decoded.filter { seen.insert($0.id).inserted })
@@ -153,9 +183,6 @@ final class FaultStore: ObservableObject {
                 var seen = Set<String>()
                 let unique = decoded.filter { seen.insert($0.id).inserted }
                 rows = unique
-                cache[next] = unique
-                let now = Date()
-                cacheDates[next] = now
                 updatedAt = now
                 hasLoadedCurrent = true
             }
@@ -164,6 +191,11 @@ final class FaultStore: ObservableObject {
             let result = Net.dict(root["result"])
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
             hasMore = parsed.rawCount > 0 && (total > 0 ? page * pageSize < total : parsed.rawCount == pageSize)
+            cache[next] = (rows: rows, hasMore: hasMore, page: page, date: updatedAt ?? now)
+            if cache.count > 16 {
+                let oldest = cache.min(by: { $0.value.date < $1.value.date })?.key
+                if let oldest, oldest != next { cache.removeValue(forKey: oldest) }
+            }
         } catch {
             if requestNumber == request && !Task.isCancelled && !(error is CancellationError) {
                 self.error = error.localizedDescription
@@ -292,7 +324,6 @@ struct FaultScreen: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                     .padding(.horizontal, 112)
-                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                     .accessibilityAddTraits(.isHeader)
 
                 AdaptiveGlassContainer(spacing: 6) {
@@ -359,6 +390,7 @@ struct FaultScreen: View {
                     }
                 }
             }
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             .frame(minHeight: BlueHeader.standardHeight)
             .background(
                 C.headerGradient,
@@ -424,7 +456,10 @@ struct FaultScreen: View {
                     visitedDispatch = true
                 } else {
                     store.prepareTabSwitch(tab: newTab, unit: app.unit, search: appliedSearch)
-                    tabLoadTask = Task { await reload(force: true) }
+                    // 45 秒内的热缓存切换秒出，避免反复切换子标签刷爆服务端
+                    if !store.isCacheFresh(tab: newTab, unit: app.unit, search: appliedSearch, maxAge: 45) {
+                        tabLoadTask = Task { await reload(force: true) }
+                    }
                 }
             }
 
@@ -441,7 +476,11 @@ struct FaultScreen: View {
                     .zIndex(tab == .dispatch ? 0 : 1)
 
                 if tab == .dispatch || visitedDispatch {
-                    DispatchScreen(keyword: search, refreshTrigger: dispatchRefreshTrigger)
+                    DispatchScreen(
+                        keyword: search,
+                        refreshTrigger: dispatchRefreshTrigger,
+                        isActive: tab == .dispatch && app.tabRouter.selected == 1
+                    )
                         .environmentObject(app)
                         .opacity(tab == .dispatch ? 1 : 0)
                         .allowsHitTesting(tab == .dispatch)
@@ -455,10 +494,15 @@ struct FaultScreen: View {
         .hideSystemNavBar()
         .dismissKeyboardOnDrag()
         .onDisappear { tabLoadTask?.cancel() }
-        .task(id: [app.unit, String(app.foregroundRefresh), String(app.faultListRevision)]) {
+        .task(id: [app.unit, String(app.foregroundRefresh), String(app.faultListRevision), String(app.tabRouter.selected == 1)]) {
+            guard app.tabRouter.selected == 1 else { return }
             Task { await userDirectory.ensureLoaded() }
+            let effectiveUnit = tab == .abnormity ? app.unit : ""
+            let key = "\(effectiveUnit)|\(app.foregroundRefresh)|\(app.faultListRevision)"
+            if lastLoadedKey != key {
+                store.invalidateCache()
+            }
             guard tab != .dispatch else { return }
-            let key = "\(app.unit)|\(app.foregroundRefresh)|\(app.faultListRevision)"
             if store.hasLoadedCurrent && store.error == nil && lastLoadedKey == key { return }
             await reload(force: true)
             if !Task.isCancelled && store.error == nil {
@@ -499,11 +543,10 @@ struct FaultScreen: View {
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 7) {
                 ownershipChip(.all, count: store.rows.count, tint: C.barAccent)
-                ownershipChip(.mine, count: mineCount, tint: C.blue)
+                ownershipChip(.mine, count: mineCount, tint: C.okGreen)
                 ownershipChip(.unclaimed, count: unclaimedCount, tint: C.warnOrange)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 3)
         }
     }
 
@@ -518,15 +561,17 @@ struct FaultScreen: View {
                     .font(.caption.weight(selected ? .semibold : .medium))
                 Text("\(count)")
                     .font(.caption2.weight(.bold).monospacedDigit())
-                    .padding(.horizontal, 5)
+                    .foregroundStyle(selected ? Color.white : tint)
+                    .padding(.horizontal, 5.5)
                     .padding(.vertical, 1)
                     .background(selected ? Color.white.opacity(0.24) : tint.opacity(0.14), in: Capsule())
             }
             .foregroundStyle(selected ? Color.white : C.text)
-            .padding(.horizontal, 10)
-            .frame(minHeight: 30)
-            .background(selected ? C.bar : C.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(selected ? Color.clear : C.cardHairline, lineWidth: 0.7))
+            .padding(.horizontal, 11)
+            .frame(minHeight: 34)
+            .liquidGlassChip(selected: selected, tint: C.bar, unselectedFill: C.surface)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
         .accessibilityAddTraits(selected ? [.isSelected] : [])
@@ -635,10 +680,25 @@ struct FaultScreen: View {
         let isMine = tab != .abnormity && !Net.shared.userid.isEmpty && assigneeID == Net.shared.userid
         let assigneeName: String = {
             guard tab != .abnormity, !assigneeID.isEmpty else { return "" }
-            if let mapped = userDirectory.namesByID[assigneeID], WorkOrderIssuerInfo.isReadableHumanName(mapped) { return mapped }
-            let targetUsers = firstNonEmpty(Net.str(r.raw, "targetUsersName"), Net.str(task, "assigneeName"))
-            if !targetUsers.isEmpty { return targetUsers }
-            return WorkOrderIssuerInfo.isReadableHumanName(assigneeID) ? assigneeID : ""
+            let rawName: String
+            if let mapped = userDirectory.namesByID[assigneeID], WorkOrderIssuerInfo.isReadableHumanName(mapped) {
+                rawName = mapped
+            } else {
+                let targetUsers = firstNonEmpty(Net.str(r.raw, "targetUsersName"), Net.str(task, "assigneeName"))
+                if !targetUsers.isEmpty {
+                    rawName = targetUsers
+                } else {
+                    rawName = WorkOrderIssuerInfo.isReadableHumanName(assigneeID) ? assigneeID : ""
+                }
+            }
+            let parts = rawName
+                .components(separatedBy: CharacterSet(charactersIn: ",，、;；"))
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if parts.count > 1, let first = parts.first {
+                return "\(first) 等\(parts.count)人"
+            }
+            return rawName
         }()
 
         let plannedDue = WorkOrderIssuerInfo.cleanTimestamp(firstNonEmpty(Net.str(entity, "plannedenddt"), Net.str(r.raw, "plannedenddt")))
@@ -683,43 +743,59 @@ struct FaultScreen: View {
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(C.sub)
                             .lineLimit(1)
+                            .truncationMode(.middle)
+                            .layoutPriority(1)
                     }
                 }
             }
 
-            if isUnclaimed || isMine || !assigneeName.isEmpty || !plannedDue.isEmpty || !waitText.isEmpty || attachmentCount > 0 {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        if isUnclaimed {
-                            StatusPill(text: "待认领", color: C.warnOrange)
-                        } else if isMine {
-                            StatusPill(text: "我负责", color: C.okGreen)
-                        } else if !assigneeName.isEmpty {
-                            StatusPill(text: "处理人 \(assigneeName)", color: C.barAccent)
-                        }
-                        if let overdueDays, overdueDays > 0 {
-                            StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
-                        } else if !plannedDue.isEmpty {
-                            Text("截止 \(String(plannedDue.prefix(10)))")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(C.sub)
-                        }
-                        if !waitText.isEmpty {
-                            Text("已等 \(waitText)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(C.sub)
-                        }
-                        if attachmentCount > 0 {
-                            Label("\(attachmentCount)", systemImage: "paperclip")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(C.barAccent)
-                        }
+            let hasStatusPills = isUnclaimed || isMine || !assigneeName.isEmpty || (overdueDays ?? 0) > 0
+            let showPlannedDue = !plannedDue.isEmpty && (overdueDays ?? 0) <= 0
+            let hasTimingMeta = showPlannedDue || !waitText.isEmpty || attachmentCount > 0
+
+            if hasStatusPills {
+                HStack(spacing: 6) {
+                    if isUnclaimed {
+                        StatusPill(text: "待认领", color: C.warnOrange)
+                    } else if isMine {
+                        StatusPill(text: "我负责", color: C.okGreen)
+                    } else if !assigneeName.isEmpty {
+                        StatusPill(text: "处理人 \(assigneeName)", color: C.barAccent)
                     }
+                    if let overdueDays, overdueDays > 0 {
+                        StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
+                    }
+                    Spacer(minLength: 0)
                 }
-                .allowsHitTesting(false)
+            }
+
+            if hasTimingMeta {
+                HStack(spacing: 8) {
+                    if showPlannedDue {
+                        Text("截止 \(String(plannedDue.prefix(10)))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
+                    if !waitText.isEmpty {
+                        Text("已等 \(waitText)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
+                    if attachmentCount > 0 {
+                        Label("\(attachmentCount)", systemImage: "paperclip")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(C.barAccent)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    Spacer(minLength: 0)
+                }
             }
 
             if !effectiveInfo.isEmpty {
+                Divider()
                 WorkOrderIssuerLine(label: issuerLabel, info: effectiveInfo)
             }
         }
@@ -743,7 +819,7 @@ struct FaultScreen: View {
         case .abnormity:
             FaultDetailScreen(report: r) {
                 store.removeRow(id: r.id)
-                Task { await reload(force: true) }
+                // FaultDetailScreen 已触发 app.faultListRevision += 1，不再二次并发 reload 造成双发
             }
         case .dispose, .repairTask, .maintainTask:
             FaultAuditScreen(
@@ -751,7 +827,7 @@ struct FaultScreen: View {
                 title: tab.rawValue,
                 onChanged: {
                     store.removeRow(id: r.id)
-                    Task { await reload(force: true) }
+                    // FaultAuditScreen 已触发 app.faultListRevision += 1，不再二次并发 reload 造成双发
                 },
                 onClaimed: {
                     Task { await reload(force: true) }
@@ -765,8 +841,10 @@ struct FaultScreen: View {
     private func reload(nextPage: Bool = false, force: Bool = false) async {
         guard tab != .dispatch else { return }
         await store.load(tab: tab, unit: app.unit, search: appliedSearch, nextPage: nextPage, force: force)
-        if !nextPage && !Task.isCancelled && store.error == nil {
-            lastLoadedKey = "\(app.unit)|\(app.foregroundRefresh)|\(app.faultListRevision)"
+        guard !Task.isCancelled && store.error == nil else { return }
+        if !nextPage {
+            let effectiveUnit = tab == .abnormity ? app.unit : ""
+            lastLoadedKey = "\(effectiveUnit)|\(app.foregroundRefresh)|\(app.faultListRevision)"
         }
         userDirectory.learn(from: store.rows.flatMap { row -> [[String: Any]] in
             [row.raw, Net.dict(row.raw["businessEntity"]), Net.dict(row.raw["task"])]

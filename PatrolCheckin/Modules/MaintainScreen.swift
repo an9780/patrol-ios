@@ -180,15 +180,22 @@ struct MaintainScreen: View {
                     } label: {
                         HeaderGlassPill(subtlePillOnLegacy: true) {
                             HStack(spacing: 3) {
-                                Text(app.unitName).font(.caption.weight(.medium)).lineLimit(1)
-                                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                                Text(app.unitName)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 88, alignment: .trailing)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .accessibilityHidden(true)
                             }
                             .foregroundColor(.white)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                         }
-                        .frame(maxWidth: 112, minHeight: 44, alignment: .trailing)
+                        .frame(minHeight: 44)
                     }
+                    .accessibilityLabel("切换厂区")
+                    .accessibilityValue(app.unitName)
                 ) : nil,
                 back: { dismiss() }
             )
@@ -211,16 +218,17 @@ struct MaintainScreen: View {
                 }
             }
 
-            if let error = store.error, !store.rows.isEmpty {
+            if let error = store.error, !store.rows.isEmpty, !store.lastFailedWasNextPage {
                 HStack(spacing: 8) {
                     Text(error).font(.footnote).foregroundColor(C.dangerRed)
                     Spacer()
-                    Button("重试") { Task { await reload(nextPage: store.lastFailedWasNextPage) } }
+                    Button("重试") { Task { await reload(nextPage: false) } }
                         .font(.footnote.weight(.medium))
                         .foregroundColor(C.barAccent)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .padding(.horizontal, 14)
-                .padding(.bottom, 4)
             }
 
             let showInitialLoading = store.loading && store.updatedAt == nil && store.rows.isEmpty
@@ -296,7 +304,7 @@ struct MaintainScreen: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
                 Text(primaryTitle)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.callout.weight(.semibold))
                     .foregroundStyle(C.text)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
@@ -308,7 +316,7 @@ struct MaintainScreen: View {
                     .padding(.top, 3)
                     .accessibilityHidden(true)
             }
-            if !meta.monthText.isEmpty || showPlantSubtitle || (overdueDays ?? 0) > 0 || !waitDuration.isEmpty {
+            if !meta.monthText.isEmpty || (overdueDays ?? 0) > 0 {
                 HStack(spacing: 6) {
                     if !meta.monthText.isEmpty {
                         StatusPill(text: meta.monthText, color: C.barAccent)
@@ -316,18 +324,24 @@ struct MaintainScreen: View {
                     if let overdueDays, overdueDays > 0 {
                         StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
                     }
-                    if !waitDuration.isEmpty {
-                        Text("已等 \(waitDuration)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(C.sub)
-                            .lineLimit(1)
-                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            if showPlantSubtitle || !waitDuration.isEmpty {
+                HStack(spacing: 8) {
                     if showPlantSubtitle {
                         Text(meta.plantName)
                             .font(.caption)
                             .foregroundStyle(C.sub)
                             .lineLimit(1)
                     }
+                    if !waitDuration.isEmpty {
+                        Text("已等 \(waitDuration)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
                 }
             }
             if !meta.planWindow.isEmpty || !meta.assignee.isEmpty || !meta.orderNo.isEmpty {
@@ -350,10 +364,13 @@ struct MaintainScreen: View {
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(C.sub)
                             .lineLimit(1)
+                            .truncationMode(.middle)
+                            .layoutPriority(1)
                     }
                 }
             }
             if !issuerInfo.isEmpty {
+                Divider()
                 WorkOrderIssuerLine(label: "下发", info: issuerInfo)
             }
         }
@@ -365,7 +382,7 @@ struct MaintainScreen: View {
 
     private func statusColor(_ s: String) -> Color {
         switch s {
-        case "1": return C.bar
+        case "1": return C.barAccent
         case "2": return C.warnOrange
         case "3": return C.okGreen
         default:  return .secondary

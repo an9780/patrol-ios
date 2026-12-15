@@ -119,6 +119,69 @@ final class DispatchStore: ObservableObject {
     @Published var detailRows: [(String, String)] = []
     @Published var steps: [FlowStep] = []
     @Published var detailError: String?
+    @Published private(set) var cachedAllImageItems: [RemoteAttachmentItem] = []
+    @Published private(set) var cachedStepImagesByStepID: [String: [RemoteAttachmentItem]] = [:]
+
+    private struct CachedDetailSnapshot {
+        let contents: String
+        let status: String
+        let entity: [String: Any]
+        let steps: [FlowStep]
+        let allImages: [RemoteAttachmentItem]
+        let stepImages: [String: [RemoteAttachmentItem]]
+        let savedAt: Date
+    }
+
+    private static var detailCache: [String: CachedDetailSnapshot] = [:]
+
+    static func clearDetailCache(orderId: String? = nil) {
+        if let orderId {
+            detailCache.removeValue(forKey: orderId)
+        } else {
+            detailCache.removeAll()
+        }
+    }
+
+    private static func buildAttachmentItems(from steps: [FlowStep]) -> (all: [RemoteAttachmentItem], byStep: [String: [RemoteAttachmentItem]]) {
+        var collected: [RemoteAttachmentItem] = []
+        var byStep: [String: [RemoteAttachmentItem]] = [:]
+        for (idx, step) in steps.enumerated() {
+            let stepTitle = step.taskName.isEmpty ? "流程附件" : step.taskName
+            let stepKey = step.id.isEmpty ? "step-\(idx)" : step.id
+            let imgs: [RemoteAttachmentItem] = step.files.compactMap { file in
+                guard !file.filepath.isEmpty else { return nil }
+                let item = RemoteAttachmentItem(
+                    source: .taskMaterial(path: file.filepath),
+                    filename: file.filename,
+                    subtitle: stepTitle
+                )
+                return item.isImage ? item : nil
+            }
+            if !imgs.isEmpty {
+                byStep[stepKey] = imgs
+                collected.append(contentsOf: imgs)
+            }
+        }
+        return (RemoteAttachmentItem.deduplicatedImages(from: collected), byStep)
+    }
+
+    @discardableResult
+    func restoreCachedDetail(_ id: String) -> Bool {
+        guard !id.isEmpty, let snap = Self.detailCache[id] else { return false }
+        contents = snap.contents
+        status = snap.status
+        loadedEntity = snap.entity
+        steps = snap.steps
+        cachedAllImageItems = snap.allImages
+        cachedStepImagesByStepID = snap.stepImages
+        detailRows = Self.fields(for: snap.entity, steps: snap.steps, userDirectory: UserDirectoryCache.shared.namesByID)
+        return true
+    }
+
+    func isDetailCacheFresh(_ id: String, maxAge: TimeInterval = 60) -> Bool {
+        guard let snap = Self.detailCache[id] else { return false }
+        return Date().timeIntervalSince(snap.savedAt) <= maxAge
+    }
 
     // MARK: 列表
     /// 照 j5/a.smali：调度单页签走 processAdjustment/getTaskList.do
@@ -249,7 +312,25 @@ final class DispatchStore: ObservableObject {
                 out.append(s)
             }
             steps = out
+            let built = Self.buildAttachmentItems(from: out)
+            cachedAllImageItems = built.all
+            cachedStepImagesByStepID = built.byStep
             detailRows = Self.fields(for: be, steps: out, userDirectory: UserDirectoryCache.shared.namesByID)
+            Self.detailCache[id] = CachedDetailSnapshot(
+                contents: contents,
+                status: status,
+                entity: be,
+                steps: out,
+                allImages: built.all,
+                stepImages: built.byStep,
+                savedAt: Date()
+            )
+            if Self.detailCache.count > 24 {
+                if let oldestKey = Self.detailCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key,
+                   oldestKey != id {
+                    Self.detailCache.removeValue(forKey: oldestKey)
+                }
+            }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) { detailError = error.localizedDescription }
         }
@@ -288,12 +369,13 @@ struct DispatchScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var store = DispatchStore()
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
-    @State private var lastLoadedUnit = ""
+    @State private var lastLoadedKey = ""
     @State private var ignoredDispatchRevision = -1
     @State private var activeAlert: ActiveAlert?
     @State private var deletingOrderID: String?
     let keyword: String
     var refreshTrigger: Int = 0
+    var isActive: Bool = true
 
     private enum ActiveAlert: Identifiable {
         case confirmDelete(DispatchOrder)
@@ -324,7 +406,7 @@ struct DispatchScreen: View {
                                      centerShortContent: !showInitialLoading && items.isEmpty,
                                      refresh: { await store.loadList() }) {
             if showInitialLoading {
-                WorkOrderSkeletonList(topPadding: 10)
+                WorkOrderSkeletonList(topPadding: 6)
             } else if let error = store.listError, store.orders.isEmpty {
                 EmptyHint(
                     text: error,
@@ -332,14 +414,13 @@ struct DispatchScreen: View {
                     actionTitle: "重新加载",
                     action: { Task { await store.loadList() } }
                 )
+            } else if items.isEmpty {
+                EmptyHint(
+                    text: store.orders.isEmpty ? "暂无调度单" : "未找到匹配「\(keyword)」的调度单",
+                    systemImage: store.orders.isEmpty ? nil : "magnifyingglass"
+                )
             } else {
                 LazyVStack(spacing: 10) {
-                    if items.isEmpty {
-                        EmptyHint(
-                            text: store.orders.isEmpty ? "暂无调度单" : "未找到匹配「\(keyword)」的调度单",
-                            systemImage: store.orders.isEmpty ? nil : "magnifyingglass"
-                        )
-                    }
                     ForEach(items) { order in
                         let isDeleting = deletingOrderID == order.businessId
                         Button {
@@ -349,16 +430,21 @@ struct DispatchScreen: View {
                                                          previewOrder: order.previewOrder,
                                                          previewStatus: order.statusText,
                                                          onDeleted: {
+                                        ignoredDispatchRevision = app.dispatchRevision
                                         store.removeOrder(businessId: order.businessId)
+                                        DispatchStore.clearDetailCache(orderId: order.businessId)
                                     })
                                 } else {
                                     ScheduleAuditScreen(taskId: order.taskId, businessId: order.businessId,
                                                         previewContents: order.contents, previewOrder: order.previewOrder,
                                                         onSubmitted: {
                                         store.removeTask(taskId: order.taskId)
-                                        Task { await store.loadList() }
+                                        DispatchStore.clearDetailCache(orderId: order.businessId)
+                                        // ScheduleAuditScreen 已递增 app.dispatchRevision，无需重复触发第二份 loadList
                                     }, onDeleted: {
+                                        ignoredDispatchRevision = app.dispatchRevision
                                         store.removeOrder(businessId: order.businessId)
+                                        DispatchStore.clearDetailCache(orderId: order.businessId)
                                     })
                                 }
                             }
@@ -391,28 +477,26 @@ struct DispatchScreen: View {
                         onLoadMore: { Task { await store.loadList(nextPage: store.listError == nil ? true : store.lastFailedWasNextPage) } }
                     )
                 }
-                .padding(12)
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+                .padding(.bottom, 16)
             }
         }
         .background(C.bg)
-        .task(id: app.unit) {
+        // 统一受 isActive 门控且不随 app.unit 盲目清空重拉（getTaskList.do 不依赖 unitId），彻底消除隐藏页惊群与双发
+        .task(id: "\(isActive)|\(app.foregroundRefresh)|\(app.dispatchRevision)|\(refreshTrigger)") {
+            guard isActive else { return }
             Task { await userDirectory.ensureLoaded() }
-            if store.updatedAt != nil && store.listError == nil && lastLoadedUnit == app.unit { return }
-            if !lastLoadedUnit.isEmpty && lastLoadedUnit != app.unit {
-                store.resetForUnitChange()
+            if app.dispatchRevision == ignoredDispatchRevision && store.updatedAt != nil && store.listError == nil {
+                lastLoadedKey = "\(app.foregroundRefresh)|\(app.dispatchRevision)|\(refreshTrigger)"
+                return
             }
-            lastLoadedUnit = app.unit
+            let key = "\(app.foregroundRefresh)|\(app.dispatchRevision)|\(refreshTrigger)"
+            if store.updatedAt != nil && store.listError == nil && lastLoadedKey == key { return }
             await store.loadList()
-        }
-        .onChange(of: app.foregroundRefresh) { _ in
-            Task { await store.loadList() }
-        }
-        .onChange(of: app.dispatchRevision) { nextRev in
-            if nextRev == ignoredDispatchRevision { return }
-            Task { await store.loadList() }
-        }
-        .onChange(of: refreshTrigger) { _ in
-            Task { await store.loadList() }
+            if !Task.isCancelled && store.listError == nil {
+                lastLoadedKey = key
+            }
         }
         .alert(item: $activeAlert) { alert in
             switch alert {
@@ -485,7 +569,7 @@ struct DispatchScreen: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                AdaptiveIconBadge(content: .symbol("arrow.triangle.branch"), accent: C.bar, size: 24)
+                AdaptiveIconBadge(content: .symbol("arrow.triangle.branch"), accent: C.barAccent, size: 24)
                 Text(order.statusText)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(C.text)
@@ -494,9 +578,6 @@ struct DispatchScreen: View {
                 if isDeleting {
                     ProgressView().scaleEffect(0.75)
                 } else {
-                    if let overdueDays, overdueDays > 0 {
-                        StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
-                    }
                     if let levelInfo {
                         StatusPill(text: levelInfo.text, color: levelInfo.color)
                     }
@@ -506,8 +587,8 @@ struct DispatchScreen: View {
                         .accessibilityHidden(true)
                 }
             }
-            if !order.company.isEmpty || !typeName.isEmpty || !dateRange.isEmpty || !waitText.isEmpty || fileCount > 0 {
-                VStack(alignment: .leading, spacing: 4) {
+            if !order.company.isEmpty || !typeName.isEmpty || !dateRange.isEmpty || !waitText.isEmpty || fileCount > 0 || (overdueDays ?? 0) > 0 {
+                VStack(alignment: .leading, spacing: 5) {
                     if !order.company.isEmpty || !typeName.isEmpty {
                         HStack(spacing: 6) {
                             if !order.company.isEmpty {
@@ -517,12 +598,15 @@ struct DispatchScreen: View {
                                     .lineLimit(1)
                             }
                             if !typeName.isEmpty {
-                                Text("· \(typeName)")
+                                Text(order.company.isEmpty ? typeName : "· \(typeName)")
                                     .font(.caption)
                                     .foregroundStyle(C.sub)
                                     .lineLimit(1)
                             }
                         }
+                    }
+                    if let overdueDays, overdueDays > 0 {
+                        StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
                     }
                     if !dateRange.isEmpty || !waitText.isEmpty || fileCount > 0 {
                         HStack(spacing: 8) {
@@ -542,18 +626,24 @@ struct DispatchScreen: View {
                                 Label("\(fileCount)", systemImage: "paperclip")
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(C.barAccent)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                         }
                     }
                 }
             }
-            Text(order.contents)
-                .font(.subheadline)
-                .foregroundStyle(C.bodyText)
-                .lineLimit(3)
-                .multilineTextAlignment(.leading)
-            Divider()
-            WorkOrderIssuerLine(label: "下发", info: issuer)
+            if !order.contents.isEmpty {
+                Text(order.contents)
+                    .font(.subheadline)
+                    .foregroundStyle(C.bodyText)
+                    .lineLimit(3)
+                    .multilineTextAlignment(.leading)
+            }
+            if !issuer.isEmpty {
+                Divider()
+                WorkOrderIssuerLine(label: "下发", info: issuer)
+            }
         }
         .opacity(isDeleting ? 0.55 : 1)
         .padding(14)
@@ -638,12 +728,13 @@ struct DispatchDetailScreen: View {
                             .frame(maxWidth: .infinity)
                             .padding()
                     } else if let error = store.detailError, store.steps.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(error).font(.footnote).foregroundColor(C.dangerRed)
-                            Button("重新加载") { Task { await store.loadDetail(orderId) } }
-                                .buttonStyle(.bordered)
-                        }
-                        .padding(14)
+                        EmptyHint(
+                            text: error,
+                            isError: true,
+                            actionTitle: "重新加载",
+                            action: { Task { await store.loadDetail(orderId) } }
+                        )
+                        .elevatedCard(cornerRadius: 14)
                     } else {
                         if let error = store.detailError {
                             Text(error).font(.footnote).foregroundColor(C.dangerRed)
@@ -660,7 +751,15 @@ struct DispatchDetailScreen: View {
         .task(id: orderId) {
             Task { await userDirectory.ensureLoaded() }
             if store.steps.isEmpty && store.detailRows.isEmpty {
-                await store.loadDetail(orderId)
+                let hit = store.restoreCachedDetail(orderId)
+                if !hit || !store.isDetailCacheFresh(orderId, maxAge: 60) {
+                    await store.loadDetail(orderId)
+                }
+            }
+        }
+        .onDisappear {
+            if !store.cachedAllImageItems.isEmpty {
+                AttachmentMediaCache.shared.cancelGalleryPrefetches(for: store.cachedAllImageItems)
             }
         }
         .background {
@@ -757,35 +856,38 @@ struct DispatchDetailScreen: View {
                     .font(.headline).foregroundColor(C.text)
                 Spacer()
                 if !resolvedStatus.isEmpty {
-                    StatusPill(text: resolvedStatus, color: resolvedStatus == "已完成" ? C.okGreen : (resolvedStatus == "已驳回" ? C.dangerRed : C.bar))
+                    StatusPill(text: resolvedStatus, color: resolvedStatus == "已完成" ? C.okGreen : (resolvedStatus == "已驳回" ? C.dangerRed : C.barAccent))
                 }
             }
 
-            VStack(spacing: 0) {
-                ForEach(nonEmptyFields.indices, id: \.self) { index in
-                    let (label, value) = nonEmptyFields[index]
-                    Group {
-                        if dynamicTypeSize.isAccessibilitySize {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(label).font(.caption).foregroundColor(C.sub)
-                                Text(value).font(.subheadline).foregroundColor(C.text)
+            if !nonEmptyFields.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(nonEmptyFields.indices, id: \.self) { index in
+                        let (label, value) = nonEmptyFields[index]
+                        Group {
+                            if dynamicTypeSize.isAccessibilitySize {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(label).font(.caption).foregroundColor(C.sub)
+                                    Text(value).font(.subheadline).foregroundColor(C.text)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            } else {
+                                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                    Text(label)
+                                        .foregroundColor(C.sub)
+                                        .frame(minWidth: 74, alignment: .leading)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    Text(value)
+                                        .foregroundColor(C.text)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .font(.subheadline)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        } else {
-                            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                Text(label)
-                                    .foregroundColor(C.sub)
-                                    .frame(width: 74, alignment: .leading)
-                                Text(value)
-                                    .foregroundColor(C.text)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .font(.subheadline)
                         }
-                    }
-                    .padding(.vertical, 9)
-                    if index < nonEmptyFields.count - 1 {
-                        Divider()
+                        .padding(.vertical, 9)
+                        if index < nonEmptyFields.count - 1 {
+                            Divider()
+                        }
                     }
                 }
             }
@@ -797,32 +899,16 @@ struct DispatchDetailScreen: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(C.doingBg))
+                .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(C.cardHairline, lineWidth: 0.6))
             }
         }
         .padding(14)
         .elevatedCard(cornerRadius: 14)
     }
 
-    private var allFlowImageItems: [RemoteAttachmentItem] {
-        var collected: [RemoteAttachmentItem] = []
-        for step in store.steps {
-            let stepTitle = step.taskName.isEmpty ? "流程附件" : step.taskName
-            for file in step.files where !file.filepath.isEmpty {
-                let item = RemoteAttachmentItem(
-                    source: .taskMaterial(path: file.filepath),
-                    filename: file.filename,
-                    subtitle: stepTitle
-                )
-                if item.isImage { collected.append(item) }
-            }
-        }
-        return RemoteAttachmentItem.deduplicatedImages(from: collected)
-    }
-
     private var timeline: some View {
-        let allImages = allFlowImageItems
-        let prefetchKey = allImages.map(\.cacheKey).joined(separator: ",")
+        let allImages = store.cachedAllImageItems
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("流程记录", systemImage: "clock.arrow.circlepath")
@@ -831,6 +917,9 @@ struct DispatchDetailScreen: View {
                 if allImages.count >= 2 {
                     Button {
                         Haptics.selection()
+                        if let first = allImages.first {
+                            AttachmentMediaCache.shared.prewarmFullImage(for: first)
+                        }
                         gallerySession = AttachmentGallerySession(items: allImages, initialIndex: 0)
                     } label: {
                         HStack(spacing: 4) {
@@ -840,9 +929,11 @@ struct DispatchDetailScreen: View {
                                 .font(.caption.weight(.medium))
                         }
                         .foregroundColor(C.barAccent)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(C.bar.opacity(0.11), in: Capsule())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(C.barAccent.opacity(0.14), in: Capsule())
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
                 }
@@ -852,31 +943,28 @@ struct DispatchDetailScreen: View {
                 Text("暂无流程记录").font(.subheadline).foregroundColor(C.sub)
             }
             ForEach(Array(store.steps.enumerated()), id: \.offset) { index, step in
-                let stepTitle = step.taskName.isEmpty ? "流程附件" : step.taskName
-                let stepImages: [RemoteAttachmentItem] = step.files.compactMap { file in
-                    guard !file.filepath.isEmpty else { return nil }
-                    let item = RemoteAttachmentItem(
-                        source: .taskMaterial(path: file.filepath),
-                        filename: file.filename,
-                        subtitle: stepTitle
-                    )
-                    return item.isImage ? item : nil
-                }
+                let stepKey = step.id.isEmpty ? "step-\(index)" : step.id
+                let stepImages = store.cachedStepImagesByStepID[stepKey] ?? []
                 let nonImageFiles: [(Int, FlowFileItem)] = step.files.enumerated().compactMap { idx, file in
                     if !file.filepath.isEmpty && RemoteAttachmentItem.isImageFile(filename: file.filename, path: file.filepath) {
                         return nil
                     }
                     return (idx, file)
                 }
+                let isLatest = index == store.steps.count - 1
                 HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: index == store.steps.count - 1 ? "circle.inset.filled" : "circle.fill")
-                        .font(.system(size: 10)).foregroundColor(C.blue)
-                        .padding(.top, 5).accessibilityHidden(true)
+                    Image(systemName: isLatest ? "circle.inset.filled" : "circle.fill")
+                        .font(.system(size: isLatest ? 12 : 9))
+                        .foregroundColor(isLatest ? C.barAccent : C.sub.opacity(0.65))
+                        .frame(width: 12)
+                        .padding(.top, isLatest ? 4 : 6)
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 6) {
                         Text(step.taskName.isEmpty ? "流程节点" : step.taskName)
                             .font(.subheadline.weight(.semibold))
+                            .foregroundColor(C.text)
                         if !step.record.isEmpty {
-                            Text(step.record).font(.subheadline).foregroundColor(C.sub)
+                            Text(step.record).font(.subheadline).foregroundColor(C.bodyText)
                         }
                         let time = WorkOrderIssuerInfo.cleanTimestamp(step.time)
                         let metadata = [step.userName, time].filter { !$0.isEmpty }.joined(separator: "  ")
@@ -899,17 +987,12 @@ struct DispatchDetailScreen: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if index < store.steps.count - 1 { Divider().padding(.leading, 20) }
+                if index < store.steps.count - 1 { Divider().padding(.leading, 22) }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .elevatedCard(cornerRadius: 14)
-        .task(id: prefetchKey) {
-            if !allImages.isEmpty {
-                AttachmentMediaCache.shared.prefetchImages(allImages)
-            }
-        }
     }
 
     private func attachmentRow(_ file: FlowFileItem, number: Int) -> some View {
@@ -926,16 +1009,21 @@ struct DispatchDetailScreen: View {
                 if downloading {
                     ProgressView().accessibilityLabel("正在下载")
                 } else if hasPath {
-                    Image(systemName: "chevron.right").accessibilityHidden(true)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
                 } else {
                     Text("缺少文件地址")
                 }
             }
-            .font(.footnote)
+            .font(.footnote.weight(.medium))
             .foregroundColor(hasPath ? C.barAccent : C.sub)
             .padding(.horizontal, 10)
+            .padding(.vertical, 10)
             .frame(minHeight: 44)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(C.cardBg))
+            .background(C.cardBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(C.cardHairline, lineWidth: 0.6))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -945,7 +1033,7 @@ struct DispatchDetailScreen: View {
     private func openAttachment(_ file: FlowFileItem) async {
         let item = RemoteAttachmentItem(source: .taskMaterial(path: file.filepath), filename: file.filename)
         if item.isImage {
-            let allImages = allFlowImageItems
+            let allImages = store.cachedAllImageItems
             gallerySession = AttachmentGallerySession.make(items: allImages, tapped: item)
                 ?? AttachmentGallerySession(items: [item], initialIndex: 0)
             return

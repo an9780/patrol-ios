@@ -102,7 +102,10 @@ enum CameraUserPreferences {
     }
 
     static var preferHardwareDecode: Bool {
-        get { UserDefaults.standard.bool(forKey: hwDecodeKey) }
+        get {
+            if UserDefaults.standard.object(forKey: hwDecodeKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: hwDecodeKey)
+        }
         set { UserDefaults.standard.set(newValue, forKey: hwDecodeKey) }
     }
 
@@ -400,7 +403,8 @@ private struct CameraRowThumbnail: View {
                 Image(uiImage: thumb)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 56, height: 38)
+                    .frame(width: 64, height: 36)
+                    .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -412,17 +416,17 @@ private struct CameraRowThumbnail: View {
                                 .font(.system(size: 8.5, weight: .bold))
                                 .foregroundStyle(.white)
                                 .padding(3)
-                                .background(Color.orange, in: Circle())
+                                .background(C.warnOrangeSolid, in: Circle())
                                 .padding(3)
                         }
                     }
             } else {
                 Image(systemName: isFavorite ? "star.circle.fill" : "video.fill")
                     .font(.subheadline)
-                    .foregroundStyle(isFavorite ? Color.orange : Color.accentColor)
-                    .frame(width: 56, height: 38)
+                    .foregroundStyle(isFavorite ? C.warnOrange : C.barAccent)
+                    .frame(width: 64, height: 36)
                     .background(
-                        (isFavorite ? Color.orange : Color.accentColor).opacity(0.10),
+                        (isFavorite ? C.warnOrange : C.barAccent).opacity(0.12),
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                     )
             }
@@ -456,10 +460,12 @@ final class CameraReachabilityStore: ObservableObject {
     @Published private(set) var totalProbeCount = 0
 
     private var entries: [String: Entry] = [:]
+    private var inconclusiveUntil: [String: Date] = [:]
     private var activeProbeTask: Task<Void, Never>?
     private var activeProbeToken = UUID()
     private let onlineTTL: TimeInterval = 6 * 60
     private let offlineTTL: TimeInterval = 5 * 60
+    private let inconclusiveTTL: TimeInterval = 90
 
     private init() {}
 
@@ -498,9 +504,9 @@ final class CameraReachabilityStore: ObservableObject {
         activeProbeTask?.cancel()
         activeProbeTask = nil
         activeProbeToken = UUID()
-        isProbing = false
-        probedCount = 0
-        totalProbeCount = 0
+        if isProbing { isProbing = false }
+        if probedCount != 0 { probedCount = 0 }
+        if totalProbeCount != 0 { totalProbeCount = 0 }
     }
 
     func clear() {
@@ -508,9 +514,10 @@ final class CameraReachabilityStore: ObservableObject {
         activeProbeTask = nil
         activeProbeToken = UUID()
         entries.removeAll()
-        isProbing = false
-        probedCount = 0
-        totalProbeCount = 0
+        inconclusiveUntil.removeAll()
+        if isProbing { isProbing = false }
+        if probedCount != 0 { probedCount = 0 }
+        if totalProbeCount != 0 { totalProbeCount = 0 }
         revision &+= 1
     }
 
@@ -534,6 +541,9 @@ final class CameraReachabilityStore: ObservableObject {
             if !force, let entry = entries[skey] {
                 let ttl = entry.isOnline ? onlineTTL : offlineTTL
                 if Date().timeIntervalSince(entry.updatedAt) < ttl { return false }
+            }
+            if !force, let coolUntil = inconclusiveUntil[skey], Date() < coolUntil {
+                return false
             }
             return true
         }
@@ -562,6 +572,11 @@ final class CameraReachabilityStore: ObservableObject {
         totalProbeCount = tasks.count
         activeProbeTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            // 短暂礼让 400ms：若用户进列表后直接点击收藏/常用摄像头，不与刚点的通道抢海康 NVR 会话
+            if !force {
+                do { try await Task.sleep(nanoseconds: 400_000_000) } catch { return }
+                guard !Task.isCancelled && self.activeProbeToken == token else { return }
+            }
             var pendingChanges = false
             var lastFlush = Date()
             var completed = 0
@@ -606,8 +621,15 @@ final class CameraReachabilityStore: ObservableObject {
                     if Task.isCancelled || self.activeProbeToken != token { break }
                     completed += 1
                     if let online, candidates.indices.contains(idx) {
+                        let skey = self.storageKey(for: candidates[idx])
+                        if !skey.isEmpty { self.inconclusiveUntil.removeValue(forKey: skey) }
                         if self.mark(candidates[idx], online: online, flushImmediately: false) {
                             pendingChanges = true
+                        }
+                    } else if candidates.indices.contains(idx) {
+                        let skey = self.storageKey(for: candidates[idx])
+                        if !skey.isEmpty {
+                            self.inconclusiveUntil[skey] = Date().addingTimeInterval(self.inconclusiveTTL)
                         }
                     }
                     // Batch UI re-sorts every ~1.2s (or on completion) to avoid rapid row-jumping jitter while browsing
@@ -627,7 +649,7 @@ final class CameraReachabilityStore: ObservableObject {
         }
     }
 
-    private static func probeSingle(code: String, liveFallback: URL?) async -> Bool? {
+    nonisolated private static func probeSingle(code: String, liveFallback: URL?) async -> Bool? {
         let rtspURL: URL
         if code.isEmpty {
             guard let liveFallback, CameraStreamAddress.isRTSP(liveFallback) else { return false }
@@ -636,7 +658,8 @@ final class CameraReachabilityStore: ObservableObject {
             do {
                 let response = try await Net.shared.queryJSON(
                     "SIPAIIS_Visual/work/camera/getCameraPreview.do",
-                    ["indexCode": code, "type": "hikvision", "previewType": "rtsp"]
+                    ["indexCode": code, "type": "hikvision", "previewType": "rtsp"],
+                    background: true
                 )
                 try Task.checkCancellation()
                 let address = try CameraStreamAddress.fromResponse(response, liveFallback: liveFallback)
@@ -785,11 +808,16 @@ struct VideoCatalogScreen: View {
     }
 
     @MainActor
+    private static var sharedCatalogCache: [String: (rows: [GenericRow], total: Int?, savedAt: Date)] = [:]
+
+    @MainActor
     static func clearSessionCaches() {
+        sharedCatalogCache.removeAll()
         CameraLiveURLPrefetcher.shared.clear()
         CameraReachabilityStore.shared.clear()
         CameraThumbnailCache.shared.clear()
         CameraVLCLogStore.shared.reset()
+        CameraVLCLogStore.shared.setCapturing(false)
     }
 
     private func toggleFavorite(_ camera: GenericRow) {
@@ -906,6 +934,8 @@ struct VideoCatalogScreen: View {
                                                     Text(onlineState ? "在线" : "离线")
                                                         .font(.caption2.weight(.semibold))
                                                 }
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
                                                 .foregroundStyle(onlineState ? C.okGreen : C.sub)
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 1.5)
@@ -913,6 +943,8 @@ struct VideoCatalogScreen: View {
                                             } else if reachability.isProbing {
                                                 Text("检测中")
                                                     .font(.caption2.weight(.medium))
+                                                    .lineLimit(1)
+                                                    .fixedSize(horizontal: true, vertical: false)
                                                     .foregroundStyle(.secondary)
                                                     .padding(.horizontal, 6)
                                                     .padding(.vertical, 1.5)
@@ -939,9 +971,17 @@ struct VideoCatalogScreen: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel(fav ? "取消收藏" : "收藏置顶")
 
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
+                            Button {
+                                openCamera(camera)
+                            } label: {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                                    .frame(width: 18, height: 44, alignment: .trailing)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityHidden(true)
                         }
                         .id(camera.id)
                         .onAppear {
@@ -956,6 +996,7 @@ struct VideoCatalogScreen: View {
                         VStack(alignment: .leading, spacing: 10) {
                             Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
                             Button("重试") { Task { await load(first: !lastFailedWasNextPage) } }
+                                .foregroundStyle(C.barAccent)
                         }
                     } else if visibleRows.isEmpty {
                         Label(
@@ -966,28 +1007,34 @@ struct VideoCatalogScreen: View {
                     }
                     if hasMore && !rows.isEmpty && !busy {
                         Button("加载更多") { Task { await load(first: false) } }
+                            .foregroundStyle(C.barAccent)
                     }
                 } header: {
                     if !rows.isEmpty {
                         HStack(spacing: 6) {
                             Text("监控点位")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             if reachability.isProbing {
                                 ProgressView()
                                     .scaleEffect(0.65)
                                     .frame(width: 14, height: 14)
                             }
-                            Spacer()
-                            if reachability.isProbing && reachability.totalProbeCount > 0 {
-                                Text("检测 \(reachability.probedCount)/\(reachability.totalProbeCount) · 在线 \(onlineCnt) · 离线 \(offlineCnt)")
-                                    .monospacedDigit()
-                            } else if onlineCnt > 0 || offlineCnt > 0 {
-                                Text("在线 \(onlineCnt) · 离线 \(offlineCnt)")
-                                    .monospacedDigit()
-                            } else if let totalCount, totalCount > rows.count {
-                                Text("已加载 \(rows.count) / 共 \(totalCount) 路").monospacedDigit()
-                            } else {
-                                Text("共 \(visibleRows.count) 路").monospacedDigit()
+                            Spacer(minLength: 4)
+                            Group {
+                                if reachability.isProbing && reachability.totalProbeCount > 0 {
+                                    Text("检测 \(reachability.probedCount)/\(reachability.totalProbeCount) · 在线 \(onlineCnt) · 离线 \(offlineCnt)")
+                                } else if onlineCnt > 0 || offlineCnt > 0 {
+                                    Text("在线 \(onlineCnt) · 离线 \(offlineCnt)")
+                                } else if let totalCount, totalCount > rows.count {
+                                    Text("已加载 \(rows.count) / 共 \(totalCount) 路")
+                                } else {
+                                    Text("共 \(visibleRows.count) 路")
+                                }
                             }
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
                             if !reachability.isProbing && !rows.isEmpty {
                                 Button {
                                     Haptics.selection()
@@ -995,10 +1042,12 @@ struct VideoCatalogScreen: View {
                                 } label: {
                                     Text("重测")
                                         .font(.caption2.weight(.semibold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundStyle(C.barAccent)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(C.bar.opacity(0.10), in: Capsule())
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2.5)
+                                        .background(C.barAccent.opacity(0.14), in: Capsule())
                                 }
                                 .buttonStyle(.plain)
                                 .textCase(nil)
@@ -1060,7 +1109,7 @@ struct VideoCatalogScreen: View {
         .onAppear {
             loadLocalPrefs()
             CameraThumbnailCache.shared.preload(cameras: rows)
-            if !rows.isEmpty && scenePhase == .active {
+            if !rows.isEmpty && scenePhase == .active && selectedCamera == nil && !showQuadWall {
                 reachability.probeCameras(rows, force: false)
             }
             CameraStreamPlayer.prewarm()
@@ -1132,8 +1181,8 @@ struct VideoCatalogScreen: View {
                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 3)
         }
         .background(C.bg)
     }
@@ -1155,6 +1204,7 @@ struct VideoCatalogScreen: View {
                             }
                             Text(node.name)
                                 .font(.caption.weight(isSelected ? .semibold : .regular))
+                                .lineLimit(1)
                         }
                         .foregroundStyle(isSelected ? .white : .primary)
                         .padding(.horizontal, 12)
@@ -1164,8 +1214,8 @@ struct VideoCatalogScreen: View {
                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
         }
         .padding(.bottom, 2)
         .background(C.bg)
@@ -1187,6 +1237,7 @@ struct VideoCatalogScreen: View {
     private var searchBar: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
             TextField("搜索摄像头", text: $query)
                 .submitLabel(.search)
@@ -1197,18 +1248,20 @@ struct VideoCatalogScreen: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 30, height: 34)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清除搜索")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.leading, 12)
+        .padding(.trailing, query.isEmpty ? 12 : 4)
+        .frame(height: 38)
         .adaptiveSearchField()
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
         .background(C.bg)
     }
 
@@ -1236,6 +1289,11 @@ struct VideoCatalogScreen: View {
             if let cached = catalogCache[cacheKey], !cached.isEmpty {
                 rows = cached
                 totalCount = totalCache[cacheKey]
+            } else if let sharedHit = Self.sharedCatalogCache[cacheKey], !sharedHit.rows.isEmpty {
+                rows = sharedHit.rows
+                totalCount = sharedHit.total
+                catalogCache[cacheKey] = sharedHit.rows
+                if let total = sharedHit.total { totalCache[cacheKey] = total }
             } else {
                 rows = []
                 totalCount = nil
@@ -1243,6 +1301,18 @@ struct VideoCatalogScreen: View {
             hasMore = false
         }
         let hasInstantCache = first && (!rows.isEmpty || (loadedUnit == unit && loadedQuery == search && error == nil))
+        if first && !forceProbe, let sharedHit = Self.sharedCatalogCache[cacheKey],
+           !sharedHit.rows.isEmpty, Date().timeIntervalSince(sharedHit.savedAt) < 45 {
+            loadedUnit = unit
+            loadedQuery = search
+            page = 1
+            if let total = sharedHit.total { hasMore = total > 0 && 30 < total }
+            CameraThumbnailCache.shared.preload(cameras: rows)
+            if scenePhase == .active && selectedCamera == nil && !showQuadWall {
+                reachability.probeCameras(rows, force: false)
+            }
+            return
+        }
         if !hasInstantCache { busy = true }
         do {
             let raw = try await Net.shared.query("SIPAIIS_Visual/work/camera/getStatusList.do",
@@ -1265,7 +1335,7 @@ struct VideoCatalogScreen: View {
             }
             rows = results
             CameraThumbnailCache.shared.preload(cameras: results)
-            if scenePhase == .active {
+            if scenePhase == .active && selectedCamera == nil && !showQuadWall {
                 reachability.probeCameras(results, force: forceProbe)
             }
             loadedUnit = unit
@@ -1274,6 +1344,13 @@ struct VideoCatalogScreen: View {
             let total = response["total"] != nil ? Net.int(response, "total") : nil
             totalCount = total
             if first {
+                Self.sharedCatalogCache[cacheKey] = (rows: results, total: total, savedAt: Date())
+                if Self.sharedCatalogCache.count > 12 {
+                    if let oldest = Self.sharedCatalogCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key,
+                       oldest != cacheKey {
+                        Self.sharedCatalogCache.removeValue(forKey: oldest)
+                    }
+                }
                 catalogCache[cacheKey] = results
                 if let total { totalCache[cacheKey] = total }
                 catalogCacheOrder.removeAll { $0 == cacheKey }
@@ -1323,7 +1400,9 @@ private struct StreamSession: Equatable {
 
 private final class CameraVLCLogStore: NSObject, VLCLibraryLogReceiverProtocol {
     static let shared = CameraVLCLogStore()
-    private static let vlcLogQueue = DispatchQueue(label: "com.patrol.checkin.vlc.logstore", qos: .utility)
+    private static let vlcLogQueue = DispatchQueue(label: "com.patrol.checkin.vlc.logstore", qos: .userInitiated)
+    private static let credRegex = try? NSRegularExpression(pattern: "(rtsps?://)([^/@\\s]+)@", options: [.caseInsensitive])
+    private static let tokenRegex = try? NSRegularExpression(pattern: "(openUrl/)([A-Za-z0-9_\\-=%]+)", options: [.caseInsensitive])
     private let lock = NSLock()
     private var installStarted = false
     private var installed = false
@@ -1395,12 +1474,15 @@ private final class CameraVLCLogStore: NSObject, VLCLibraryLogReceiverProtocol {
     }
 
     private static func redactSensitive(_ raw: String) -> String {
+        guard raw.contains("://") || raw.contains("openUrl") || raw.contains("OPENURL") else {
+            return raw
+        }
         var result = raw
-        if let credRegex = try? NSRegularExpression(pattern: "(rtsps?://)([^/@\\s]+)@", options: [.caseInsensitive]) {
+        if let credRegex {
             let range = NSRange(result.startIndex..., in: result)
             result = credRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1***@")
         }
-        if let tokenRegex = try? NSRegularExpression(pattern: "(openUrl/)([A-Za-z0-9_\\-=%]+)", options: [.caseInsensitive]) {
+        if let tokenRegex {
             let range = NSRange(result.startIndex..., in: result)
             result = tokenRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1***")
         }
@@ -1531,14 +1613,14 @@ private struct CameraMetricsBadge: View {
                 Text(text)
                     .font(.caption2.weight(.semibold))
                     .monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.92))
+                    .foregroundStyle(.white.opacity(0.95))
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .liquidGlassMedia(
                         in: Capsule(),
-                        tint: Color.black.opacity(0.26),
+                        tint: Color.black.opacity(0.38),
                         interactive: false,
-                        fallbackFill: Color.black.opacity(0.50)
+                        fallbackFill: Color.black.opacity(0.62)
                     )
             case .fullscreenInline:
                 Text(text)
@@ -1657,6 +1739,7 @@ private struct CameraFeedbackHUDOverlay: View {
     let isLongPressBoosting: Bool
     let boostLabel: String
     let isFullscreen: Bool
+    var fullscreenTopY: CGFloat = 68
     let portraitTopY: CGFloat
 
     var body: some View {
@@ -1709,7 +1792,7 @@ private struct CameraFeedbackHUDOverlay: View {
                 }
                 Spacer()
             }
-            .padding(.top, isFullscreen ? 54 : max(10, portraitTopY))
+            .padding(.top, isFullscreen ? fullscreenTopY : max(10, portraitTopY))
             .allowsHitTesting(false)
             .environment(\.colorScheme, .dark)
         }
@@ -1788,7 +1871,7 @@ private struct CameraReplayTimelineBar: View {
                         .frame(height: trackHeight)
 
                     Capsule()
-                        .fill(darkBackground ? Color.white : C.bar)
+                        .fill(darkBackground ? Color.white : C.barAccent)
                         .frame(width: max(trackHeight, filledWidth), height: trackHeight)
 
                     // 动检异动橙色刻度（便于一眼定位录像中的异动片段）
@@ -1802,7 +1885,7 @@ private struct CameraReplayTimelineBar: View {
                     }
 
                     Circle()
-                        .fill(darkBackground ? Color.white : C.bar)
+                        .fill(darkBackground ? Color.white : C.barAccent)
                         .frame(width: thumbSize, height: thumbSize)
                         .shadow(color: Color.black.opacity(darkBackground ? 0.45 : 0.18), radius: 3, y: 1)
                         .position(x: thumbX, y: midY)
@@ -1888,11 +1971,14 @@ private struct CameraReplayTimelineBar: View {
                     )
                 }
                 .font(.caption2.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(.white)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(Color.black.opacity(0.76), in: Capsule())
-                .offset(y: -30)
+                .background(Color.black.opacity(0.80), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
+                .offset(y: darkBackground ? -30 : -20)
                 .allowsHitTesting(false)
                 .transition(.opacity)
             }
@@ -1987,13 +2073,16 @@ private struct FullscreenCameraDrawer: View {
                             Button { searchQuery = "" } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.caption)
-                                    .foregroundStyle(.white.opacity(0.62))
+                                    .foregroundStyle(.white.opacity(0.65))
+                                    .frame(width: 30, height: 30)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("清除搜索")
                         }
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.leading, 10)
+                    .padding(.trailing, searchQuery.isEmpty ? 10 : 2)
                     .frame(height: 32)
                     .background(Color.white.opacity(0.12), in: Capsule())
                     .padding(.horizontal, 10)
@@ -2531,7 +2620,8 @@ struct CameraDetail: View {
                             isLongPressBoosting: isLongPressBoosting,
                             boostLabel: Self.speedLabel(controller.rate),
                             isFullscreen: isFullscreen,
-                            portraitTopY: slotRect.minY + 10
+                            fullscreenTopY: showHUD ? 68 : 18,
+                            portraitTopY: slotRect.minY + 46
                         )
                         .padding(.leading, landLeading)
                         .padding(.trailing, landTrailing)
@@ -2565,7 +2655,8 @@ struct CameraDetail: View {
                         isLongPressBoosting: isLongPressBoosting,
                         boostLabel: Self.speedLabel(controller.rate),
                         isFullscreen: isFullscreen,
-                        portraitTopY: slotRect.minY + 10
+                        fullscreenTopY: showHUD ? 68 : 18,
+                        portraitTopY: slotRect.minY + 46
                     )
                     .frame(width: screenGeo.size.width, height: screenGeo.size.height)
 
@@ -2717,11 +2808,12 @@ struct CameraDetail: View {
                     pendingInitialFullscreen = true
                     isRotatingStage = true
                     showHUD = true
-                    // Always allow modal/push presentation to settle ~220ms before calling requestGeometryUpdate
-                    try? await Task.sleep(nanoseconds: 220_000_000)
-                    guard !Task.isCancelled else { return }
-                    AppOrientationDelegate.enterLandscape()
-                    scheduleRotationHUDReveal(delayMs: 680)
+                    // 旋转过渡与取流起播并行执行，不再把起播阻塞在 220ms 动画等待之后
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 140_000_000)
+                        AppOrientationDelegate.enterLandscape()
+                        scheduleRotationHUDReveal(delayMs: 520)
+                    }
                 }
             }
             isCurrentFavorite = CameraUserPreferences.isFavorite(activeRow)
@@ -2954,7 +3046,7 @@ struct CameraDetail: View {
         let expectedToken = Net.shared.token
         deferredTransitionTask = Task { @MainActor in
             if wasFullscreen {
-                do { try await Task.sleep(nanoseconds: 360_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: 140_000_000) } catch { return }
             }
             guard !Task.isCancelled, !Net.shared.token.isEmpty, Net.shared.token == expectedToken else { return }
             if let closeAction {
@@ -2962,7 +3054,7 @@ struct CameraDetail: View {
             } else {
                 dismiss()
             }
-            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            do { try await Task.sleep(nanoseconds: 40_000_000) } catch { return }
             guard !Task.isCancelled, !Net.shared.token.isEmpty, Net.shared.token == expectedToken else { return }
             FloatingCameraPIPManager.shared.present(
                 camera: camRow,
@@ -2997,7 +3089,7 @@ struct CameraDetail: View {
     }
 
     private var fullscreenOverlayBottomClearance: CGFloat {
-        (mode == .replay && showHUD) ? 122 : 84
+        (mode == .replay && showHUD) ? 142 : 84
     }
 
     private func statusBannerView(_ text: String) -> some View {
@@ -3262,7 +3354,7 @@ struct CameraDetail: View {
                         }
                         Spacer()
                     }
-                    .padding(.top, isStageFullscreen ? 58 : 10)
+                    .padding(.top, isStageFullscreen ? (showHUD ? 58 : 14) : 10)
                     .padding(.leading, isStageFullscreen ? max(16, leadingInset) : 10)
                     Spacer()
                 }
@@ -3467,6 +3559,14 @@ struct CameraDetail: View {
                 }
             }
             .padding(10)
+            .background(
+                LinearGradient(
+                    colors: [Color.black.opacity(0.46), Color.black.opacity(0.0)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .allowsHitTesting(false)
+            )
             Spacer()
             AdaptiveGlassContainer(spacing: 10) {
                 HStack(spacing: 10) {
@@ -3511,9 +3611,9 @@ struct CameraDetail: View {
                     .frame(height: 40)
                     .liquidGlassMedia(
                         in: Capsule(),
-                        tint: Color.black.opacity(0.24),
+                        tint: Color.black.opacity(0.38),
                         interactive: false,
-                        fallbackFill: Color.black.opacity(0.46)
+                        fallbackFill: Color.black.opacity(0.62)
                     )
 
                     Spacer()
@@ -3527,9 +3627,9 @@ struct CameraDetail: View {
                             .frame(width: 40, height: 40)
                             .liquidGlassMedia(
                                 in: Circle(),
-                                tint: Color.black.opacity(0.24),
+                                tint: Color.black.opacity(0.38),
                                 interactive: true,
-                                fallbackFill: Color.black.opacity(0.46)
+                                fallbackFill: Color.black.opacity(0.62)
                             )
                     }
                     .buttonStyle(AdaptivePressButtonStyle())
@@ -3537,7 +3637,16 @@ struct CameraDetail: View {
                 }
             }
             .padding(.horizontal, 10)
+            .padding(.top, 12)
             .padding(.bottom, 10)
+            .background(
+                LinearGradient(
+                    colors: [Color.black.opacity(0.0), Color.black.opacity(0.56)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .allowsHitTesting(false)
+            )
         }
         .environment(\.colorScheme, .dark)
     }
@@ -3715,7 +3824,6 @@ struct CameraDetail: View {
                     .accessibilityLabel("退出全屏")
 
                     Group {
-                        let titleCap = min(240, max(120, fullWidth * 0.34))
                         if canSwitchCameras {
                             Button {
                                 Haptics.selection()
@@ -3724,12 +3832,12 @@ struct CameraDetail: View {
                                     showCameraDrawer = true
                                 }
                             } label: {
-                                fullscreenTitlePillContent(showChevron: true, maxTitleWidth: titleCap)
+                                fullscreenTitlePillContent(showChevron: true)
                             }
                             .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.96))
                             .accessibilityLabel("切换摄像头，当前 \(activeRow.title)")
                         } else {
-                            fullscreenTitlePillContent(showChevron: false, maxTitleWidth: titleCap)
+                            fullscreenTitlePillContent(showChevron: false)
                         }
                     }
 
@@ -3755,7 +3863,7 @@ struct CameraDetail: View {
                     }
 
                     // Keep top-right 100% clear so Hikvision camera OSD timestamp is never covered!
-                    Spacer()
+                    Spacer(minLength: 120)
                 }
             }
             .padding(.leading, max(16, leadingInset))
@@ -3816,7 +3924,7 @@ struct CameraDetail: View {
                                     jumpReplay(by: 15)
                                     scheduleHUDHide()
                                 }
-                                fullscreenSpeedCycleButton
+                                fullscreenSpeedCycleButton(buttonSize: btnSz)
                             }
                             hudButton(controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", label: controller.isMuted ? "取消静音" : "静音", iconSize: iconSz, frameSize: btnSz) {
                                 toggleMute()
@@ -3884,7 +3992,7 @@ struct CameraDetail: View {
                                 .accessibilityLabel("下一个摄像头")
 
                                 if mode == .live && !Self.isCameraUITest {
-                                    fullscreenTourCycleButton
+                                    fullscreenTourCycleButton(buttonSize: btnSz)
                                 }
                             }
                             .padding(.horizontal, compact ? 5 : 7)
@@ -3949,7 +4057,7 @@ struct CameraDetail: View {
         }
     }
 
-    private func fullscreenTitlePillContent(showChevron: Bool, maxTitleWidth: CGFloat = 220) -> some View {
+    private func fullscreenTitlePillContent(showChevron: Bool) -> some View {
         HStack(spacing: 8) {
             HStack(spacing: 5) {
                 Text(activeRow.title)
@@ -3957,7 +4065,6 @@ struct CameraDetail: View {
                     .foregroundStyle(.white)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .frame(maxWidth: maxTitleWidth, alignment: .leading)
                 if showChevron {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 12, weight: .semibold))
@@ -3980,9 +4087,9 @@ struct CameraDetail: View {
         .frame(height: 40)
         .liquidGlassMedia(
             in: Capsule(),
-            tint: Color.black.opacity(0.24),
+            tint: Color.black.opacity(0.32),
             interactive: showChevron,
-            fallbackFill: Color.black.opacity(0.46)
+            fallbackFill: Color.black.opacity(0.56)
         )
         .contentShape(Capsule())
     }
@@ -4031,10 +4138,10 @@ struct CameraDetail: View {
                     .font(.system(size: 8.5, weight: .semibold))
                     .opacity(0.75)
             }
-            .foregroundStyle(lightText ? .white : C.bar)
+            .foregroundStyle(lightText ? .white : C.barAccent)
             .padding(.horizontal, 9)
             .padding(.vertical, 6)
-            .background(lightText ? Color.white.opacity(0.20) : C.bar.opacity(0.12), in: Capsule())
+            .background(lightText ? Color.white.opacity(0.20) : C.barAccent.opacity(0.14), in: Capsule())
         }
     }
 
@@ -4042,7 +4149,7 @@ struct CameraDetail: View {
         rate == floor(rate) ? "\(Int(rate))×" : String(format: "%.1f×", rate)
     }
 
-    private var fullscreenSpeedCycleButton: some View {
+    private func fullscreenSpeedCycleButton(buttonSize: CGFloat = 36) -> some View {
         let displayRate = activeReplayDisplayRate
         return Button {
             Haptics.selection()
@@ -4060,14 +4167,16 @@ struct CameraDetail: View {
                 .monospacedDigit()
                 .foregroundStyle(.white)
                 .padding(.horizontal, 9)
-                .padding(.vertical, 5)
+                .frame(minHeight: max(28, buttonSize - 6))
                 .background(Color.white.opacity(0.22), in: Capsule())
+                .frame(minHeight: buttonSize)
+                .contentShape(Capsule())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.90))
         .accessibilityLabel("切换回放倍速")
     }
 
-    private var fullscreenTourCycleButton: some View {
+    private func fullscreenTourCycleButton(buttonSize: CGFloat = 38) -> some View {
         Button {
             let options: [Int?] = [nil, 15, 30, 60]
             let idx = options.firstIndex(of: tourIntervalSeconds) ?? 0
@@ -4081,7 +4190,7 @@ struct CameraDetail: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: tourIntervalSeconds != nil ? "play.rectangle.on.rectangle.fill" : "play.rectangle.on.rectangle")
-                    .font(.system(size: 16.5, weight: .semibold))
+                    .font(.system(size: buttonSize < 36 ? 15 : 16.5, weight: .semibold))
                 if tourIntervalSeconds != nil {
                     CameraTourCountdownLabel(telemetry: controller.telemetry, prefix: "", suffix: "s")
                         .font(.caption.weight(.semibold).monospacedDigit())
@@ -4089,7 +4198,7 @@ struct CameraDetail: View {
             }
             .foregroundStyle(tourIntervalSeconds != nil ? Color.cyan : .white)
             .padding(.horizontal, tourIntervalSeconds != nil ? 8 : 0)
-            .frame(minWidth: 38, minHeight: 38)
+            .frame(minWidth: buttonSize, minHeight: buttonSize)
             .contentShape(Capsule())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.90))
@@ -4210,10 +4319,10 @@ struct CameraDetail: View {
                     Button { stepCamera(by: -1) } label: {
                         Label("上一路", systemImage: "chevron.left")
                             .font(.footnote.weight(.medium))
-                            .frame(maxWidth: .infinity, minHeight: 34)
+                            .frame(maxWidth: .infinity, minHeight: 32)
                     }
                     .buttonStyle(.bordered)
-                    .tint(C.bar)
+                    .tint(C.barAccent)
 
                     if mode == .live && !Self.isCameraUITest {
                         tourMenu(compactDark: false, indexText: "\(idx + 1)/\(cameras.count)")
@@ -4222,7 +4331,7 @@ struct CameraDetail: View {
                             .font(.caption.weight(.semibold))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
-                            .frame(minWidth: 46)
+                            .frame(minWidth: 46, minHeight: 40)
                     }
 
                     Button { stepCamera(by: 1) } label: {
@@ -4231,17 +4340,17 @@ struct CameraDetail: View {
                             Image(systemName: "chevron.right")
                         }
                         .font(.footnote.weight(.medium))
-                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .frame(maxWidth: .infinity, minHeight: 32)
                     }
                     .buttonStyle(.bordered)
-                    .tint(C.bar)
+                    .tint(C.barAccent)
                 }
             }
 
             if playing || isSeekingReplay {
                 HStack(spacing: 12) {
                     HStack(spacing: 6) {
-                        Circle().fill((isSeekingReplay && !playing) ? C.bar : (controller.isPaused ? .orange : .green)).frame(width: 7, height: 7)
+                        Circle().fill((isSeekingReplay && !playing) ? C.barAccent : (controller.isPaused ? .orange : .green)).frame(width: 7, height: 7)
                         Text((isSeekingReplay && !playing) ? "正在跳转…" : (controller.isPaused ? "已暂停" : "正在播放"))
                             .font(.footnote)
                             .foregroundStyle(.secondary)
@@ -4257,13 +4366,14 @@ struct CameraDetail: View {
                         startPlayback(anchor: replayResumeAnchor)
                     }
                         .font(.footnote)
+                        .foregroundStyle(C.barAccent)
                         .accessibilityIdentifier("camera-start")
                     Button("停止播放") {
                         stopAutoTour(silent: true)
                         reset()
                     }
                         .font(.footnote)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(C.dangerRed)
                 }
 
                 if mode == .replay {
@@ -4278,7 +4388,7 @@ struct CameraDetail: View {
                                     .minimumScaleFactor(0.85)
                             }
                             .buttonStyle(.bordered)
-                            .tint(C.bar)
+                            .tint(C.barAccent)
                             .controlSize(.small)
                             Button { togglePlayPause() } label: {
                                 Label(controller.isPaused ? "继续" : "暂停",
@@ -4288,7 +4398,7 @@ struct CameraDetail: View {
                                     .minimumScaleFactor(0.85)
                             }
                             .buttonStyle(.bordered)
-                            .tint(C.bar)
+                            .tint(C.barAccent)
                             .controlSize(.small)
                             Button { jumpReplay(by: 15) } label: {
                                 Label("+15s", systemImage: "goforward.15")
@@ -4297,7 +4407,7 @@ struct CameraDetail: View {
                                     .minimumScaleFactor(0.85)
                             }
                             .buttonStyle(.bordered)
-                            .tint(C.bar)
+                            .tint(C.barAccent)
                             .controlSize(.small)
                             Spacer(minLength: 4)
                             speedMenu(lightText: false)
@@ -4317,7 +4427,7 @@ struct CameraDetail: View {
                                 .lineLimit(1)
                         }
                         .buttonStyle(.bordered)
-                        .tint(C.bar)
+                        .tint(C.barAccent)
                         .controlSize(.small)
                         Button { startPlayback(anchor: start) } label: {
                             Label("重播本段", systemImage: "arrow.counterclockwise")
@@ -4372,6 +4482,7 @@ struct CameraDetail: View {
                     if let url = lastStreamURL, let vlcURL = externalVLCURL(for: url) {
                         Button("用外部 VLC 打开") { openURL(vlcURL) }
                             .buttonStyle(.bordered)
+                            .tint(C.barAccent)
                     }
                 }
             }
@@ -4419,7 +4530,7 @@ struct CameraDetail: View {
             quickToolButton(
                 icon: "camera.fill",
                 title: "截屏",
-                tint: C.bar,
+                tint: C.barAccent,
                 active: false,
                 disabled: !playing
             ) {
@@ -4482,7 +4593,7 @@ struct CameraDetail: View {
                 quickToolButton(
                     icon: "clock.arrow.circlepath",
                     title: "回到实时",
-                    tint: C.bar,
+                    tint: C.barAccent,
                     active: false,
                     disabled: false
                 ) {
@@ -4972,7 +5083,7 @@ struct CameraDetail: View {
                         Text("前一天")
                             .font(.caption.weight(.medium))
                     }
-                    .foregroundStyle(canStepReplayDayBackward ? C.bar : C.sub.opacity(0.45))
+                    .foregroundStyle(canStepReplayDayBackward ? C.barAccent : C.sub.opacity(0.45))
                     .padding(.horizontal, 10)
                     .frame(minHeight: 32)
                     .contentShape(Rectangle())
@@ -4998,7 +5109,7 @@ struct CameraDetail: View {
                         Image(systemName: "chevron.right")
                             .font(.caption2.weight(.semibold))
                     }
-                    .foregroundStyle(canStepReplayDayForward ? C.bar : C.sub.opacity(0.45))
+                    .foregroundStyle(canStepReplayDayForward ? C.barAccent : C.sub.opacity(0.45))
                     .padding(.horizontal, 10)
                     .frame(minHeight: 32)
                     .contentShape(Rectangle())
@@ -5048,7 +5159,7 @@ struct CameraDetail: View {
         } label: {
             Text(title)
                 .font(.caption.weight(isSelected ? .semibold : .medium))
-                .foregroundStyle(isFuture ? C.sub.opacity(0.45) : (isSelected ? .white : C.bar))
+                .foregroundStyle(isFuture ? C.sub.opacity(0.45) : (isSelected ? .white : C.barAccent))
                 .padding(.horizontal, 11)
                 .padding(.vertical, 7)
                 .liquidGlassChip(selected: isSelected)
@@ -5105,7 +5216,7 @@ struct CameraDetail: View {
         Button(action: action) {
             Text(title)
                 .font(.caption.weight(selected ? .semibold : .medium))
-                .foregroundStyle(selected ? .white : C.bar)
+                .foregroundStyle(selected ? .white : C.barAccent)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 7)
                 .liquidGlassChip(selected: selected)
@@ -5329,9 +5440,9 @@ struct CameraDetail: View {
                             .font(.caption.weight(.semibold).monospacedDigit())
                     }
                 }
-                .foregroundStyle(tourIntervalSeconds != nil ? .white : C.bar)
+                .foregroundStyle(tourIntervalSeconds != nil ? .white : C.barAccent)
                 .padding(.horizontal, 10)
-                .frame(minHeight: 34)
+                .frame(minHeight: 40)
                 .liquidGlassChip(selected: tourIntervalSeconds != nil)
             }
         }
@@ -5762,6 +5873,7 @@ struct CameraDetail: View {
             transitionPoster = nil
         }
         UIApplication.shared.isIdleTimerDisabled = false
+        CameraVLCLogStore.shared.setCapturing(false)
         CameraAudioSessionCoordinator.shared.unregister(token: audioToken)
         controller.stopPlaybackImmediately()
         request = nil
@@ -6594,7 +6706,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, VLCMediaPlayerDelegate {
-        private static let setupQueue = DispatchQueue(label: "com.patrol.checkin.camera-player.setup", qos: .userInitiated)
+        private static let setupQueue = DispatchQueue(label: "com.patrol.checkin.camera-player.setup", qos: .userInitiated, attributes: .concurrent)
         private static let stopQueue = DispatchQueue(label: "com.patrol.checkin.camera-player.stop", qos: .userInitiated, attributes: .concurrent)
         private static let snapshotPollQueue = DispatchQueue(label: "com.patrol.checkin.camera-player.snappoll", qos: .utility)
 
@@ -7571,9 +7683,9 @@ private struct QuadCameraWallScreen: View {
                     if isRotating && !wallDismissing {
                         rotateGuardTask?.cancel()
                         rotateGuardTask = Task { @MainActor in
-                            do { try await Task.sleep(nanoseconds: 240_000_000) } catch { return }
+                            do { try await Task.sleep(nanoseconds: 80_000_000) } catch { return }
                             pendingInitialLandscape = false
-                            withAnimation(.easeOut(duration: 0.16)) {
+                            withAnimation(.easeOut(duration: 0.12)) {
                                 isRotating = false
                             }
                             scheduleHUDHideIfNeeded()
@@ -7601,12 +7713,12 @@ private struct QuadCameraWallScreen: View {
                     rotateGuardTask?.cancel()
                     rotateGuardTask = Task { @MainActor in
                         // Allow fullScreenCover transition to settle before requesting landscape geometry
-                        do { try await Task.sleep(nanoseconds: 60_000_000) } catch { return }
+                        do { try await Task.sleep(nanoseconds: 20_000_000) } catch { return }
                         guard !wallDismissing else { return }
                         if !latestWindowLandscape {
                             AppOrientationDelegate.enterLandscape()
                         }
-                        do { try await Task.sleep(nanoseconds: 680_000_000) } catch { return }
+                        do { try await Task.sleep(nanoseconds: 360_000_000) } catch { return }
                         guard !wallDismissing else { return }
                         isLandscape = latestWindowLandscape
                         if !latestWindowLandscape {
@@ -7775,7 +7887,7 @@ private struct QuadCameraWallScreen: View {
     // MARK: 横屏底部居中自动隐藏悬浮液态玻璃控制坞（绝不遮挡顶排镜头标题与右上角海康时钟）
 
     private func landscapeFloatingHUD(availableWidth: CGFloat) -> some View {
-        let compact = availableWidth < 680
+        let compact = availableWidth < 760
         let hPad: CGFloat = compact ? 8 : 11
         let fontSz: CGFloat = compact ? 12 : 13
         let barH: CGFloat = compact ? 36 : 38
@@ -8051,7 +8163,8 @@ private struct QuadCameraWallScreen: View {
                 deckActionButton(
                     icon: activeUnmuted ? "speaker.wave.2.fill" : "speaker.slash.fill",
                     title: activeUnmuted ? "声音开" : "静音",
-                    active: activeUnmuted
+                    active: activeUnmuted,
+                    disabled: activeCam == nil
                 ) {
                     guard activeCam != nil else { return }
                     Haptics.selection()
@@ -8061,7 +8174,8 @@ private struct QuadCameraWallScreen: View {
                 deckActionButton(
                     icon: expandedSlot == activeIdx ? "square.grid.2x2" : "arrow.up.left.and.arrow.down.right",
                     title: expandedSlot == activeIdx ? "四分屏" : "放大单看",
-                    active: expandedSlot == activeIdx
+                    active: expandedSlot == activeIdx,
+                    disabled: activeCam == nil
                 ) {
                     guard activeCam != nil else { return }
                     Haptics.selection()
@@ -8073,7 +8187,8 @@ private struct QuadCameraWallScreen: View {
                 deckActionButton(
                     icon: activeZoomed ? "minus.magnifyingglass" : "plus.magnifyingglass",
                     title: activeZoomed ? "缩放中" : "画面缩放",
-                    active: activeZoomed
+                    active: activeZoomed,
+                    disabled: activeCam == nil
                 ) {
                     guard activeCam != nil else { return }
                     Haptics.selection()
@@ -8116,8 +8231,9 @@ private struct QuadCameraWallScreen: View {
                             Image(systemName: "chevron.left")
                                 .font(.caption2.weight(.bold))
                                 .foregroundStyle(.white)
-                                .frame(width: 28, height: 26)
+                                .frame(width: 32, height: 32)
                                 .background(Color.white.opacity(0.12), in: Circle())
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("上一组四路")
@@ -8134,8 +8250,9 @@ private struct QuadCameraWallScreen: View {
                             Image(systemName: "chevron.right")
                                 .font(.caption2.weight(.bold))
                                 .foregroundStyle(.white)
-                                .frame(width: 28, height: 26)
+                                .frame(width: 32, height: 32)
                                 .background(Color.white.opacity(0.12), in: Circle())
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("下一组四路")
@@ -8188,13 +8305,13 @@ private struct QuadCameraWallScreen: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 10)
                             .background(
-                                assignedSlot == (activeIdx + 1) ? C.bar.opacity(0.24) : Color.white.opacity(0.06),
+                                assignedSlot == (activeIdx + 1) ? C.barAccent.opacity(0.22) : Color.white.opacity(0.06),
                                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                                     .strokeBorder(
-                                        assignedSlot == (activeIdx + 1) ? C.bar.opacity(0.75) : Color.clear,
+                                        assignedSlot == (activeIdx + 1) ? C.barAccent.opacity(0.78) : Color.clear,
                                         lineWidth: 0.9
                                     )
                             )
@@ -8209,7 +8326,7 @@ private struct QuadCameraWallScreen: View {
         .background(Color(hex: 0x0E1015).ignoresSafeArea(edges: .bottom))
     }
 
-    private func deckActionButton(icon: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func deckActionButton(icon: String, title: String, active: Bool, disabled: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: icon)
@@ -8223,8 +8340,10 @@ private struct QuadCameraWallScreen: View {
             .padding(.vertical, 8)
             .background(active ? C.bar.opacity(0.85) : Color.white.opacity(0.10),
                         in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .opacity(disabled ? 0.38 : 1.0)
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+        .disabled(disabled)
     }
 
     private func syncQuadAudioSession() {
@@ -8356,13 +8475,16 @@ private struct QuadCameraWallScreen: View {
                         Button { pickerQuery = "" } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.caption)
-                                .foregroundStyle(.white.opacity(0.6))
+                                .foregroundStyle(.white.opacity(0.65))
+                                .frame(width: 30, height: 30)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("清除搜索")
                     }
                 }
-                .padding(.horizontal, 10)
+                .padding(.leading, 10)
+                .padding(.trailing, pickerQuery.isEmpty ? 10 : 2)
                 .frame(height: 32)
                 .background(Color.white.opacity(0.12), in: Capsule())
                 .padding(.horizontal, 12)
@@ -8437,14 +8559,18 @@ private struct QuadCameraWallScreen: View {
                         .disableAutocorrection(true)
                     if !pickerQuery.isEmpty {
                         Button { pickerQuery = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 30, height: 34)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("清除搜索")
                     }
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 36)
+                .padding(.leading, 12)
+                .padding(.trailing, pickerQuery.isEmpty ? 12 : 4)
+                .frame(height: 38)
                 .adaptiveSearchField()
                 .padding(12)
 
@@ -8487,7 +8613,7 @@ private struct QuadCameraWallScreen: View {
                                     .background((onlineState ? C.okGreen : C.sub).opacity(0.12), in: Capsule())
                             }
                             if slots[slotIndex]?.id == cam.id {
-                                Image(systemName: "checkmark").foregroundStyle(C.bar)
+                                Image(systemName: "checkmark").foregroundStyle(C.barAccent)
                             }
                         }
                         .contentShape(Rectangle())
@@ -8766,20 +8892,21 @@ private struct QuadSlotTileView: View {
                     .background(Color.black.opacity(0.52), in: Capsule())
                     .allowsHitTesting(false)
                 case .failed(let msg):
-                    VStack(spacing: 6) {
+                    let tinyTile = !wideLayout && !isExpanded
+                    VStack(spacing: tinyTile ? 4 : 6) {
                         Text(msg)
-                            .font(.system(size: isExpanded ? 12.5 : 10.5))
-                            .foregroundStyle(.white.opacity(0.90))
-                            .lineLimit(2)
+                            .font(.system(size: isExpanded ? 12.5 : (tinyTile ? 10 : 10.5)))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .lineLimit(tinyTile ? 1 : 2)
                             .multilineTextAlignment(.center)
-                            .padding(.horizontal, 8)
-                        HStack(spacing: 8) {
+                            .padding(.horizontal, 6)
+                        HStack(spacing: tinyTile ? 6 : 8) {
                             Button(action: onRetry) {
                                 Text("重试")
-                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .font(.system(size: tinyTile ? 10.5 : 11.5, weight: .semibold))
                                     .foregroundStyle(.white)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, tinyTile ? 10 : 12)
+                                    .padding(.vertical, tinyTile ? 4 : 6)
                                     .background(C.bar, in: Capsule())
                                     .contentShape(Capsule())
                             }
@@ -8787,20 +8914,20 @@ private struct QuadSlotTileView: View {
 
                             Button(action: onPickCamera) {
                                 Text("换镜头")
-                                    .font(.system(size: 11.5, weight: .medium))
+                                    .font(.system(size: tinyTile ? 10.5 : 11.5, weight: .medium))
                                     .foregroundStyle(.white)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, tinyTile ? 10 : 12)
+                                    .padding(.vertical, tinyTile ? 4 : 6)
                                     .background(Color.white.opacity(0.22), in: Capsule())
                                     .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(8)
-                    .background(Color.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(tinyTile ? 6 : 8)
+                    .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .padding(.horizontal, 6)
-                    .padding(.top, 26)
+                    .padding(.top, tinyTile ? 14 : 20)
                 case .playing, .empty:
                     EmptyView()
                 }
@@ -8822,9 +8949,9 @@ private struct QuadSlotTileView: View {
                             }
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3.5)
-                            .background(Color.black.opacity(showControls ? 0.56 : 0.34), in: Capsule())
+                            .background(Color.black.opacity(showControls ? 0.58 : 0.44), in: Capsule())
 
-                            if showControls, case let .playing(res, rate) = model.status {
+                            if showControls && (wideLayout || isExpanded), case let .playing(res, rate) = model.status {
                                 let info = [res, rate].filter { !$0.isEmpty }.joined(separator: " · ")
                                 if !info.isEmpty {
                                     Text(info)
@@ -8871,37 +8998,22 @@ private struct QuadSlotTileView: View {
 
                     Spacer(minLength: 0)
 
-                    if model.zoomScale > 1.05 || (showControls && isExpanded && !wideLayout) {
+                    if model.zoomScale > 1.05 {
                         HStack(spacing: 6) {
                             Spacer()
-                            if model.zoomScale > 1.05 {
-                                Button {
-                                    Haptics.selection()
-                                    model.resetZoomHandler?()
-                                } label: {
-                                    Text(String(format: "%.1f× 还原", model.zoomScale))
-                                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(C.bar.opacity(0.88), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("还原画面缩放")
+                            Button {
+                                Haptics.selection()
+                                model.resetZoomHandler?()
+                            } label: {
+                                Text(String(format: "%.1f× 还原", model.zoomScale))
+                                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(C.bar.opacity(0.88), in: Capsule())
                             }
-                            if showControls && isExpanded && !wideLayout {
-                                Button {
-                                    onOpenDetail(camera)
-                                } label: {
-                                    Label("回放 / 详情", systemImage: "clock.arrow.circlepath")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .liquidGlassMedia(in: Capsule(), tint: C.bar.opacity(0.45), interactive: true, fallbackFill: C.bar.opacity(0.78))
-                                }
-                                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
-                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("还原画面缩放")
                         }
                         .padding(.leading, (wideLayout && (isExpanded || index % 2 == 0)) ? max(10, safeInsets.leading) : 6)
                         .padding(.trailing, (wideLayout && (isExpanded || index % 2 == 1)) ? max(10, safeInsets.trailing) : 6)
@@ -8913,10 +9025,16 @@ private struct QuadSlotTileView: View {
         }
         .clipped()
         .overlay {
-            if isFocused && !isExpanded && (showControls || !wideLayout) {
-                Rectangle()
-                    .strokeBorder(C.bar.opacity(0.92), lineWidth: 1.8)
-                    .allowsHitTesting(false)
+            if !isExpanded {
+                if isFocused && (showControls || !wideLayout) {
+                    Rectangle()
+                        .strokeBorder(C.barAccent.opacity(0.95), lineWidth: 1.8)
+                        .allowsHitTesting(false)
+                } else {
+                    Rectangle()
+                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
             }
         }
         .onChange(of: zoomCycleToken) { _ in
@@ -9103,7 +9221,7 @@ private struct QuadSlotPlayerContainer: View {
                     } catch {
                         lastErr = error
                         if attempt < 2 && !(error is CancellationError) {
-                            try? await Task.sleep(nanoseconds: 850_000_000)
+                            try? await Task.sleep(nanoseconds: 250_000_000)
                             try Task.checkCancellation()
                             continue
                         }

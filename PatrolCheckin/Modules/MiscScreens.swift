@@ -63,11 +63,13 @@ struct ChangePasswordScreen: View {
                         } label: {
                             Image(systemName: showPasswords ? "eye.slash" : "eye")
                                 .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(C.sub)
                                 .frame(width: 44, height: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .padding(.vertical, -8)
+                        .padding(.trailing, -8)
                         .accessibilityLabel(showPasswords ? "隐藏密码" : "显示密码")
                     }
                 }
@@ -85,6 +87,8 @@ struct ChangePasswordScreen: View {
                                         .font(.system(size: 10, weight: .semibold))
                                     Text(item.label)
                                         .font(.caption2.weight(.medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
                                 .foregroundColor(item.met ? C.okGreen : C.sub)
                                 .padding(.horizontal, 8)
@@ -108,7 +112,7 @@ struct ChangePasswordScreen: View {
             .disabled(busy)
             .hideScrollBackground()
             .background(C.bg)
-            .softScrollEdges(.bottom)
+            .softScrollEdges(.vertical)
             .dismissKeyboardOnDrag()
             .onChange(of: oldPwd) { _ in if message != nil && !ok { message = nil } }
             .onChange(of: newPwd) { _ in if message != nil && !ok { message = nil } }
@@ -270,6 +274,7 @@ struct ChangePasswordScreen: View {
 struct AboutScreen: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "运营管理"
     private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
 
@@ -357,8 +362,9 @@ struct AboutScreen: View {
                         Text("核心功能")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
+                        let colCount = dynamicTypeSize >= .xxLarge ? 1 : (verticalSizeClass == .compact ? 3 : 2)
                         LazyVGrid(
-                            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                            columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: colCount),
                             spacing: 10
                         ) {
                             ForEach(features) { item in
@@ -372,13 +378,14 @@ struct AboutScreen: View {
                                         Text(item.detail)
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
-                                            .lineLimit(1)
+                                            .lineLimit(2)
                                             .minimumScaleFactor(0.85)
                                     }
                                     Spacer(minLength: 0)
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 9)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                                 .background(C.cardBg.opacity(0.75), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                             }
                         }
@@ -390,7 +397,7 @@ struct AboutScreen: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
                 .padding(.bottom, 24)
-                .frame(maxWidth: 540)
+                .frame(maxWidth: verticalSizeClass == .compact ? 680 : 540)
                 .frame(maxWidth: .infinity)
             }
             .softScrollEdges(.vertical)
@@ -492,14 +499,44 @@ enum KnowledgeOfflineCache {
         return decoded
     }
 
+    private static var cachedFavoritesNamespace: String?
+    private static var cachedFavoritesList: [CachedDoc]?
+    private static var cachedFavoriteIDSet: Set<String>?
+
+    static func clearMemory() {
+        cachedFavoritesNamespace = nil
+        cachedFavoritesList = nil
+        cachedFavoriteIDSet = nil
+    }
+
     static func favoriteDocs(defaults: UserDefaults = .standard) -> [CachedDoc] {
-        guard let data = defaults.data(forKey: favoritesKey()),
-              let decoded = try? JSONDecoder().decode([CachedDoc].self, from: data) else { return [] }
+        let isStd = (defaults === UserDefaults.standard)
+        let ns = namespace
+        if isStd, cachedFavoritesNamespace == ns, let cached = cachedFavoritesList {
+            return cached
+        }
+        let decoded: [CachedDoc]
+        if let data = defaults.data(forKey: favoritesKey()),
+           let list = try? JSONDecoder().decode([CachedDoc].self, from: data) {
+            decoded = list
+        } else {
+            decoded = []
+        }
+        if isStd {
+            cachedFavoritesNamespace = ns
+            cachedFavoritesList = decoded
+            cachedFavoriteIDSet = Set(decoded.map(\.id))
+        }
         return decoded
     }
 
     static func favoriteDocIDs(defaults: UserDefaults = .standard) -> Set<String> {
-        Set(favoriteDocs(defaults: defaults).map(\.id))
+        let isStd = (defaults === UserDefaults.standard)
+        let ns = namespace
+        if isStd, cachedFavoritesNamespace == ns, let cachedIDs = cachedFavoriteIDSet {
+            return cachedIDs
+        }
+        return Set(favoriteDocs(defaults: defaults).map(\.id))
     }
 
     static func isFavorite(docId: String, defaults: UserDefaults = .standard) -> Bool {
@@ -531,6 +568,11 @@ enum KnowledgeOfflineCache {
                 }
             }
         }
+        if defaults === UserDefaults.standard {
+            cachedFavoritesNamespace = namespace
+            cachedFavoritesList = list
+            cachedFavoriteIDSet = Set(list.map(\.id))
+        }
         if let data = try? JSONEncoder().encode(list) {
             defaults.set(data, forKey: favoritesKey())
         }
@@ -540,6 +582,9 @@ enum KnowledgeOfflineCache {
     static func clear(forServer server: String, userID: String, defaults: UserDefaults = .standard) {
         let uid = PlantReadingValue.clean(userID)
         let ns = "\(server)|\(uid)"
+        if defaults === UserDefaults.standard && cachedFavoritesNamespace == ns {
+            clearMemory()
+        }
         let prefixes = [
             "com.patrol.checkin.kb.tree.v1.\(ns)",
             "com.patrol.checkin.kb.docs.v1.\(ns).",
@@ -605,8 +650,12 @@ struct KnowledgeTreeScreen: View {
                             Button {
                                 selectedType = CategoryNode(id: "", name: "全部文档", depth: 0, childCount: 0)
                             } label: {
-                                HStack {
-                                    Label("全部文档", systemImage: "doc.text.magnifyingglass")
+                                HStack(spacing: 10) {
+                                    Image(systemName: "doc.text.magnifyingglass")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(C.barAccent)
+                                        .frame(width: 20, alignment: .center)
+                                    Text("全部文档")
                                         .foregroundStyle(.primary)
                                     Spacer()
                                     Image(systemName: "chevron.right")
@@ -632,6 +681,7 @@ struct KnowledgeTreeScreen: View {
                                         Image(systemName: t.depth == 0 ? "folder.fill" : "folder")
                                             .font(.subheadline)
                                             .foregroundStyle(t.depth == 0 ? C.barAccent : C.sub)
+                                            .frame(width: 20, alignment: .center)
                                         Text(t.name)
                                             .foregroundStyle(.primary)
                                         Spacer()
@@ -639,6 +689,8 @@ struct KnowledgeTreeScreen: View {
                                             Text("\(t.childCount) 子类")
                                                 .font(.caption2.monospacedDigit())
                                                 .foregroundColor(C.sub)
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
                                                 .padding(.horizontal, 7)
                                                 .padding(.vertical, 2)
                                                 .background(C.cardBg, in: Capsule())
@@ -803,17 +855,22 @@ struct KnowledgeDocScreen: View {
                     .disableAutocorrection(true)
                     .onSubmit {
                         appliedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-                        Task { await load() }
+                        if !favoritesOnly {
+                            Task { await load() }
+                        }
                     }
                 if !query.isEmpty {
                     Button {
                         query = ""
+                        let hadApplied = !appliedQuery.isEmpty
                         appliedQuery = ""
-                        Task { await load() }
+                        if !favoritesOnly && hadApplied {
+                            Task { await load() }
+                        }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
-                            .frame(width: 32, height: 32)
+                            .frame(width: 30, height: 34)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -822,7 +879,7 @@ struct KnowledgeDocScreen: View {
             }
             .padding(.leading, 14)
             .padding(.trailing, query.isEmpty ? 14 : 4)
-            .frame(minHeight: 38)
+            .frame(height: 38)
             .adaptiveSearchField()
             .padding(.horizontal, 12)
             .padding(.top, 8)
@@ -882,6 +939,7 @@ struct KnowledgeDocScreen: View {
                         if error != nil {
                             Button("重试") { Task { await load() } }
                                 .buttonStyle(.bordered)
+                                .tint(C.barAccent)
                         } else if !appliedQuery.isEmpty {
                             Button("清除搜索") {
                                 query = ""
@@ -889,6 +947,7 @@ struct KnowledgeDocScreen: View {
                                 Task { await load() }
                             }
                             .buttonStyle(.bordered)
+                            .tint(C.barAccent)
                         }
                     }
                 } else {
@@ -901,7 +960,10 @@ struct KnowledgeDocScreen: View {
                                 Spacer(minLength: 4)
                                 Button("重试") { Task { await load(quiet: true) } }
                                     .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .buttonStyle(.bordered)
+                                    .tint(C.barAccent)
                             }
                             .padding(.horizontal, 4)
                         }
@@ -913,7 +975,7 @@ struct KnowledgeDocScreen: View {
                                     HStack(alignment: .center, spacing: 10) {
                                         AdaptiveIconBadge(
                                             content: .symbol("doc.text.fill"),
-                                            accent: C.bar,
+                                            accent: C.barAccent,
                                             size: 32
                                         )
                                         VStack(alignment: .leading, spacing: 4) {
@@ -927,9 +989,11 @@ struct KnowledgeDocScreen: View {
                                                     Text(r.version.lowercased().hasPrefix("v") ? r.version : "v\(r.version)")
                                                         .font(.caption2.weight(.semibold).monospacedDigit())
                                                         .foregroundColor(C.barAccent)
+                                                        .lineLimit(1)
+                                                        .fixedSize(horizontal: true, vertical: false)
                                                         .padding(.horizontal, 6)
                                                         .padding(.vertical, 2)
-                                                        .background(C.bar.opacity(0.11), in: Capsule())
+                                                        .background(C.barAccent.opacity(0.14), in: Capsule())
                                                 }
                                                 if !r.status.isEmpty && r.status != "1" {
                                                     let statusLabel = r.status == "0" ? "草稿" : r.status
@@ -955,16 +1019,21 @@ struct KnowledgeDocScreen: View {
                                                         Text(r.updatedAt)
                                                             .font(.caption2.monospacedDigit())
                                                             .foregroundStyle(C.sub)
+                                                            .lineLimit(1)
+                                                            .fixedSize(horizontal: true, vertical: false)
                                                     }
                                                     if r.fileCount > 0 {
                                                         Label("\(r.fileCount) 附件", systemImage: "paperclip")
                                                             .font(.caption2.monospacedDigit())
                                                             .foregroundStyle(C.sub)
+                                                            .lineLimit(1)
+                                                            .fixedSize(horizontal: true, vertical: false)
                                                     }
                                                 }
                                             }
                                         }
                                     }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
@@ -985,10 +1054,18 @@ struct KnowledgeDocScreen: View {
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(favoriteIDs.contains(r.id) ? "取消收藏 \(r.title)" : "离线收藏 \(r.title)")
 
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                                    .accessibilityHidden(true)
+                                Button {
+                                    selectedDoc = r
+                                } label: {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                        .frame(width: 22, height: 44, alignment: .trailing)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(r.id.isEmpty)
+                                .accessibilityHidden(true)
                             }
                             .padding(.leading, 12)
                             .padding(.trailing, 10)
@@ -1213,7 +1290,11 @@ struct EquipmentSearchScreen: View {
                 text: $keyword,
                 onBack: { dismiss() },
                 onSubmit: { Task { await search() } },
-                onClear: { Task { await search() } }
+                onClear: {
+                    if !activeKeyword.isEmpty {
+                        Task { await search() }
+                    }
+                }
             )
             if !sectionName.isEmpty {
                 Label(sectionName, systemImage: "mappin")
@@ -1397,6 +1478,7 @@ struct EquipmentSearchScreen: View {
     }
 
     private func selectClass(_ id: String) {
+        guard equipmentClass != id else { return }
         Haptics.selection()
         equipmentClass = id
         Task { await search() }
@@ -1426,32 +1508,51 @@ struct EquipmentSearchScreen: View {
             return ("安装位置", pos.isEmpty ? plant : pos)
         }()
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Text(name)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                Spacer(minLength: 6)
-                if let runBadge { StatusPill(text: runBadge.text, color: runBadge.color) }
-                if !level.isEmpty { StatusPill(text: level, color: C.barAccent) }
-                StatusPill(text: status, color: status == "在用" ? C.infoTeal : .secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 8) {
+                    Text(name)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 6)
+                    StatusPill(text: status, color: status == "在用" ? C.infoTeal : C.sub)
+                    if onSelect == nil {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .padding(.top, 4)
+                            .accessibilityHidden(true)
+                    }
+                }
+                if runBadge != nil || !level.isEmpty {
+                    HStack(spacing: 6) {
+                        if let runBadge { StatusPill(text: runBadge.text, color: runBadge.color) }
+                        if !level.isEmpty { StatusPill(text: level, color: C.barAccent) }
+                    }
+                }
             }
             .padding(12)
             Divider()
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 12) {
                     equipmentField("设备编号", Net.str(row, "equipmentcardid"), monospaced: true)
-                    equipmentField("工艺位置", section)
-                    equipmentField("制造厂家", Net.str(row, "equipmentmanufacturer"))
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                VStack(alignment: .leading, spacing: 10) {
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     equipmentField("设备类型", type)
-                    equipmentField("规格型号", Net.str(row, "equipmentmodelname"))
-                    equipmentField(plantOrPos.label, plantOrPos.val)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(alignment: .top, spacing: 12) {
+                    equipmentField("工艺位置", section)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    equipmentField("规格型号", Net.str(row, "equipmentmodelname"))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack(alignment: .top, spacing: 12) {
+                    equipmentField("制造厂家", Net.str(row, "equipmentmanufacturer"))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    equipmentField(plantOrPos.label, plantOrPos.val)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .padding(12)
         }
@@ -1475,12 +1576,32 @@ struct EquipmentSearchScreen: View {
         }
     }
 
+    @MainActor
+    private static var cachedClassesEntry: (server: String, classes: [FormOption], savedAt: Date)?
+
+    @MainActor
+    static func clearClassCache() {
+        cachedClassesEntry = nil
+    }
+
     private func loadClasses() async {
+        let server = Net.server
+        if let cached = Self.cachedClassesEntry,
+           cached.server == server,
+           Date().timeIntervalSince(cached.savedAt) < 600,
+           !cached.classes.isEmpty {
+            classes = cached.classes
+            return
+        }
         do {
             let data = try await Net.shared.getQuery(
-                "SIPAIIS_Equipment/equipment/equipmentClass/getEquipmentClassTree.do", [:])
+                "SIPAIIS_Equipment/equipment/equipmentClass/getEquipmentClassTree.do", [:], background: true)
             try Task.checkCancellation()
-            classes = FormOption.treeOptions(from: data, users: false).filter { FormOption.showsProcessItem($0.name) }
+            let parsed = FormOption.treeOptions(from: data, users: false).filter { FormOption.showsProcessItem($0.name) }
+            classes = parsed
+            if !parsed.isEmpty {
+                Self.cachedClassesEntry = (server, parsed, Date())
+            }
         } catch {
             // 保留已加载的设备分类，避免瞬时网络抖动清空筛选项
         }

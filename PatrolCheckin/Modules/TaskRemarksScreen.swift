@@ -71,15 +71,19 @@ struct TaskRemarksDialog: View {
                 .ignoresSafeArea()
                 .onTapGesture { handleBackdropTap() }
 
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack {
-                    Spacer(minLength: 16)
-                    dialogBody
-                        .padding(.horizontal, 24)
-                        .frame(maxWidth: 380)
-                    Spacer(minLength: 16)
+            GeometryReader { geo in
+                ScrollView(.vertical, showsIndicators: false) {
+                    ZStack {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { handleBackdropTap() }
+                        dialogBody
+                            .frame(maxWidth: 380)
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 16)
+                    }
+                    .frame(width: geo.size.width, minHeight: geo.size.height)
                 }
-                .frame(maxWidth: .infinity, minHeight: 260)
             }
         }
         .accessibilityAddTraits(.isModal)
@@ -103,8 +107,7 @@ struct TaskRemarksDialog: View {
     @ViewBuilder
     private var dialogBody: some View {
         let isCompact = verticalSizeClass == .compact
-        let editorMinH: CGFloat = isCompact ? 86 : 136
-        let editorMaxH: CGFloat = isCompact ? 120 : 188
+        let editorHeight: CGFloat = isCompact ? 92 : 144
         let card = VStack(spacing: 14) {
             Text("任务备注")
                 .font(.headline)
@@ -116,11 +119,12 @@ struct TaskRemarksDialog: View {
                 TextEditor(text: $remarks)
                     .focused($editorFocused)
                     .hideScrollBackground()
+                    .tint(C.barAccent)
                     .font(.system(size: 15))
                     .foregroundColor(C.text)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
-                    .frame(minHeight: editorMinH, maxHeight: editorMaxH)
+                    .frame(height: editorHeight)
                     .accessibilityLabel("任务备注")
                 if remarks.isEmpty {
                     Text("填写任务备注或未巡检说明…")
@@ -176,7 +180,7 @@ struct TaskRemarksDialog: View {
             if #available(iOS 26.0, *) {
                 Text("取消")
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(C.text)
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .background(Color(uiColor: .secondarySystemFill), in: Capsule())
                     .contentShape(Capsule())
@@ -199,28 +203,15 @@ struct TaskRemarksDialog: View {
     }
 
     private var saveButton: some View {
-        Button {
+        AdaptiveSubmitButton(
+            title: "保存备注",
+            height: 44,
+            legacyHeight: 44,
+            font: .subheadline.weight(.semibold),
+            legacyCornerRadius: 11
+        ) {
             save()
-        } label: {
-            if #available(iOS 26.0, *) {
-                Text("保存备注")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(C.bar, in: Capsule())
-                    .contentShape(Capsule())
-            } else {
-                Text("保存备注")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(
-                        C.bar,
-                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    )
-            }
         }
-        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
     }
 
     private func handleBackdropTap() {

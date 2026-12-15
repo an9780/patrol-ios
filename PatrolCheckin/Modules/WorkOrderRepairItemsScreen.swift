@@ -83,6 +83,7 @@ struct WorkOrderRepairItemsScreen: View {
                             else { await loadDetails(selectedID) }
                         }
                     }
+                    .foregroundStyle(C.barAccent)
                     .listRowBackground(C.surface)
                 }
                 if !loadedDeviceID.isEmpty && loadedDeviceID == selectedID {
@@ -116,7 +117,7 @@ struct WorkOrderRepairItemsScreen: View {
                                     } label: {
                                         Image(systemName: "minus.circle.fill")
                                             .font(.system(size: 22))
-                                            .foregroundStyle(qty > 0 ? C.bar : C.mutedIcon.opacity(0.45))
+                                            .foregroundStyle(qty > 0 ? C.barAccent : C.mutedIcon.opacity(0.45))
                                             .frame(width: 44, height: 44)
                                             .contentShape(Rectangle())
                                     }
@@ -137,7 +138,7 @@ struct WorkOrderRepairItemsScreen: View {
                                     } label: {
                                         Image(systemName: "plus.circle.fill")
                                             .font(.system(size: 22))
-                                            .foregroundStyle(C.bar)
+                                            .foregroundStyle(C.barAccent)
                                             .frame(width: 44, height: 44)
                                             .contentShape(Rectangle())
                                     }
@@ -153,7 +154,7 @@ struct WorkOrderRepairItemsScreen: View {
             }
             .hideScrollBackground()
             .background(C.bg)
-            .softScrollEdges(.bottom)
+            .softScrollEdges(.vertical)
             .disabled(saving)
             .dismissKeyboardOnDrag()
             .safeAreaInset(edge: .bottom, spacing: 0) {

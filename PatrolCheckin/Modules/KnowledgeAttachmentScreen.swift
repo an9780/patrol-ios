@@ -22,6 +22,7 @@ struct KnowledgeAttachmentScreen: View {
     @State private var cachedAllCount = 0
     @State private var isFavorite = false
     @State private var offlineToast: String?
+    @State private var toastTask: Task<Void, Never>?
     @State private var error: String?
     @State private var downloadError: String?
     @State private var loadedDocID = ""
@@ -88,16 +89,15 @@ struct KnowledgeAttachmentScreen: View {
                             fileCount: attachments.count
                         )
                         isFavorite = KnowledgeOfflineCache.toggleFavorite(doc)
-                        offlineToast = isFavorite ? "已收藏此操作规程并开启防淘汰保护" : "已取消离线收藏"
+                        showOfflineToast(isFavorite ? "已收藏此操作规程并开启防淘汰保护" : "已取消离线收藏")
                     } label: {
-                        HeaderGlassPill {
-                            Image(systemName: isFavorite ? "star.fill" : "star")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundColor(isFavorite ? Color(hex: 0xFBBF24) : .white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                        }
-                        .frame(minHeight: 44)
+                        Image(systemName: isFavorite ? "star.fill" : "star")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(isFavorite ? Color(hex: 0xFBBF24) : .white)
+                            .frame(width: 36, height: 36)
+                            .liquidGlassVividHeader(in: Circle(), interactive: true, fillOpacity: 0.16)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
                     .accessibilityLabel(isFavorite ? "取消离线收藏" : "离线收藏此规程")
@@ -187,23 +187,6 @@ struct KnowledgeAttachmentScreen: View {
                             }
                             .listRowBackground(C.surface)
                         }
-                        if let offlineToast {
-                            Section {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.footnote)
-                                        .foregroundColor(C.okGreen)
-                                    Text(offlineToast)
-                                        .font(.footnote)
-                                        .foregroundColor(C.text)
-                                    Spacer()
-                                    Button("关闭") { self.offlineToast = nil }
-                                        .font(.caption)
-                                        .foregroundColor(C.sub)
-                                }
-                            }
-                            .listRowBackground(C.surface)
-                        }
                         if !attachments.isEmpty {
                             Section {
                                 Button {
@@ -212,13 +195,20 @@ struct KnowledgeAttachmentScreen: View {
                                     batchCacheTask = Task { await cacheAllAttachmentsOffline() }
                                 } label: {
                                     HStack(spacing: 10) {
-                                        if cachingAll {
-                                            ProgressView()
-                                        } else {
-                                            Image(systemName: "tray.and.arrow.down")
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundColor(C.barAccent)
+                                        Group {
+                                            if cachingAll {
+                                                ProgressView()
+                                                    .scaleEffect(0.85)
+                                            } else {
+                                                AdaptiveIconBadge(
+                                                    content: .symbol("tray.and.arrow.down"),
+                                                    accent: C.barAccent,
+                                                    size: 32,
+                                                    cornerRatio: 0.28
+                                                )
+                                            }
                                         }
+                                        .frame(width: 32, height: 32)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(cachingAll ? "正在离线缓存 (\(cachedAllCount)/\(attachments.count))…" : "一键离线缓存全部附件（共 \(attachments.count) 份）")
                                                 .font(.subheadline.weight(.medium))
@@ -273,6 +263,37 @@ struct KnowledgeAttachmentScreen: View {
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .overlay(alignment: .bottom) {
+            if let offlineToast {
+                Button {
+                    toastTask?.cancel()
+                    withAnimation(.easeOut(duration: 0.18)) { self.offlineToast = nil }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color(hex: 0x34D399))
+                        Text(offlineToast)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .liquidGlassMedia(
+                        in: Capsule(),
+                        tint: Color.black.opacity(0.54),
+                        interactive: false,
+                        fallbackFill: Color.black.opacity(0.80)
+                    )
+                    .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
         .hideSystemNavBar()
         .onAppear {
             isFavorite = KnowledgeOfflineCache.isFavorite(docId: documentID)
@@ -285,36 +306,39 @@ struct KnowledgeAttachmentScreen: View {
         }
         .onDisappear {
             openTask?.cancel()
+            openTask = nil
             batchCacheTask?.cancel()
+            batchCacheTask = nil
+            toastTask?.cancel()
+            toastTask = nil
         }
         .task(id: documentID) {
             if hasLoaded && loadedDocID == documentID && error == nil { return }
             if loadedDocID != documentID {
                 loadedDocID = documentID
                 hasLoaded = false
-                if let cached = KnowledgeOfflineCache.loadDetail(forDocId: documentID) {
-                    summary = cached.summary
-                    version = cached.version
-                    updatedAt = cached.updatedAt
-                    attachments = cached.attachments
-                } else {
-                    summary = initialSummary
-                    version = initialVersion
-                    updatedAt = initialUpdatedAt
-                    attachments = []
+                if attachments.isEmpty {
+                    if let cached = KnowledgeOfflineCache.loadDetail(forDocId: documentID) {
+                        summary = cached.summary
+                        version = cached.version
+                        updatedAt = cached.updatedAt
+                        attachments = cached.attachments
+                    } else {
+                        summary = initialSummary
+                        version = initialVersion
+                        updatedAt = initialUpdatedAt
+                        attachments = []
+                    }
                 }
                 error = nil
                 downloadError = nil
             }
             await load(quiet: !attachments.isEmpty)
         }
-        .onDisappear {
-            openTask?.cancel()
-            openTask = nil
-        }
         .background {
             Color.clear.sheet(item: $previewDoc) { doc in
                 DarkAdaptedQuickLookSheet(url: doc.url)
+                    .ignoresSafeArea()
             }
         }
         .background {
@@ -329,16 +353,30 @@ struct KnowledgeAttachmentScreen: View {
         }
     }
 
+    private func showOfflineToast(_ text: String) {
+        toastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.18)) {
+            offlineToast = text
+        }
+        toastTask = Task {
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.2)) {
+                offlineToast = nil
+            }
+        }
+    }
+
     private func iconSpec(for filename: String, fallbackPath: String = "") -> (symbol: String, color: Color) {
         let primaryExt = (filename as NSString).pathExtension.lowercased()
         let ext = primaryExt.isEmpty ? (fallbackPath as NSString).pathExtension.lowercased() : primaryExt
         switch ext {
-        case "pdf": return ("doc.richtext.fill", PlantReadingIcon.PaletteToken.coral.color)
+        case "pdf": return ("doc.richtext.fill", C.dangerRed)
         case "xls", "xlsx", "csv": return ("tablecells.fill", PlantReadingIcon.PaletteToken.emerald.color)
         case "doc", "docx": return ("doc.text.fill", PlantReadingIcon.PaletteToken.ocean.color)
-        case "ppt", "pptx": return ("rectangle.on.rectangle.angled", PlantReadingIcon.PaletteToken.amber.color)
+        case "ppt", "pptx": return ("play.rectangle.fill", PlantReadingIcon.PaletteToken.amber.color)
         case "jpg", "jpeg", "png", "heic", "webp": return ("photo.fill", PlantReadingIcon.PaletteToken.violet.color)
-        default: return ("doc.fill", C.bar)
+        default: return ("doc.fill", PlantReadingIcon.PaletteToken.slate.color)
         }
     }
 
@@ -471,21 +509,41 @@ struct KnowledgeAttachmentScreen: View {
         cachingAll = true
         cachedAllCount = 0
         defer { cachingAll = false }
+        let items = attachments.map { remoteItem(for: $0) }
+        let cache = AttachmentMediaCache.shared
         var ok = 0
         var fail = 0
-        for file in attachments {
-            if Task.isCancelled { return }
-            let item = remoteItem(for: file)
-            do {
-                _ = try await AttachmentMediaCache.shared.fetchFile(for: item, priority: URLSessionTask.defaultPriority)
-                AttachmentMediaCache.shared.pinKey(item.cacheKey)
-                ok += 1
-            } catch {
-                if Task.isCancelled { return }
-                fail += 1
+        var nextIndex = 0
+        let concurrency = min(2, items.count)
+        await withTaskGroup(of: (String, Bool).self) { group in
+            func enqueueNext() {
+                guard nextIndex < items.count else { return }
+                let item = items[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    if Task.isCancelled { return (item.cacheKey, false) }
+                    do {
+                        _ = try await cache.fetchFile(for: item, priority: URLSessionTask.defaultPriority)
+                        return (item.cacheKey, true)
+                    } catch {
+                        return (item.cacheKey, false)
+                    }
+                }
             }
-            cachedAllCount = ok + fail
+            for _ in 0..<concurrency { enqueueNext() }
+            for await (key, success) in group {
+                if Task.isCancelled { break }
+                if success {
+                    if isFavorite { AttachmentMediaCache.shared.pinKey(key) }
+                    ok += 1
+                } else {
+                    fail += 1
+                }
+                cachedAllCount = ok + fail
+                enqueueNext()
+            }
         }
+        if Task.isCancelled { return }
         if !documentID.isEmpty && !isFavorite && ok > 0 {
             let doc = KnowledgeOfflineCache.CachedDoc(
                 id: documentID,
@@ -501,10 +559,10 @@ struct KnowledgeAttachmentScreen: View {
         }
         if fail == 0 {
             Haptics.success()
-            offlineToast = "全部 \(ok) 份附件已离线缓存并开启防淘汰保护"
+            showOfflineToast("全部 \(ok) 份附件已离线缓存并开启防淘汰保护")
         } else if ok > 0 {
             Haptics.warning()
-            offlineToast = "已缓存 \(ok)/\(attachments.count) 份附件，\(fail) 份失败"
+            showOfflineToast("已缓存 \(ok)/\(attachments.count) 份附件，\(fail) 份失败")
         } else {
             Haptics.error()
             downloadError = "离线缓存失败，请检查网络连接后重试"
@@ -512,9 +570,8 @@ struct KnowledgeAttachmentScreen: View {
     }
 }
 
-/// 叶子行隔离：仅观察当前附件的下载进度与缓存态，避免全局 progressByKey 刷新导致整页 List 重建
+/// 叶子行隔离：按单文件 key 精准订阅进度流 + 缓存文件字节数，彻底消除全局刷新与主线程重复 stat()
 private struct KnowledgeDocAttachmentRow: View {
-    @ObservedObject private var mediaCache = AttachmentMediaCache.shared
     let item: RemoteAttachmentItem
     let title: String
     let fallbackSizeBytes: Int64
@@ -524,22 +581,23 @@ private struct KnowledgeDocAttachmentRow: View {
     let isDisabled: Bool
     let onTap: () -> Void
 
+    @State private var cachedDiskBytes: Int64?
+    @State private var progress: Double?
+
     private func formatSize(_ bytes: Int64) -> String {
         guard bytes > 0 else { return "" }
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
+    private func refreshCacheState() {
+        cachedDiskBytes = AttachmentMediaCache.shared.cachedFileByteSize(for: item)
+        progress = AttachmentMediaCache.shared.progressByKey[item.cacheKey]
+    }
+
     var body: some View {
-        let cachedURL = mediaCache.cachedFileURL(for: item)
-        let isCached = cachedURL != nil
-        let diskBytes: Int64 = {
-            guard let cachedURL,
-                  let attrs = try? FileManager.default.attributesOfItem(atPath: cachedURL.path),
-                  let n = attrs[.size] as? NSNumber else { return 0 }
-            return n.int64Value
-        }()
-        let sizeText = formatSize(diskBytes > 0 ? diskBytes : fallbackSizeBytes)
-        let progress = mediaCache.progressByKey[item.cacheKey]
+        let isCached = (cachedDiskBytes ?? 0) > 0
+        let sizeText = formatSize((cachedDiskBytes ?? 0) > 0 ? (cachedDiskBytes ?? 0) : fallbackSizeBytes)
+        let isActiveDownload = isDownloadingThis || progress != nil
 
         Button(action: onTap) {
             HStack(spacing: 10) {
@@ -559,32 +617,51 @@ private struct KnowledgeDocAttachmentRow: View {
                             Text("已缓存 · 离线可看")
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(C.okGreen)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         if !sizeText.isEmpty {
                             Text(sizeText)
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(C.sub)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                        if isDownloadingThis, let progress, progress > 0 {
+                        if isActiveDownload, let progress, progress > 0 {
                             Text("\(Int((progress * 100).rounded()))%")
                                 .font(.caption2.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(C.barAccent)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                 }
                 Spacer(minLength: 8)
-                if isDownloadingThis {
-                    ProgressView()
-                } else {
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+                Group {
+                    if isActiveDownload {
+                        ProgressView()
+                            .scaleEffect(0.85)
+                    } else {
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
                 }
+                .frame(width: 22, alignment: .trailing)
             }
             .padding(.vertical, 3)
+            .opacity(isDisabled ? 0.45 : 1.0)
             .contentShape(Rectangle())
         }
         .disabled(isDisabled)
+        .onAppear { refreshCacheState() }
+        .onReceive(AttachmentMediaCache.shared.progressDidChange) { update in
+            guard update.key == item.cacheKey else { return }
+            progress = update.ratio
+            if update.ratio == nil {
+                cachedDiskBytes = AttachmentMediaCache.shared.cachedFileByteSize(for: item)
+            }
+        }
     }
 }
 

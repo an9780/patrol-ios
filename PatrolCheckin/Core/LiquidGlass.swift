@@ -112,14 +112,15 @@ private struct LiquidGlassChromeModifier<S: InsettableShape>: ViewModifier {
                 .glassEffect(configured, in: shape)
         } else {
             let isDark = colorScheme == .dark
+            let resolvedSurface: Color = isDark ? Color(hex: 0x191919) : .white
             content
                 .background {
                     Group {
                         if reduceTransparency {
                             ZStack {
-                                shape.fill(C.surface)
+                                shape.fill(resolvedSurface)
                                 if let tint {
-                                    shape.fill(tint.opacity(0.14))
+                                    shape.fill(tint.opacity(0.28))
                                 }
                             }
                         } else {
@@ -129,9 +130,9 @@ private struct LiquidGlassChromeModifier<S: InsettableShape>: ViewModifier {
                                 } else {
                                     shape.fill(.regularMaterial)
                                 }
-                                shape.fill(C.surface.opacity(clear ? 0.14 : (isDark ? 0.42 : 0.34)))
+                                shape.fill(resolvedSurface.opacity(clear ? 0.14 : (isDark ? 0.42 : 0.34)))
                                 if let tint {
-                                    shape.fill(tint.opacity(0.22))
+                                    shape.fill(tint.opacity(0.55))
                                 }
                             }
                         }
@@ -211,8 +212,8 @@ private struct LiquidGlassMediaModifier<S: InsettableShape>: ViewModifier {
 
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            let base: Glass = .regular
-            let tinted: Glass = tint.map { base.tint($0) } ?? base
+            let base: Glass = reduceTransparency ? Glass.regular.tint(Color(white: 0.14)) : .regular
+            let tinted: Glass = (!reduceTransparency ? tint.map { base.tint($0) } : nil) ?? base
             let configured: Glass = (interactive && isEnabled) ? tinted.interactive() : tinted
             content
                 .glassEffect(configured, in: shape)
@@ -278,7 +279,7 @@ private struct LiquidGlassVividHeaderModifier<S: InsettableShape>: ViewModifier 
                 if reduceTransparency {
                     return Glass.regular.tint(isDarkHeader ? Color(white: 0.22) : Color(hex: 0x1642B8))
                 }
-                return isDarkHeader ? .regular : .clear
+                return isDarkHeader ? .regular : Glass.clear.tint(Color(hex: 0x0B2475).opacity(0.20))
             }()
             let configured: Glass = (interactive && isEnabled) ? base.interactive() : base
             if applyDarkSchemeToContent {
@@ -657,15 +658,24 @@ struct AdaptiveSubmitButton: View {
                     }
                 }()
                 let spinnerTint: Color = isDark ? .white : tint
-                let glassBase: Glass = (effectiveEnabled || busy)
-                    ? Glass.regular.tint(tint.opacity(isDark ? 0.30 : 0.12))
-                    : Glass.regular
+                let glassBase: Glass = {
+                    if reduceTransparency {
+                        return (effectiveEnabled || busy)
+                            ? Glass.regular.tint(tint.opacity(isDark ? 0.78 : 0.88))
+                            : Glass.regular.tint(isDark ? Color(white: 0.22) : Color(white: 0.88))
+                    }
+                    return (effectiveEnabled || busy)
+                        ? Glass.regular.tint(tint.opacity(isDark ? 0.34 : 0.16))
+                        : Glass.regular
+                }()
+                let resolvedFg: Color = (reduceTransparency && (effectiveEnabled || busy)) ? .white : fg
+                let resolvedSpinnerTint: Color = (reduceTransparency && (effectiveEnabled || busy)) ? .white : spinnerTint
                 let glass: Glass = isInteractive ? glassBase.interactive() : glassBase
 
                 HStack(spacing: 8) {
                     if busy {
                         ProgressView()
-                            .tint(spinnerTint)
+                            .tint(resolvedSpinnerTint)
                             .scaleEffect(height <= 38 ? 0.76 : 0.90)
                     }
                     Text(displayTitle)
@@ -673,7 +683,7 @@ struct AdaptiveSubmitButton: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.80)
                 }
-                .foregroundStyle(fg)
+                .foregroundStyle(resolvedFg)
                 .padding(.horizontal, horizontalPadding)
                 .padding(.vertical, height <= 38 ? 6 : 10)
                 .frame(minWidth: minWidth, maxWidth: fullWidth ? .infinity : nil, minHeight: height)
@@ -1548,17 +1558,19 @@ private struct OptionalRoundedClipAndBorder: ViewModifier {
 struct LegacyFrostedChromeSurfaceModifier<S: Shape>: ViewModifier {
     let shape: S
     let tintOpacity: Double
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
+        let resolvedSurface: Color = colorScheme == .dark ? Color(hex: 0x191919) : .white
         content
             .background {
                 if reduceTransparency {
-                    shape.fill(C.surface)
+                    shape.fill(resolvedSurface)
                 } else {
                     ZStack {
                         shape.fill(.regularMaterial)
-                        shape.fill(C.surface.opacity(tintOpacity))
+                        shape.fill(resolvedSurface.opacity(tintOpacity))
                     }
                 }
             }

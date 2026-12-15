@@ -20,6 +20,7 @@ final class HomeStore: ObservableObject {
     private(set) var loadedUnit = ""
     private(set) var loadedDate = ""
     private var loadID = UUID()
+    private static var didPruneOldSummaryDays = false
 
     private static let dayFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -158,15 +159,19 @@ final class HomeStore: ObservableObject {
                     activeAlarmCount: activeAlarmCount, pendingOrderCount: pendingOrderCount
                 )
                 let todayPrefix = ".\(date)"
+                let shouldPruneOldDays = !Self.didPruneOldSummaryDays
+                Self.didPruneOldSummaryDays = true
                 DefaultsCacheIO.queue.async {
                     if let encoded = try? JSONEncoder().encode(snap) {
                         UserDefaults.standard.set(encoded, forKey: key)
                     }
-                    // 顺手清理过期历史日期快照，防止 UserDefaults 逐月膨胀
-                    let defaults = UserDefaults.standard
-                    for existingKey in defaults.dictionaryRepresentation().keys
-                    where existingKey.hasPrefix("com.patrol.checkin.homeSummary.") && !existingKey.hasSuffix(todayPrefix) {
-                        defaults.removeObject(forKey: existingKey)
+                    // 仅每次冷启动清理一次过期历史日期快照，避免每次刷首页都扫描全量 UserDefaults
+                    if shouldPruneOldDays {
+                        let defaults = UserDefaults.standard
+                        for existingKey in defaults.dictionaryRepresentation().keys
+                        where existingKey.hasPrefix("com.patrol.checkin.homeSummary.") && !existingKey.hasSuffix(todayPrefix) {
+                            defaults.removeObject(forKey: existingKey)
+                        }
                     }
                 }
             }
@@ -329,50 +334,40 @@ struct HomeScreen: View {
 
     var body: some View {
         let isCompactH = verticalSizeClass == .compact
-        let heroHeight: CGFloat = isCompactH ? 188 : 236
         ZStack(alignment: .top) {
             if colorScheme == .dark {
                 C.bg.ignoresSafeArea()
             } else {
                 C.bg.ignoresSafeArea(edges: .bottom)
-                GeometryReader { geo in
-                    VStack(spacing: 0) {
-                        Image("moudle_fifth_fg_bg")
-                            .resizable()
-                            .scaledToFill()
-                            .scaleEffect(1.02, anchor: .top)
-                            .frame(width: geo.size.width, height: heroHeight, alignment: .top)
-                            .clipped()
-                        Spacer(minLength: 0)
-                    }
+                // 状态栏至下拉回弹区统一铺 C.headerTop 纯蓝，与「我的」页顶栏色调完全一致
+                VStack(spacing: 0) {
+                    C.headerTop.frame(height: isCompactH ? 300 : 420)
+                    Spacer(minLength: 0)
                 }
                 .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
+                // 单层无缝 HeaderArtwork（从安全区顶部自然淡入，不重复叠图、无横切错位缝、不脏状态栏）
+                VStack(spacing: 0) {
+                    HeaderArtwork(
+                        asset: "moudle_fifth_fg_bg",
+                        topFadeEnd: 0.34,
+                        bottomFadeStart: 0.80
+                    )
+                    .frame(height: isCompactH ? 148 : 196)
+                    Spacer(minLength: 0)
+                }
                 .allowsHitTesting(false)
             }
 
             VStack(spacing: 0) {
                 // HIG: 固定顶部互动液态玻璃控件栏在 ScrollView 之外，避免滚动拖拽产生逐帧重采
+                // 浅色模式下背景透明，直接透出外层单张无缝 HeaderArtwork，彻底消除双层错位切缝
                 plantHeader
                     .padding(.top, isCompactH ? 2 : 4)
                     .padding(.bottom, 4)
-                    .background {
-                        if colorScheme == .dark {
-                            C.bg.ignoresSafeArea(edges: .top)
-                        } else {
-                            GeometryReader { geo in
-                                Image("moudle_fifth_fg_bg")
-                                    .resizable()
-                                    .scaledToFill()
-                                    .scaleEffect(1.02, anchor: .top)
-                                    .frame(width: geo.size.width, height: heroHeight, alignment: .top)
-                            }
-                            .clipped()
-                            .ignoresSafeArea(edges: .top)
-                        }
-                    }
 
                 PullRefreshScrollView(
-                    softEdges: .bottom,
+                    softEdges: colorScheme == .dark ? .vertical : .bottom,
                     refresh: {
                         pullRefreshTick += 1
                         if !app.isAggregateUnit {
@@ -388,6 +383,7 @@ struct HomeScreen: View {
                                 showsRunOverview: app.showsRunOverview,
                                 foregroundRefresh: app.foregroundRefresh,
                                 refreshTrigger: pullRefreshTick,
+                                isTabActive: app.tabRouter.selected == 0,
                                 selectablePlantIDs: Set(app.orgUnits.map(\.id))
                             ) { plantID in
                                 Haptics.selection()
@@ -425,6 +421,8 @@ struct HomeScreen: View {
                                             app.pushRoot(.pointHistory(id: alert.pointID, name: alert.name))
                                         }
                                     }
+                                    .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.06), radius: 6, y: 2)
                                     .padding(.horizontal, 12)
                                     .padding(.top, -10)
                                     .padding(.bottom, 8)
@@ -474,9 +472,9 @@ struct HomeScreen: View {
         .onChange(of: app.unit) { _ in
             readingsSnapshot = nil
         }
-        .task(id: [app.unit, String(app.foregroundRefresh), String(app.patrolRevision), String(app.faultListRevision), String(app.dispatchRevision), String(app.isAggregateUnit)]) {
-            guard !app.isAggregateUnit else { return }
-            let key = "\(app.unit)|\(app.foregroundRefresh)|\(app.patrolRevision)|\(app.faultListRevision)|\(app.dispatchRevision)|\(app.date)"
+        .task(id: [app.unit, String(app.foregroundRefresh), String(app.patrolRevision), String(app.isAggregateUnit), String(app.tabRouter.selected == 0)]) {
+            guard !app.isAggregateUnit, app.tabRouter.selected == 0 else { return }
+            let key = "\(app.unit)|\(app.foregroundRefresh)|\(app.patrolRevision)|\(app.date)"
             if lastLoadedHomeKey == key && store.hasLoaded && store.loadError == nil
                 && store.loadedUnit == app.unit && store.loadedDate == app.date { return }
             await store.load(unit: app.unit, date: app.date, isAggregate: false)
@@ -488,7 +486,8 @@ struct HomeScreen: View {
     }
 
     private var aggregateHeaderAndModules: some View {
-        VStack(spacing: 0) {
+        let isDark = colorScheme == .dark
+        return VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Image(systemName: "sparkles")
@@ -499,23 +498,25 @@ struct HomeScreen: View {
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .foregroundStyle(.white.opacity(0.88))
+                .foregroundStyle(isDark ? C.sub : .white.opacity(0.88))
                 .padding(.horizontal, 12)
                 .padding(.top, 4)
-                .padding(.bottom, 22)
+                .padding(.bottom, isDark ? 8 : 22)
             }
-            .frame(maxWidth: .infinity, minHeight: 54, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: isDark ? 32 : 54, alignment: .topLeading)
             .background(Color.clear)
 
-            moduleGrid
-                .padding(.vertical, 8)
-                .padding(.horizontal, 6)
-                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
-                .padding(.horizontal, 12)
-                .padding(.top, -18)
-                .padding(.bottom, 8)
+            VStack(spacing: 0) {
+                moduleGrid
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 6)
+                    .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                    .padding(.horizontal, 12)
+                    .padding(.top, isDark ? 2 : -18)
+                    .padding(.bottom, 8)
+            }
+            .background(isDark ? Color.clear : C.bg)
         }
-        .background(colorScheme == .dark ? Color.clear : C.bg)
     }
 
     private var moduleGrid: some View {
@@ -534,9 +535,9 @@ struct HomeScreen: View {
         }
     }
 
-    private var plantPillLabel: some View {
+    private func plantPillLabel(interactive: Bool) -> some View {
         let canSwitchPlant = app.orgUnits.count > 1 || app.plants.count > 1
-        return HeaderGlassPill(subtlePillOnLegacy: true) {
+        return HeaderGlassPill(interactive: interactive, subtlePillOnLegacy: true) {
             HStack(spacing: 6) {
                 Image(systemName: app.isAggregateUnit ? "building.2.fill" : "building.fill")
                     .font(.system(size: 12, weight: .semibold))
@@ -564,7 +565,7 @@ struct HomeScreen: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .frame(minHeight: 36)
         }
         .frame(minHeight: 44)
     }
@@ -605,7 +606,7 @@ struct HomeScreen: View {
                             }
                         }
                     } label: {
-                        plantPillLabel
+                        plantPillLabel(interactive: true)
                     }
                     .accessibilityLabel("切换厂区")
                     .accessibilityValue(app.unitName)
@@ -614,12 +615,12 @@ struct HomeScreen: View {
                         Haptics.selection()
                         Task { await app.loadPlants() }
                     } label: {
-                        plantPillLabel
+                        plantPillLabel(interactive: true)
                     }
                     .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
                     .accessibilityLabel("重新读取厂区")
                 } else {
-                    plantPillLabel
+                    plantPillLabel(interactive: false)
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel("当前厂区 \(app.unitName)")
                 }
@@ -638,8 +639,8 @@ struct HomeScreen: View {
                                     .fixedSize(horizontal: true, vertical: false)
                             }
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 8)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 36)
                         }
                         .frame(minHeight: 44)
                     }
@@ -657,7 +658,8 @@ struct HomeScreen: View {
                 .disabled(app.unit.isEmpty)
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
     }
 
     private var currentTaskCard: some View {
@@ -723,34 +725,36 @@ struct HomeScreen: View {
     }
 
     private func stat(_ title: String, systemName: String, value: Int) -> some View {
-        HStack(spacing: 8) {
+        let isDark = colorScheme == .dark
+        return HStack(spacing: 8) {
             VStack(spacing: 4) {
                 Image(systemName: systemName)
-                    .font(.system(size: 21, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(isDark ? C.barAccent : .white)
                     .frame(width: 36, height: 36)
-                    .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(
+                        isDark ? C.surface : Color.white.opacity(0.18),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.6)
+                            .strokeBorder(isDark ? C.cardHairline : Color.white.opacity(0.24), lineWidth: 0.6)
                     )
                     .accessibilityHidden(true)
                 Text(title)
-                    .font(.system(size: 12, weight: .medium)).foregroundColor(.white.opacity(0.92))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(isDark ? C.sub : .white.opacity(0.92))
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
             }
-            .frame(maxWidth: .infinity)
             Text(store.hasLoaded ? String(value) : "—")
                 .font(.system(size: 26, weight: .bold))
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .foregroundColor(isDark ? C.text : .white)
         }
-        .frame(minHeight: 60)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, minHeight: 60)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(title) \(store.hasLoaded ? "\(value) 项" : "加载中")")
     }
@@ -786,6 +790,7 @@ private struct HomeAggregateOverview: View {
     let showsRunOverview: Bool
     let foregroundRefresh: Int
     let refreshTrigger: Int
+    let isTabActive: Bool
     let selectablePlantIDs: Set<String>
     let onSelectPlant: (String) -> Void
 
@@ -849,6 +854,8 @@ private struct HomeAggregateOverview: View {
                     Label("下属厂区运行监测", systemImage: "building.2.fill")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(C.text)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                     if !plants.isEmpty {
                         Text("\(plants.count) 座")
                             .font(.caption2.weight(.semibold))
@@ -911,10 +918,12 @@ private struct HomeAggregateOverview: View {
                         Button("重试") { Task { await load() } }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(C.barAccent)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                             .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 2)
                     .background(C.warnOrange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .padding(.horizontal, 12)
                     .accessibilityHint(error)
@@ -934,7 +943,7 @@ private struct HomeAggregateOverview: View {
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 44, height: 44)
+                                    .frame(width: 32, height: 36)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -943,7 +952,7 @@ private struct HomeAggregateOverview: View {
                     }
                     .padding(.leading, 12)
                     .padding(.trailing, plantQuery.isEmpty ? 12 : 4)
-                    .frame(minHeight: 38)
+                    .frame(height: 38)
                     .adaptiveSearchField()
                     .padding(.horizontal, 12)
                 }
@@ -956,6 +965,7 @@ private struct HomeAggregateOverview: View {
                         Text(error).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                         Button("重试") { Task { await load() } }
                             .buttonStyle(.bordered)
+                            .tint(C.barAccent)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 24)
@@ -969,6 +979,7 @@ private struct HomeAggregateOverview: View {
                             Button("清除筛选") { plantQuery = "" }
                                 .font(.footnote.weight(.medium))
                                 .buttonStyle(.bordered)
+                                .tint(C.barAccent)
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -991,7 +1002,8 @@ private struct HomeAggregateOverview: View {
                 displayedUnit = unit
             }
         }
-        .task(id: [unit, String(showsRunOverview), String(foregroundRefresh), String(refreshTrigger)]) {
+        .task(id: [unit, String(showsRunOverview), String(foregroundRefresh), String(refreshTrigger), String(isTabActive)]) {
+            guard isTabActive else { return }
             let key = "\(unit)|\(showsRunOverview)|\(foregroundRefresh)|\(refreshTrigger)"
             if displayedUnit == unit && lastLoadedKey == key && error == nil { return }
             await load()
@@ -1036,7 +1048,7 @@ private struct HomeAggregateOverview: View {
                     value: runOverview?.monthTenThousand ?? "—",
                     title: "本月累计",
                     unit: "万吨",
-                    accent: PlantReadingIcon.PaletteToken.violet.color
+                    accent: PlantReadingIcon.PaletteToken.slate.color
                 )
             }
         }
@@ -1075,7 +1087,11 @@ private struct HomeAggregateOverview: View {
                 colors: [accent.opacity(0.11), accent.opacity(0.04)],
                 startPoint: .topLeading, endPoint: .bottomTrailing
             ),
-            in: RoundedRectangle(cornerRadius: 12)
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(C.cardHairline, lineWidth: 0.5)
         )
     }
 
@@ -1086,9 +1102,7 @@ private struct HomeAggregateOverview: View {
         let isStopped = item.flowValue <= 0 && item.loadRate <= 0
         let rateColor: Color = isOverload ? C.dangerRed : (isHighLoad ? C.warnOrange : (isStopped ? C.sub : C.barAccent))
         let rateGradient = LinearGradient(
-            colors: isOverload
-                ? [Color(hex: 0xFF7043), C.dangerRed]
-                : (isHighLoad ? [Color(hex: 0xFFB74D), C.warnOrange] : [C.blue, C.bar]),
+            colors: [rateColor.opacity(0.72), rateColor],
             startPoint: .leading, endPoint: .trailing
         )
         let statusLabel = isOverload ? "超负荷" : (isHighLoad ? "高负荷" : (isStopped ? "暂无流量" : "运行正常"))
@@ -1184,7 +1198,9 @@ private struct HomeAggregateOverview: View {
                 .padding(.horizontal, 10)
                 .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
-            .padding(12)
+            .padding(.vertical, 12)
+            .padding(.leading, 8)
+            .padding(.trailing, 12)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)

@@ -34,7 +34,39 @@ struct PersistedSession: Codable {
         ]
     }
 
+    private static let cacheLock = NSLock()
+    private static var hasLoadedCache = false
+    private static var cachedValue: PersistedSession?
+    private static var fallbackCleaned = false
+    private static var writeGeneration: UInt64 = 0
+    static let ioQueue = DispatchQueue(label: "com.patrol.checkin.session.keychain", qos: .utility)
+
+    @discardableResult
+    private static func setCached(_ value: PersistedSession?, bumpGeneration: Bool = false) -> UInt64 {
+        cacheLock.lock()
+        cachedValue = value
+        hasLoadedCache = true
+        if bumpGeneration { writeGeneration &+= 1 }
+        let gen = writeGeneration
+        cacheLock.unlock()
+        return gen
+    }
+
+    private static func currentWriteGeneration() -> UInt64 {
+        cacheLock.lock()
+        let gen = writeGeneration
+        cacheLock.unlock()
+        return gen
+    }
+
     static func load() -> PersistedSession? {
+        cacheLock.lock()
+        if hasLoadedCache {
+            let hit = cachedValue
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
         var request = baseQuery
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -45,6 +77,7 @@ struct PersistedSession: Codable {
            session.server == Net.server,
            !session.token.isEmpty,
            !session.userid.isEmpty {
+            setCached(session)
             return session
         }
         if let fileURL = fallbackFileURL,
@@ -53,6 +86,7 @@ struct PersistedSession: Codable {
            session.server == Net.server,
            !session.token.isEmpty,
            !session.userid.isEmpty {
+            setCached(session)
             return session
         }
         if let data = UserDefaults.standard.data(forKey: fallbackDefaultsKey),
@@ -60,20 +94,25 @@ struct PersistedSession: Codable {
            session.server == Net.server,
            !session.token.isEmpty,
            !session.userid.isEmpty {
+            setCached(session)
             return session
         }
+        setCached(nil)
         return nil
     }
 
-    @discardableResult
-    static func save(_ session: PersistedSession) -> Bool {
+    private static func sanitize(_ session: PersistedSession) -> PersistedSession {
         // 永不在 PersistedSession 中重复保存明文密码（记住密码统一由 RememberedLogin 钥匙串独立保管）
-        let sanitized = PersistedSession(
+        PersistedSession(
             server: session.server, user: session.user, password: "",
             token: session.token, userid: session.userid, caption: session.caption,
             bizid: session.bizid, roleIDs: session.roleIDs, unit: session.unit,
             totalLoginHours: session.totalLoginHours, lastLogin: session.lastLogin
         )
+    }
+
+    @discardableResult
+    private static func writeKeychain(_ sanitized: PersistedSession) -> Bool {
         guard let data = try? JSONEncoder().encode(sanitized) else { return false }
         let updateAttrs: [String: Any] = [
             kSecValueData as String: data,
@@ -95,8 +134,14 @@ struct PersistedSession: Codable {
             }
         }
         if keychainOK {
-            UserDefaults.standard.removeObject(forKey: fallbackDefaultsKey)
-            if let fileURL = fallbackFileURL { try? FileManager.default.removeItem(at: fileURL) }
+            cacheLock.lock()
+            let shouldClean = !fallbackCleaned
+            fallbackCleaned = true
+            cacheLock.unlock()
+            if shouldClean {
+                UserDefaults.standard.removeObject(forKey: fallbackDefaultsKey)
+                if let fileURL = fallbackFileURL { try? FileManager.default.removeItem(at: fileURL) }
+            }
             return true
         }
         // 仅在重签名 IPA 缺少钥匙串权限 (-34018) 时才回退到受保护且排除备份的本地文件，不因瞬时错误删除已有钥匙串项
@@ -117,6 +162,9 @@ struct PersistedSession: Codable {
                 fileValues.isExcludedFromBackup = true
                 var mutableFile = fileURL
                 try? mutableFile.setResourceValues(fileValues)
+                cacheLock.lock()
+                fallbackCleaned = false
+                cacheLock.unlock()
                 return true
             } catch {
                 return false
@@ -125,9 +173,25 @@ struct PersistedSession: Codable {
         return false
     }
 
+    @discardableResult
+    static func save(_ session: PersistedSession) -> Bool {
+        let sanitized = sanitize(session)
+        setCached(sanitized, bumpGeneration: true)
+        return writeKeychain(sanitized)
+    }
+
+    static func saveAsync(_ session: PersistedSession) {
+        let sanitized = sanitize(session)
+        let gen = setCached(sanitized, bumpGeneration: true)
+        ioQueue.async {
+            guard currentWriteGeneration() == gen else { return }
+            _ = writeKeychain(sanitized)
+        }
+    }
+
     static func updateToken(_ token: String, userid: String) {
         guard let existing = load(), existing.userid == userid else { return }
-        save(PersistedSession(
+        saveAsync(PersistedSession(
             server: existing.server, user: existing.user, password: "",
             token: token, userid: existing.userid, caption: existing.caption,
             bizid: existing.bizid, roleIDs: existing.roleIDs, unit: existing.unit,
@@ -137,7 +201,7 @@ struct PersistedSession: Codable {
 
     static func updateFromLogin(_ resp: LoginResp) {
         guard let existing = load(), existing.userid == resp.userid else { return }
-        save(PersistedSession(
+        saveAsync(PersistedSession(
             server: existing.server, user: existing.user, password: "",
             token: resp.token, userid: resp.userid,
             caption: resp.caption.isEmpty ? existing.caption : resp.caption,
@@ -151,7 +215,7 @@ struct PersistedSession: Codable {
 
     static func updateUnit(_ unit: String) {
         guard !unit.isEmpty, let existing = load(), existing.unit != unit else { return }
-        save(PersistedSession(
+        saveAsync(PersistedSession(
             server: existing.server, user: existing.user, password: "",
             token: existing.token, userid: existing.userid, caption: existing.caption,
             bizid: existing.bizid, roleIDs: existing.roleIDs, unit: unit,
@@ -166,9 +230,19 @@ struct PersistedSession: Codable {
     }
 
     static func clear() {
-        SecItemDelete(baseQuery as CFDictionary)
-        UserDefaults.standard.removeObject(forKey: fallbackDefaultsKey)
-        if let fileURL = fallbackFileURL { try? FileManager.default.removeItem(at: fileURL) }
+        cacheLock.lock()
+        cachedValue = nil
+        hasLoadedCache = true
+        fallbackCleaned = false
+        writeGeneration &+= 1
+        let gen = writeGeneration
+        cacheLock.unlock()
+        ioQueue.async {
+            guard currentWriteGeneration() == gen else { return }
+            SecItemDelete(baseQuery as CFDictionary)
+            UserDefaults.standard.removeObject(forKey: fallbackDefaultsKey)
+            if let fileURL = fallbackFileURL { try? FileManager.default.removeItem(at: fileURL) }
+        }
     }
 }
 
@@ -177,6 +251,12 @@ enum RememberedLogin {
         let user: String
         let password: String
     }
+
+    private static let cacheLock = NSLock()
+    private static var cachedPasswords: [String: String?] = [:]
+    private static var writeGenerations: [String: UInt64] = [:]
+    private static var legacyChecked = false
+    private static let ioQueue = DispatchQueue(label: "com.patrol.checkin.login.keychain", qos: .utility)
 
     private static func query(_ account: String) -> [String: Any] {
         [
@@ -189,8 +269,22 @@ enum RememberedLogin {
     static func password(for user: String) -> String? {
         let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let credential = read(account: key(for: trimmed)) ?? read(account: Net.server)
-        return credential?.user == trimmed ? credential?.password : nil
+        let k = key(for: trimmed)
+        cacheLock.lock()
+        if let hit = cachedPasswords[k] {
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
+        let credential = read(account: k) ?? read(account: Net.server)
+        let resolved = credential?.user == trimmed ? credential?.password : nil
+        cacheLock.lock()
+        if cachedPasswords[k] == nil {
+            cachedPasswords.updateValue(resolved, forKey: k)
+        }
+        let result = cachedPasswords[k] ?? resolved
+        cacheLock.unlock()
+        return result
     }
 
     private static func key(for user: String) -> String { Net.server + "\n" + user }
@@ -206,16 +300,13 @@ enum RememberedLogin {
     }
 
     @discardableResult
-    static func save(user: String, password: String) -> Bool {
-        let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let data = try? JSONEncoder().encode(Credential(user: trimmed, password: password))
-        else { return false }
+    private static func writeKeychain(trimmed: String, key k: String, password: String) -> Bool {
+        guard let data = try? JSONEncoder().encode(Credential(user: trimmed, password: password)) else { return false }
         let attributes: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
-        let request = query(key(for: trimmed))
+        let request = query(k)
         let status = SecItemUpdate(request as CFDictionary, attributes as CFDictionary)
         let saved: Bool
         if status == errSecSuccess {
@@ -229,18 +320,64 @@ enum RememberedLogin {
             item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             saved = (SecItemAdd(item as CFDictionary, nil) == errSecSuccess)
         }
-        if saved, read(account: Net.server)?.user == trimmed {
+        cacheLock.lock()
+        let checkLegacy = saved && !legacyChecked
+        if checkLegacy { legacyChecked = true }
+        cacheLock.unlock()
+        if checkLegacy, read(account: Net.server)?.user == trimmed {
             SecItemDelete(query(Net.server) as CFDictionary)
         }
         return saved
     }
 
+    @discardableResult
+    static func save(user: String, password: String) -> Bool {
+        let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let k = key(for: trimmed)
+        cacheLock.lock()
+        cachedPasswords.updateValue(password, forKey: k)
+        writeGenerations[k, default: 0] &+= 1
+        cacheLock.unlock()
+        return writeKeychain(trimmed: trimmed, key: k, password: password)
+    }
+
+    static func saveAsync(user: String, password: String) {
+        let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let k = key(for: trimmed)
+        cacheLock.lock()
+        cachedPasswords.updateValue(password, forKey: k)
+        writeGenerations[k, default: 0] &+= 1
+        let gen = writeGenerations[k, default: 0]
+        cacheLock.unlock()
+        ioQueue.async {
+            cacheLock.lock()
+            let current = writeGenerations[k, default: 0]
+            cacheLock.unlock()
+            guard current == gen else { return }
+            _ = writeKeychain(trimmed: trimmed, key: k, password: password)
+        }
+    }
+
     static func clear(user: String) {
         let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        SecItemDelete(query(key(for: trimmed)) as CFDictionary)
-        if read(account: Net.server)?.user == trimmed {
-            SecItemDelete(query(Net.server) as CFDictionary)
+        let k = key(for: trimmed)
+        cacheLock.lock()
+        cachedPasswords.updateValue(nil, forKey: k)
+        writeGenerations[k, default: 0] &+= 1
+        let gen = writeGenerations[k, default: 0]
+        cacheLock.unlock()
+        ioQueue.async {
+            cacheLock.lock()
+            let current = writeGenerations[k, default: 0]
+            cacheLock.unlock()
+            guard current == gen else { return }
+            SecItemDelete(query(k) as CFDictionary)
+            if read(account: Net.server)?.user == trimmed {
+                SecItemDelete(query(Net.server) as CFDictionary)
+            }
         }
     }
 }

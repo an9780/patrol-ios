@@ -11,9 +11,12 @@ final class UserDirectoryCache: ObservableObject {
     static let shared = UserDirectoryCache()
 
     @Published private(set) var namesByID: [String: String] = [:]
+    private(set) var cachedTreeUsers: [FormOption] = []
+    private(set) var cachedTreeRows: [[String: Any]] = []
 
     private var loadedServer = ""
     private var loading = false
+    private var lastFailureAt: Date?
     private var sessionGeneration = 0
     private var pendingSaveTask: Task<Void, Never>?
     private let defaults: UserDefaults
@@ -25,21 +28,54 @@ final class UserDirectoryCache: ObservableObject {
         loadCachedIfAvailable()
     }
 
+    func cacheTreeSnapshot(users: [FormOption], rows: [[String: Any]]) {
+        if !users.isEmpty { cachedTreeUsers = users }
+        if !rows.isEmpty { cachedTreeRows = rows }
+    }
+
+    private struct TreeParseResult: @unchecked Sendable {
+        let options: [FormOption]
+        let treeRows: [[String: Any]]
+    }
+
+    private struct RawPayloadBox: @unchecked Sendable {
+        let value: Any
+    }
+
     func ensureLoaded() async {
         seedCurrentUser()
         let server = Net.server
         guard !Net.shared.token.isEmpty else { return }
         if loadedServer == server && !namesByID.isEmpty { return }
+        // 若本地磁盘缓存 12 小时内已拉取过且有数据，直接复用，冷启动不再重复下载全公司人员树
+        loadCachedIfAvailable()
+        let tsKey = timestampKey(for: server)
+        let lastSync = defaults.double(forKey: tsKey)
+        if !namesByID.isEmpty && lastSync > 0 && (Date().timeIntervalSince1970 - lastSync) < 12 * 3600 {
+            loadedServer = server
+            return
+        }
+        // 失败后冷却 60 秒，避免弱网时每个页面反复重撞人员树接口
+        if let lastFail = lastFailureAt, Date().timeIntervalSince(lastFail) < 60 { return }
         guard !loading else { return }
         let generation = sessionGeneration
         loading = true
         defer { if sessionGeneration == generation { loading = false } }
-        loadCachedIfAvailable()
         do {
-            let raw = try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do")
+            let raw = try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do", background: true)
             try Task.checkCancellation()
             guard sessionGeneration == generation else { return }
-            let options = FormOption.treeOptions(from: raw, users: true)
+            let rawBox = RawPayloadBox(value: raw)
+            let parsed = await Task.detached(priority: .utility) { () -> TreeParseResult in
+                let opts = FormOption.treeOptions(from: rawBox.value, users: true)
+                let rows = Net.objectRows(Net.dict(rawBox.value)["result"]) ?? Net.array(rawBox.value)
+                return TreeParseResult(options: opts, treeRows: rows)
+            }.value
+            try Task.checkCancellation()
+            guard sessionGeneration == generation else { return }
+            let options = parsed.options
+            if !options.isEmpty { cachedTreeUsers = options }
+            if !parsed.treeRows.isEmpty { cachedTreeRows = parsed.treeRows }
             var merged = namesByID
             for opt in options {
                 let id = PlantReadingValue.clean(opt.id)
@@ -59,8 +95,11 @@ final class UserDirectoryCache: ObservableObject {
             }
             if !options.isEmpty || !merged.isEmpty {
                 loadedServer = server
+                lastFailureAt = nil
+                defaults.set(Date().timeIntervalSince1970, forKey: tsKey)
             }
         } catch {
+            lastFailureAt = Date()
             // Silently ignore network errors; cached names and payload fields remain usable.
         }
     }
@@ -94,6 +133,9 @@ final class UserDirectoryCache: ObservableObject {
         pendingSaveTask = nil
         loadedServer = ""
         loading = false
+        lastFailureAt = nil
+        cachedTreeUsers = []
+        cachedTreeRows = []
         namesByID = [:]
     }
 
@@ -143,6 +185,10 @@ final class UserDirectoryCache: ObservableObject {
         return uid.isEmpty ? (storagePrefix + server) : "\(storagePrefix)\(server).\(uid)"
     }
 
+    private func timestampKey(for server: String) -> String {
+        cacheKey(for: server) + ".ts"
+    }
+
     private func loadCachedIfAvailable() {
         let key = cacheKey(for: Net.server)
         if let saved = defaults.dictionary(forKey: key) as? [String: String], !saved.isEmpty {
@@ -156,7 +202,9 @@ final class UserDirectoryCache: ObservableObject {
             if !uid.isEmpty && WorkOrderIssuerInfo.isReadableHumanName(cap) {
                 merged[uid] = cap
             }
-            namesByID = merged
+            if merged != namesByID {
+                namesByID = merged
+            }
         } else {
             seedCurrentUser()
         }
@@ -405,12 +453,12 @@ struct WorkOrderIssuerLine: View {
     let label: String
     let info: WorkOrderIssuerInfo
     var trailingText: String = ""
-    var trailingColor: Color = C.bar
+    var trailingColor: Color = C.barAccent
 
     var body: some View {
         if !info.isEmpty || !trailingText.isEmpty {
             Group {
-                if dynamicTypeSize.isAccessibilitySize {
+                if dynamicTypeSize >= .xxLarge {
                     VStack(alignment: .leading, spacing: 4) {
                         personItem
                         timeItem
@@ -440,7 +488,7 @@ struct WorkOrderIssuerLine: View {
         if !info.person.isEmpty {
             HStack(spacing: 3.5) {
                 Image(systemName: "person.fill")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.caption2.weight(.semibold))
                     .foregroundColor(C.barAccent)
                     .accessibilityHidden(true)
                 Text("\(label)：\(info.person)")
@@ -457,7 +505,7 @@ struct WorkOrderIssuerLine: View {
         if !info.time.isEmpty {
             HStack(spacing: 3) {
                 Image(systemName: "clock")
-                    .font(.system(size: 10))
+                    .font(.caption2)
                     .accessibilityHidden(true)
                 Text(info.time)
                     .font(.caption.monospacedDigit())
@@ -622,58 +670,89 @@ struct WorkOrderFlowSection: View {
             if flow.isEmpty {
                 Text("暂无流程记录").foregroundStyle(.secondary)
                     .listRowBackground(C.surface)
-            }
-            ForEach(flow) { entry in
-                let stepTitle = entry.node.isEmpty ? "流程附件" : entry.node
-                let stepImages: [RemoteAttachmentItem] = entry.files.compactMap { file in
-                    guard !file.filepath.isEmpty else { return nil }
-                    let item = RemoteAttachmentItem(
-                        source: .taskMaterial(path: file.filepath),
-                        filename: file.filename,
-                        subtitle: stepTitle
-                    )
-                    return item.isImage ? item : nil
-                }
-                let docFiles = entry.files.filter {
-                    $0.filepath.isEmpty || !RemoteAttachmentItem.isImageFile(filename: $0.filename, path: $0.filepath)
-                }
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "circle.fill").font(.system(size: 8))
-                        .foregroundStyle(C.bar).padding(.top, 6).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 6) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(entry.node.isEmpty ? "流程节点" : entry.node).font(.subheadline.weight(.semibold))
-                            if !entry.record.isEmpty { Text(entry.record).font(.subheadline).textSelection(.enabled) }
-                            let resolvedUser = userDirectory.namesByID[entry.user] ?? (WorkOrderIssuerInfo.isReadableHumanName(entry.user) ? entry.user : "")
-                            let metadata = [resolvedUser, WorkOrderIssuerInfo.cleanTimestamp(entry.time)].filter { !$0.isEmpty }.joined(separator: "  ")
-                            if !metadata.isEmpty {
-                                Text(metadata)
-                                    .font(.footnote.monospacedDigit())
-                                    .foregroundStyle(C.sub)
-                            }
-                        }
-                        .accessibilityElement(children: .combine)
-                        if !stepImages.isEmpty {
-                            AttachmentThumbnailGrid(
-                                items: stepImages,
-                                onTap: { tapped in
-                                    gallerySession = AttachmentGallerySession.make(items: allImages, tapped: tapped)
-                                        ?? AttachmentGallerySession(items: stepImages, initialIndex: 0)
-                                }
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(flow.enumerated()), id: \.element.id) { index, entry in
+                        let isLatest = index == flow.count - 1
+                        let stepTitle = entry.node.isEmpty ? "流程附件" : entry.node
+                        let stepImages: [RemoteAttachmentItem] = entry.files.compactMap { file in
+                            guard !file.filepath.isEmpty else { return nil }
+                            let item = RemoteAttachmentItem(
+                                source: .taskMaterial(path: file.filepath),
+                                filename: file.filename,
+                                subtitle: stepTitle
                             )
-                            .padding(.top, 2)
+                            return item.isImage ? item : nil
                         }
-                        ForEach(docFiles) { file in
-                            Button { Task { await openFlowFile(file) } } label: {
-                                HStack(spacing: 6) {
-                                    Label(file.filename, systemImage: "paperclip")
-                                    if openingFile == file.id { ProgressView().scaleEffect(0.8) }
+                        let docFiles = entry.files.filter {
+                            $0.filepath.isEmpty || !RemoteAttachmentItem.isImageFile(filename: $0.filename, path: $0.filepath)
+                        }
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(spacing: 0) {
+                                Image(systemName: isLatest ? "circle.inset.filled" : "circle.fill")
+                                    .font(.system(size: isLatest ? 11 : 8))
+                                    .foregroundStyle(isLatest ? C.barAccent : C.sub.opacity(0.65))
+                                    .frame(width: 12, height: 18)
+                                    .accessibilityHidden(true)
+                                if !isLatest {
+                                    Rectangle()
+                                        .fill(C.line)
+                                        .frame(width: 1.5)
+                                        .frame(maxHeight: .infinity)
                                 }
                             }
-                            .buttonStyle(.borderless)
+                            .frame(width: 12)
+                            VStack(alignment: .leading, spacing: 6) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(entry.node.isEmpty ? "流程节点" : entry.node)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(C.text)
+                                    if !entry.record.isEmpty {
+                                        Text(entry.record)
+                                            .font(.subheadline)
+                                            .foregroundStyle(C.bodyText)
+                                            .textSelection(.enabled)
+                                    }
+                                    let resolvedUser = userDirectory.namesByID[entry.user] ?? (WorkOrderIssuerInfo.isReadableHumanName(entry.user) ? entry.user : "")
+                                    let metadata = [resolvedUser, WorkOrderIssuerInfo.cleanTimestamp(entry.time)].filter { !$0.isEmpty }.joined(separator: "  ")
+                                    if !metadata.isEmpty {
+                                        Text(metadata)
+                                            .font(.footnote.monospacedDigit())
+                                            .foregroundStyle(C.sub)
+                                    }
+                                }
+                                .accessibilityElement(children: .combine)
+                                if !stepImages.isEmpty {
+                                    AttachmentThumbnailGrid(
+                                        items: stepImages,
+                                        onTap: { tapped in
+                                            gallerySession = AttachmentGallerySession.make(items: allImages, tapped: tapped)
+                                                ?? AttachmentGallerySession(items: stepImages, initialIndex: 0)
+                                        }
+                                    )
+                                    .padding(.top, 2)
+                                }
+                                ForEach(docFiles) { file in
+                                    Button { Task { await openFlowFile(file) } } label: {
+                                        HStack(spacing: 6) {
+                                            Label(file.filename, systemImage: "paperclip")
+                                                .font(.footnote.weight(.medium))
+                                                .foregroundStyle(C.barAccent)
+                                            if openingFile == file.id { ProgressView().scaleEffect(0.8) }
+                                        }
+                                        .frame(minHeight: 34, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.bottom, isLatest ? 2 : 12)
+                        }
+                        if !isLatest {
+                            Divider().padding(.leading, 22).padding(.bottom, 10)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.vertical, 4)
                 .listRowBackground(C.surface)
@@ -687,19 +766,24 @@ struct WorkOrderFlowSection: View {
                 Text("流程记录")
                 Spacer()
                 if allImages.count >= 2 {
-                    Button("共 \(allImages.count) 张图") {
+                    Button {
                         Haptics.selection()
                         gallerySession = AttachmentGallerySession(items: allImages, initialIndex: 0)
+                    } label: {
+                        Text("共 \(allImages.count) 张图")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(C.barAccent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(C.barAccent.opacity(0.12), in: Capsule())
                     }
-                    .font(.caption.weight(.medium))
-                    .foregroundColor(C.barAccent)
                     .textCase(nil)
                 }
             }
         }
-        .task(id: prefetchKey) {
+        .onDisappear {
             if !allImages.isEmpty {
-                AttachmentMediaCache.shared.prefetchImages(allImages)
+                AttachmentMediaCache.shared.cancelGalleryPrefetches(for: allImages)
             }
         }
         .background {
@@ -781,6 +865,29 @@ struct HistoryDetailScreen: View {
         WorkOrderIssuerInfo.cleanTimestamp(value)
     }
 
+    private func ratingRow(_ title: String, score: Int) -> some View {
+        let clamped = max(0, min(5, score))
+        return HStack(spacing: 8) {
+            Text(title)
+                .fixedSize(horizontal: true, vertical: false)
+            Spacer(minLength: 6)
+            HStack(spacing: 2.5) {
+                ForEach(1...5, id: \.self) { star in
+                    Image(systemName: star <= clamped ? "star.fill" : "star")
+                        .font(.caption)
+                        .foregroundStyle(star <= clamped ? C.warnOrange : C.sub.opacity(0.35))
+                        .accessibilityHidden(true)
+                }
+                Text("\(score)分")
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .foregroundStyle(C.sub)
+                    .padding(.leading, 3)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title) \(score) 分")
+    }
+
     var body: some View {
         let unit = first(Net.str(Net.dict(record["unit"]), "name"),
                          Net.str(Net.dict(record["company"]), "name"),
@@ -838,7 +945,11 @@ struct HistoryDetailScreen: View {
                             if let scheduleTag {
                                 StatusPill(text: scheduleTag.text, color: scheduleTag.color)
                             }
-                            StatusPill(text: statusName, color: (status == "1" || status == "3") ? C.okGreen : (status == "4" ? C.dangerRed : C.bar))
+                            StatusPill(
+                                text: statusName,
+                                color: (status == "1" || status == "3") ? C.okGreen
+                                    : (status == "4" ? C.dangerRed : (status == "2" ? C.warnOrange : C.barAccent))
+                            )
                         }
                     }
                 }
@@ -862,7 +973,14 @@ struct HistoryDetailScreen: View {
                 }
                 .listRowBackground(C.surface)
                 Section("处理结果与费用") {
-                    if loading { ProgressView("正在读取处理结果") }
+                    if loading {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("正在读取处理结果")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     if let error {
                         Text(error).foregroundColor(C.dangerRed)
                         Button("重试") { Task { await load() } }
@@ -892,10 +1010,10 @@ struct HistoryDetailScreen: View {
                 if staffScore > 0 || resultScore > 0 || !baseOpinion.isEmpty {
                     Section("维修评价") {
                         if staffScore > 0 {
-                            workOrderValue("维修人员评分", String(repeating: "★", count: min(5, staffScore)) + " (\(staffScore)分)")
+                            ratingRow("维修人员评分", score: staffScore)
                         }
                         if resultScore > 0 {
-                            workOrderValue("维修结果评分", String(repeating: "★", count: min(5, resultScore)) + " (\(resultScore)分)")
+                            ratingRow("维修结果评分", score: resultScore)
                         }
                         if !baseOpinion.isEmpty {
                             Text(baseOpinion).textSelection(.enabled)
@@ -953,9 +1071,17 @@ struct HistoryDetailScreen: View {
             }
             let resolved = Self.detailResponse(raw)
             let maintenance = Net.dict(resolved["maintenanceDetail"])
-            var loadedDetail = maintenance.isEmpty ? resolved : maintenance
-            var loadedFlow = WorkOrderFlowEntry.decode(resolved)
-            // When viewing abnormal history that spawned a maintenance ticket, also fetch full flow & evaluation from showMaintenanceDetailView.do
+            let loadedDetail = maintenance.isEmpty ? resolved : maintenance
+            let loadedFlow = WorkOrderFlowEntry.decode(resolved)
+            // 第一跳结果立刻上屏并结束转圈，不再把整个详情页卡死在第二跳 showMaintenanceDetailView.do 后
+            detail = loadedDetail
+            flow = loadedFlow
+            hasLoaded = true
+            loadedRecordID = recordID
+            loading = false
+            userDirectory.learn(from: [record, loadedDetail] + Net.array(resolved, key: "businessUnitRecords"))
+
+            // 若异常记录关联了维保工单且首跳未带流程，静默补充流程与评价，不阻塞主信息阅读
             let linkedDetailID = Net.str(loadedDetail, "id")
             if abnormal && !linkedDetailID.isEmpty && loadedFlow.isEmpty {
                 if let viewRaw = try? await Net.shared.query("SIPAIIS_Equipment/maintenance/showMaintenanceDetailView.do", ["id": linkedDetailID]),
@@ -963,22 +1089,16 @@ struct HistoryDetailScreen: View {
                     let viewResolved = Self.detailResponse(viewRaw)
                     let viewMaint = Net.dict(viewResolved["maintenanceDetail"])
                     if !viewMaint.isEmpty {
-                        loadedDetail = loadedDetail.merging(viewMaint) { current, incoming in
+                        detail = detail.merging(viewMaint) { current, incoming in
                             if incoming is NSNull || (incoming as? String)?.isEmpty == true { return current }
                             return incoming
                         }
                     }
                     let viewFlow = WorkOrderFlowEntry.decode(viewResolved)
-                    if !viewFlow.isEmpty { loadedFlow = viewFlow }
+                    if !viewFlow.isEmpty { flow = viewFlow }
                     userDirectory.learn(from: Net.array(viewResolved, key: "businessUnitRecords"))
                 }
             }
-            guard loadRequestID == reqID else { return }
-            detail = loadedDetail
-            flow = loadedFlow
-            hasLoaded = true
-            loadedRecordID = recordID
-            userDirectory.learn(from: [record, detail] + Net.array(resolved, key: "businessUnitRecords"))
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && loadRequestID == reqID {
                 self.error = error.localizedDescription

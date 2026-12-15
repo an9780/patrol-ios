@@ -143,8 +143,12 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
     private let requirePreciseAccuracy: Bool
     private var result: CheckedContinuation<PatrolLocationFix, Error>?
     nonisolated(unsafe) private var timeout: Task<Void, Never>?
+    nonisolated(unsafe) private var fallbackSettleTask: Task<Void, Never>?
     private var bestCandidateFix: LocationSample?
     private var sawOutOfChinaFix = false
+
+    /// 跨次打卡复用 25 秒内的高精度定位，连打多点或打卡后立即提交班次实现 0ms 秒签
+    private static var lastFreshFix: (fix: PatrolLocationFix, accuracy: CLLocationAccuracy)?
 
     private var maxHorizontalAccuracy: CLLocationAccuracy {
         requirePreciseAccuracy ? 35 : 100
@@ -164,6 +168,7 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
 
     deinit {
         timeout?.cancel()
+        fallbackSettleTask?.cancel()
         manager.stopUpdatingLocation()
         manager.delegate = nil
     }
@@ -218,14 +223,24 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
                     return
                 }
             }
+            if let recent = Self.lastFreshFix,
+               isValidChinaCoordinate(recent.fix.coordinate),
+               recent.accuracy >= 0, recent.accuracy <= maxHorizontalAccuracy,
+               abs(recent.fix.timestamp.timeIntervalSinceNow) <= 25 {
+                finish(.success(recent.fix))
+                return
+            }
             if let cached = manager.location,
                isValidChinaCoordinate(cached.coordinate),
                cached.horizontalAccuracy >= 0, cached.horizontalAccuracy <= maxHorizontalAccuracy,
-               abs(cached.timestamp.timeIntervalSinceNow) <= 20 {
-                finish(.success(PatrolLocationFix(coordinate: cached.coordinate, timestamp: cached.timestamp)))
+               abs(cached.timestamp.timeIntervalSinceNow) <= 25 {
+                let fix = PatrolLocationFix(coordinate: cached.coordinate, timestamp: cached.timestamp)
+                Self.lastFreshFix = (fix, cached.horizontalAccuracy)
+                finish(.success(fix))
                 return
             }
             timeout?.cancel()
+            fallbackSettleTask?.cancel()
             manager.startUpdatingLocation()
             timeout = Task { [weak self] in
                 do { try await Task.sleep(nanoseconds: 15_000_000_000) }
@@ -236,8 +251,10 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
                    fallback.horizontalAccuracy >= 0,
                    (!self.requirePreciseAccuracy && self.manager.accuracyAuthorization == .reducedAccuracy)
                        || fallback.horizontalAccuracy <= self.timeoutFallbackMaxAccuracy,
-                   abs(fallback.timestamp.timeIntervalSinceNow) <= 30 {
-                    self.finish(.success(PatrolLocationFix(coordinate: fallback.coordinate, timestamp: fallback.timestamp)))
+                   abs(fallback.timestamp.timeIntervalSinceNow) <= 60 {
+                    let fix = PatrolLocationFix(coordinate: fallback.coordinate, timestamp: fallback.timestamp)
+                    Self.lastFreshFix = (fix, fallback.horizontalAccuracy)
+                    self.finish(.success(fix))
                 } else if self.bestCandidateFix != nil && self.requirePreciseAccuracy {
                     self.finish(.failure(APIError.message("现场 GPS 精度不足，请移步信号较好的空旷处重试")))
                 } else if self.sawOutOfChinaFix {
@@ -262,6 +279,8 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
         sawOutOfChinaFix = false
         timeout?.cancel()
         timeout = nil
+        fallbackSettleTask?.cancel()
+        fallbackSettleTask = nil
         manager.stopUpdatingLocation()
         result.resume(with: value)
     }
@@ -311,7 +330,25 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
                 }
             }
             if let accurate = chinaFixes.last(where: { $0.horizontalAccuracy <= self.maxHorizontalAccuracy }) {
-                self.finish(.success(PatrolLocationFix(coordinate: accurate.coordinate, timestamp: accurate.timestamp)))
+                let fix = PatrolLocationFix(coordinate: accurate.coordinate, timestamp: accurate.timestamp)
+                Self.lastFreshFix = (fix, accurate.horizontalAccuracy)
+                self.finish(.success(fix))
+                return
+            }
+            // 室内厂房场景：若已拿到兜底允许精度（<= 250m / 精确模式 <= 60m），仅继续等待 3 秒看能否收敛，告别死卡 15 秒
+            if self.fallbackSettleTask == nil,
+               let best = self.bestCandidateFix,
+               best.horizontalAccuracy <= self.timeoutFallbackMaxAccuracy {
+                self.fallbackSettleTask = Task { [weak self] in
+                    do { try await Task.sleep(nanoseconds: 3_000_000_000) }
+                    catch { return }
+                    guard let self, self.result != nil, let currentBest = self.bestCandidateFix,
+                          self.isValidChinaCoordinate(currentBest.coordinate),
+                          currentBest.horizontalAccuracy <= self.timeoutFallbackMaxAccuracy else { return }
+                    let fix = PatrolLocationFix(coordinate: currentBest.coordinate, timestamp: currentBest.timestamp)
+                    Self.lastFreshFix = (fix, currentBest.horizontalAccuracy)
+                    self.finish(.success(fix))
+                }
             }
         }
     }

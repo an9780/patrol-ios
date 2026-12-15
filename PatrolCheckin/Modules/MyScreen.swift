@@ -13,6 +13,7 @@ struct MyScreen: View {
     @State private var clearingCache = false
     @State private var cacheSizeText = "计算中…"
     @State private var cacheSizeTask: Task<Void, Never>?
+    @State private var lastCacheScanAt: Date?
 
     private enum ActiveAlert: Identifiable {
         case clearCache
@@ -51,12 +52,18 @@ struct MyScreen: View {
                             .padding(.leading, 16)
                             .padding(.top, isCompactH ? 8 : 14)
                     }
-                    .frame(maxWidth: .infinity, minHeight: isCompactH ? 62 : 84, alignment: .topLeading)
+                    .frame(
+                        maxWidth: .infinity,
+                        minHeight: isCompactH
+                            ? (colorScheme == .dark ? 68 : 76)
+                            : (colorScheme == .dark ? 78 : 86),
+                        alignment: .topLeading
+                    )
                     .background { HeaderArtwork(asset: "moudle_fifth_fg_bg") }
 
                     VStack(spacing: 12) {
                         profileCard
-                            .padding(.top, -12)
+                            .padding(.top, colorScheme == .dark ? 0 : -10)
 
                         VStack(spacing: 0) {
                             menuRow("关于软件", systemName: "info.circle.fill", accent: C.barAccent, showArrow: true) {
@@ -102,6 +109,14 @@ struct MyScreen: View {
                 }
             }
             .softScrollEdges(colorScheme == .dark ? .vertical : .bottom)
+
+            if colorScheme != .dark {
+                Color.clear
+                    .frame(height: 1)
+                    .frame(maxWidth: .infinity)
+                    .background(C.headerTop, ignoresSafeAreaEdges: .top)
+                    .allowsHitTesting(false)
+            }
         }
         .hideSystemNavBar()
         .onAppear { refreshCacheSize() }
@@ -171,15 +186,7 @@ struct MyScreen: View {
                 StatusPill(text: badge, color: C.barAccent)
             }
             if app.plants.count > 1 {
-                Text("管辖 \(app.plants.count) 厂")
-                    .font(.caption2.weight(.medium))
-                    .monospacedDigit()
-                    .foregroundStyle(C.sub)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(C.cardBg, in: Capsule())
+                StatusPill(text: "管辖 \(app.plants.count) 厂", color: C.sub)
             }
         }
     }
@@ -247,7 +254,7 @@ struct MyScreen: View {
         if dynamicTypeSize >= .xxLarge {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 12) {
-                    AdaptiveIconBadge(content: .symbol("circle.lefthalf.filled"), accent: C.bar, size: 28)
+                    AdaptiveIconBadge(content: .symbol("circle.lefthalf.filled"), accent: C.barAccent, size: 28)
                     Text("外观模式")
                         .font(.system(size: 16))
                         .foregroundColor(C.text)
@@ -258,7 +265,7 @@ struct MyScreen: View {
             .padding(.vertical, 12)
         } else {
             HStack(spacing: 12) {
-                AdaptiveIconBadge(content: .symbol("circle.lefthalf.filled"), accent: C.bar, size: 28)
+                AdaptiveIconBadge(content: .symbol("circle.lefthalf.filled"), accent: C.barAccent, size: 28)
                 Text("外观模式")
                     .font(.system(size: 16))
                     .foregroundColor(C.text)
@@ -346,14 +353,18 @@ struct MyScreen: View {
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
     }
 
-    private func refreshCacheSize() {
+    private func refreshCacheSize(force: Bool = false) {
         guard !clearingCache else { return }
+        if !force, let last = lastCacheScanAt, Date().timeIntervalSince(last) < 30, cacheSizeText != "计算中…" {
+            return
+        }
         cacheSizeTask?.cancel()
         cacheSizeTask = Task {
             let text = await Task.detached(priority: .utility) {
                 let fm = FileManager.default
                 var bytes = Self.directoryByteSize(fm.temporaryDirectory)
                     + Int64(URLCache.shared.currentDiskUsage)
+                if Task.isCancelled { return "" }
                 if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
                     let thumbs = caches.appendingPathComponent("PatrolCameraThumbs", isDirectory: true)
                     let attachments = caches.appendingPathComponent(AttachmentMediaCache.diskFolderName, isDirectory: true)
@@ -364,9 +375,10 @@ struct MyScreen: View {
                 }
                 return Self.formatByteSize(bytes)
             }.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !text.isEmpty else { return }
             if !clearingCache {
                 cacheSizeText = text
+                lastCacheScanAt = Date()
             }
         }
     }
@@ -377,24 +389,43 @@ struct MyScreen: View {
         cacheSizeTask?.cancel()
         cacheSizeText = "清理中…"
         Task {
-            await VideoCatalogScreen.clearThumbnailCacheAndWait()
-            await AttachmentMediaCache.shared.clearAllCacheAndWait()
-            await CameraMotionEventStore.shared.clearAllAndWait()
+            // 同步清理内存缓存
+            UserDirectoryCache.shared.resetForNewSession()
+            HomePlantReadings.clearMemoryCache()
+            DispatchStore.clearDetailCache()
+            PatrolStore.clearCache()
+            UserPickerScreen.clearCache()
+            PointHistoryScreen.clearCompareOptionsCache()
+            EquipmentSearchScreen.clearClassCache()
+            PipelineMapScreen.clearCache()
+            KnowledgeOfflineCache.clearMemory()
             MaintainStore.clearCache()
             FaultReportSectionCache.shared.clear()
             ScheduleOptionsCache.shared.clear()
-            await Task.detached(priority: .utility) {
+
+            // 并行清理所有磁盘缓存并在同一次遍历内统计剩余临时文件体积，免去清理后二次遍历
+            async let clearThumbs: Void = VideoCatalogScreen.clearThumbnailCacheAndWait()
+            async let clearAttachments: Void = AttachmentMediaCache.shared.clearAllCacheAndWait()
+            async let clearMotion: Void = CameraMotionEventStore.shared.clearAllAndWait()
+            async let remainingTmpBytes: Int64 = Task.detached(priority: .utility) {
                 let fm = FileManager.default
                 let tmp = fm.temporaryDirectory
                 let now = Date()
+                var remaining: Int64 = 0
                 if let entries = try? fm.contentsOfDirectory(
                     at: tmp,
-                    includingPropertiesForKeys: [.contentModificationDateKey]
+                    includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isDirectoryKey]
                 ) {
                     for url in entries {
+                        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isDirectoryKey])
                         // 跳过 60 秒内刚刚写入的临时文件，避免误删进行中的录屏/上传/分享文件
-                        if let mod = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                        if let mod = values?.contentModificationDate,
                            abs(now.timeIntervalSince(mod)) < 60 {
+                            if values?.isDirectory == true {
+                                remaining += Self.directoryByteSize(url)
+                            } else if let size = values?.fileSize {
+                                remaining += Int64(size)
+                            }
                             continue
                         }
                         try? fm.removeItem(at: url)
@@ -411,10 +442,15 @@ struct MyScreen: View {
                         defaults.removeObject(forKey: key)
                     }
                 }
+                return remaining
             }.value
+
+            _ = await (clearThumbs, clearAttachments, clearMotion)
+            let leftover = await remainingTmpBytes
             clearingCache = false
+            cacheSizeText = Self.formatByteSize(leftover)
+            lastCacheScanAt = Date()
             Haptics.success()
-            refreshCacheSize()
             app.show("缓存已清理")
         }
     }
@@ -424,12 +460,15 @@ struct MyScreen: View {
         guard let enumerator = fm.enumerator(
             at: url,
             includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
-            options: [.skipsHiddenFiles]
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else {
             return 0
         }
         var total: Int64 = 0
+        var count = 0
         for case let fileURL as URL in enumerator {
+            count += 1
+            if (count & 63) == 0 && Task.isCancelled { return total }
             if let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
                values.isRegularFile == true,
                let size = values.fileSize {

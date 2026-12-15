@@ -882,11 +882,11 @@ final class CameraMP4Recorder: @unchecked Sendable {
             throw APIError.message("当前正在录制或导出上一条录像，请稍候")
         }
         let tmpDir = FileManager.default.temporaryDirectory
-        if let values = try? tmpDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
-            let avail = values.volumeAvailableCapacityForImportantUsage ?? Int64(values.volumeAvailableCapacity ?? Int.max)
-            if avail < 80 * 1024 * 1024 {
-                throw APIError.message("设备剩余存储空间不足（需至少 80 MB），无法开始录像")
-            }
+        // 使用轻量 statfs 容量键（避免 .volumeAvailableCapacityForImportantUsageKey 触发 APFS/CacheDelete 50~300ms 主线程 IPC 阻塞）
+        if let values = try? tmpDir.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
+           let avail = values.volumeAvailableCapacity,
+           Int64(avail) < 80 * 1024 * 1024 {
+            throw APIError.message("设备剩余存储空间不足（需至少 80 MB），无法开始录像")
         }
         let validPair = videoSize.width.isFinite && videoSize.height.isFinite
             && videoSize.width > 64 && videoSize.height > 64
@@ -1580,11 +1580,11 @@ struct CameraMotionEventsPanel: View {
             HStack(spacing: 10) {
                 ZStack {
                     Circle()
-                        .fill((guardEnabled ? C.warnOrange : C.bar).opacity(0.14))
+                        .fill((guardEnabled ? C.warnOrange : C.barAccent).opacity(0.14))
                         .frame(width: 36, height: 36)
                     Image(systemName: guardEnabled ? "bell.badge.fill" : Self.motionSymbol)
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(guardEnabled ? C.warnOrange : C.bar)
+                        .foregroundStyle(guardEnabled ? C.warnOrange : C.barAccent)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
@@ -1733,10 +1733,10 @@ struct CameraMotionEventsPanel: View {
                                     Text("\(secs)s")
                                         .font(.system(size: 10, weight: .semibold).monospacedDigit())
                                 }
-                                .foregroundStyle(C.bar)
+                                .foregroundStyle(C.barAccent)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1.5)
-                                .background(C.bar.opacity(0.12), in: Capsule())
+                                .background(C.barAccent.opacity(0.14), in: Capsule())
                             }
                         }
                         HStack(spacing: 8) {
@@ -2012,11 +2012,11 @@ struct CameraMotionEventDetailSheet: View {
             } label: {
                 Label("跳转 NVR 录像回放（报警前 15 秒）", systemImage: "clock.arrow.circlepath")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(clipURL == nil ? .white : C.bar)
+                    .foregroundStyle(clipURL == nil ? .white : C.barAccent)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 12)
                     .background(
-                        clipURL == nil ? C.bar : C.bar.opacity(0.12),
+                        clipURL == nil ? C.bar : C.barAccent.opacity(0.14),
                         in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                     )
             }

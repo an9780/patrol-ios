@@ -503,7 +503,7 @@ struct FormView: View {
                             showCamera = true
                         } label: {
                             VStack(spacing: 4) {
-                                Image(systemName: "camera.fill").font(.system(size: 20)).foregroundStyle(C.bar)
+                                Image(systemName: "camera.fill").font(.system(size: 20)).foregroundStyle(C.barAccent)
                                 Text("拍照").font(.caption.weight(.medium)).foregroundStyle(C.bodyText)
                             }
                             .frame(maxWidth: .infinity).padding(.vertical, 18)
@@ -522,7 +522,7 @@ struct FormView: View {
                         showLibrary = true
                     } label: {
                         VStack(spacing: 4) {
-                            Image(systemName: "photo.on.rectangle").font(.system(size: 20)).foregroundStyle(C.bar)
+                            Image(systemName: "photo.on.rectangle").font(.system(size: 20)).foregroundStyle(C.barAccent)
                             Text("相册").font(.caption.weight(.medium)).foregroundStyle(C.bodyText)
                         }
                         .frame(maxWidth: .infinity).padding(.vertical, 18)
@@ -549,11 +549,13 @@ struct FormView: View {
                                 } label: {
                                     Image(uiImage: draft.displayThumbnail).resizable().scaledToFill()
                                         .frame(width: 84, height: 84)
+                                        .clipped()
                                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                         .overlay(
                                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                                 .strokeBorder(C.controlBorder, lineWidth: 0.6)
                                         )
+                                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("预览并编辑第 \(idx + 1) 张照片")
@@ -593,7 +595,7 @@ struct FormView: View {
                                     ProgressView()
                                 } else {
                                     Image(systemName: "plus")
-                                        .font(.system(size: 22, weight: .semibold)).foregroundColor(C.bar)
+                                        .font(.system(size: 22, weight: .semibold)).foregroundColor(C.barAccent)
                                 }
                             }
                             .frame(width: 84, height: 84)

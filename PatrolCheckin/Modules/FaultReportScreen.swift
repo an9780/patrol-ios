@@ -259,12 +259,14 @@ struct FaultReportScreen: View {
         Form {
             Section("上报信息") {
                 workOrderValue("所属厂区", targetUnitName)
-                workOrderValue("上报人", app.caption)
+                workOrderValue("上报人", app.currentUserName)
                 Button { showSectionPicker = true } label: {
                     let chosenName = sections.first { $0.id == sectionId }?.name
                     HStack(spacing: 6) {
-                        Text("工艺段").foregroundColor(C.text)
-                        Spacer()
+                        Text("工艺段")
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 8)
                         if loadingSections && sections.isEmpty {
                             ProgressView()
                                 .scaleEffect(0.75)
@@ -273,9 +275,12 @@ struct FaultReportScreen: View {
                             let fallbackName = !sectionId.isEmpty && !initialSectionName.isEmpty ? initialSectionName : nil
                             Text(chosenName ?? fallbackName ?? "请选择")
                                 .foregroundColor((chosenName != nil || fallbackName != nil) ? C.text : C.sub)
+                                .lineLimit(1)
+                                .multilineTextAlignment(.trailing)
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
                         }
                     }
                 }
@@ -325,7 +330,7 @@ struct FaultReportScreen: View {
                 }
                 if !photos.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
+                        HStack(spacing: 4) {
                             ForEach(Array(photos.enumerated()), id: \.element.id) { index, draft in
                                 let isUploaded = uploadedPhotoIDs.contains(draft.id)
                                 ZStack(alignment: .topTrailing) {
@@ -337,20 +342,26 @@ struct FaultReportScreen: View {
                                         )
                                     } label: {
                                         ZStack(alignment: .bottomTrailing) {
-                                            Image(uiImage: draft.image).resizable().scaledToFill()
+                                            Image(uiImage: draft.displayThumbnail).resizable().scaledToFill()
                                                 .frame(width: 68, height: 68)
                                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                        .strokeBorder(C.cardHairline, lineWidth: 0.6)
+                                                )
                                             if isUploaded {
                                                 Image(systemName: "checkmark.circle.fill")
                                                     .font(.system(size: 16))
-                                                    .foregroundColor(C.okGreen)
-                                                    .background(Circle().fill(Color.black.opacity(0.7)))
+                                                    .symbolRenderingMode(.palette)
+                                                    .foregroundStyle(.white, C.okGreenSolid)
+                                                    .shadow(color: .black.opacity(0.30), radius: 2, y: 1)
                                                     .padding(3)
                                             } else if draft.isEdited {
                                                 Image(systemName: "pencil.circle.fill")
-                                                    .font(.system(size: 15))
-                                                    .foregroundColor(C.bar)
-                                                    .background(Circle().fill(Color.black.opacity(0.75)))
+                                                    .font(.system(size: 16))
+                                                    .symbolRenderingMode(.palette)
+                                                    .foregroundStyle(.white, C.bar)
+                                                    .shadow(color: .black.opacity(0.30), radius: 2, y: 1)
                                                     .padding(3)
                                             }
                                         }
@@ -381,19 +392,20 @@ struct FaultReportScreen: View {
                                             Image(systemName: "xmark")
                                                 .font(.system(size: 10, weight: .bold))
                                                 .foregroundColor(.white)
-                                                .frame(width: 22, height: 22)
-                                                .background(Color.black.opacity(0.75), in: Circle())
+                                                .frame(width: 20, height: 20)
+                                                .background(Color.black.opacity(0.76), in: Circle())
                                                 .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.8))
-                                                .frame(width: 36, height: 36, alignment: .topTrailing)
+                                                .frame(width: 28, height: 28, alignment: .topTrailing)
                                                 .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.borderless)
-                                        .offset(x: 6, y: -6)
+                                        .offset(x: 4, y: -4)
                                         .accessibilityLabel("删除附件 \(index + 1)")
                                     }
                                 }
-                                .padding(.top, 8)
-                                .padding(.trailing, 8)
+                                .padding(.top, 6)
+                                .padding(.bottom, 2)
+                                .padding(.trailing, 6)
                             }
                         }
                     }
@@ -538,35 +550,65 @@ struct FaultReportScreen: View {
             }
             let pending = photos.filter { !uploadedPhotoIDs.contains($0.id) }
             let total = photos.count
-            for draft in pending {
-                try Task.checkCancellation()
-                let step = uploadedPhotoIDs.count + 1
-                uploadProgressText = "正在上传照片 \(step)/\(total)…"
-                let jpeg: Data
-                if let cached = draft.jpegData {
-                    jpeg = cached
-                } else {
-                    let encoded = try await UIImage.uploadJPEGs([draft.image], quality: 0.72)
-                    guard let first = encoded.first else {
-                        throw APIError.message("第 \(step) 张照片无法读取")
+            if !pending.isEmpty {
+                let targetReportID = reportId
+                var firstUploadError: Error?
+                var nextIdx = 0
+                let concurrency = min(3, pending.count)
+                uploadProgressText = "正在上传照片 \(uploadedPhotoIDs.count + 1)/\(total)…"
+                await withTaskGroup(of: (UUID, Error?).self) { group in
+                    func enqueueNext() {
+                        guard firstUploadError == nil, nextIdx < pending.count else { return }
+                        let draft = pending[nextIdx]
+                        let stepNo = nextIdx + 1
+                        nextIdx += 1
+                        group.addTask {
+                            do {
+                                try Task.checkCancellation()
+                                let jpeg: Data
+                                if let cached = draft.jpegData {
+                                    jpeg = cached
+                                } else {
+                                    let encoded = try await UIImage.uploadJPEGs([draft.image], quality: 0.72)
+                                    guard let first = encoded.first else {
+                                        throw APIError.message("第 \(stepNo) 张照片无法读取")
+                                    }
+                                    jpeg = first
+                                }
+                                let file = Net.UploadFile(
+                                    field: "filelist",
+                                    filename: "\(targetReportID)_\(draft.id.uuidString.prefix(8)).jpg",
+                                    mime: "image/jpeg",
+                                    data: jpeg
+                                )
+                                let response = try await Net.shared.upload(
+                                    "SIPAIIS_DataCenter/base/updateFile.do",
+                                    fields: ["masterId": targetReportID, "nameSpace": "maintenanceproblemfile"],
+                                    files: [file], acceptsPlainSuccess: true)
+                                let result = Net.dict(response)
+                                guard Net.isOK(response) || Net.str(result, "suc") == "1" || (response as? String) == "suc" else {
+                                    throw APIError.message(Net.message(response))
+                                }
+                                return (draft.id, nil)
+                            } catch {
+                                return (draft.id, error)
+                            }
+                        }
                     }
-                    jpeg = first
+                    for _ in 0..<concurrency { enqueueNext() }
+                    for await (draftID, err) in group {
+                        if let err {
+                            if firstUploadError == nil { firstUploadError = err }
+                        } else {
+                            uploadedPhotoIDs.insert(draftID)
+                            uploadProgressText = "正在上传照片 \(min(total, uploadedPhotoIDs.count + 1))/\(total)…"
+                            enqueueNext()
+                        }
+                    }
                 }
-                let file = Net.UploadFile(
-                    field: "filelist",
-                    filename: "\(reportId)_\(draft.id.uuidString.prefix(8)).jpg",
-                    mime: "image/jpeg",
-                    data: jpeg
-                )
-                let response = try await Net.shared.upload(
-                    "SIPAIIS_DataCenter/base/updateFile.do",
-                    fields: ["masterId": reportId, "nameSpace": "maintenanceproblemfile"],
-                    files: [file], acceptsPlainSuccess: true)
-                let result = Net.dict(response)
-                guard Net.isOK(response) || Net.str(result, "suc") == "1" || (response as? String) == "suc" else {
-                    throw APIError.message(Net.message(response))
+                if let firstUploadError {
+                    throw firstUploadError
                 }
-                uploadedPhotoIDs.insert(draft.id)
             }
             uploadProgressText = nil
             if !bumpedRevision {

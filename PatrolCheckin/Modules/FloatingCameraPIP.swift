@@ -499,8 +499,9 @@ struct FloatingCameraPIPOverlay: View {
 
     private func verticalPads(in geo: GeometryProxy) -> (top: CGFloat, bottom: CGFloat) {
         // GeometryReader inside FloatingCameraPIPOverlay already respects top/bottom safe areas;
-        // do NOT re-add geo.safeAreaInsets or the PiP float band gets double-padded.
-        return (12, 68)
+        // reserve BlueHeader clearance in portrait so the PiP never snaps over navigation buttons.
+        let isLandscape = geo.size.width > geo.size.height
+        return isLandscape ? (12, 16) : (52, 68)
     }
 
     private func basePipSize(in screen: CGSize, topPad: CGFloat, bottomPad: CGFloat) -> CGSize {
@@ -535,8 +536,8 @@ struct FloatingCameraPIPOverlay: View {
                     let basePos = restPosition(in: geo.size, pipSize: size, topPad: pads.top, bottomPad: pads.bottom)
                     let livePosX = clamp(
                         basePos.x + dragOffset.width,
-                        min: scaledW * 0.5 + 8,
-                        max: geo.size.width - scaledW * 0.5 - 8
+                        min: scaledW * 0.5 + 12,
+                        max: geo.size.width - scaledW * 0.5 - 12
                     )
                     let livePosY = clamp(
                         basePos.y + dragOffset.height,
@@ -634,13 +635,13 @@ struct FloatingCameraPIPOverlay: View {
                     isDragging = false
                 }
                 .onChange(of: scenePhase) { phase in
-                    if phase != .active {
+                    if phase == .background {
                         isDragging = false
                         dragOffset = .zero
                         pinchScale = 1.0
                         wasBackgrounded = true
-                        manager.handleSceneDeactivated(enteredBackground: phase == .background)
-                    } else if wasBackgrounded {
+                        manager.handleSceneDeactivated(enteredBackground: true)
+                    } else if phase == .active && wasBackgrounded {
                         manager.handleForegroundResume()
                         wasBackgrounded = false
                     }
@@ -657,10 +658,16 @@ struct FloatingCameraPIPOverlay: View {
 
     private func pipCard(stream: FloatingCameraPIPManager.ActiveStream, pipWidth: CGFloat) -> some View {
         let compact = pipWidth < 196
+        let btnSize: CGFloat = compact ? 24 : 28
+        let hitSize: CGFloat = compact ? 28 : 34
+        let cornerRadius: CGFloat = {
+            if #available(iOS 26.0, *) { return 18 }
+            return 16
+        }()
         let expectedRevision = stream.revision
         return ZStack {
             // 独立阴影底板，避免 CoreAnimation 对实时 OpenGL 图层每帧做离屏阴影合成（根治掉帧）
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(Color.black)
                 .shadow(color: Color.black.opacity(0.42), radius: 14, x: 0, y: 6)
 
@@ -693,52 +700,10 @@ struct FloatingCameraPIPOverlay: View {
                     )
                 }
 
-                if !manager.isPlaying {
-                    if manager.statusText == "视频流已断开" {
-                        Button {
-                            Haptics.selection()
-                            manager.reconnectActiveStream()
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 11, weight: .bold))
-                                Text("已断开 · 点击重连")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .liquidGlassMedia(
-                                in: Capsule(),
-                                tint: Color.black.opacity(0.42),
-                                interactive: true,
-                                fallbackFill: Color.black.opacity(0.72)
-                            )
-                        }
-                        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
-                    } else {
-                        VStack(spacing: 4) {
-                            ProgressView().tint(.white).scaleEffect(0.8)
-                            Text(manager.statusText)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.90))
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .liquidGlassMedia(
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous),
-                            tint: Color.black.opacity(0.35),
-                            interactive: false,
-                            fallbackFill: Color.black.opacity(0.62)
-                        )
-                        .allowsHitTesting(false)
-                    }
-                }
-
-                // 顶部栏 + 底部控制栏
+                // 顶部栏 + 中段加载/重连槽位 + 底部控制栏（小尺寸下绝不与顶栏撞车）
                 VStack(spacing: 0) {
                     AdaptiveGlassContainer(spacing: 4) {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             Button {
                                 manager.openPlayer(fullscreen: false)
                             } label: {
@@ -764,16 +729,16 @@ struct FloatingCameraPIPOverlay: View {
                                     manager.openPlayer(fullscreen: false)
                                 } label: {
                                     Image(systemName: "pip.exit")
-                                        .font(.system(size: 10, weight: .bold))
+                                        .font(.system(size: compact ? 9.5 : 10, weight: .bold))
                                         .foregroundStyle(.white)
-                                        .frame(width: 26, height: 26)
+                                        .frame(width: btnSize, height: btnSize)
                                         .liquidGlassMedia(
                                             in: Circle(),
                                             tint: Color.black.opacity(0.28),
                                             interactive: true,
                                             fallbackFill: Color.black.opacity(0.58)
                                         )
-                                        .frame(width: 32, height: 32)
+                                        .frame(width: hitSize, height: hitSize)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
@@ -785,16 +750,16 @@ struct FloatingCameraPIPOverlay: View {
                                 manager.dismiss()
                             } label: {
                                 Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .bold))
+                                    .font(.system(size: compact ? 9.5 : 10, weight: .bold))
                                     .foregroundStyle(.white)
-                                    .frame(width: 26, height: 26)
+                                    .frame(width: btnSize, height: btnSize)
                                     .liquidGlassMedia(
                                         in: Circle(),
                                         tint: Color.black.opacity(0.28),
                                         interactive: true,
                                         fallbackFill: Color.black.opacity(0.58)
                                     )
-                                    .frame(width: 32, height: 32)
+                                    .frame(width: hitSize, height: hitSize)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
@@ -803,10 +768,56 @@ struct FloatingCameraPIPOverlay: View {
                     }
                     .padding(.horizontal, 6)
                     .padding(.top, 2)
-                    .padding(.bottom, 4)
+                    .padding(.bottom, 3)
                     .background(
-                        LinearGradient(colors: [Color.black.opacity(showControls ? 0.68 : 0.24), .clear], startPoint: .top, endPoint: .bottom)
+                        LinearGradient(colors: [Color.black.opacity(showControls ? 0.68 : 0.0), .clear], startPoint: .top, endPoint: .bottom)
                     )
+
+                    Spacer(minLength: 0)
+
+                    if !manager.isPlaying {
+                        if manager.statusText == "视频流已断开" {
+                            Button {
+                                Haptics.selection()
+                                manager.reconnectActiveStream()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 10.5, weight: .bold))
+                                    Text(compact ? "重连" : "已断开 · 点击重连")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .liquidGlassMedia(
+                                    in: Capsule(),
+                                    tint: Color.black.opacity(0.42),
+                                    interactive: true,
+                                    fallbackFill: Color.black.opacity(0.72)
+                                )
+                            }
+                            .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                        } else {
+                            HStack(spacing: 5) {
+                                ProgressView().tint(.white).scaleEffect(compact ? 0.68 : 0.78)
+                                Text(manager.statusText)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, compact ? 4 : 6)
+                            .liquidGlassMedia(
+                                in: Capsule(),
+                                tint: Color.black.opacity(0.36),
+                                interactive: false,
+                                fallbackFill: Color.black.opacity(0.64)
+                            )
+                            .allowsHitTesting(false)
+                        }
+                    }
 
                     Spacer(minLength: 0)
 
@@ -814,8 +825,6 @@ struct FloatingCameraPIPOverlay: View {
                         AdaptiveGlassContainer(spacing: 4) {
                             HStack(spacing: compact ? 3 : 4) {
                                 if showControls {
-                                    let btnSize: CGFloat = compact ? 24 : 28
-                                    let hitSize: CGFloat = compact ? 28 : 34
                                     Button {
                                         Haptics.selection()
                                         manager.isMuted.toggle()
@@ -888,14 +897,14 @@ struct FloatingCameraPIPOverlay: View {
                                     }
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, showFullText ? 9 : 0)
-                                    .frame(minWidth: compact ? 24 : 28, minHeight: compact ? 24 : 28)
+                                    .frame(minWidth: btnSize, minHeight: btnSize)
                                     .liquidGlassMedia(
                                         in: Capsule(),
                                         tint: showControls ? Color.white.opacity(0.22) : Color.black.opacity(0.26),
                                         interactive: true,
                                         fallbackFill: Color.black.opacity(showControls ? 0.65 : 0.42)
                                     )
-                                    .frame(minWidth: compact ? 28 : 34, minHeight: compact ? 28 : 34)
+                                    .frame(minWidth: hitSize, minHeight: hitSize)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
@@ -906,15 +915,22 @@ struct FloatingCameraPIPOverlay: View {
                         .padding(.top, 2)
                         .padding(.bottom, 3)
                         .background(
-                            LinearGradient(colors: [.clear, Color.black.opacity(showControls ? 0.68 : 0.24)], startPoint: .top, endPoint: .bottom)
+                            LinearGradient(colors: [.clear, Color.black.opacity(showControls ? 0.68 : 0.0)], startPoint: .top, endPoint: .bottom)
                         )
                     }
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.7)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.28), Color.white.opacity(0.08)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.75
+                    )
             )
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
@@ -943,7 +959,7 @@ struct FloatingCameraPIPOverlay: View {
     private func restPosition(in size: CGSize, pipSize: CGSize, topPad: CGFloat, bottomPad: CGFloat) -> CGPoint {
         let halfW = pipSize.width * 0.5
         let halfH = pipSize.height * 0.5
-        let padX: CGFloat = 10
+        let padX: CGFloat = 12
         let minY = halfH + topPad
         let maxY = max(minY, size.height - halfH - bottomPad)
         let y = minY + (maxY - minY) * clamp(verticalFraction, min: 0, max: 1)

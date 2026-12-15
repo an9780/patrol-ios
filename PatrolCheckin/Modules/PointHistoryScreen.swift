@@ -540,7 +540,7 @@ struct SCADALimitManagerSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("完成") { dismiss() }
                 }
-                ToolbarItem(placement: .confirmationAction) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     if !entries.isEmpty {
                         Button("全部清除", role: .destructive) {
                             showClearConfirm = true
@@ -637,6 +637,7 @@ struct SCADALimitManagerSheet: View {
 
 /// 可复用的实时警戒线超限报警横幅（用于主页指标卡片与生产监视页顶部）
 struct SCADALimitAlarmBanner: View {
+    @Environment(\.colorScheme) private var colorScheme
     struct AlertItem: Identifiable, Equatable {
         let id: String
         let pointID: String
@@ -650,6 +651,7 @@ struct SCADALimitAlarmBanner: View {
 
     var body: some View {
         if !alerts.isEmpty {
+            let chipFill = colorScheme == .dark ? C.cardBg : C.surface
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
                     Image(systemName: "bell.badge.fill")
@@ -689,7 +691,7 @@ struct SCADALimitAlarmBanner: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
                                 .frame(minHeight: 36)
-                                .background(C.surface, in: Capsule())
+                                .background(chipFill, in: Capsule())
                                 .overlay(Capsule().strokeBorder(C.dangerRed.opacity(0.32), lineWidth: 0.9))
                                 .padding(.vertical, 4)
                                 .contentShape(Rectangle())
@@ -703,9 +705,9 @@ struct SCADALimitAlarmBanner: View {
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 9)
-            .background(C.dangerRed.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(C.dangerRed.opacity(colorScheme == .dark ? 0.14 : 0.09), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(C.dangerRed.opacity(0.26), lineWidth: 0.9)
             )
         }
@@ -871,10 +873,22 @@ struct PointHistoryScreen: View {
     }
     nonisolated private static let minValidEpoch: TimeInterval = 946_684_800 // 2000-01-01 UTC
 
+    private static func chartColor(light: UInt32, dark: UInt32) -> Color {
+        Color(UIColor { traits in
+            let hex = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(
+                red: CGFloat((hex >> 16) & 0xFF) / 255,
+                green: CGFloat((hex >> 8) & 0xFF) / 255,
+                blue: CGFloat(hex & 0xFF) / 255,
+                alpha: 1
+            )
+        })
+    }
+
     private static let seriesPalette: [Color] = [
-        PlantReadingIcon.PaletteToken.emerald.color, // Primary: High-contrast Emerald
-        PlantReadingIcon.PaletteToken.ocean.color,   // Overlay 1: High-contrast Azure Blue
-        PlantReadingIcon.PaletteToken.amber.color    // Overlay 2: High-contrast Warm Amber
+        chartColor(light: 0x2563EB, dark: 0x5B9BFF), // 主曲线：通透品牌蓝（与顶部栏/指标高亮和谐统一）
+        chartColor(light: 0x0EA5A4, dark: 0x2DD4BF), // 叠加曲线 1：明快青绿
+        chartColor(light: 0xF59E0B, dark: 0xFBBF24)  // 叠加曲线 2：亮琥珀橙
     ]
 
     init(pointId: String, pointName: String, unit: String = "", initialInterval: DateInterval? = nil) {
@@ -961,6 +975,8 @@ struct PointHistoryScreen: View {
                                     .font(.caption.weight(.semibold))
                                 Text(compareTargets.isEmpty ? "叠加对比" : "对比(\(compareTargets.count))")
                                     .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             .foregroundColor(.white)
                             .padding(.horizontal, 10)
@@ -975,7 +991,7 @@ struct PointHistoryScreen: View {
             )
 
             GeometryReader { geo in
-                let scrollable = geo.size.height < 640 || verticalSizeClass == .compact || dynamicTypeSize.isAccessibilitySize
+                let scrollable = geo.size.height < 640 || verticalSizeClass == .compact || dynamicTypeSize >= .xxLarge
                 if scrollable {
                     ScrollView {
                         historyContent(chartMinHeight: verticalSizeClass == .compact ? 220 : 270)
@@ -1049,7 +1065,7 @@ struct PointHistoryScreen: View {
                 HStack(spacing: 8) {
                     AdaptiveIconBadge(
                         content: .symbol("waveform.path.ecg"),
-                        accent: C.bar,
+                        accent: C.barAccent,
                         size: 28,
                         cornerRatio: 0.28
                     )
@@ -1058,12 +1074,20 @@ struct PointHistoryScreen: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
-                        if !unit.isEmpty && !pointName.localizedCaseInsensitiveContains(unit) {
+                            .layoutPriority(2)
+                        if !filtersExpanded {
+                            Text("\(HistoryChartMath.axisDateTime.string(from: query.start)) 至 \(HistoryChartMath.axisDateTime.string(from: query.end))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(C.sub)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        } else if !unit.isEmpty && !pointName.localizedCaseInsensitiveContains(unit) {
                             Text("单位：\(unit)")
                                 .font(.caption2)
                                 .foregroundColor(C.sub)
                         }
                     }
+                    .layoutPriority(2)
                     Spacer(minLength: 4)
                     limitMenuButton
                     Button {
@@ -1085,6 +1109,7 @@ struct PointHistoryScreen: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .padding(.trailing, -7)
                     .accessibilityLabel(filtersExpanded ? "收起时间筛选" : "展开时间筛选")
                 }
 
@@ -1239,7 +1264,7 @@ struct PointHistoryScreen: View {
             HStack(spacing: 4) {
                 Image(systemName: activeLimit != nil ? "exclamationmark.triangle.fill" : "line.3.horizontal.decrease")
                     .font(.caption2.weight(.semibold))
-                Text(activeLimit?.badgeText ?? "警戒线")
+                Text(activeLimit?.compactRangeText ?? "警戒线")
                     .font(.caption2.weight(.semibold))
                     .lineLimit(1)
             }
@@ -1247,7 +1272,7 @@ struct PointHistoryScreen: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 6)
             .background(
-                (activeLimit != nil ? C.dangerRed : C.bar).opacity(0.11),
+                (activeLimit != nil ? C.dangerRed : C.barAccent).opacity(0.13),
                 in: Capsule()
             )
             .frame(minHeight: 44)
@@ -1394,7 +1419,9 @@ struct PointHistoryScreen: View {
                             .buttonStyle(.plain)
                         } else {
                             if isBusy {
-                                ProgressView().scaleEffect(0.6)
+                                ProgressView()
+                                    .scaleEffect(0.6)
+                                    .frame(width: 12, height: 12)
                             } else {
                                 legendMarker(seriesIndex: idx + 1, color: color)
                             }
@@ -1413,8 +1440,12 @@ struct PointHistoryScreen: View {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.caption2)
                                 .foregroundColor(C.sub)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .padding(.vertical, -7)
+                        .padding(.trailing, -6)
                         .accessibilityLabel("移除对比测点 \(target.name)")
                     }
                     .padding(.horizontal, 9)
@@ -1436,7 +1467,7 @@ struct PointHistoryScreen: View {
                     .foregroundColor(C.barAccent)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
-                    .background(C.bar.opacity(0.11), in: Capsule())
+                    .background(C.barAccent.opacity(0.13), in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
@@ -1510,7 +1541,7 @@ struct PointHistoryScreen: View {
                 .foregroundColor(primary ? .white : (disabled ? C.sub.opacity(0.48) : C.barAccent))
                 .frame(maxWidth: .infinity, minHeight: 38)
                 .background(
-                    primary ? C.bar : (disabled ? C.cardBg : C.bar.opacity(0.10)),
+                    primary ? C.bar : (disabled ? C.cardBg : C.barAccent.opacity(0.12)),
                     in: RoundedRectangle(cornerRadius: 8)
                 )
         }
@@ -1752,6 +1783,11 @@ struct PointHistoryScreen: View {
             formatter.dateFormat = pattern
         }
     }
+
+    @MainActor
+    static func clearCompareOptionsCache() {
+        ComparePointPickerSheet.clearCache()
+    }
 }
 
 // MARK: - 叠加对比测点选择器
@@ -1813,7 +1849,8 @@ private struct ComparePointPickerSheet: View {
                         .accessibilityLabel("清除搜索")
                     }
                 }
-                .padding(.horizontal, 12)
+                .padding(.leading, 12)
+                .padding(.trailing, query.isEmpty ? 12 : 4)
                 .frame(minHeight: 38)
                 .adaptiveSearchField()
                 .padding(.horizontal, 12)
@@ -1838,25 +1875,44 @@ private struct ComparePointPickerSheet: View {
 
                 List {
                     if loading {
-                        ProgressView("正在读取本厂测点…")
-                            .listRowBackground(C.bg)
+                        HStack {
+                            Spacer()
+                            ProgressView("正在读取本厂测点…")
+                                .font(.footnote)
+                            Spacer()
+                        }
+                        .padding(.vertical, 24)
+                        .listRowBackground(C.bg)
+                        .listRowSeparator(.hidden)
                     } else if let error {
-                        Text(error).foregroundStyle(.secondary).listRowBackground(C.bg)
-                        Button("重试") { Task { await loadOptions() } }.listRowBackground(C.bg)
+                        EmptyHint(
+                            text: error,
+                            isError: true,
+                            actionTitle: "重试",
+                            action: { Task { await loadOptions() } }
+                        )
+                        .listRowBackground(C.bg)
+                        .listRowSeparator(.hidden)
                     } else if filteredOptions.isEmpty {
-                        Text(query.isEmpty ? "暂无可叠加的模拟量测点" : "未找到匹配「\(query)」的测点")
-                            .foregroundStyle(.secondary)
-                            .listRowBackground(C.bg)
+                        EmptyHint(
+                            text: query.isEmpty ? "暂无可叠加的模拟量测点" : "未找到匹配「\(query)」的测点",
+                            systemImage: query.isEmpty ? "chart.xyaxis.line" : "magnifyingglass",
+                            actionTitle: query.isEmpty ? nil : "清除筛选",
+                            action: query.isEmpty ? nil : { query = "" }
+                        )
+                        .listRowBackground(C.bg)
+                        .listRowSeparator(.hidden)
                     } else {
                         ForEach(groupedOptions, id: \.0) { groupName, items in
                             Section(groupName) {
                                 ForEach(items) { item in
                                     let isChosen = draft.contains(where: { $0.id == item.id })
+                                    let rowDisabled = !isChosen && draft.count >= 2
                                     Button {
                                         toggle(item)
                                     } label: {
                                         HStack(spacing: 10) {
-                                            PlantReadingIcon(name: item.name, size: 28)
+                                            PlantReadingIcon(name: item.name, size: 28).equatable()
                                             Text(item.name)
                                                 .font(.subheadline)
                                                 .foregroundColor(C.text)
@@ -1864,9 +1920,10 @@ private struct ComparePointPickerSheet: View {
                                             Image(systemName: isChosen ? "checkmark.circle.fill" : "circle")
                                                 .foregroundColor(isChosen ? C.barAccent : C.sub.opacity(0.4))
                                         }
+                                        .opacity(rowDisabled ? 0.42 : 1)
                                         .contentShape(Rectangle())
                                     }
-                                    .disabled(!isChosen && draft.count >= 2)
+                                    .disabled(rowDisabled)
                                 }
                             }
                             .listRowBackground(C.surface)
@@ -1909,18 +1966,39 @@ private struct ComparePointPickerSheet: View {
         }
     }
 
+    @MainActor
+    private static var optionsCache: [String: (options: [ComparePointOption], savedAt: Date)] = [:]
+
+    @MainActor
+    static func clearCache() {
+        optionsCache.removeAll()
+    }
+
     private func loadOptions() async {
-        loading = true
-        error = nil
-        defer { loading = false }
         guard !unit.isEmpty else {
             error = "请先选择具体厂区"
             return
         }
-        var seen = Set<String>([primaryPointID])
+        let cacheKey = "\(Net.server)|\(unit)"
+        if let cached = Self.optionsCache[cacheKey], Date().timeIntervalSince(cached.savedAt) < 300 {
+            options = cached.options.filter { $0.id != primaryPointID }
+            error = nil
+            return
+        }
+        loading = true
+        error = nil
+        defer { loading = false }
+        var seen = Set<String>()
         var collected: [ComparePointOption] = []
 
-        if let homeReadings = try? await HomePlantReadings.fetch(unit: unit) {
+        // 优先复用首页已拉取的厂区指标内存缓存，免去重复请求
+        let homeReadings: [HomePlantReadings.Category: [HomePlantReadings.Reading]]?
+        if let cachedHome = HomePlantReadings.cachedMemoryReadings(unit: unit, maxAge: 300) {
+            homeReadings = cachedHome
+        } else {
+            homeReadings = try? await HomePlantReadings.fetch(unit: unit)
+        }
+        if let homeReadings {
             for category in HomePlantReadings.Category.allCases {
                 for r in homeReadings[category] ?? [] {
                     let pid = PlantReadingValue.clean(r.pointId)
@@ -1930,48 +2008,68 @@ private struct ComparePointPickerSheet: View {
             }
         }
 
-        // Also enrich from SCADA central monitoring groups in parallel so blowers/DO/levels are available
+        // 限流 3 路并发走后台连接池补充集控分组测点，不再一口气发 12 路 POST 挤爆主连接池
         if let rawGroups = try? await Net.shared.query(
             "SIPAIIS_DataCenter/work/scadaPic/getlist4Combo.do",
-            ["companyId": unit, "type": "1"]
+            ["companyId": unit, "type": "1"],
+            background: true
         ), let groupRows = Net.objectRows(rawGroups) {
             let targets: [(idx: Int, id: String, name: String)] = groupRows.prefix(12).enumerated().compactMap { idx, grp in
                 let gid = Net.str(grp, "id")
                 guard !gid.isEmpty else { return nil }
                 return (idx, gid, Net.str(grp, "text"))
             }
-            let fetchedGroups = await withTaskGroup(of: (Int, String, [[String: Any]]).self) { group -> [(Int, String, [[String: Any]])] in
-                for item in targets {
+            let unitVal = unit
+            let net = Net.shared
+            var fetchedGroups: [(Int, [ComparePointOption])] = []
+            var nextIndex = 0
+            let concurrency = min(3, targets.count)
+            await withTaskGroup(of: (Int, [ComparePointOption]).self) { group in
+                func enqueueNext() {
+                    guard nextIndex < targets.count else { return }
+                    let item = targets[nextIndex]
+                    nextIndex += 1
                     group.addTask {
-                        let rawPts = try? await Net.shared.query(
+                        let rawPts = try? await net.query(
                             "SIPAIIS_DataCenter/work/scadaPic/getMPointList.do",
-                            ["companyId": unit, "pid": item.id]
+                            ["companyId": unitVal, "pid": item.id],
+                            background: true
                         )
                         let ptRows = rawPts.flatMap { Net.objectRows($0) } ?? []
-                        return (item.idx, item.name, ptRows)
+                        let groupLabel = item.name.isEmpty ? "集控测点" : item.name
+                        var localOptions: [ComparePointOption] = []
+                        for row in ptRows {
+                            let pt = Net.dict(row["mPoint"])
+                            let pid = PlantReadingValue.clean(Net.str(pt, "id"))
+                            let pname = Net.str(pt, "parmname").replacingOccurrences(of: "入水", with: "进水")
+                            let sig = (Net.str(pt, "signaltype").isEmpty ? Net.str(pt, "signalType") : Net.str(pt, "signaltype")).uppercased()
+                            guard sig != "DI", sig != "DO", !pid.isEmpty, !pname.isEmpty,
+                                  FormOption.showsProcessItem(pname) else { continue }
+                            localOptions.append(ComparePointOption(id: pid, name: pname, group: groupLabel))
+                        }
+                        return (item.idx, localOptions)
                     }
                 }
-                var results: [(Int, String, [[String: Any]])] = []
-                for await res in group { results.append(res) }
-                return results.sorted { $0.0 < $1.0 }
+                for _ in 0..<concurrency { enqueueNext() }
+                for await res in group {
+                    fetchedGroups.append(res)
+                    enqueueNext()
+                }
             }
+            fetchedGroups.sort { $0.0 < $1.0 }
             guard !Task.isCancelled else { return }
-            for (_, gname, ptRows) in fetchedGroups {
-                for row in ptRows {
-                    let pt = Net.dict(row["mPoint"])
-                    let pid = PlantReadingValue.clean(Net.str(pt, "id"))
-                    let pname = Net.str(pt, "parmname").replacingOccurrences(of: "入水", with: "进水")
-                    let sig = (Net.str(pt, "signaltype").isEmpty ? Net.str(pt, "signalType") : Net.str(pt, "signaltype")).uppercased()
-                    guard sig != "DI", sig != "DO", !pid.isEmpty, !pname.isEmpty,
-                          FormOption.showsProcessItem(pname),
-                          seen.insert(pid).inserted else { continue }
-                    collected.append(ComparePointOption(id: pid, name: pname, group: gname.isEmpty ? "集控测点" : gname))
+            for (_, localOptions) in fetchedGroups {
+                for opt in localOptions where seen.insert(opt.id).inserted {
+                    collected.append(opt)
                 }
             }
         }
-
-        options = collected
-        if collected.isEmpty {
+        guard !Task.isCancelled else { return }
+        if !collected.isEmpty {
+            Self.optionsCache[cacheKey] = (options: collected, savedAt: Date())
+        }
+        options = collected.filter { $0.id != primaryPointID }
+        if options.isEmpty {
             error = "未读取到本厂其他可叠加测点"
         }
     }
@@ -2032,7 +2130,10 @@ private struct HistorySummaryBar: View {
             return max(0, l.timeIntervalSince(f))
         }()
         let peakTimeText: String = peakTime.map {
-            HistoryChartMath.formatTimeTick($0, duration: spanSeconds)
+            if spanSeconds <= 3600 * 36 {
+                return HistoryChartMath.axisShortTime.string(from: $0)
+            }
+            return HistoryChartMath.formatTimeTick($0, duration: spanSeconds)
         } ?? ""
         VStack(spacing: 0) {
             if dynamicTypeSize >= .xxLarge {
@@ -2160,11 +2261,15 @@ private struct HistorySummaryBar: View {
 
     private func metric(_ title: String, _ value: String, highlight: Bool = false, customColor: Color? = nil) -> some View {
         VStack(spacing: 2) {
-            Text(title).font(.caption2).foregroundColor(C.sub)
+            Text(title)
+                .font(.caption2)
+                .foregroundColor(C.sub)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
             Text(value)
                 .font(.system(size: 13, weight: (highlight || customColor != nil) ? .semibold : .regular))
                 .monospacedDigit()
-                .foregroundColor(customColor ?? (highlight ? C.blue : C.text))
+                .foregroundColor(customColor ?? (highlight ? C.barAccent : C.text))
                 .lineLimit(1)
                 .minimumScaleFactor(0.72)
         }
@@ -2364,12 +2469,12 @@ enum HistoryChartMath {
             let needed = Int(ceil(-log10(s)))
             return min(maxDecimals, max(defaultDecimals, needed))
         }
-        if absVal >= 100_000_000 {
+        if absVal >= 100_000_000, (step ?? 100_000_000) >= 10_000 {
             let scaled = value / 100_000_000
             let d = decimals(for: step.map { $0 / 100_000_000 }, defaultDecimals: abs(scaled) >= 10 ? 1 : 2, maxDecimals: 3)
             return trim(String(format: "%.\(d)f", locale: posix, scaled)) + "亿"
         }
-        if absVal >= 10_000 {
+        if absVal >= 10_000, (step ?? 10_000) >= 10 {
             let scaled = value / 10_000
             let d = decimals(for: step.map { $0 / 10_000 }, defaultDecimals: abs(scaled) >= 100 ? 0 : 1, maxDecimals: 3)
             return trim(String(format: "%.\(d)f", locale: posix, scaled)) + "万"
@@ -2536,13 +2641,15 @@ private struct ChartPreparedMetrics: Equatable {
         }
 
         func marginFor(_ range: HistoryChartMath.AxisRange) -> CGFloat {
-            var maxChars = 3
+            let font = UIFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+            let attrs: [NSAttributedString.Key: Any] = [.font: font]
+            var maxWidth: CGFloat = 24
             for i in 0...range.steps {
                 let val = range.bottom + range.step * Double(i)
-                let txt = HistoryChartMath.formatAxisValue(val, step: range.step)
-                maxChars = max(maxChars, txt.count)
+                let txt = HistoryChartMath.formatAxisValue(val, step: range.step) as NSString
+                maxWidth = max(maxWidth, ceil(txt.size(withAttributes: attrs).width))
             }
-            return min(64, max(46, CGFloat(maxChars) * 6.8 + 14))
+            return min(78, max(46, maxWidth + 12))
         }
 
         let leftMargin = marginFor(primary)
@@ -2657,7 +2764,9 @@ private struct StaticHistoryChartCanvas: View, Equatable {
                     anchor: .top
                 )
             } else {
-                let labelCount = max(1, min(4, Int(plot.width / 76)))
+                let sampleTick = HistoryChartMath.formatTimeTick(first, duration: duration)
+                let minSpacing: CGFloat = sampleTick.count > 6 ? 114 : 68
+                let labelCount = max(1, min(4, Int(plot.width / minSpacing)))
                 for index in 0...labelCount {
                     let fraction = Double(index) / Double(labelCount)
                     let time = first.addingTimeInterval(duration * fraction)
@@ -2673,7 +2782,7 @@ private struct StaticHistoryChartCanvas: View, Equatable {
                 }
             }
 
-            // Draw GB / Custom threshold dashed reference lines
+            // Draw GB / Custom threshold dashed reference lines (badges rendered after curves so lines never cover labels)
             var limitLines: [(value: Double, label: String, isLower: Bool)] = []
             if let upper = limit?.upper, upper.isFinite {
                 limitLines.append((upper, "上限 \(PlantReadingValue.displayValue(String(upper)))", false))
@@ -2681,7 +2790,7 @@ private struct StaticHistoryChartCanvas: View, Equatable {
             if let lower = limit?.lower, lower.isFinite {
                 limitLines.append((lower, "下限 \(PlantReadingValue.displayValue(String(lower)))", true))
             }
-            var drawnLabelYs: [CGFloat] = []
+            var pendingLimitBadges: [(y: CGFloat, label: String, isLower: Bool)] = []
             for item in limitLines {
                 let norm = (item.value - primaryRange.bottom) / max(1e-9, primaryRange.top - primaryRange.bottom)
                 guard norm >= 0 && norm <= 1 else { continue }
@@ -2691,24 +2800,7 @@ private struct StaticHistoryChartCanvas: View, Equatable {
                 dash.addLine(to: CGPoint(x: plot.maxX, y: y))
                 context.stroke(dash, with: .color(C.dangerRed.opacity(0.85)),
                                style: StrokeStyle(lineWidth: 1.1, dash: [5, 3]))
-                var labelY = item.isLower ? min(plot.maxY - 9, y + 9) : max(plot.minY + 9, y - 9)
-                if let prevY = drawnLabelYs.first(where: { abs($0 - labelY) < 16 }) {
-                    labelY = item.isLower
-                        ? min(plot.maxY - 9, prevY + 18)
-                        : max(plot.minY + 9, prevY - 18)
-                }
-                drawnLabelYs.append(labelY)
-                let tag = Text(item.label).font(.system(size: 9.5, weight: .semibold)).foregroundColor(C.dangerRed)
-                let resolved = context.resolve(tag)
-                let tagSize = resolved.measure(in: CGSize(width: plot.width, height: 20))
-                let pillRect = CGRect(
-                    x: plot.maxX - tagSize.width - 10,
-                    y: labelY - tagSize.height / 2 - 2,
-                    width: tagSize.width + 8,
-                    height: tagSize.height + 4
-                )
-                context.fill(Path(roundedRect: pillRect, cornerRadius: 4), with: .color(C.surface.opacity(0.86)))
-                context.draw(resolved, at: CGPoint(x: plot.maxX - 6, y: labelY), anchor: .trailing)
+                pendingLimitBadges.append((y, item.label, item.isLower))
             }
 
             // Draw all curves inside clipped plot area
@@ -2762,7 +2854,11 @@ private struct StaticHistoryChartCanvas: View, Equatable {
                         layer.fill(
                             area,
                             with: .linearGradient(
-                                Gradient(colors: [series.color.opacity(0.18), series.color.opacity(0.0)]),
+                                Gradient(stops: [
+                                    .init(color: series.color.opacity(0.22), location: 0),
+                                    .init(color: series.color.opacity(0.06), location: 0.65),
+                                    .init(color: series.color.opacity(0.0), location: 1)
+                                ]),
                                 startPoint: CGPoint(x: plot.midX, y: plot.minY),
                                 endPoint: CGPoint(x: plot.midX, y: plot.maxY)
                             )
@@ -2777,7 +2873,7 @@ private struct StaticHistoryChartCanvas: View, Equatable {
                         }
                     }()
                     layer.stroke(line, with: .color(series.color),
-                                 style: StrokeStyle(lineWidth: series.isPrimary ? 1.9 : 1.6, lineCap: .round, lineJoin: .round, dash: seriesDash))
+                                 style: StrokeStyle(lineWidth: series.isPrimary ? 2.2 : 1.7, lineCap: .round, lineJoin: .round, dash: seriesDash))
 
                     // Exact clipped crimson shading & stroke ONLY in out-of-limit bands (zero bleed into compliant zone)
                     if series.isPrimary, let limit, points.count >= 2 {
@@ -2824,6 +2920,35 @@ private struct StaticHistoryChartCanvas: View, Equatable {
                                    with: .color(isBad ? C.dangerRed : series.color))
                     }
                 }
+            }
+
+            // Draw threshold pill badges on top of curves with bottom-edge upward flip
+            var drawnLabelYs: [CGFloat] = []
+            for badge in pendingLimitBadges {
+                var labelY: CGFloat
+                if badge.isLower {
+                    labelY = (badge.y + 16 > plot.maxY) ? max(plot.minY + 9, badge.y - 9) : (badge.y + 9)
+                } else {
+                    labelY = (badge.y - 16 < plot.minY) ? min(plot.maxY - 9, badge.y + 9) : (badge.y - 9)
+                }
+                if let prevY = drawnLabelYs.first(where: { abs($0 - labelY) < 16 }) {
+                    labelY = badge.isLower
+                        ? min(plot.maxY - 9, prevY + 18)
+                        : max(plot.minY + 9, prevY - 18)
+                }
+                drawnLabelYs.append(labelY)
+                let tag = Text(badge.label).font(.system(size: 9.5, weight: .semibold)).foregroundColor(C.dangerRed)
+                let resolved = context.resolve(tag)
+                let tagSize = resolved.measure(in: CGSize(width: plot.width, height: 20))
+                let pillRect = CGRect(
+                    x: plot.maxX - tagSize.width - 10,
+                    y: labelY - tagSize.height / 2 - 2,
+                    width: tagSize.width + 8,
+                    height: tagSize.height + 4
+                )
+                context.fill(Path(roundedRect: pillRect, cornerRadius: 4), with: .color(C.surface.opacity(0.92)))
+                context.stroke(Path(roundedRect: pillRect, cornerRadius: 4), with: .color(C.dangerRed.opacity(0.28)), lineWidth: 0.5)
+                context.draw(resolved, at: CGPoint(x: plot.maxX - 6, y: labelY), anchor: .trailing)
             }
         }
     }
@@ -2925,7 +3050,7 @@ private struct HistoryChart: View {
         let metrics = resolvedMetrics
         ZStack(alignment: .topTrailing) {
             StaticHistoryChartCanvas(
-                dataRevision: dataRevision,
+                dataRevision: currentKey.hashValue,
                 seriesList: seriesList,
                 metrics: metrics,
                 independentAxes: independentAxes,
@@ -2936,9 +3061,9 @@ private struct HistoryChart: View {
             )
             .equatable()
             .task(id: currentKey) {
-                cachedMetrics = ChartPreparedMetrics.build(seriesList: seriesList, independentAxes: independentAxes, limit: limit)
+                guard cachedMetricsKey != currentKey else { return }
+                cachedMetrics = metrics
                 cachedMetricsKey = currentKey
-                dataRevision &+= 1
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("历史曲线")
@@ -2981,7 +3106,8 @@ private struct HistoryChart: View {
                         var guide = Path()
                         guide.move(to: CGPoint(x: x, y: plot.minY))
                         guide.addLine(to: CGPoint(x: x, y: plot.maxY))
-                        context.stroke(guide, with: .color(.orange.opacity(0.78)), lineWidth: 1)
+                        context.stroke(guide, with: .color((seriesList.first?.color ?? C.barAccent).opacity(0.55)),
+                                       style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
 
                         let staleTolerance = min(3600.0, max(900.0, duration * 0.08))
                         var hudRows: [(color: Color, seriesIndex: Int, name: String, valueText: String, exceeded: Bool)] = []
@@ -3041,12 +3167,21 @@ private struct HistoryChart: View {
                                 requiredWidth = max(requiredWidth, rowW)
                                 resolvedRows.append((row.color, row.seriesIndex, resolvedName, resolvedVal))
                             }
-                            let width = min(max(154, ceil(requiredWidth)), max(154, size.width - 16))
+                            let minBoxW: CGFloat = resolvedRows.count > 1 ? 154 : 132
+                            let width = min(max(minBoxW, ceil(requiredWidth)), max(minBoxW, size.width - 16))
                             let height: CGFloat = 24 + CGFloat(resolvedRows.count) * rowH + 6
                             let boxX: CGFloat = x + width + 10 <= size.width - 4
                                 ? x + 8
                                 : max(4, x - width - 8)
-                            let boxY = min(max(anchorY - height / 2, plot.minY), max(plot.minY, plot.maxY - height))
+                            let rawBoxY: CGFloat = {
+                                if resolvedRows.count > 1 {
+                                    // Offset multi-series HUD vertically away from primary marker to avoid hiding curves
+                                    if anchorY - height - 10 >= plot.minY { return anchorY - height - 10 }
+                                    if anchorY + 12 + height <= plot.maxY { return anchorY + 12 }
+                                }
+                                return anchorY - height / 2
+                            }()
+                            let boxY = min(max(rawBoxY, plot.minY), max(plot.minY, plot.maxY - height))
                             let box = CGRect(x: boxX, y: boxY, width: width, height: height)
                             context.fill(Path(roundedRect: box, cornerRadius: 8), with: .color(Color.black.opacity(0.84)))
                             context.stroke(Path(roundedRect: box, cornerRadius: 8), with: .color(Color.white.opacity(0.16)), lineWidth: 0.6)
@@ -3108,13 +3243,13 @@ private struct HistoryChart: View {
             }
 
             if effectiveZoomScale > 1.05 {
-                HStack(spacing: 4) {
+                HStack(spacing: 2) {
                     Button {
                         Haptics.selection()
                         panFraction = max(0, panFraction - panStep)
                     } label: {
                         Image(systemName: "chevron.left").font(.caption2.weight(.semibold))
-                            .frame(width: 44, height: 44)
+                            .frame(width: 28, height: 28)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -3134,14 +3269,15 @@ private struct HistoryChart: View {
                         }
                     }
                     .font(.caption2.weight(.semibold).monospacedDigit())
-                    .frame(minHeight: 44)
+                    .padding(.horizontal, 4)
+                    .frame(height: 28)
 
                     Button {
                         Haptics.selection()
                         panFraction = min(1, panFraction + panStep)
                     } label: {
                         Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-                            .frame(width: 44, height: 44)
+                            .frame(width: 28, height: 28)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -3149,7 +3285,8 @@ private struct HistoryChart: View {
                     .accessibilityLabel("向右平移")
                 }
                 .foregroundColor(C.barAccent)
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 4)
+                .frame(height: 28)
                 .background(C.surface.opacity(0.92), in: Capsule())
                 .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.6))
                 .padding(.top, 4)

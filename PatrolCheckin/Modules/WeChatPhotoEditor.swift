@@ -127,11 +127,9 @@ struct UploadPhotoDraft: Identifiable {
                      capturedDate: Date? = nil) async -> UploadPhotoDraft {
         await Task.detached(priority: .userInitiated) {
             autoreleasepool {
-                let hiRes = rawImage.normalizedUpForEditing(maxSide: 2400)
-                let standard = hiRes.normalizedUpForEditing(maxSide: 1600)
-                let thumb = standard.normalizedUpForEditing(maxSide: 240)
-                let activeImg = useOriginalQuality ? hiRes : standard
-                // 统一 0.90 作为原图编码品质，原图与标清切换时原图档可直接 0ms 零重编码复用
+                let targetMax: CGFloat = useOriginalQuality ? 2400 : 1600
+                let activeImg = rawImage.normalizedUpForEditing(maxSide: targetMax)
+                let thumb = activeImg.normalizedUpForEditing(maxSide: 240)
                 let originalData: Data?
                 let data: Data?
                 if useOriginalQuality {
@@ -139,18 +137,16 @@ struct UploadPhotoDraft: Identifiable {
                         originalData = preserved
                         data = preserved
                     } else {
-                        let enc = hiRes.jpegData(compressionQuality: 0.90)
+                        let enc = activeImg.jpegData(compressionQuality: 0.90)
                         originalData = enc
                         data = enc
                     }
                 } else {
-                    data = standard.jpegData(compressionQuality: quality)
-                    originalData = preservedOriginalJPEGData ?? hiRes.jpegData(compressionQuality: 0.90)
+                    // 标清模式仅做 1 次 JPEG 编码，不再提前编码 2400px 原图或二次 0.75 指纹图
+                    data = activeImg.jpegData(compressionQuality: quality)
+                    originalData = preservedOriginalJPEGData
                 }
-                let hashData: Data? = (!useOriginalQuality && abs(quality - 0.75) < 0.01)
-                    ? data
-                    : (standard.jpegData(compressionQuality: 0.75) ?? data)
-                let hash = hashData.map(Self.sha256Hex)
+                let hash = data.map(Self.sha256Hex)
                 return UploadPhotoDraft(
                     id: id,
                     assetID: assetID,
@@ -168,6 +164,60 @@ struct UploadPhotoDraft: Identifiable {
         }.value
     }
 
+    /// 同步在后台线程直接通过单次 CGImageSource 下采样磁盘文件（供 PHPicker 回调零拷贝直读）
+    nonisolated static func makeSync(fromFileURL fileURL: URL,
+                                     id: UUID = UUID(),
+                                     assetID: String? = nil,
+                                     quality: CGFloat = 0.75,
+                                     useOriginalQuality: Bool = false) -> UploadPhotoDraft? {
+        autoreleasepool {
+            let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, srcOpts as CFDictionary) else {
+                return nil
+            }
+            let meta = Self.readEXIFMetadata(from: source)
+            let targetMax: CGFloat = useOriginalQuality ? 2400 : 1600
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: targetMax
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
+                return nil
+            }
+            let activeImg = UIImage(cgImage: cg, scale: 1, orientation: .up)
+            let smallOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 240
+            ]
+            let thumb: UIImage
+            if let smallCG = CGImageSourceCreateThumbnailAtIndex(source, 0, smallOpts as CFDictionary) {
+                thumb = UIImage(cgImage: smallCG, scale: 1, orientation: .up)
+            } else {
+                thumb = activeImg.normalizedUpForEditing(maxSide: 240)
+            }
+            let data = activeImg.jpegData(compressionQuality: useOriginalQuality ? 0.90 : quality)
+            let originalData: Data? = useOriginalQuality ? data : nil
+            let hash = data.map(Self.sha256Hex)
+            return UploadPhotoDraft(
+                id: id,
+                assetID: assetID,
+                image: activeImg,
+                thumbnail: thumb,
+                originalJPEGData: originalData,
+                jpegData: data,
+                fingerprint: hash,
+                isEdited: false,
+                useOriginalQuality: useOriginalQuality,
+                capturedLocation: meta.location,
+                capturedDate: meta.date
+            )
+        }
+    }
+
     /// 直接通过 ImageIO 下采样磁盘临时图（避免 48MP ProRAW/HEIC 整图解压缩进 RAM 引发 OOM），并读取真实 EXIF GPS/拍摄时间
     static func make(fromFileURL fileURL: URL,
                      id: UUID = UUID(),
@@ -175,46 +225,32 @@ struct UploadPhotoDraft: Identifiable {
                      quality: CGFloat = 0.75,
                      useOriginalQuality: Bool = false) async -> UploadPhotoDraft? {
         await Task.detached(priority: .userInitiated) {
-            autoreleasepool {
-                let meta = Self.readEXIFMetadata(at: fileURL)
-                let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
-                guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, srcOpts as CFDictionary) else {
-                    return nil
-                }
-                let thumbOpts: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceShouldCacheImmediately: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 2400
-                ]
-                guard let hiCG = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
-                    return nil
-                }
-                let hiRes = UIImage(cgImage: hiCG, scale: 1, orientation: .up)
-                let standard = hiRes.normalizedUpForEditing(maxSide: 1600)
-                let thumb = standard.normalizedUpForEditing(maxSide: 240)
-                let activeImg = useOriginalQuality ? hiRes : standard
-                let originalData = hiRes.jpegData(compressionQuality: 0.90)
-                let data = useOriginalQuality ? originalData : standard.jpegData(compressionQuality: quality)
-                let hashData: Data? = (!useOriginalQuality && abs(quality - 0.75) < 0.01)
-                    ? data
-                    : (standard.jpegData(compressionQuality: 0.75) ?? data)
-                let hash = hashData.map(Self.sha256Hex)
-                return UploadPhotoDraft(
-                    id: id,
-                    assetID: assetID,
-                    image: activeImg,
-                    thumbnail: thumb,
-                    originalJPEGData: originalData,
-                    jpegData: data,
-                    fingerprint: hash,
-                    isEdited: false,
-                    useOriginalQuality: useOriginalQuality,
-                    capturedLocation: meta.location,
-                    capturedDate: meta.date
-                )
-            }
+            Self.makeSync(fromFileURL: fileURL, id: id, assetID: assetID, quality: quality, useOriginalQuality: useOriginalQuality)
         }.value
+    }
+
+    nonisolated private static func readEXIFMetadata(from source: CGImageSource) -> (location: CLLocationCoordinate2D?, date: Date?) {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return (nil, nil)
+        }
+        var coord: CLLocationCoordinate2D? = nil
+        if let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any],
+           let latVal = gps[kCGImagePropertyGPSLatitude] as? Double,
+           let lonVal = gps[kCGImagePropertyGPSLongitude] as? Double {
+            let latRef = (gps[kCGImagePropertyGPSLatitudeRef] as? String)?.uppercased() ?? "N"
+            let lonRef = (gps[kCGImagePropertyGPSLongitudeRef] as? String)?.uppercased() ?? "E"
+            let lat = latRef == "S" ? -abs(latVal) : abs(latVal)
+            let lon = lonRef == "W" ? -abs(lonVal) : abs(lonVal)
+            if lat.isFinite && lon.isFinite && (abs(lat) > 0.001 || abs(lon) > 0.001) {
+                coord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            }
+        }
+        var date: Date? = nil
+        if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any],
+           let rawDate = exif[kCGImagePropertyExifDateTimeOriginal] as? String {
+            date = exifDateFormatter.date(from: rawDate.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return (coord, date)
     }
 
     private static let exifDateFormatter: DateFormatter = {
@@ -528,6 +564,8 @@ struct OrderedPhotoLibraryPicker: UIViewControllerRepresentable {
         config.filter = .images
         config.selectionLimit = selectionLimit
         config.selection = .ordered
+        // 保持原始 HEIC/HEIF 表示，禁止系统后台先转码成 JPEG（ImageIO 原生支持 HEIC 硬件解码）
+        config.preferredAssetRepresentationMode = .current
         let picker = PHPickerViewController(configuration: config)
         picker.view.backgroundColor = .systemBackground
         picker.delegate = context.coordinator
@@ -546,10 +584,10 @@ struct OrderedPhotoLibraryPicker: UIViewControllerRepresentable {
         init(parent: OrderedPhotoLibraryPicker) { self.parent = parent }
 
         private static func loadDraft(from provider: NSItemProvider, assetID: String?, quality: CGFloat) async -> UploadPhotoDraft? {
-            // 优先通过磁盘文件流 + ImageIO 下采样，避免 48MP 原图整图解压缩爆内存，同时保留真实 EXIF GPS/拍摄时间
+            // 直接在 loadFileRepresentation 后台回调中通过单次 ImageIO 原地下采样，彻底消除全文件磁盘拷贝与删除 I/O
             if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                let stagedURL: URL? = await withCheckedContinuation { continuation in
-                    let box = OnceResumeBox<URL?>(continuation)
+                let directDraft: UploadPhotoDraft? = await withCheckedContinuation { continuation in
+                    let box = OnceResumeBox<UploadPhotoDraft?>(continuation)
                     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 25) {
                         box.resume(returning: nil)
                     }
@@ -558,22 +596,12 @@ struct OrderedPhotoLibraryPicker: UIViewControllerRepresentable {
                             box.resume(returning: nil)
                             return
                         }
-                        let ext = url.pathExtension.isEmpty ? "img" : url.pathExtension
-                        let copyURL = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("pick-\(UUID().uuidString).\(ext)")
-                        do {
-                            try FileManager.default.copyItem(at: url, to: copyURL)
-                            box.resume(returning: copyURL)
-                        } catch {
-                            box.resume(returning: nil)
-                        }
+                        let draft = UploadPhotoDraft.makeSync(fromFileURL: url, assetID: assetID, quality: quality)
+                        box.resume(returning: draft)
                     }
                 }
-                if let stagedURL {
-                    defer { try? FileManager.default.removeItem(at: stagedURL) }
-                    if let draft = await UploadPhotoDraft.make(fromFileURL: stagedURL, assetID: assetID, quality: quality) {
-                        return draft
-                    }
+                if let directDraft {
+                    return directDraft
                 }
             }
             if provider.canLoadObject(ofClass: UIImage.self) {
@@ -793,14 +821,16 @@ private struct EditorConfirmGlassCapsule: View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 15, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundColor(enabled ? .white : .white.opacity(0.45))
-                .padding(.horizontal, 18)
-                .padding(.vertical, 9)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 38)
                 .liquidGlassMedia(
                     in: Capsule(),
-                    tint: enabled ? Color.white.opacity(0.22) : Color.black.opacity(0.20),
+                    tint: enabled ? C.bar.opacity(0.68) : Color.black.opacity(0.24),
                     interactive: enabled,
-                    fallbackFill: enabled ? Color.white.opacity(0.26) : Color.black.opacity(0.42)
+                    fallbackFill: enabled ? C.bar.opacity(0.88) : Color.black.opacity(0.46)
                 )
         }
         .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
@@ -852,13 +882,13 @@ private struct OriginalQualityTogglePill: View {
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 38)
             .liquidGlassMedia(
                 in: Capsule(),
-                tint: isOriginal ? C.bar.opacity(0.28) : Color.black.opacity(0.26),
+                tint: isOriginal ? C.bar.opacity(0.38) : Color.black.opacity(0.38),
                 interactive: true,
-                fallbackFill: isOriginal ? C.bar.opacity(0.45) : Color.black.opacity(0.48)
+                fallbackFill: isOriginal ? C.bar.opacity(0.62) : Color.black.opacity(0.62)
             )
         }
         .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
@@ -1098,39 +1128,65 @@ struct WeChatPhotoReviewSheet: View {
 
     private var topBar: some View {
         AdaptiveGlassContainer(spacing: 10) {
-            HStack {
-                Button {
-                    Haptics.selection()
-                    if mode == .browseExisting {
-                        confirmAndClose()
-                    } else if drafts.contains(where: \.isEdited) {
-                        confirmDiscardBatch = true
-                    } else {
-                        onCancel()
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 16, weight: .semibold))
-                        if mode == .confirmBatch {
-                            Text("取消")
-                                .font(.system(size: 15, weight: .medium))
+            ZStack {
+                HStack {
+                    Button {
+                        Haptics.selection()
+                        if mode == .browseExisting {
+                            confirmAndClose()
+                        } else if drafts.contains(where: \.isEdited) {
+                            confirmDiscardBatch = true
+                        } else {
+                            onCancel()
                         }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 16, weight: .semibold))
+                            if mode == .confirmBatch {
+                                Text("取消")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, mode == .confirmBatch ? 13 : 0)
+                        .frame(minWidth: 38, minHeight: 38)
+                        .liquidGlassMedia(
+                            in: Capsule(),
+                            tint: Color.black.opacity(0.38),
+                            interactive: true,
+                            fallbackFill: Color.black.opacity(0.60)
+                        )
                     }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, mode == .confirmBatch ? 13 : 0)
-                    .frame(minWidth: 38, minHeight: 38)
-                    .liquidGlassMedia(
-                        in: Capsule(),
-                        tint: Color.black.opacity(0.28),
-                        interactive: true,
-                        fallbackFill: Color.black.opacity(0.46)
-                    )
-                }
-                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
-                .accessibilityLabel(mode == .confirmBatch ? "取消选图" : "返回")
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
+                    .accessibilityLabel(mode == .confirmBatch ? "取消选图" : "返回")
 
-                Spacer()
+                    Spacer()
+
+                    if let current = currentDraft, !lockedIDs.contains(current.id) {
+                        Button {
+                            Haptics.selection()
+                            removeCurrentPhoto()
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundColor(.white.opacity(0.95))
+                                .frame(width: 38, height: 38)
+                                .liquidGlassMedia(
+                                    in: Circle(),
+                                    tint: Color.black.opacity(0.38),
+                                    interactive: true,
+                                    fallbackFill: Color.black.opacity(0.60)
+                                )
+                        }
+                        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
+                        .accessibilityLabel("移除这张照片")
+                    } else {
+                        Color.clear.frame(width: 38, height: 38)
+                    }
+                }
 
                 if !drafts.isEmpty {
                     Text("\(currentIndex + 1) / \(drafts.count)")
@@ -1138,37 +1194,14 @@ struct WeChatPhotoReviewSheet: View {
                         .monospacedDigit()
                         .foregroundColor(.white)
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
+                        .frame(height: 38)
                         .liquidGlassMedia(
                             in: Capsule(),
-                            tint: Color.black.opacity(0.26),
+                            tint: Color.black.opacity(0.36),
                             interactive: false,
-                            fallbackFill: Color.black.opacity(0.46)
+                            fallbackFill: Color.black.opacity(0.58)
                         )
-                }
-
-                Spacer()
-
-                if let current = currentDraft, !lockedIDs.contains(current.id) {
-                    Button {
-                        Haptics.selection()
-                        removeCurrentPhoto()
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(.white.opacity(0.95))
-                            .frame(width: 38, height: 38)
-                            .liquidGlassMedia(
-                                in: Circle(),
-                                tint: Color.black.opacity(0.28),
-                                interactive: true,
-                                fallbackFill: Color.black.opacity(0.46)
-                            )
-                    }
-                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
-                    .accessibilityLabel("移除这张照片")
-                } else {
-                    Color.clear.frame(width: 38, height: 38)
+                        .allowsHitTesting(false)
                 }
             }
         }
@@ -1176,7 +1209,7 @@ struct WeChatPhotoReviewSheet: View {
         .padding(.vertical, 8)
         .background(
             LinearGradient(
-                colors: [Color.black.opacity(0.62), Color.black.opacity(0.0)],
+                colors: [Color.black.opacity(0.68), Color.black.opacity(0.0)],
                 startPoint: .top,
                 endPoint: .bottom
             )
@@ -1253,16 +1286,18 @@ struct WeChatPhotoReviewSheet: View {
                 }
             }
 
-            AdaptiveGlassContainer(spacing: 10) {
-                HStack(spacing: 10) {
+            AdaptiveGlassContainer(spacing: 6) {
+                HStack(spacing: 6) {
                     if !drafts.isEmpty && !isCurrentLocked {
                         Button {
                             Haptics.selection()
                             openEditorForCurrentDraft()
                         } label: {
-                            HStack(spacing: 5) {
+                            HStack(spacing: 4) {
                                 Text("编辑")
                                     .font(.system(size: 15, weight: .medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                 if currentDraft?.isEdited == true {
                                     Image(systemName: "checkmark.circle.fill")
                                         .font(.system(size: 12, weight: .semibold))
@@ -1270,13 +1305,13 @@ struct WeChatPhotoReviewSheet: View {
                                 }
                             }
                             .foregroundColor(.white)
-                            .padding(.horizontal, 17)
-                            .padding(.vertical, 9)
+                            .padding(.horizontal, 13)
+                            .frame(minHeight: 38)
                             .liquidGlassMedia(
                                 in: Capsule(),
-                                tint: Color.black.opacity(0.28),
+                                tint: Color.black.opacity(0.38),
                                 interactive: true,
-                                fallbackFill: Color.black.opacity(0.48)
+                                fallbackFill: Color.black.opacity(0.62)
                             )
                         }
                         .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
@@ -1284,18 +1319,20 @@ struct WeChatPhotoReviewSheet: View {
                     } else if isCurrentLocked {
                         Label("已上传", systemImage: "checkmark.seal.fill")
                             .font(.caption.weight(.medium))
-                            .foregroundColor(.white.opacity(0.85))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundColor(.white.opacity(0.88))
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
+                            .frame(minHeight: 38)
                             .liquidGlassMedia(
                                 in: Capsule(),
-                                tint: Color.black.opacity(0.28),
+                                tint: Color.black.opacity(0.38),
                                 interactive: false,
-                                fallbackFill: Color.black.opacity(0.52)
+                                fallbackFill: Color.black.opacity(0.62)
                             )
                     }
 
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 2)
 
                     if !drafts.isEmpty && !isCurrentLocked {
                         OriginalQualityTogglePill(
@@ -1313,7 +1350,7 @@ struct WeChatPhotoReviewSheet: View {
                         )
                     }
 
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 2)
 
                     let countLabel = mode == .confirmBatch && !drafts.isEmpty
                         ? "\(confirmTitle)(\(drafts.count))"
@@ -1327,7 +1364,7 @@ struct WeChatPhotoReviewSheet: View {
                     }
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 12)
             .padding(.bottom, 10)
         }
         .padding(.top, 12)
@@ -1726,7 +1763,7 @@ struct WeChatPhotoEditorView: View {
 
     @State private var initialBaseImageID: UUID
     @State private var currentBaseImageID: UUID
-    @State private var baseImageStore: [UUID: Data] = [:]
+    @State private var baseImageStore: [UUID: UIImage] = [:]
     @State private var baseImageOrder: [UUID] = []
     @State private var initialNormalizedImage: UIImage
     @State private var baseImage: UIImage
@@ -2026,88 +2063,91 @@ struct WeChatPhotoEditorView: View {
 
     private var editorTopBar: some View {
         AdaptiveGlassContainer(spacing: 10) {
-            HStack {
-                Button {
-                    Haptics.selection()
-                    if hasAnyEdits {
-                        confirmDiscardEdits = true
-                    } else {
-                        onCancel()
+            ZStack {
+                HStack {
+                    Button {
+                        Haptics.selection()
+                        if hasAnyEdits {
+                            confirmDiscardEdits = true
+                        } else {
+                            onCancel()
+                        }
+                    } label: {
+                        Text("取消")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 15)
+                            .frame(height: 38)
+                            .liquidGlassMedia(
+                                in: Capsule(),
+                                tint: Color.black.opacity(0.36),
+                                interactive: true,
+                                fallbackFill: Color.black.opacity(0.58)
+                            )
                     }
-                } label: {
-                    Text("取消")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 15)
-                        .padding(.vertical, 8)
-                        .liquidGlassMedia(
-                            in: Capsule(),
-                            tint: Color.black.opacity(0.28),
-                            interactive: true,
-                            fallbackFill: Color.black.opacity(0.48)
-                        )
-                }
-                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
 
-                Spacer()
+                    Spacer()
+
+                    HStack(spacing: 2) {
+                        Button {
+                            Haptics.selection()
+                            undo()
+                        } label: {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundColor(undoStack.isEmpty ? .white.opacity(0.30) : .white)
+                                .frame(width: 42, height: 38)
+                        }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
+                        .disabled(undoStack.isEmpty)
+                        .accessibilityLabel("撤销")
+
+                        Rectangle()
+                            .fill(Color.white.opacity(0.18))
+                            .frame(width: 0.7, height: 16)
+
+                        Button {
+                            Haptics.selection()
+                            redo()
+                        } label: {
+                            Image(systemName: "arrow.uturn.forward")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundColor(redoStack.isEmpty ? .white.opacity(0.30) : .white)
+                                .frame(width: 42, height: 38)
+                        }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
+                        .disabled(redoStack.isEmpty)
+                        .accessibilityLabel("重做")
+                    }
+                    .padding(.horizontal, 4)
+                    .liquidGlassMedia(
+                        in: Capsule(),
+                        tint: Color.black.opacity(0.36),
+                        interactive: false,
+                        fallbackFill: Color.black.opacity(0.58)
+                    )
+                }
 
                 if hasSelectedOverlay {
                     Text("双指捏合 / 拖右下角缩放")
                         .font(.caption2.weight(.medium))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.82)
-                        .foregroundColor(.white.opacity(0.84))
+                        .minimumScaleFactor(0.78)
+                        .foregroundColor(.white.opacity(0.88))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .liquidGlassMedia(
                             in: Capsule(),
-                            tint: Color.black.opacity(0.28),
+                            tint: Color.black.opacity(0.36),
                             interactive: false,
-                            fallbackFill: Color.black.opacity(0.52)
+                            fallbackFill: Color.black.opacity(0.60)
                         )
+                        .padding(.leading, 72)
+                        .padding(.trailing, 100)
+                        .allowsHitTesting(false)
                         .transition(.opacity)
                 }
-
-                Spacer()
-
-                HStack(spacing: 2) {
-                    Button {
-                        Haptics.selection()
-                        undo()
-                    } label: {
-                        Image(systemName: "arrow.uturn.backward")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundColor(undoStack.isEmpty ? .white.opacity(0.30) : .white)
-                            .frame(width: 44, height: 40)
-                    }
-                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
-                    .disabled(undoStack.isEmpty)
-                    .accessibilityLabel("撤销")
-
-                    Rectangle()
-                        .fill(Color.white.opacity(0.18))
-                        .frame(width: 0.7, height: 16)
-
-                    Button {
-                        Haptics.selection()
-                        redo()
-                    } label: {
-                        Image(systemName: "arrow.uturn.forward")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundColor(redoStack.isEmpty ? .white.opacity(0.30) : .white)
-                            .frame(width: 44, height: 40)
-                    }
-                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
-                    .disabled(redoStack.isEmpty)
-                    .accessibilityLabel("重做")
-                }
-                .padding(.horizontal, 4)
-                .liquidGlassMedia(
-                    in: Capsule(),
-                    tint: Color.black.opacity(0.28),
-                    interactive: false,
-                    fallbackFill: Color.black.opacity(0.48)
-                )
             }
         }
         .padding(.horizontal, 14)
@@ -3024,14 +3064,16 @@ struct WeChatPhotoEditorView: View {
                     } label: {
                         Text("还原")
                             .font(.system(size: 14, weight: .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundColor(hasAnyEdits ? .white : .white.opacity(0.35))
-                            .padding(.horizontal, 15)
-                            .padding(.vertical, 8)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 38)
                             .liquidGlassMedia(
                                 in: Capsule(),
-                                tint: Color.black.opacity(0.28),
+                                tint: Color.black.opacity(0.36),
                                 interactive: hasAnyEdits,
-                                fallbackFill: Color.black.opacity(0.48)
+                                fallbackFill: Color.black.opacity(0.58)
                             )
                     }
                     .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
@@ -3086,8 +3128,9 @@ struct WeChatPhotoEditorView: View {
                     Text("A-")
                         .font(.caption.weight(.bold))
                         .foregroundColor(.white)
-                        .frame(width: 28, height: 26)
+                        .frame(width: 34, height: 32)
                         .background(Color.white.opacity(0.16), in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
 
@@ -3115,8 +3158,9 @@ struct WeChatPhotoEditorView: View {
                     Text("A+")
                         .font(.caption.weight(.bold))
                         .foregroundColor(.white)
-                        .frame(width: 28, height: 26)
+                        .frame(width: 34, height: 32)
                         .background(Color.white.opacity(0.16), in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
 
@@ -3185,13 +3229,20 @@ struct WeChatPhotoEditorView: View {
                                     texts[tIdx].color = col
                                 }
                             } label: {
-                                Circle()
-                                    .fill(Color(uiColor: col))
-                                    .frame(width: isCur ? 22 : 18, height: isCur ? 22 : 18)
-                                    .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1))
-                                    .overlay(Circle().stroke(Color.white, lineWidth: isCur ? 2.4 : 1))
-                                    .frame(width: 32, height: 32)
-                                    .contentShape(Circle())
+                                ZStack {
+                                    if isCur {
+                                        Circle()
+                                            .stroke(activeAccent, lineWidth: 2)
+                                            .frame(width: 28, height: 28)
+                                    }
+                                    Circle()
+                                        .fill(Color(uiColor: col))
+                                        .frame(width: isCur ? 21 : 18, height: isCur ? 21 : 18)
+                                        .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1))
+                                        .overlay(Circle().stroke(Color.white, lineWidth: isCur ? 2.0 : 1))
+                                }
+                                .frame(width: 32, height: 32)
+                                .contentShape(Circle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(paletteNames.indices.contains(idx) ? paletteNames[idx] : "颜色 \(idx + 1)")
@@ -3204,13 +3255,11 @@ struct WeChatPhotoEditorView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(
-            Color.black.opacity(reduceTransparency ? 0.88 : 0.68),
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.7)
+        .liquidGlassMedia(
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+            tint: Color.black.opacity(0.42),
+            interactive: false,
+            fallbackFill: Color.black.opacity(0.72)
         )
         .padding(.horizontal, 12)
     }
@@ -3279,13 +3328,11 @@ struct WeChatPhotoEditorView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(
-            Color.black.opacity(reduceTransparency ? 0.88 : 0.68),
-            in: Capsule()
-        )
-        .overlay(
-            Capsule()
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.7)
+        .liquidGlassMedia(
+            in: Capsule(),
+            tint: Color.black.opacity(0.42),
+            interactive: false,
+            fallbackFill: Color.black.opacity(0.72)
         )
         .padding(.horizontal, 12)
     }
@@ -3369,15 +3416,22 @@ struct WeChatPhotoEditorView: View {
                                 brushEraserActive = false
                                 selectedColorIndex = idx
                             } label: {
-                                Circle()
-                                    .fill(Color(uiColor: col))
-                                    .frame(width: isActive ? 24 : 19, height: isActive ? 24 : 19)
-                                    .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1))
-                                    .overlay(
-                                        Circle().stroke(Color.white, lineWidth: isActive ? 2.6 : 1.1)
-                                    )
-                                    .frame(width: 32, height: 32)
-                                    .contentShape(Circle())
+                                ZStack {
+                                    if isActive {
+                                        Circle()
+                                            .stroke(activeAccent, lineWidth: 2)
+                                            .frame(width: 29, height: 29)
+                                    }
+                                    Circle()
+                                        .fill(Color(uiColor: col))
+                                        .frame(width: isActive ? 22 : 19, height: isActive ? 22 : 19)
+                                        .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1))
+                                        .overlay(
+                                            Circle().stroke(Color.white, lineWidth: isActive ? 2.0 : 1.1)
+                                        )
+                                }
+                                .frame(width: 32, height: 32)
+                                .contentShape(Circle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(paletteNames.indices.contains(idx) ? paletteNames[idx] : "颜色 \(idx + 1)")
@@ -3438,74 +3492,79 @@ struct WeChatPhotoEditorView: View {
     }
 
     private var mosaicParameterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                Button {
-                    Haptics.selection()
-                    mosaicEraserActive.toggle()
-                } label: {
-                    Image(systemName: eraserSymbolName)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 34, height: 34)
-                        .background(mosaicEraserActive ? C.bar : Color.white.opacity(0.14), in: Circle())
-                }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.90))
-                .accessibilityLabel("马赛克橡皮擦")
-
-                Rectangle()
-                    .fill(Color.white.opacity(0.24))
-                    .frame(width: 1, height: 18)
-
-                ForEach(MosaicStyle.allCases, id: \.self) { style in
-                    let active = mosaicStyle == style && !mosaicEraserActive
+        HStack {
+            Spacer(minLength: 0)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
                     Button {
                         Haptics.selection()
-                        mosaicEraserActive = false
-                        mosaicStyle = style
+                        mosaicEraserActive.toggle()
                     } label: {
-                        Text(style.rawValue)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                        Image(systemName: eraserSymbolName)
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(.white)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(active ? C.bar : Color.white.opacity(0.14), in: Capsule())
+                            .frame(width: 34, height: 34)
+                            .background(mosaicEraserActive ? C.bar : Color.white.opacity(0.14), in: Circle())
                     }
-                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
-                }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.90))
+                    .accessibilityLabel("马赛克橡皮擦")
 
-                Rectangle()
-                    .fill(Color.white.opacity(0.24))
-                    .frame(width: 1, height: 18)
+                    Rectangle()
+                        .fill(Color.white.opacity(0.24))
+                        .frame(width: 1, height: 18)
 
-                ForEach([(0, "小"), (1, "中"), (2, "大")], id: \.0) { level, title in
-                    Button {
-                        Haptics.selection()
-                        brushSizeLevel = level
-                    } label: {
-                        Text(title)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(brushSizeLevel == level ? C.bar : Color.white.opacity(0.14), in: Capsule())
+                    ForEach(MosaicStyle.allCases, id: \.self) { style in
+                        let active = mosaicStyle == style && !mosaicEraserActive
+                        Button {
+                            Haptics.selection()
+                            mosaicEraserActive = false
+                            mosaicStyle = style
+                        } label: {
+                            Text(style.rawValue)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(active ? C.bar : Color.white.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
                     }
-                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
+
+                    Rectangle()
+                        .fill(Color.white.opacity(0.24))
+                        .frame(width: 1, height: 18)
+
+                    ForEach([(0, "小"), (1, "中"), (2, "大")], id: \.0) { level, title in
+                        Button {
+                            Haptics.selection()
+                            brushSizeLevel = level
+                        } label: {
+                            Text(title)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(brushSizeLevel == level ? C.bar : Color.white.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
+                    }
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .frame(maxWidth: 340)
+            .liquidGlassMedia(
+                in: Capsule(),
+                tint: Color.black.opacity(0.36),
+                interactive: false,
+                fallbackFill: Color.black.opacity(0.58)
+            )
+            Spacer(minLength: 0)
         }
-        .liquidGlassMedia(
-            in: Capsule(),
-            tint: Color.black.opacity(0.30),
-            interactive: false,
-            fallbackFill: Color.black.opacity(0.54)
-        )
         .padding(.horizontal, 12)
     }
 
@@ -3733,6 +3792,7 @@ struct WeChatPhotoEditorView: View {
                 Circle()
                     .fill(Color.white)
                     .frame(width: CGFloat(5 + brushSizeLevel * 3), height: CGFloat(5 + brushSizeLevel * 3))
+                    .frame(width: 12, height: 12)
                 Text(["细", "中", "粗"][brushSizeLevel])
                     .font(.caption2.weight(.semibold))
                     .foregroundColor(.white)
@@ -3843,10 +3903,12 @@ struct WeChatPhotoEditorView: View {
                     }
             )
         }
+        .padding(.top, 16)
     }
 
     private func cropCornerBrackets(box: CGRect) -> Path {
         let len: CGFloat = min(22, min(box.width, box.height) * 0.35)
+        let edgeLen: CGFloat = min(18, min(box.width, box.height) * 0.22)
         var p = Path()
         p.move(to: CGPoint(x: box.minX, y: box.minY + len))
         p.addLine(to: CGPoint(x: box.minX, y: box.minY))
@@ -3860,6 +3922,19 @@ struct WeChatPhotoEditorView: View {
         p.move(to: CGPoint(x: box.maxX - len, y: box.maxY))
         p.addLine(to: CGPoint(x: box.maxX, y: box.maxY))
         p.addLine(to: CGPoint(x: box.maxX, y: box.maxY - len))
+        // 4 条边中点抓手提示，便于发现单边拉伸裁剪
+        if box.width > len * 2.8 {
+            p.move(to: CGPoint(x: box.midX - edgeLen * 0.5, y: box.minY))
+            p.addLine(to: CGPoint(x: box.midX + edgeLen * 0.5, y: box.minY))
+            p.move(to: CGPoint(x: box.midX - edgeLen * 0.5, y: box.maxY))
+            p.addLine(to: CGPoint(x: box.midX + edgeLen * 0.5, y: box.maxY))
+        }
+        if box.height > len * 2.8 {
+            p.move(to: CGPoint(x: box.minX, y: box.midY - edgeLen * 0.5))
+            p.addLine(to: CGPoint(x: box.minX, y: box.midY + edgeLen * 0.5))
+            p.move(to: CGPoint(x: box.maxX, y: box.midY - edgeLen * 0.5))
+            p.addLine(to: CGPoint(x: box.maxX, y: box.midY + edgeLen * 0.5))
+        }
         return p
     }
 
@@ -3989,10 +4064,10 @@ struct WeChatPhotoEditorView: View {
     }
 
     private var cropBottomBar: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 8) {
+        VStack(spacing: 10) {
+            HStack(spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         ForEach(CropAspect.allCases, id: \.self) { aspect in
                             Button {
                                 Haptics.selection()
@@ -4040,41 +4115,49 @@ struct WeChatPhotoEditorView: View {
                 .disabled(processingCrop)
                 .accessibilityLabel("顺时针旋转90度")
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .padding(.vertical, 6)
+            .frame(maxWidth: 340)
             .liquidGlassMedia(
                 in: Capsule(),
-                tint: Color.black.opacity(0.32),
+                tint: Color.black.opacity(0.36),
                 interactive: false,
-                fallbackFill: Color.black.opacity(0.56)
+                fallbackFill: Color.black.opacity(0.58)
             )
             .padding(.horizontal, 12)
 
             AdaptiveGlassContainer(spacing: 12) {
-                HStack {
-                    Button {
-                        Haptics.selection()
-                        cropTask?.cancel()
-                        cropTask = nil
-                        processingCrop = false
-                        cropWorkingImage = nil
-                        activeTool = .brush
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(width: 44, height: 38)
-                            .liquidGlassMedia(
-                                in: Capsule(),
-                                tint: Color.black.opacity(0.28),
-                                interactive: true,
-                                fallbackFill: Color.black.opacity(0.48)
-                            )
-                    }
-                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
-                    .accessibilityLabel("取消裁剪")
+                ZStack {
+                    HStack {
+                        Button {
+                            Haptics.selection()
+                            cropTask?.cancel()
+                            cropTask = nil
+                            processingCrop = false
+                            cropWorkingImage = nil
+                            activeTool = .brush
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 44, height: 38)
+                                .liquidGlassMedia(
+                                    in: Capsule(),
+                                    tint: Color.black.opacity(0.36),
+                                    interactive: true,
+                                    fallbackFill: Color.black.opacity(0.58)
+                                )
+                        }
+                        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
+                        .accessibilityLabel("取消裁剪")
 
-                    Spacer()
+                        Spacer()
+
+                        EditorConfirmGlassCapsule(title: "确认裁剪", enabled: !processingCrop) {
+                            Haptics.success()
+                            commitCrop()
+                        }
+                    }
 
                     Button {
                         guard !processingCrop else { return }
@@ -4083,25 +4166,20 @@ struct WeChatPhotoEditorView: View {
                     } label: {
                         Text("还原裁剪")
                             .font(.caption.weight(.medium))
-                            .foregroundColor(.white.opacity(0.88))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundColor(.white.opacity(0.90))
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
+                            .frame(height: 38)
                             .liquidGlassMedia(
                                 in: Capsule(),
-                                tint: Color.black.opacity(0.28),
+                                tint: Color.black.opacity(0.36),
                                 interactive: true,
-                                fallbackFill: Color.black.opacity(0.48)
+                                fallbackFill: Color.black.opacity(0.58)
                             )
                     }
                     .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
                     .disabled(processingCrop)
-
-                    Spacer()
-
-                    EditorConfirmGlassCapsule(title: "确认裁剪", enabled: !processingCrop) {
-                        Haptics.success()
-                        commitCrop()
-                    }
                 }
             }
             .padding(.horizontal, 14)
@@ -4208,11 +4286,12 @@ struct WeChatPhotoEditorView: View {
 
     @ViewBuilder
     private var adaptiveDraftTextField: some View {
-        let previewFontSize = max(18, min(46, 28 * draftTextScale))
+        let compactHeight = verticalSizeClass == .compact
+        let previewFontSize = max(16, min(compactHeight ? 30 : 46, (compactHeight ? 22 : 28) * draftTextScale))
         let alignment: TextAlignment = draftTextStyle == .engineeringCard ? .leading : .center
         if #available(iOS 16.0, *) {
             TextField("输入文字（或点下方快捷标签）", text: $draftText, axis: .vertical)
-                .lineLimit(1...4)
+                .lineLimit(1...(compactHeight ? 2 : 4))
                 .font(.system(size: previewFontSize, weight: .bold))
                 .multilineTextAlignment(alignment)
         } else {
@@ -4240,12 +4319,12 @@ struct WeChatPhotoEditorView: View {
                                 .font(.system(size: 15, weight: .medium))
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 15)
-                                .padding(.vertical, 8)
+                                .frame(height: 38)
                                 .liquidGlassMedia(
                                     in: Capsule(),
-                                    tint: Color.black.opacity(0.28),
+                                    tint: Color.black.opacity(0.36),
                                     interactive: true,
-                                    fallbackFill: Color.black.opacity(0.52)
+                                    fallbackFill: Color.black.opacity(0.58)
                                 )
                         }
                         .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
@@ -4259,14 +4338,14 @@ struct WeChatPhotoEditorView: View {
                             } label: {
                                 Text("清空")
                                     .font(.caption.weight(.medium))
-                                    .foregroundColor(.white.opacity(0.86))
+                                    .foregroundColor(.white.opacity(0.88))
                                     .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
+                                    .frame(height: 38)
                                     .liquidGlassMedia(
                                         in: Capsule(),
-                                        tint: Color.black.opacity(0.28),
+                                        tint: Color.black.opacity(0.36),
                                         interactive: true,
-                                        fallbackFill: Color.black.opacity(0.52)
+                                        fallbackFill: Color.black.opacity(0.58)
                                     )
                             }
                             .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
@@ -4367,13 +4446,11 @@ struct WeChatPhotoEditorView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, compactHeight ? 4 : 6)
-                .background(
-                    Color.black.opacity(reduceTransparency ? 0.88 : 0.64),
-                    in: Capsule()
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.7)
+                .liquidGlassMedia(
+                    in: Capsule(),
+                    tint: Color.black.opacity(0.42),
+                    interactive: false,
+                    fallbackFill: Color.black.opacity(0.72)
                 )
                 .padding(.horizontal, 14)
                 .padding(.bottom, compactHeight ? 5 : 8)
@@ -4447,15 +4524,22 @@ struct WeChatPhotoEditorView: View {
                                     Haptics.selection()
                                     draftTextColorIndex = idx
                                 } label: {
-                                    Circle()
-                                        .fill(Color(uiColor: col))
-                                        .frame(width: isActive ? 25 : 20, height: isActive ? 25 : 20)
-                                        .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1))
-                                        .overlay(
-                                            Circle().stroke(Color.white, lineWidth: isActive ? 2.5 : 1)
-                                        )
-                                        .frame(width: 32, height: 32)
-                                        .contentShape(Circle())
+                                    ZStack {
+                                        if isActive {
+                                            Circle()
+                                                .stroke(activeAccent, lineWidth: 2)
+                                                .frame(width: 29, height: 29)
+                                        }
+                                        Circle()
+                                            .fill(Color(uiColor: col))
+                                            .frame(width: isActive ? 22 : 19, height: isActive ? 22 : 19)
+                                            .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1))
+                                            .overlay(
+                                                Circle().stroke(Color.white, lineWidth: isActive ? 2.0 : 1)
+                                            )
+                                    }
+                                    .frame(width: 32, height: 32)
+                                    .contentShape(Circle())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(paletteNames.indices.contains(idx) ? paletteNames[idx] : "颜色 \(idx + 1)")
@@ -4528,16 +4612,16 @@ struct WeChatPhotoEditorView: View {
         activeTool = .none
     }
 
-    // MARK: - 撤销 / 重做 / 还原（JPEG 去重存储裁剪底图，上限 8 份，严控内存峰值）
+    // MARK: - 撤销 / 重做 / 还原（直接内存缓存裁剪底图，上限 4 份，彻底消除主线程 2400px JPEG 编解码卡顿）
 
     private func cacheBaseImage(_ image: UIImage, id: UUID) {
         guard id != initialBaseImageID else { return }
-        if baseImageStore[id] == nil, let jpeg = image.jpegData(compressionQuality: 0.92) {
-            baseImageStore[id] = jpeg
+        if baseImageStore[id] == nil {
+            baseImageStore[id] = image
         }
         baseImageOrder.removeAll { $0 == id }
         baseImageOrder.append(id)
-        while baseImageOrder.count > 8 {
+        while baseImageOrder.count > 4 {
             guard let evictIdx = baseImageOrder.firstIndex(where: { $0 != currentBaseImageID }) else { break }
             let evicted = baseImageOrder.remove(at: evictIdx)
             baseImageStore.removeValue(forKey: evicted)
@@ -4551,8 +4635,8 @@ struct WeChatPhotoEditorView: View {
         if id == initialBaseImageID {
             return initialNormalizedImage
         }
-        if let data = baseImageStore[id], let decoded = UIImage(data: data) {
-            return decoded
+        if let cached = baseImageStore[id] {
+            return cached
         }
         return initialNormalizedImage
     }

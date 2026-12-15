@@ -68,6 +68,7 @@ enum MonitoringSelectionStore {
 struct ProductionMonitoringScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject private var limitStore = SCADALimitStore.shared
     @State private var tab = 0
@@ -220,15 +221,19 @@ struct ProductionMonitoringScreen: View {
                                 Text(app.unitName)
                                     .font(.caption.weight(.medium))
                                     .lineLimit(1)
+                                    .frame(maxWidth: 88, alignment: .leading)
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 9, weight: .semibold))
+                                    .accessibilityHidden(true)
                             }
                             .foregroundColor(.white)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 6)
                         }
-                        .frame(maxWidth: 112, minHeight: 44, alignment: .leading)
+                        .frame(minHeight: 44)
                     }
+                    .accessibilityLabel("切换厂区")
+                    .accessibilityValue(app.unitName)
                 ) : nil,
                 trailing: AnyView(
                     Button {
@@ -237,6 +242,8 @@ struct ProductionMonitoringScreen: View {
                         HeaderGlassPill {
                             Text("生产看板")
                                 .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 6)
@@ -291,13 +298,19 @@ struct ProductionMonitoringScreen: View {
             }
             .transaction { $0.animation = nil }
             .onChange(of: tab) { newTab in
-                if newTab == 1 { visitedAllPoints = true }
+                if newTab == 1 {
+                    visitedAllPoints = true
+                    if loadedSectionsUnit != app.unit && !sectionsLoaded {
+                        Task { await loadSections() }
+                    }
+                }
             }
         }
-        .task(id: app.unit) {
+        .task(id: [app.unit, String(app.tabRouter.selected == 2)]) {
+            guard app.tabRouter.selected == 2 else { return }
             let unitKey = app.unit
             guard !app.isAggregateUnit, !unitKey.isEmpty else { return }
-            if lastLoadedUnit == unitKey && loadedGroupsUnit == unitKey && loadedSectionsUnit == unitKey { return }
+            if lastLoadedUnit == unitKey && loadedGroupsUnit == unitKey && (tab != 1 || loadedSectionsUnit == unitKey) { return }
             lastLoadedUnit = unitKey
             searchText = ""
             lastLoadedAllFilter = nil
@@ -305,9 +318,9 @@ struct ProductionMonitoringScreen: View {
             loadedCentralGroupKey = ""
             loadedGroupsUnit = ""
             loadedSectionsUnit = ""
+            let rememberedGroup = MonitoringSelectionStore.savedGroup(for: unitKey, userID: Net.shared.userid)
             if let cachedGroups = groupCache[unitKey], !cachedGroups.isEmpty {
                 groups = cachedGroups
-                let rememberedGroup = MonitoringSelectionStore.savedGroup(for: unitKey, userID: Net.shared.userid)
                 let nextGroup: String
                 if !rememberedGroup.isEmpty, cachedGroups.contains(where: { $0.id == rememberedGroup }) {
                     nextGroup = rememberedGroup
@@ -321,7 +334,7 @@ struct ProductionMonitoringScreen: View {
                 loadedGroupsUnit = unitKey
             } else {
                 groups = []
-                group = ""
+                group = rememberedGroup
                 centralPoints = []
                 centralLoading = true
             }
@@ -329,9 +342,19 @@ struct ProductionMonitoringScreen: View {
             sections = []
             sectionsLoaded = false
             sectionCode = MonitoringSelectionStore.savedSection(for: unitKey, userID: Net.shared.userid)
-            async let allPointOptions: Void = loadSections()
-            async let centralOptions: Void = loadGroups()
-            _ = await (allPointOptions, centralOptions)
+            // 仅在「所有点」页签处于激活态时拉取 1000 行工艺段，集控页签不白发工艺段请求
+            if tab == 1 {
+                async let allPointOptions: Void = loadSections()
+                async let centralOptions: Void = loadGroups()
+                _ = await (allPointOptions, centralOptions)
+            } else if !rememberedGroup.isEmpty && centralPoints.isEmpty {
+                // 有记忆分组时并发预拉分组测点与分组列表，砍掉 1 轮串行瀑布等待
+                async let centralOptions: Void = loadGroups()
+                async let rememberedPoints: Void = loadGroupPoints(quiet: false)
+                _ = await (centralOptions, rememberedPoints)
+            } else {
+                await loadGroups()
+            }
         }
         .onChange(of: app.foregroundRefresh) { _ in
             guard app.tabRouter.selected == 2, !app.isAggregateUnit else { return }
@@ -393,7 +416,7 @@ struct ProductionMonitoringScreen: View {
                 .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
                 .onChange(of: signal) { _ in Haptics.selection() }
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 12)
             .padding(.bottom, 8)
             .disabled(!sectionsLoaded)
 
@@ -420,21 +443,21 @@ struct ProductionMonitoringScreen: View {
                     .listRowSeparator(.hidden)
                 }
                 if let sectionError = sectionError {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(sectionError).foregroundColor(C.dangerRed).font(.footnote)
-                        Button("重试读取工艺段") { Task { await loadSections() } }
-                            .buttonStyle(.bordered)
-                            .tint(C.bar)
-                    }
+                    EmptyHint(
+                        text: sectionError,
+                        isError: true,
+                        actionTitle: "重试读取工艺段",
+                        action: { Task { await loadSections() } }
+                    )
                     .listRowBackground(C.bg)
                     .listRowSeparator(.hidden)
                 } else if let error = error, points.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(error).foregroundColor(C.dangerRed).font(.footnote)
-                        Button("重试") { Task { await load(page: 1) } }
-                            .buttonStyle(.bordered)
-                            .tint(C.bar)
-                    }
+                    EmptyHint(
+                        text: error,
+                        isError: true,
+                        actionTitle: "重试",
+                        action: { Task { await load(page: 1) } }
+                    )
                     .listRowBackground(C.bg)
                     .listRowSeparator(.hidden)
                 } else if sectionsLoaded && sectionCode.isEmpty && !sections.isEmpty {
@@ -443,19 +466,18 @@ struct ProductionMonitoringScreen: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
                         if filteredSections.isEmpty {
-                            VStack(spacing: 8) {
-                                Text("未找到匹配「\(searchText)」的工艺段")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                Button("清除筛选") { searchText = "" }
-                                    .buttonStyle(.bordered)
-                                    .tint(C.bar)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 20)
+                            EmptyHint(
+                                text: "未找到匹配「\(searchText)」的工艺段",
+                                systemImage: "magnifyingglass",
+                                actionTitle: "清除筛选",
+                                action: { searchText = "" }
+                            )
                         } else {
+                            let chipCols = dynamicTypeSize >= .xxLarge
+                                ? [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+                                : [GridItem(.adaptive(minimum: 102), spacing: 8)]
                             LazyVGrid(
-                                columns: [GridItem(.adaptive(minimum: 102), spacing: 8)],
+                                columns: chipCols,
                                 spacing: 8
                             ) {
                                 ForEach(filteredSections) { sec in
@@ -468,9 +490,9 @@ struct ProductionMonitoringScreen: View {
                                             .foregroundStyle(C.text)
                                             .lineLimit(2)
                                             .multilineTextAlignment(.center)
-                                            .frame(maxWidth: .infinity, minHeight: 34)
+                                            .frame(maxWidth: .infinity, minHeight: 40, maxHeight: .infinity)
                                             .padding(.horizontal, 8)
-                                            .padding(.vertical, 8)
+                                            .padding(.vertical, 6)
                                             .background(C.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                             .overlay(
                                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -546,8 +568,11 @@ struct ProductionMonitoringScreen: View {
                 }
             }
         }
-        .task(id: filter) {
-            guard tab == 1 || visitedAllPoints else { return }
+        .task(id: "\(filter.unit)|\(filter.section)|\(filter.signal)|\(filter.refresh)|\(filter.ready)|\(tab == 1 && app.tabRouter.selected == 2)") {
+            guard tab == 1 && app.tabRouter.selected == 2 else { return }
+            if !sectionsLoaded && loadedSectionsUnit != app.unit {
+                await loadSections()
+            }
             guard filter.ready else { return }
             if lastLoadedAllFilter == filter && error == nil { return }
             await load(page: 1)
@@ -566,7 +591,7 @@ struct ProductionMonitoringScreen: View {
             .pickerStyle(.menu)
             .frame(maxWidth: .infinity, minHeight: 38)
             .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 12)
             .padding(.bottom, 8)
             .disabled(groups.isEmpty)
             .onChange(of: group) { newGroup in
@@ -597,21 +622,28 @@ struct ProductionMonitoringScreen: View {
                     .listRowSeparator(.hidden)
                 }
                 if let error = centralError {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(error).foregroundColor(C.dangerRed).font(.footnote)
-                        Button("重试") {
+                    EmptyHint(
+                        text: error,
+                        isError: true,
+                        actionTitle: "重试",
+                        action: {
                             Task {
                                 if groups.isEmpty { await loadGroups() }
                                 else { await loadGroupPoints() }
                             }
                         }
-                        .buttonStyle(.bordered)
-                    }
+                    )
                     .listRowBackground(C.bg)
                     .listRowSeparator(.hidden)
                 } else if !centralLoading && filteredCentralPoints.isEmpty {
-                    Text(searchText.isEmpty ? "暂无测点" : "未找到匹配「\(searchText)」的测点").foregroundColor(.secondary)
-                        .listRowBackground(C.bg)
+                    EmptyHint(
+                        text: searchText.isEmpty ? "暂无测点" : "未找到匹配「\(searchText)」的测点",
+                        systemImage: searchText.isEmpty ? "waveform.path.ecg" : "magnifyingglass",
+                        actionTitle: searchText.isEmpty ? nil : "清除筛选",
+                        action: searchText.isEmpty ? nil : { searchText = "" }
+                    )
+                    .listRowBackground(C.bg)
+                    .listRowSeparator(.hidden)
                 }
                 ForEach(filteredCentralPoints) { readingLink($0) }
             }
@@ -627,10 +659,10 @@ struct ProductionMonitoringScreen: View {
                 }
             }
         }
-        .task(id: [app.unit, group, loadedGroupsUnit, String(app.foregroundRefresh)]) {
-            guard !app.isAggregateUnit, loadedGroupsUnit == app.unit, !group.isEmpty else { return }
+        .task(id: [app.unit, group, loadedGroupsUnit, String(app.foregroundRefresh), String(tab == 0 && app.tabRouter.selected == 2)]) {
+            guard tab == 0, app.tabRouter.selected == 2, !app.isAggregateUnit, loadedGroupsUnit == app.unit, !group.isEmpty else { return }
             let key = "\(app.unit)|\(group)|\(app.foregroundRefresh)"
-            if lastLoadedCentralKey == key && centralError == nil && !centralPoints.isEmpty { return }
+            if lastLoadedCentralKey == key && centralError == nil { return }
             await loadGroupPoints(quiet: !centralPoints.isEmpty && loadedCentralGroupKey == "\(app.unit)|\(group)")
             if !Task.isCancelled && centralError == nil {
                 lastLoadedCentralKey = key
@@ -748,7 +780,7 @@ struct ProductionMonitoringScreen: View {
         .listRowBackground(
             ZStack {
                 C.surface
-                if violation != nil { C.dangerRed.opacity(0.08) }
+                if violation != nil { C.dangerRed.opacity(colorScheme == .dark ? 0.15 : 0.08) }
             }
         )
     }

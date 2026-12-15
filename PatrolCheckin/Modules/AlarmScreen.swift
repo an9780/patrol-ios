@@ -540,12 +540,17 @@ struct AlarmScreen: View {
                 text: $draftQuery,
                 onBack: { dismiss() },
                 onSubmit: {
-                    appliedQuery = draftQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-                    Task { await reload() }
+                    let trimmed = draftQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if appliedQuery == trimmed {
+                        Task { await reload() }
+                    } else {
+                        appliedQuery = trimmed
+                    }
                 },
                 onClear: {
-                    appliedQuery = ""
-                    Task { await reload() }
+                    if !appliedQuery.isEmpty {
+                        appliedQuery = ""
+                    }
                 }
             )
             DateRangeBar(start: $start, end: $end, includesTime: true)
@@ -579,7 +584,7 @@ struct AlarmScreen: View {
                 HStack(spacing: 7) {
                     statusKpiChip(title: "全部", count: snapshot.totalVisibleCount, tag: "", tint: C.barAccent)
                     statusKpiChip(title: "报警中", count: snapshot.unconfirmedCount, tag: "0", tint: C.dangerRed)
-                    statusKpiChip(title: "已确认", count: snapshot.confirmedCount, tag: "1", tint: C.blue)
+                    statusKpiChip(title: "已确认", count: snapshot.confirmedCount, tag: "1", tint: C.barAccent)
                     statusKpiChip(title: "已恢复", count: snapshot.resolvedCount, tag: "2", tint: C.okGreen)
                 }
                 .padding(.horizontal, 12)
@@ -651,7 +656,7 @@ struct AlarmScreen: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .padding(.bottom, 4)
             }
             if let error = store.error, !store.rows.isEmpty, !store.lastFailedWasNextPage {
@@ -722,7 +727,7 @@ struct AlarmScreen: View {
                                         Task { await store.loadMore() }
                                     }
                                     .buttonStyle(.bordered)
-                                    .tint(C.bar)
+                                    .tint(C.barAccent)
                                     .disabled(store.loading)
                                 }
                                 if snapshot.hiddenInLoadedCount > 0 || hiddenTotal > 0 {
@@ -739,7 +744,7 @@ struct AlarmScreen: View {
                                         app.show(snapshot.hiddenInLoadedKeys.isEmpty ? "已恢复全部已删报警记录" : "已恢复本页删除的报警记录")
                                     }
                                     .buttonStyle(.bordered)
-                                    .tint(C.bar)
+                                    .tint(C.barAccent)
                                 }
                             }
                         }
@@ -765,7 +770,7 @@ struct AlarmScreen: View {
                     }
                 }
             }
-            .softScrollEdges(.bottom)
+            .softScrollEdges(.vertical)
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
@@ -886,30 +891,76 @@ struct AlarmScreen: View {
     }
 
     private var categoryPicker: some View {
-        Picker("报警类别", selection: $category) {
-            ForEach(Category.allCases) { item in Text(item.title).tag(item) }
+        Menu {
+            ForEach(Category.allCases) { item in
+                Button {
+                    if category != item {
+                        Haptics.selection()
+                        category = item
+                    }
+                } label: {
+                    if category == item { Label(item.title, systemImage: "checkmark") }
+                    else { Text(item.title) }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(category.title)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(C.barAccent)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 38)
+            .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
         }
-        .pickerStyle(.menu)
-        .labelsHidden()
         .accessibilityLabel("报警类别")
         .accessibilityValue(category.title)
-        .frame(maxWidth: .infinity, minHeight: 38)
-        .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
     }
 
     private var levelPicker: some View {
-        Picker("报警级别", selection: $level) {
-            Text("全部级别").tag("")
-            ForEach(1...4, id: \.self) { index in
-                Text(levelName(String(index))).tag(String(index))
+        let levelTitle = level.isEmpty ? "全部级别" : levelName(level)
+        return Menu {
+            Button {
+                if !level.isEmpty {
+                    Haptics.selection()
+                    level = ""
+                }
+            } label: {
+                if level.isEmpty { Label("全部级别", systemImage: "checkmark") }
+                else { Text("全部级别") }
             }
+            ForEach(1...4, id: \.self) { index in
+                let tag = String(index)
+                Button {
+                    if level != tag {
+                        Haptics.selection()
+                        level = tag
+                    }
+                } label: {
+                    if level == tag { Label(levelName(tag), systemImage: "checkmark") }
+                    else { Text(levelName(tag)) }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(levelTitle)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(C.barAccent)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 38)
+            .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
         }
-        .pickerStyle(.menu)
-        .labelsHidden()
         .accessibilityLabel("报警级别")
-        .accessibilityValue(level.isEmpty ? "全部级别" : levelName(level))
-        .frame(maxWidth: .infinity, minHeight: 38)
-        .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+        .accessibilityValue(levelTitle)
     }
 
     private func statusKpiChip(title: String, count: Int, tag: String, tint: Color) -> some View {
@@ -935,7 +986,7 @@ struct AlarmScreen: View {
             .padding(.horizontal, 11)
             .frame(minHeight: 36)
             .background(
-                selected ? (tag == "0" ? C.dangerRedSolid : (tag == "2" ? C.okGreen : C.bar)) : C.surface,
+                selected ? (tag == "0" ? C.dangerRedSolid : (tag == "2" ? C.okGreenSolid : C.bar)) : C.surface,
                 in: Capsule()
             )
             .overlay(
@@ -967,7 +1018,7 @@ struct AlarmScreen: View {
             .foregroundStyle(selected ? Color.white : C.barAccent)
             .padding(.horizontal, 9)
             .frame(minHeight: 30)
-            .background(selected ? C.bar : C.bar.opacity(0.09), in: Capsule())
+            .background(selected ? C.bar : C.barAccent.opacity(0.12), in: Capsule())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
         .accessibilityAddTraits(selected ? [.isSelected] : [])
@@ -1095,7 +1146,7 @@ struct AlarmScreen: View {
                     .foregroundStyle(C.barAccent)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 2.5)
-                    .background(C.bar.opacity(0.10), in: Capsule())
+                    .background(C.barAccent.opacity(0.12), in: Capsule())
                 }
 
                 Text(desc)
@@ -1125,7 +1176,7 @@ struct AlarmScreen: View {
                     .lineLimit(1)
                     .foregroundStyle(.secondary)
 
-                if hasMultipleActions {
+                if hasMultipleActions || dynamicTypeSize >= .xLarge {
                     VStack(alignment: .leading, spacing: 6) {
                         timeLabel
                         HStack(spacing: 8) {
@@ -1195,7 +1246,7 @@ struct AlarmScreen: View {
                 .foregroundStyle(C.barAccent)
                 .padding(.horizontal, 10)
                 .frame(minHeight: 36)
-                .background(C.bar.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule())
+                .background(C.barAccent.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
@@ -1242,6 +1293,7 @@ struct AlarmScreen: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+            .padding(.trailing, -4)
             .accessibilityLabel("删除这条报警记录")
         }
     }

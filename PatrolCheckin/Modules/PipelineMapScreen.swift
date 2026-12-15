@@ -345,17 +345,40 @@ struct PipelineMapScreen: View {
     @State private var plantDatum: PlantCoordinateDatum = .wgs84
     @State private var navTarget: MapNavigationTarget?
     @State private var showNavChooser = false
+    @State private var legendHeight: CGFloat = 50
+
+    private struct LegendHeightKey: PreferenceKey {
+        static var defaultValue: CGFloat = 50
+        static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+            let next = nextValue()
+            if next > 0 { value = next }
+        }
+    }
 
     private var isImageryMap: Bool {
-        mapStyle == .hybrid || mapStyle == .satellite
+        map != nil && (mapStyle == .hybrid || mapStyle == .satellite)
     }
+
+    // 卫星/混合图层的深色液态玻璃面板统一显式高对比配色（避免 iOS 26 .glassEffect 内动态 UIColor 回落为浅色黑字）
+    private var panelPrimaryText: Color { isImageryMap ? .white : C.text }
+    private var panelBodyText: Color { isImageryMap ? Color.white.opacity(0.92) : C.bodyText }
+    private var panelSubText: Color { isImageryMap ? Color.white.opacity(0.76) : C.sub }
+    private var panelAccentText: Color { isImageryMap ? Color(hex: 0x7FB2FF) : C.barAccent }
+    private var panelGreenText: Color { isImageryMap ? Color(hex: 0x4ADE80) : C.okGreen }
+    private var panelErrorText: Color { isImageryMap ? Color(hex: 0xFCA5A5) : C.errorText }
+    private var panelChipBg: Color {
+        isImageryMap ? Color.white.opacity(0.16)
+            : (colorScheme == .dark ? C.cardBg.opacity(0.78) : Color.black.opacity(0.075))
+    }
+    private var panelTrackBg: Color { isImageryMap ? Color.white.opacity(0.18) : C.trackBg }
+    private var panelDividerColor: Color { isImageryMap ? Color.white.opacity(0.16) : C.line }
 
     private var estimatedBottomInset: CGFloat {
         let isLandscape = verticalSizeClass == .compact
         let base: CGFloat = locationOnly
-            ? (isLandscape ? 110 : 140)
-            : (panelExpanded ? (isLandscape ? 168 : 290) : (isLandscape ? 78 : 96))
-        let callout: CGFloat = selectedFeature != nil ? (isLandscape ? 96 : 132) : 0
+            ? (isLandscape ? 96 : 118)
+            : (panelExpanded ? (isLandscape ? 148 : (plans.isEmpty ? 92 : 254)) : (isLandscape ? 66 : 78))
+        let callout: CGFloat = selectedFeature != nil ? (isLandscape ? 88 : 118) : 0
         return base + callout
     }
 
@@ -456,6 +479,7 @@ struct PipelineMapScreen: View {
                             completed: completedFeatureIDs,
                             selectedFeatureID: selectedFeature?.id,
                             mapType: mapStyle.mkMapType,
+                            scaleTopInset: locationOnly ? 10 : (legendHeight + 18),
                             bottomMargin: estimatedBottomInset,
                             showsUserLocation: scenePhase == .active && isScreenVisible,
                             focusCommand: focusCommand,
@@ -499,33 +523,43 @@ struct PipelineMapScreen: View {
                     HStack(alignment: .top, spacing: 8) {
                         if let map, !locationOnly {
                             mapLegendPill(map)
+                                .background(GeometryReader { g in
+                                    Color.clear.preference(key: LegendHeightKey.self, value: g.size.height)
+                                })
                         }
                         Spacer()
                         if map != nil {
                             mapFloatingControls
                         }
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 16)
                     .padding(.top, 10)
                     Spacer()
                 }
+                .onPreferenceChange(LegendHeightKey.self) { nextHeight in
+                    if abs(legendHeight - nextHeight) > 0.5 {
+                        legendHeight = nextHeight
+                    }
+                }
 
-                // ── 底部悬浮卡（要素详情浮卡 + 任务控制面板，统一玻璃采样容器）──
-                AdaptiveGlassContainer(spacing: 8) {
-                    VStack(spacing: 8) {
-                        if let feature = selectedFeature {
-                            featureCalloutCard(feature)
-                                .padding(.horizontal, 12)
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
-                        }
-
-                        if locationOnly {
-                            adaptiveMapBottomPanel {
-                                locationOnlyContent
+                // ── 底部悬浮卡（仅在地图就绪时展示，避免空态/报错页底部多出孤立深色底板）──
+                if map != nil {
+                    AdaptiveGlassContainer(spacing: 8) {
+                        VStack(spacing: 6) {
+                            if let feature = selectedFeature {
+                                featureCalloutCard(feature)
+                                    .padding(.horizontal, 16)
+                                    .transition(.move(edge: .bottom).combined(with: .opacity))
                             }
-                        } else {
-                            adaptiveMapBottomPanel {
-                                planSummaryContent
+
+                            if locationOnly {
+                                adaptiveMapBottomPanel {
+                                    locationOnlyContent
+                                }
+                            } else {
+                                adaptiveMapBottomPanel {
+                                    planSummaryContent
+                                }
                             }
                         }
                     }
@@ -557,14 +591,14 @@ struct PipelineMapScreen: View {
                     plant: activePlant,
                     assets: map.lines.compactMap(\.editable) + map.points.compactMap(\.editable)
                 ) {
-                    Task { await loadMap() }
+                    Task { await loadMap(forceRefresh: true) }
                 }
                 .environmentObject(app)
             }
         }
         .push(item: $editingSingleAsset) { asset in
             PipelineAssetForm(plant: activePlant, asset: asset, onSaved: {
-                Task { await loadMap() }
+                Task { await loadMap(forceRefresh: true) }
             })
             .environmentObject(app)
         }
@@ -661,6 +695,13 @@ struct PipelineMapScreen: View {
             if map != nil && lastLoadedMapUnit == activeUnit { return }
             plantDatum = PlantCoordinateDatum.saved(for: activeUnit)
             selectedFeature = nil
+            if !locationOnly, let cached = Self.cachedMapData(for: activeUnit) {
+                map = cached
+                mapError = nil
+                loading = false
+                lastLoadedMapUnit = activeUnit
+                return
+            }
             map = nil
             mapError = nil
             await loadMap()
@@ -746,21 +787,30 @@ struct PipelineMapScreen: View {
                             Text(activePlant)
                                 .font(.caption.weight(.medium))
                                 .lineLimit(1)
+                                .frame(maxWidth: 82, alignment: .trailing)
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 9, weight: .semibold))
+                                .accessibilityHidden(true)
                         }
                         .foregroundColor(.white)
                         .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
+                        .frame(minHeight: 34)
                     }
-                    .frame(maxWidth: 94, minHeight: 44)
+                    .frame(maxWidth: 108, minHeight: 44, alignment: .trailing)
                 }
+                .accessibilityLabel("切换厂区")
+                .accessibilityValue(activePlant)
                 .disabled(isBusyWithSubmission)
             }
-            HeaderGlassCircleButton(systemName: "arrow.clockwise", accessibilityLabel: "刷新管网", fontSize: 14, hitWidth: 38) {
+            HeaderGlassCircleButton(systemName: "arrow.clockwise", accessibilityLabel: "刷新管网", fontSize: 14, hitWidth: 44) {
                 Task {
-                    await loadMap()
-                    if !locationOnly { await loadPlans() }
+                    if locationOnly {
+                        await loadMap(forceRefresh: true)
+                    } else {
+                        async let mapTask: Void = loadMap(forceRefresh: true)
+                        async let planTask: Void = loadPlans()
+                        _ = await (mapTask, planTask)
+                    }
                 }
             }
             .disabled(isBusyWithSubmission)
@@ -786,10 +836,21 @@ struct PipelineMapScreen: View {
 
         if isImageryMap {
             content
-                .liquidGlassMedia(in: RoundedRectangle(cornerRadius: 12, style: .continuous), interactive: false)
+                .liquidGlassMedia(
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous),
+                    tint: Color(red: 0.05, green: 0.07, blue: 0.12).opacity(0.38),
+                    interactive: false,
+                    fallbackFill: Color(red: 0.05, green: 0.07, blue: 0.12).opacity(0.62)
+                )
         } else {
             content
-                .liquidGlassChrome(in: RoundedRectangle(cornerRadius: 12, style: .continuous), tint: C.surface.opacity(0.28), interactive: false, shadowOpacity: 0.14)
+                .liquidGlassChrome(
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous),
+                    tint: colorScheme == .dark ? Color.black.opacity(0.32) : Color.white.opacity(0.45),
+                    interactive: false,
+                    clear: false,
+                    shadowOpacity: 0.14
+                )
         }
     }
 
@@ -825,84 +886,100 @@ struct PipelineMapScreen: View {
 
     private var mapFloatingControls: some View {
         AdaptiveGlassContainer(spacing: 8) {
-            VStack(spacing: 8) {
-                Button {
-                    Haptics.selection()
-                    mapStyle = mapStyle.next
-                } label: {
-                    let labelView = VStack(spacing: 2) {
-                        Image(systemName: mapStyle.icon)
-                            .font(.system(size: 14, weight: .semibold))
-                        Text(mapStyle.title)
-                            .font(.system(size: 9.5, weight: .medium))
-                    }
-                    .foregroundColor(isImageryMap ? .white : C.text)
-                    .frame(width: 44, height: 44)
-                    if isImageryMap {
-                        labelView.liquidGlassMedia(in: RoundedRectangle(cornerRadius: 13, style: .continuous), interactive: true)
-                    } else {
-                        labelView.liquidGlassChrome(in: RoundedRectangle(cornerRadius: 13, style: .continuous), interactive: true, shadowOpacity: 0.14)
-                    }
+            if verticalSizeClass == .compact {
+                HStack(spacing: 8) {
+                    floatingControlButtons
                 }
-                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
-                .accessibilityLabel("切换地图图层，当前\(mapStyle.title)")
-
-                Button {
-                    Haptics.selection()
-                    let status = locationTracker.authorizationStatus
-                    if status == .denied || status == .restricted {
-                        app.show("定位权限已关闭，请在系统设置中开启定位")
-                        return
-                    }
-                    locationTracker.start()
-                    let fallback = locationTracker.currentLocation.map {
-                        PatrolLocationFix.wgs84ToGcj02($0.coordinate)
-                    }
-                    focusCommand = PipelineFocusCommand(
-                        coordinate: fallback,
-                        spanMeters: 350,
-                        fitAll: false,
-                        focusUser: true
-                    )
-                    if locationTracker.currentLocation == nil {
-                        app.show("正在获取当前定位…")
-                    }
-                } label: {
-                    let iconView = Image(systemName: locationTracker.currentLocation != nil ? "location.fill" : "location")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(isImageryMap ? Color(hex: 0x6EA0FF) : C.bar)
-                        .frame(width: 44, height: 44)
-                    if isImageryMap {
-                        iconView.liquidGlassMedia(in: Circle(), interactive: true)
-                    } else {
-                        iconView.liquidGlassChrome(in: Circle(), interactive: true, shadowOpacity: 0.14)
-                    }
+            } else {
+                VStack(spacing: 8) {
+                    floatingControlButtons
                 }
-                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
-                .accessibilityLabel("定位到当前位置")
-
-                Button {
-                    Haptics.selection()
-                    focusCommand = PipelineFocusCommand(coordinate: nil, spanMeters: 0, fitAll: true)
-                } label: {
-                    let iconView = Image(systemName: "scope")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(isImageryMap ? .white : C.text)
-                        .frame(width: 44, height: 44)
-                    if isImageryMap {
-                        iconView.liquidGlassMedia(in: Circle(), interactive: true)
-                    } else {
-                        iconView.liquidGlassChrome(in: Circle(), interactive: true, shadowOpacity: 0.14)
-                    }
-                }
-                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
-                .accessibilityLabel("全览管网")
             }
         }
     }
 
+    @ViewBuilder
+    private var floatingControlButtons: some View {
+        let darkGlassTint = Color(red: 0.05, green: 0.07, blue: 0.12).opacity(0.38)
+        let darkGlassFallback = Color(red: 0.05, green: 0.07, blue: 0.12).opacity(0.62)
+        let lightGlassTint = colorScheme == .dark ? Color.black.opacity(0.32) : Color.white.opacity(0.45)
+
+        Button {
+            Haptics.selection()
+            mapStyle = mapStyle.next
+        } label: {
+            let labelView = VStack(spacing: 2) {
+                Image(systemName: mapStyle.icon)
+                    .font(.system(size: 14, weight: .semibold))
+                Text(mapStyle.title)
+                    .font(.system(size: 9.5, weight: .medium))
+            }
+            .foregroundColor(isImageryMap ? .white : C.text)
+            .frame(width: 44, height: 44)
+            if isImageryMap {
+                labelView.liquidGlassMedia(in: RoundedRectangle(cornerRadius: 13, style: .continuous), tint: darkGlassTint, interactive: true, fallbackFill: darkGlassFallback)
+            } else {
+                labelView.liquidGlassChrome(in: RoundedRectangle(cornerRadius: 13, style: .continuous), tint: lightGlassTint, interactive: true, shadowOpacity: 0.14)
+            }
+        }
+        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
+        .accessibilityLabel("切换地图图层，当前\(mapStyle.title)")
+
+        Button {
+            Haptics.selection()
+            let status = locationTracker.authorizationStatus
+            if status == .denied || status == .restricted {
+                app.show("定位权限已关闭，请在系统设置中开启定位")
+                return
+            }
+            locationTracker.start()
+            let fallback = locationTracker.currentLocation.map {
+                PatrolLocationFix.wgs84ToGcj02($0.coordinate)
+            }
+            focusCommand = PipelineFocusCommand(
+                coordinate: fallback,
+                spanMeters: 350,
+                fitAll: false,
+                focusUser: true
+            )
+            if locationTracker.currentLocation == nil {
+                app.show("正在获取当前定位…")
+            }
+        } label: {
+            let iconView = Image(systemName: locationTracker.currentLocation != nil ? "location.fill" : "location")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(panelAccentText)
+                .frame(width: 44, height: 44)
+            if isImageryMap {
+                iconView.liquidGlassMedia(in: Circle(), tint: darkGlassTint, interactive: true, fallbackFill: darkGlassFallback)
+            } else {
+                iconView.liquidGlassChrome(in: Circle(), tint: lightGlassTint, interactive: true, shadowOpacity: 0.14)
+            }
+        }
+        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
+        .accessibilityLabel("定位到当前位置")
+
+        Button {
+            Haptics.selection()
+            focusCommand = PipelineFocusCommand(coordinate: nil, spanMeters: 0, fitAll: true)
+        } label: {
+            let iconView = Image(systemName: "scope")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(isImageryMap ? .white : C.text)
+                .frame(width: 44, height: 44)
+            if isImageryMap {
+                iconView.liquidGlassMedia(in: Circle(), tint: darkGlassTint, interactive: true, fallbackFill: darkGlassFallback)
+            } else {
+                iconView.liquidGlassChrome(in: Circle(), tint: lightGlassTint, interactive: true, shadowOpacity: 0.14)
+            }
+        }
+        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
+        .accessibilityLabel("全览管网")
+    }
+
     // MARK: - 地图要素点击详情浮卡
 
+    @ViewBuilder
     private func featureCalloutCard(_ feature: PipelineMapData.Feature) -> some View {
         let matchedRecord = records.first { map?.featureIDs(for: $0.id)?.contains(feature.id) == true }
         let distMeters: CLLocationDistance? = locationTracker.currentLocation.flatMap { loc in
@@ -914,27 +991,27 @@ struct PipelineMapScreen: View {
             ? feature.id.replacingOccurrences(of: "HLXPA", with: " → ")
             : feature.name
         let stackActions = dynamicTypeSize >= .xLarge
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+        let cardContent = VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
                 Image(systemName: feature.kind == .line ? "point.topleft.down.curvedto.point.bottomright.up" : "mappin.circle.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(C.warnOrange)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(isImageryMap ? Color(hex: 0xFBBF24) : C.warnOrange)
                 Text(displayTitle)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(C.text)
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundColor(panelPrimaryText)
                     .lineLimit(1)
                 if let kind = feature.kind {
                     Text(kind.rawValue)
                         .font(.caption2.weight(.medium))
-                        .foregroundColor(C.barAccent)
+                        .foregroundColor(panelAccentText)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(C.bar.opacity(0.12), in: Capsule())
+                        .background(isImageryMap ? Color.white.opacity(0.16) : C.bar.opacity(0.12), in: Capsule())
                 }
                 if let rec = matchedRecord {
-                    StatusPill(text: rec.done ? "已巡检" : "待巡检", color: rec.done ? C.okGreen : C.warnOrange)
+                    StatusPill(text: rec.done ? "已巡检" : "待巡检", color: rec.done ? panelGreenText : (isImageryMap ? Color(hex: 0xFBBF24) : C.warnOrange))
                         .fixedSize(horizontal: true, vertical: false)
                 }
                 Spacer(minLength: 4)
@@ -943,26 +1020,27 @@ struct PipelineMapScreen: View {
                     else { withAnimation(.easeInOut(duration: 0.16)) { selectedFeature = nil } }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .foregroundColor(C.sub)
-                        .frame(width: 44, height: 44)
+                        .font(.system(size: 16))
+                        .foregroundColor(panelSubText)
+                        .frame(width: 34, height: 34)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.trailing, -8)
+                .padding(.trailing, -6)
                 .accessibilityLabel("关闭要素详情")
             }
 
             if let pairs = feature.editable?.highlightPairs, !pairs.isEmpty {
                 let shown = Array(pairs.prefix(6))
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 4) {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 3) {
                     ForEach(Array(shown.enumerated()), id: \.offset) { _, pair in
                         HStack(spacing: 4) {
                             Text(pair.label + ":")
                                 .font(.caption2)
-                                .foregroundColor(C.sub)
+                                .foregroundColor(panelSubText)
                             Text(pair.value)
                                 .font(.caption2.weight(.medium))
-                                .foregroundColor(C.bodyText)
+                                .foregroundColor(panelBodyText)
                                 .lineLimit(1)
                         }
                     }
@@ -972,33 +1050,30 @@ struct PipelineMapScreen: View {
             if let pointError, !panelExpanded {
                 Text(pointError)
                     .font(.caption)
-                    .foregroundColor(C.errorText)
+                    .foregroundColor(panelErrorText)
             }
 
             let hasThreeButtons = (feature.displayCenter != nil) && (feature.editable != nil) && (matchedRecord != nil && matchedRecord?.done == false)
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 if (hasThreeButtons || stackActions), let distText {
                     Label(distText, systemImage: "figure.walk")
                         .font(.caption.monospacedDigit())
-                        .foregroundColor(inRange ? C.okGreen : C.sub)
+                        .foregroundColor(inRange ? panelGreenText : panelSubText)
                         .lineLimit(1)
                 }
                 if stackActions {
-                    VStack(spacing: 6) {
+                    VStack(spacing: 5) {
                         HStack(spacing: 6) {
                             if let coord = feature.displayCenter {
-                                calloutNavButton(coord: coord, title: displayTitle)
-                                    .frame(maxWidth: .infinity)
+                                calloutNavButton(coord: coord, title: displayTitle, fullWidth: true)
                             }
                             if let editable = feature.editable {
-                                calloutEditButton(editable: editable)
-                                    .frame(maxWidth: .infinity)
+                                calloutEditButton(editable: editable, fullWidth: true)
                             }
                         }
                         if let rec = matchedRecord, !rec.done {
-                            calloutCheckInButton(rec: rec, inRange: inRange)
-                                .frame(maxWidth: .infinity)
+                            calloutCheckInButton(rec: rec, inRange: inRange, fullWidth: true)
                         }
                     }
                 } else {
@@ -1006,36 +1081,48 @@ struct PipelineMapScreen: View {
                         if !hasThreeButtons, let distText {
                             Label(distText, systemImage: "figure.walk")
                                 .font(.caption.monospacedDigit())
-                                .foregroundColor(inRange ? C.okGreen : C.sub)
+                                .foregroundColor(inRange ? panelGreenText : panelSubText)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.82)
                         }
                         Spacer(minLength: 4)
                         if let coord = feature.displayCenter {
-                            calloutNavButton(coord: coord, title: displayTitle)
+                            calloutNavButton(coord: coord, title: displayTitle, fullWidth: false)
                         }
                         if let editable = feature.editable {
-                            calloutEditButton(editable: editable)
+                            calloutEditButton(editable: editable, fullWidth: false)
                         }
                         if let rec = matchedRecord, !rec.done {
-                            calloutCheckInButton(rec: rec, inRange: inRange)
+                            calloutCheckInButton(rec: rec, inRange: inRange, fullWidth: false)
                         }
                     }
                 }
             }
         }
-        .padding(12)
-        .liquidGlassChrome(
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
-            tint: isImageryMap ? Color.black.opacity(0.16) : nil,
-            interactive: false,
-            clear: true,
-            shadowOpacity: 0.12
-        )
-        .environment(\.colorScheme, isImageryMap ? .dark : colorScheme)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+
+        if isImageryMap {
+            cardContent
+                .liquidGlassMedia(
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous),
+                    tint: Color(red: 0.05, green: 0.07, blue: 0.12).opacity(0.38),
+                    interactive: false,
+                    fallbackFill: Color(red: 0.05, green: 0.07, blue: 0.12).opacity(0.62)
+                )
+        } else {
+            cardContent
+                .liquidGlassChrome(
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous),
+                    tint: colorScheme == .dark ? Color.black.opacity(0.32) : Color.white.opacity(0.45),
+                    interactive: false,
+                    clear: false,
+                    shadowOpacity: 0.14
+                )
+        }
     }
 
-    private func calloutNavButton(coord: CLLocationCoordinate2D, title: String) -> some View {
+    private func calloutNavButton(coord: CLLocationCoordinate2D, title: String, fullWidth: Bool = false) -> some View {
         Button {
             openNavigation(to: coord, name: title)
         } label: {
@@ -1043,16 +1130,16 @@ struct PipelineMapScreen: View {
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
-                .foregroundColor(C.barAccent)
+                .foregroundColor(panelAccentText)
                 .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .frame(minHeight: 34)
-                .background(C.bar.opacity(0.12), in: Capsule())
+                .padding(.vertical, 6)
+                .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 34)
+                .background(isImageryMap ? Color.white.opacity(0.16) : C.barAccent.opacity(0.12), in: Capsule())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
     }
 
-    private func calloutEditButton(editable: PipelineEditableAsset) -> some View {
+    private func calloutEditButton(editable: PipelineEditableAsset, fullWidth: Bool = false) -> some View {
         Button {
             editingSingleAsset = editable
         } label: {
@@ -1060,17 +1147,17 @@ struct PipelineMapScreen: View {
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
-                .foregroundColor(C.text)
+                .foregroundColor(panelPrimaryText)
                 .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .frame(minHeight: 34)
-                .background(C.cardBg, in: Capsule())
+                .padding(.vertical, 6)
+                .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 34)
+                .background(panelChipBg, in: Capsule())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
         .disabled(isBusyWithSubmission)
     }
 
-    private func calloutCheckInButton(rec: PipelineRecord, inRange: Bool) -> some View {
+    private func calloutCheckInButton(rec: PipelineRecord, inRange: Bool, fullWidth: Bool = false) -> some View {
         Button {
             Task { await checkIn(rec) }
         } label: {
@@ -1086,7 +1173,7 @@ struct PipelineMapScreen: View {
             .foregroundColor(.white)
             .padding(.horizontal, 11)
             .padding(.vertical, 7)
-            .frame(minHeight: 34)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 34)
             .background(inRange ? C.okGreenSolid : C.bar, in: Capsule())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
@@ -1096,23 +1183,23 @@ struct PipelineMapScreen: View {
     // MARK: - 厂区位置模式底卡
 
     private var locationOnlyContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 9) {
                 Image(systemName: "mappin.and.ellipse")
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(C.bar)
-                    .frame(width: 36, height: 36)
-                    .background(C.bar.opacity(0.12), in: Circle())
-                VStack(alignment: .leading, spacing: 3) {
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(panelAccentText)
+                    .frame(width: 32, height: 32)
+                    .background(isImageryMap ? Color.white.opacity(0.16) : C.bar.opacity(0.12), in: Circle())
+                VStack(alignment: .leading, spacing: 2) {
                     Text(activePlant)
-                        .font(.system(size: 16.5, weight: .semibold))
-                        .foregroundColor(C.text)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(panelPrimaryText)
                     if let wgs = map?.wgsCenter {
                         let coordStr = String(format: "%.5f, %.5f", wgs.latitude, wgs.longitude)
                         let dist = distanceLabel(to: wgs)
                         Text(dist.map { "\($0) · \(coordStr)" } ?? coordStr)
-                            .font(.caption.monospacedDigit())
-                            .foregroundColor(C.sub)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(panelSubText)
                     }
                 }
                 Spacer(minLength: 4)
@@ -1121,10 +1208,10 @@ struct PipelineMapScreen: View {
                         openNavigation(to: display, name: activePlant)
                     } label: {
                         Label("导航", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
-                            .font(.subheadline.weight(.semibold))
+                            .font(.caption.weight(.semibold))
                             .foregroundColor(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
                             .background(C.bar, in: Capsule())
                     }
                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
@@ -1134,7 +1221,7 @@ struct PipelineMapScreen: View {
                 HStack(spacing: 8) {
                     Text("已自动纠偏至中国地图底图")
                         .font(.caption2)
-                        .foregroundColor(C.sub)
+                        .foregroundColor(panelSubText)
                     Spacer()
                     Menu {
                         ForEach(PlantCoordinateDatum.allCases) { datum in
@@ -1155,10 +1242,10 @@ struct PipelineMapScreen: View {
                                 .font(.caption2.weight(.medium))
                             Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
                         }
-                        .foregroundColor(C.bar)
+                        .foregroundColor(panelAccentText)
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(C.bar.opacity(0.10), in: Capsule())
+                        .padding(.vertical, 3.5)
+                        .background(isImageryMap ? Color.white.opacity(0.16) : C.bar.opacity(0.10), in: Capsule())
                     }
                 }
             }
@@ -1190,9 +1277,10 @@ struct PipelineMapScreen: View {
 
     private var panelGrabber: some View {
         Capsule()
-            .fill(Color(uiColor: .tertiaryLabel).opacity(0.6))
-            .frame(width: 36, height: 4)
-            .padding(.vertical, 4)
+            .fill(isImageryMap ? Color.white.opacity(0.45) : Color(uiColor: .tertiaryLabel).opacity(0.55))
+            .frame(width: 34, height: 4)
+            .padding(.top, 2)
+            .padding(.bottom, 2)
             .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
             .onTapGesture {
@@ -1222,68 +1310,84 @@ struct PipelineMapScreen: View {
     @ViewBuilder
     private func adaptiveMapBottomPanel<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         if #available(iOS 26.0, *) {
-            VStack(spacing: 4) {
+            let panelBody = VStack(spacing: 3) {
                 if !locationOnly { panelGrabber }
                 content()
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, 12)
-            .padding(.top, locationOnly ? 12 : 6)
-            .padding(.bottom, 12)
-            .liquidGlassChrome(
-                in: RoundedRectangle(cornerRadius: 22, style: .continuous),
-                tint: isImageryMap ? Color.black.opacity(0.14) : nil,
-                interactive: false,
-                clear: true,
-                shadowOpacity: 0.12
-            )
-            .environment(\.colorScheme, isImageryMap ? .dark : colorScheme)
-            .padding(.horizontal, 10)
-            .padding(.bottom, 8)
+            .padding(.top, locationOnly ? 10 : 5)
+            .padding(.bottom, 9)
+
+            Group {
+                if isImageryMap {
+                    panelBody
+                        .liquidGlassMedia(
+                            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+                            tint: Color(red: 0.05, green: 0.07, blue: 0.12).opacity(0.38),
+                            interactive: false,
+                            fallbackFill: Color(red: 0.05, green: 0.07, blue: 0.12).opacity(0.62)
+                        )
+                } else {
+                    panelBody
+                        .liquidGlassChrome(
+                            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+                            tint: colorScheme == .dark ? Color.black.opacity(0.32) : Color.white.opacity(0.45),
+                            interactive: false,
+                            clear: false,
+                            shadowOpacity: 0.14
+                        )
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 6)
         } else {
-            VStack(spacing: 4) {
+            VStack(spacing: 3) {
                 if !locationOnly { panelGrabber }
                 content()
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 14)
-            .padding(.top, locationOnly ? 12 : 6)
-            .padding(.bottom, 12)
-            .legacyFrostedChromeSurface(
-                in: RoundCorners(corners: [.topLeft, .topRight], radius: 20),
-                tintOpacity: isImageryMap ? 0.24 : (colorScheme == .dark ? 0.42 : 0.26)
-            )
-            .environment(\.colorScheme, isImageryMap ? .dark : colorScheme)
-            .overlay(alignment: .top) {
-                if isImageryMap || colorScheme == .dark {
-                    RoundCorners(corners: [.topLeft, .topRight], radius: 20)
-                        .stroke(Color.white.opacity(0.14), lineWidth: 0.6)
-                }
+            .padding(.horizontal, 12)
+            .padding(.top, locationOnly ? 10 : 5)
+            .padding(.bottom, 10)
+            .background {
+                Color.clear
+                    .legacyFrostedChromeSurface(
+                        in: RoundCorners(corners: [.topLeft, .topRight], radius: 18),
+                        tintOpacity: isImageryMap ? 0.56 : (colorScheme == .dark ? 0.46 : 0.36)
+                    )
+                    .environment(\.colorScheme, isImageryMap ? .dark : colorScheme)
+                    .overlay(alignment: .top) {
+                        if isImageryMap || colorScheme == .dark {
+                            RoundCorners(corners: [.topLeft, .topRight], radius: 18)
+                                .stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+                        }
+                    }
+                    .shadow(color: colorScheme == .dark ? .clear : .black.opacity(0.10), radius: 10, y: -2)
+                    .ignoresSafeArea(edges: .bottom)
             }
-            .shadow(color: colorScheme == .dark ? .clear : .black.opacity(0.10), radius: 12, y: -2)
-            .ignoresSafeArea(edges: .bottom)
         }
     }
 
     private var planSummaryContent: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 6) {
             // ── 顶部标题行：厂区 + 日期切换 + 编辑管网 + 折叠按钮 ──
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 1.5) {
                     Text(activePlant)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(C.text)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundColor(panelPrimaryText)
                         .lineLimit(1)
                     if !records.isEmpty {
                         Text(pendingCount == 0 ? "全部 \(records.count) 点已巡检" : "已巡检 \(doneCount)/\(records.count) · 待检 \(pendingCount)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundColor(pendingCount == 0 ? C.okGreen : C.sub)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(pendingCount == 0 ? panelGreenText : panelSubText)
                     }
                 }
                 Spacer(minLength: 4)
 
-                // 日期步进器（快速切换查昨日/今日管网任务）
-                HStack(spacing: 2) {
+                // 日期步进器（紧凑胶囊）
+                HStack(spacing: 1) {
                     Button {
                         if let prev = DateRangeBar.calendar.date(byAdding: .day, value: -1, to: selectedDate) {
                             runOrConfirmDiscardPhotos {
@@ -1292,15 +1396,17 @@ struct PipelineMapScreen: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "chevron.left").font(.caption2.weight(.semibold))
-                            .frame(width: 34, height: 34)
+                        Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold))
+                            .frame(width: 26, height: 28)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(isBusyWithSubmission)
+                    .opacity(isBusyWithSubmission ? 0.38 : 1)
                     .accessibilityLabel("前一天")
                     Text(String(activeDateString.dropFirst(5)))
-                        .font(.caption.weight(.medium).monospacedDigit())
+                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    let nextDisabled = isBusyWithSubmission || DateRangeBar.calendar.isDateInToday(selectedDate)
                     Button {
                         if let next = DateRangeBar.calendar.date(byAdding: .day, value: 1, to: selectedDate),
                            next <= Date() {
@@ -1310,30 +1416,32 @@ struct PipelineMapScreen: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-                            .frame(width: 34, height: 34)
+                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+                            .frame(width: 26, height: 28)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(isBusyWithSubmission || DateRangeBar.calendar.isDateInToday(selectedDate))
+                    .disabled(nextDisabled)
+                    .opacity(nextDisabled ? 0.32 : 1)
                     .accessibilityLabel("后一天")
                 }
-                .foregroundColor(isImageryMap ? .white : C.bodyText)
+                .foregroundColor(panelPrimaryText)
                 .padding(.horizontal, 2)
-                .background(isImageryMap ? Color.white.opacity(0.14) : C.cardBg.opacity(0.72), in: Capsule())
+                .background(panelChipBg, in: Capsule())
 
                 if let map, map.lines.contains(where: { $0.editable != nil }) || map.points.contains(where: { $0.editable != nil }) {
                     Button {
                         editingNetwork = true
                     } label: {
                         Image(systemName: "slider.horizontal.3")
-                            .font(.subheadline.weight(.medium))
+                            .font(.system(size: 12.5, weight: .medium))
                             .foregroundColor(isImageryMap ? .white : C.barAccent)
-                            .frame(width: 36, height: 36)
-                            .background(isImageryMap ? Color.white.opacity(0.14) : C.bar.opacity(0.12), in: Circle())
+                            .frame(width: 28, height: 28)
+                            .background(isImageryMap ? Color.white.opacity(0.16) : C.barAccent.opacity(0.12), in: Circle())
                     }
                     .buttonStyle(.plain)
                     .disabled(isBusyWithSubmission)
+                    .opacity(isBusyWithSubmission ? 0.38 : 1)
                     .accessibilityLabel("编辑管网")
                 }
 
@@ -1343,10 +1451,10 @@ struct PipelineMapScreen: View {
                     else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { panelExpanded.toggle() } }
                 } label: {
                     Image(systemName: panelExpanded ? "chevron.down" : "chevron.up")
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(isImageryMap ? .white.opacity(0.92) : C.sub)
-                        .frame(width: 36, height: 36)
-                        .background(isImageryMap ? Color.white.opacity(0.14) : C.cardBg.opacity(0.72), in: Circle())
+                        .frame(width: 28, height: 28)
+                        .background(panelChipBg, in: Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(panelExpanded ? "收起面板" : "展开面板")
@@ -1357,56 +1465,78 @@ struct PipelineMapScreen: View {
                 let ratio = Double(doneCount) / Double(max(1, records.count))
                 GeometryReader { barGeo in
                     ZStack(alignment: .leading) {
-                        Capsule().fill(C.trackBg)
+                        Capsule().fill(panelTrackBg)
                         Capsule()
-                            .fill(pendingCount == 0 ? C.okGreen : C.bar)
+                            .fill(pendingCount == 0 ? panelGreenText : panelAccentText)
                             .frame(width: max(ratio > 0 ? 6 : 0, barGeo.size.width * CGFloat(max(0, min(1, ratio)))))
                     }
                 }
-                .frame(height: 4)
+                .frame(height: 3.5)
                 .accessibilityLabel("管网巡检进度")
                 .accessibilityValue("\(Int((ratio * 100).rounded()))%")
             }
 
             if panelExpanded {
                 if plans.isEmpty {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         if loadingPlans {
-                            ProgressView().scaleEffect(0.8)
+                            ProgressView()
+                                .tint(isImageryMap ? .white : nil)
+                                .scaleEffect(0.75)
                         }
                         Text(loadingPlans ? "正在读取管网任务…" : (taskError ?? "\(activeDateString) 暂无管网巡检任务"))
-                            .font(.subheadline)
-                            .foregroundStyle(taskError != nil ? C.errorText : C.sub)
+                            .font(.caption)
+                            .foregroundStyle(taskError != nil ? panelErrorText : panelSubText)
                         Spacer(minLength: 4)
                         if taskError != nil && !loadingPlans {
                             Button("重试") { Task { await loadPlans() } }
-                                .font(.caption.weight(.semibold))
-                                .buttonStyle(.bordered)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(panelAccentText)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(panelChipBg, in: Capsule())
                         }
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 1)
                 } else {
                     HStack(spacing: 8) {
-                        Picker("巡检任务", selection: Binding(
-                            get: { planID },
-                            set: { nextID in
-                                guard nextID != planID else { return }
-                                runOrConfirmDiscardPhotos { planID = nextID }
-                            }
-                        )) {
+                        Menu {
                             ForEach(plans) { plan in
-                                Text("\(plan.name)  \(plan.rangeText)").tag(plan.id)
+                                Button {
+                                    guard plan.id != planID else { return }
+                                    runOrConfirmDiscardPhotos {
+                                        Haptics.selection()
+                                        planID = plan.id
+                                    }
+                                } label: {
+                                    let title = "\(plan.name)  \(plan.rangeText)"
+                                    if plan.id == planID { Label(title, systemImage: "checkmark") }
+                                    else { Text(title) }
+                                }
                             }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(currentPlan.map { "\($0.name)  \($0.rangeText)" } ?? "选择巡检任务")
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .lineLimit(1)
+                                if plans.count > 1 {
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .foregroundColor(panelAccentText)
+                            .frame(minHeight: 30, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
-                        .pickerStyle(.menu)
-                        .disabled(isBusyWithSubmission)
+                        .disabled(isBusyWithSubmission || plans.count <= 1)
 
-                        Spacer()
+                        Spacer(minLength: 4)
                         if let plan = currentPlan {
                             let phase = plan.phase(at: Date())
                             StatusPill(
                                 text: phase.rawValue,
-                                color: phase == .done ? C.okGreen : (phase == .active ? C.barAccent : C.sub)
+                                color: phase == .done ? panelGreenText : (phase == .active ? panelAccentText : panelSubText)
                             )
                             .fixedSize(horizontal: true, vertical: false)
                         }
@@ -1432,8 +1562,8 @@ struct PipelineMapScreen: View {
                                         .monospacedDigit()
                                         .lineLimit(1)
                                         .minimumScaleFactor(0.82)
-                                        .foregroundColor(active ? .white : C.bodyText)
-                                        .frame(maxWidth: .infinity, minHeight: 30)
+                                        .foregroundColor(active ? .white : panelBodyText)
+                                        .frame(maxWidth: .infinity, minHeight: 28)
                                         .padding(.horizontal, 6)
                                         .background(active ? C.bar : Color.clear, in: Capsule())
                                         .contentShape(Capsule())
@@ -1442,25 +1572,30 @@ struct PipelineMapScreen: View {
                                 .accessibilityAddTraits(active ? .isSelected : [])
                             }
                         }
-                        .padding(3)
-                        .background(C.cardBg, in: Capsule())
+                        .padding(2.5)
+                        .background(panelChipBg, in: Capsule())
                     }
 
                     if loadingRecords && records.isEmpty {
                         ProgressView("正在读取巡检点…")
+                            .tint(isImageryMap ? .white : nil)
+                            .foregroundColor(panelSubText)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
+                            .padding(.vertical, 10)
                     }
                     if let pointError {
                         HStack(spacing: 8) {
                             Text(pointError)
-                                .font(.footnote)
-                                .foregroundStyle(C.errorText)
+                                .font(.caption)
+                                .foregroundStyle(panelErrorText)
                             Spacer(minLength: 4)
                             if records.isEmpty && !planID.isEmpty && !loadingRecords {
                                 Button("重试") { Task { await loadRecords(for: planID, quiet: false) } }
-                                    .font(.caption.weight(.semibold))
-                                    .buttonStyle(.bordered)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(panelAccentText)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(panelChipBg, in: Capsule())
                             }
                         }
                     }
@@ -1473,17 +1608,17 @@ struct PipelineMapScreen: View {
                                 ForEach(shownRecords) { item in
                                     patrolPointRow(item)
                                     if item.id != lastRecordID {
-                                        Divider()
+                                        Rectangle().fill(panelDividerColor).frame(height: 0.5)
                                     }
                                 }
                             }
                         }
-                        .frame(maxHeight: verticalSizeClass == .compact ? 88 : 180)
+                        .frame(maxHeight: verticalSizeClass == .compact ? 84 : 168)
                     } else if !loadingRecords && pointError == nil {
                         Text(records.isEmpty ? "该任务暂无巡检点" : "当前筛选下无巡检点")
-                            .font(.footnote)
-                            .foregroundStyle(C.sub)
-                            .padding(.vertical, 6)
+                            .font(.caption)
+                            .foregroundStyle(panelSubText)
+                            .padding(.vertical, 4)
                     }
 
                     // ── 管网巡检闭环操作条：异常上报 / 图片补充 / 备注 / 完成提交 ──
@@ -1491,7 +1626,7 @@ struct PipelineMapScreen: View {
                         let _ = remarksRevision
                         let hasRemarks = hasCurrentPlanRemarks
                         let submitDisabled = submittingShift || submitting != nil || plan.isSubmitted || loadingRecords || records.isEmpty
-                        Divider()
+                        Rectangle().fill(panelDividerColor).frame(height: 0.5)
                         if dynamicTypeSize.isAccessibilitySize {
                             VStack(spacing: 6) {
                                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1555,18 +1690,18 @@ struct PipelineMapScreen: View {
                         .font(.caption.weight(.medium))
                         .monospacedDigit()
                 }
-                .foregroundColor(C.barAccent)
+                .foregroundColor(panelAccentText)
                 .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .frame(minHeight: 38)
-                .background(C.cardBg, in: Capsule())
+                .padding(.vertical, 5)
+                .frame(minHeight: 34)
+                .background(panelChipBg, in: Capsule())
             } else {
                 compactToolButton(
                     failedUploadPhotos.isEmpty
                         ? (uploadedPhotoCount > 0 ? "已传\(uploadedPhotoCount)" : "拍照")
                         : "待续传\(failedUploadPhotos.count)",
                     systemImage: "camera",
-                    tint: !failedUploadPhotos.isEmpty ? C.warnOrange : (uploadedPhotoCount > 0 ? C.barAccent : C.bodyText)
+                    tint: !failedUploadPhotos.isEmpty ? (isImageryMap ? Color(hex: 0xFBBF24) : C.warnOrange) : (uploadedPhotoCount > 0 ? panelAccentText : panelBodyText)
                 )
             }
         }
@@ -1579,11 +1714,12 @@ struct PipelineMapScreen: View {
             compactToolButton(
                 hasRemarks ? "已有备注" : "备注",
                 systemImage: hasRemarks ? "checkmark.square" : "note.text",
-                tint: hasRemarks ? C.barAccent : C.bodyText
+                tint: hasRemarks ? panelAccentText : panelBodyText
             )
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
         .disabled(plan.isSubmitted)
+        .opacity(plan.isSubmitted ? 0.38 : 1)
     }
 
     private func pipelineSubmitButton(plan: Shift, submitDisabled: Bool, fullWidth: Bool) -> some View {
@@ -1604,20 +1740,20 @@ struct PipelineMapScreen: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.88)
             }
-            .foregroundColor(submitDisabled && !submittingShift ? C.sub : .white)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 38)
+            .foregroundColor(submitDisabled && !submittingShift ? panelSubText : .white)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 34)
             .background(
                 submitDisabled && !submittingShift
-                    ? C.cardBg
+                    ? panelChipBg
                     : C.bar,
                 in: Capsule()
             )
             .overlay(
                 Capsule()
                     .strokeBorder(
-                        submitDisabled && !submittingShift ? C.cardHairline : Color.white.opacity(0.16),
+                        submitDisabled && !submittingShift ? panelDividerColor : Color.white.opacity(0.18),
                         lineWidth: 0.6
                     )
             )
@@ -1626,7 +1762,7 @@ struct PipelineMapScreen: View {
         .disabled(submitDisabled)
     }
 
-    private func compactToolButton(_ title: String, systemImage: String, tint: Color = C.bodyText) -> some View {
+    private func compactToolButton(_ title: String, systemImage: String, tint: Color? = nil) -> some View {
         HStack(spacing: 3.5) {
             Image(systemName: systemImage).font(.caption.weight(.medium))
             Text(title)
@@ -1634,11 +1770,11 @@ struct PipelineMapScreen: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.82)
         }
-        .foregroundColor(tint)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .frame(minHeight: 38)
-        .background(C.cardBg, in: Capsule())
+        .foregroundColor(tint ?? panelBodyText)
+        .padding(.horizontal, 8.5)
+        .padding(.vertical, 5)
+        .frame(minHeight: 34)
+        .background(panelChipBg, in: Capsule())
     }
 
     private func patrolPointRow(_ item: PipelineRecord) -> some View {
@@ -1667,13 +1803,13 @@ struct PipelineMapScreen: View {
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(labelText)
-                        .font(.system(size: 14, weight: selectedFeature?.id == matched?.id ? .semibold : .regular))
-                        .foregroundColor(selectedFeature?.id == matched?.id ? C.barAccent : C.bodyText)
+                        .font(.system(size: 13.5, weight: selectedFeature?.id == matched?.id ? .semibold : .regular))
+                        .foregroundColor(selectedFeature?.id == matched?.id ? panelAccentText : panelBodyText)
                         .lineLimit(1)
                     if let distMeters {
                         Text(inRange ? "距你 \(Int(distMeters.rounded()))m · 可打卡" : "距你 \(Self.formatMeters(distMeters))")
                             .font(.caption2.monospacedDigit())
-                            .foregroundColor(inRange ? C.okGreen : C.sub)
+                            .foregroundColor(inRange ? panelGreenText : panelSubText)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1687,8 +1823,8 @@ struct PipelineMapScreen: View {
                 } label: {
                     Image(systemName: "arrow.triangle.turn.up.right.diamond")
                         .font(.footnote)
-                        .foregroundColor(C.sub)
-                        .frame(width: 44, height: 44)
+                        .foregroundColor(panelSubText)
+                        .frame(width: 38, height: 38)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1698,7 +1834,7 @@ struct PipelineMapScreen: View {
             if item.done {
                 Label("已巡检", systemImage: "checkmark.circle.fill")
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(C.okGreen)
+                    .foregroundStyle(panelGreenText)
             } else {
                 Button {
                     Task { await checkIn(item) }
@@ -1741,15 +1877,15 @@ struct PipelineMapScreen: View {
         return String(format: "%.1fkm", meters / 1000.0)
     }
 
-    private static var canOpenAmap: Bool {
+    private static let canOpenAmap: Bool = {
         guard let url = URL(string: "iosamap://") else { return false }
         return UIApplication.shared.canOpenURL(url)
-    }
+    }()
 
-    private static var canOpenBaiduMaps: Bool {
+    private static let canOpenBaiduMaps: Bool = {
         guard let url = URL(string: "baidumap://") else { return false }
         return UIApplication.shared.canOpenURL(url)
-    }
+    }()
 
     private func openNavigation(to gcjCoordinate: CLLocationCoordinate2D, name: String) {
         let target = MapNavigationTarget(name: name, gcjCoordinate: gcjCoordinate)
@@ -1810,9 +1946,34 @@ struct PipelineMapScreen: View {
         }
     }
 
+    // MARK: - 管网图层内存缓存（10 分钟，二次进入免重下数 MB ArcGIS GeoJSON）
+
+    @MainActor
+    private static var mapDataCache: [String: (data: PipelineMapData, savedAt: Date)] = [:]
+
+    @MainActor
+    private static func mapCacheKey(for unit: String) -> String {
+        "\(Net.server)|\(unit)"
+    }
+
+    @MainActor
+    private static func cachedMapData(for unit: String) -> PipelineMapData? {
+        guard !unit.isEmpty,
+              let entry = mapDataCache[mapCacheKey(for: unit)],
+              Date().timeIntervalSince(entry.savedAt) < 600 else {
+            return nil
+        }
+        return entry.data
+    }
+
+    @MainActor
+    static func clearCache() {
+        mapDataCache.removeAll()
+    }
+
     // MARK: - 网络请求与巡检闭环
 
-    private func loadMap() async {
+    private func loadMap(forceRefresh: Bool = false) async {
         let requestedUnit = activeUnit
         let reqID = UUID()
         mapRequestID = reqID
@@ -1822,6 +1983,13 @@ struct PipelineMapScreen: View {
             mapError = locationOnly
                 ? "当前为汇总单位，请在右上角切换至具体厂区查看位置"
                 : "当前为汇总单位，请在右上角切换至具体厂区查看管网"
+            return
+        }
+        if !forceRefresh && !locationOnly, let cached = Self.cachedMapData(for: requestedUnit) {
+            map = cached
+            mapError = nil
+            loading = false
+            lastLoadedMapUnit = requestedUnit
             return
         }
         loading = true
@@ -1902,6 +2070,12 @@ struct PipelineMapScreen: View {
                 wgsCenter: wgsCoordinate,
                 lines: lineFeatures, points: pointFeatures
             )
+            if Self.mapDataCache.count >= 8 {
+                if let oldest = Self.mapDataCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key {
+                    Self.mapDataCache.removeValue(forKey: oldest)
+                }
+            }
+            Self.mapDataCache[Self.mapCacheKey(for: requestedUnit)] = (refreshedMap, Date())
             map = refreshedMap
             if let prevSelected = selectedFeature {
                 selectedFeature = refreshedMap.feature(for: prevSelected.id)
@@ -2564,6 +2738,7 @@ private struct PipelineMap: UIViewRepresentable {
     let completed: Set<String>
     let selectedFeatureID: String?
     let mapType: MKMapType
+    let scaleTopInset: CGFloat
     let bottomMargin: CGFloat
     let showsUserLocation: Bool
     let focusCommand: PipelineFocusCommand?
@@ -2592,12 +2767,14 @@ private struct PipelineMap: UIViewRepresentable {
         compass.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(compass)
 
+        let scaleTop = scale.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: scaleTopInset)
         NSLayoutConstraint.activate([
-            scale.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
-            scale.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 66),
-            compass.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            scale.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            scaleTop,
+            compass.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
             compass.topAnchor.constraint(equalTo: scale.bottomAnchor, constant: 8)
         ])
+        context.coordinator.scaleTopConstraint = scaleTop
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleMapTap(_:)))
         tap.cancelsTouchesInView = false
@@ -2633,6 +2810,9 @@ private struct PipelineMap: UIViewRepresentable {
         if map.showsUserLocation != showsUserLocation {
             map.showsUserLocation = showsUserLocation
         }
+        if let constraint = coordinator.scaleTopConstraint, abs(constraint.constant - scaleTopInset) > 0.5 {
+            constraint.constant = scaleTopInset
+        }
         let targetMargins = UIEdgeInsets(top: 12, left: 12, bottom: bottomMargin, right: 12)
         if map.layoutMargins != targetMargins {
             map.layoutMargins = targetMargins
@@ -2648,6 +2828,7 @@ private struct PipelineMap: UIViewRepresentable {
             coordinator.useLargePinMarkers = data.lines.isEmpty && data.points.count <= 3
             coordinator.shouldClusterPoints = data.points.count > 40
             coordinator.overlayFeatures = []
+            coordinator.overlayFeatureIDSet = []
             coordinator.annotationsByFeatureID = [:]
             coordinator.annotationToFeature = [:]
             map.removeOverlays(map.overlays)
@@ -2659,6 +2840,7 @@ private struct PipelineMap: UIViewRepresentable {
                 for shape in feature.shapes {
                     if let overlay = shape as? MKOverlay {
                         coordinator.overlayFeatures.append((overlay, feature))
+                        coordinator.overlayFeatureIDSet.insert(feature.id)
                     } else if let marker = shape as? MKPointAnnotation {
                         marker.title = feature.name.isEmpty ? feature.id : feature.name
                         coordinator.annotationToFeature[ObjectIdentifier(marker)] = feature
@@ -2684,14 +2866,16 @@ private struct PipelineMap: UIViewRepresentable {
             coordinator.useLargePinMarkers = data.lines.isEmpty && data.points.count <= 3
             coordinator.shouldClusterPoints = data.points.count > 40
 
-            // Only rebuild overlay batches if an overlay feature's completion or selection actually changed
-            // (prevents full pipe-network flicker when tapping point annotations or deselecting blank map)
-            let overlayFeatureIDs = Set(coordinator.overlayFeatures.map { $0.1.id })
-            let needsOverlayRebuild = !completedDiff.isDisjoint(with: overlayFeatureIDs)
-                || (oldSel.map { overlayFeatureIDs.contains($0) } ?? false)
-                || (selectedFeatureID.map { overlayFeatureIDs.contains($0) } ?? false)
-            if needsOverlayRebuild {
+            // 仅当有管线打卡状态变更时才重建底图合批；单选/取消管线仅替换顶层 .aboveLabels 高亮层，保留 MapKit 底图瓦片缓存
+            let needsBaseRebuild = !completedDiff.isDisjoint(with: coordinator.overlayFeatureIDSet)
+            if needsBaseRebuild {
                 coordinator.rebuildBatchedOverlays(in: map)
+            } else if oldSel != selectedFeatureID {
+                let touchesOverlay = (oldSel.map { coordinator.overlayFeatureIDSet.contains($0) } ?? false)
+                    || (selectedFeatureID.map { coordinator.overlayFeatureIDSet.contains($0) } ?? false)
+                if touchesOverlay {
+                    coordinator.updateSelectionOverlays(in: map)
+                }
             }
 
             for fid in changedIDs {
@@ -2746,6 +2930,7 @@ private struct PipelineMap: UIViewRepresentable {
     final class Coordinator: NSObject, MKMapViewDelegate {
         weak var mapView: MKMapView?
         weak var tapRecognizer: UITapGestureRecognizer?
+        var scaleTopConstraint: NSLayoutConstraint?
         var onSelectFeature: (PipelineMapData.Feature?) -> Void
         var lastID: UUID?
         var fittedUnitID: String?
@@ -2756,6 +2941,9 @@ private struct PipelineMap: UIViewRepresentable {
         var shouldClusterPoints = false
         var completedOverlays: Set<ObjectIdentifier> = []
         var selectedOverlays: Set<ObjectIdentifier> = []
+        var activeSelectedOverlays: [MKOverlay] = []
+        var baseDirectOverlayIDs: Set<ObjectIdentifier> = []
+        var overlayFeatureIDSet: Set<String> = []
         var overlayFeatures: [(MKOverlay, PipelineMapData.Feature)] = []
         var annotationsByFeatureID: [String: [MKPointAnnotation]] = [:]
         var annotationToFeature: [ObjectIdentifier: PipelineMapData.Feature] = [:]
@@ -2769,6 +2957,8 @@ private struct PipelineMap: UIViewRepresentable {
             map.removeOverlays(map.overlays)
             completedOverlays.removeAll(keepingCapacity: true)
             selectedOverlays.removeAll(keepingCapacity: true)
+            activeSelectedOverlays.removeAll(keepingCapacity: true)
+            baseDirectOverlayIDs.removeAll(keepingCapacity: true)
 
             var pendingLines: [MKPolyline] = []
             var completedLines: [MKPolyline] = []
@@ -2778,19 +2968,28 @@ private struct PipelineMap: UIViewRepresentable {
             for (overlay, feature) in overlayFeatures {
                 let isSelected = feature.id == selectedFeatureID
                 let isDone = completed.contains(feature.id)
-                if isSelected {
-                    selectedOverlays.insert(ObjectIdentifier(overlay))
-                    if isDone { completedOverlays.insert(ObjectIdentifier(overlay)) }
-                    topSelectedOverlays.append(overlay)
-                    continue
-                }
                 if let line = overlay as? MKPolyline {
                     if isDone { completedLines.append(line) } else { pendingLines.append(line) }
+                    if isSelected {
+                        selectedOverlays.insert(ObjectIdentifier(overlay))
+                        if isDone { completedOverlays.insert(ObjectIdentifier(overlay)) }
+                        topSelectedOverlays.append(overlay)
+                    }
                 } else if let multi = overlay as? MKMultiPolyline {
                     if isDone { completedLines.append(contentsOf: multi.polylines) }
                     else { pendingLines.append(contentsOf: multi.polylines) }
+                    if isSelected {
+                        selectedOverlays.insert(ObjectIdentifier(overlay))
+                        if isDone { completedOverlays.insert(ObjectIdentifier(overlay)) }
+                        topSelectedOverlays.append(overlay)
+                    }
+                } else if isSelected {
+                    selectedOverlays.insert(ObjectIdentifier(overlay))
+                    if isDone { completedOverlays.insert(ObjectIdentifier(overlay)) }
+                    topSelectedOverlays.append(overlay)
                 } else {
                     if isDone { completedOverlays.insert(ObjectIdentifier(overlay)) }
+                    baseDirectOverlayIDs.insert(ObjectIdentifier(overlay))
                     baseOverlays.append(overlay)
                 }
             }
@@ -2808,7 +3007,39 @@ private struct PipelineMap: UIViewRepresentable {
                 map.addOverlays(baseOverlays, level: .aboveRoads)
             }
             if !topSelectedOverlays.isEmpty {
+                activeSelectedOverlays = topSelectedOverlays
                 map.addOverlays(topSelectedOverlays, level: .aboveLabels)
+            }
+        }
+
+        func updateSelectionOverlays(in map: MKMapView) {
+            var nextTop: [MKOverlay] = []
+            if let selID = selectedFeatureID {
+                for (overlay, feature) in overlayFeatures where feature.id == selID {
+                    if baseDirectOverlayIDs.contains(ObjectIdentifier(overlay)) {
+                        // 非折线对象（如多边形）已在底层直接添加，回退完整重建以避免同对象重复挂载
+                        rebuildBatchedOverlays(in: map)
+                        return
+                    }
+                    nextTop.append(overlay)
+                }
+            }
+            // 若旧选中对象为非折线（先前未纳入 baseOverlays），切走时需恢复底层绘制
+            if activeSelectedOverlays.contains(where: { !($0 is MKPolyline) && !($0 is MKMultiPolyline) }) {
+                rebuildBatchedOverlays(in: map)
+                return
+            }
+            if !activeSelectedOverlays.isEmpty {
+                map.removeOverlays(activeSelectedOverlays)
+                activeSelectedOverlays.removeAll(keepingCapacity: true)
+            }
+            selectedOverlays.removeAll(keepingCapacity: true)
+            for overlay in nextTop {
+                selectedOverlays.insert(ObjectIdentifier(overlay))
+            }
+            if !nextTop.isEmpty {
+                activeSelectedOverlays = nextTop
+                map.addOverlays(nextTop, level: .aboveLabels)
             }
         }
 
