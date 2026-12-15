@@ -85,6 +85,18 @@ struct HomePlantReadings: View {
         return f
     }()
 
+    private var showsAnomalyTab: Bool {
+        onOpenDataAnomaly != nil
+    }
+
+    private var tabTitles: [String] {
+        showsAnomalyTab ? Category.allCases.map(\.title) + ["月报"] : Category.allCases.map(\.title)
+    }
+
+    private var isAnomalyTabSelected: Bool {
+        showsAnomalyTab && selection == Category.allCases.count
+    }
+
     private var selectedCategory: Category {
         Category.allCases.indices.contains(selection) ? Category.allCases[selection] : .quality
     }
@@ -140,9 +152,9 @@ struct HomePlantReadings: View {
             }
             guard let inflow = findValue(direction: "进水"),
                   let outflow = findValue(direction: "出水"),
-                  inflow.0 > 0, outflow.0 >= 0 else { continue }
+                  inflow.0 >= 0.5, outflow.0 >= 0 else { continue }
             let rate = ((inflow.0 - outflow.0) / inflow.0) * 100.0
-            guard rate.isFinite else { continue }
+            guard rate.isFinite, rate > -500, rate <= 100.0 else { continue }
             result.append(RemovalRateItem(
                 id: spec.id,
                 label: spec.label,
@@ -175,14 +187,40 @@ struct HomePlantReadings: View {
 
     var body: some View {
         let alerts = (showsInlineAlertBanner && displayedUnit == unit) ? activeThresholdAlerts : []
+        let activeReadings = (displayedUnit == unit) ? readings : [:]
         let waitingInitial = loading || (displayedUnit != unit && error == nil && !unit.isEmpty)
         let currentCategory = selectedCategory
-        let removalRates = currentCategory == .quality ? Self.computeRemovalRates(from: readings[.quality] ?? []) : []
+        let removalRates = currentCategory == .quality ? Self.computeRemovalRates(from: activeReadings[.quality] ?? []) : []
 
         VStack(alignment: .leading, spacing: 0) {
-            MonitoringTabs(titles: Category.allCases.map(\.title), selection: $selection, horizontalPadding: 0)
+            MonitoringTabs(titles: tabTitles, selection: $selection, horizontalPadding: 0)
                 .padding(.horizontal, 12)
                 .padding(.top, 3)
+            if isAnomalyTabSelected, let openReport = onOpenDataAnomaly {
+                HomeInlineAnomalyTabPanel(
+                    plantID: unit,
+                    onOpenFullReport: openReport,
+                    onTapRecord: { rec in
+                        if !rec.pointID.isEmpty {
+                            let start = rec.startedAt.addingTimeInterval(-2 * 3600)
+                            let end = min(Date(), max(rec.effectiveEndDate.addingTimeInterval(2 * 3600), rec.startedAt.addingTimeInterval(4 * 3600)))
+                            app.pushRoot(.pointHistory(
+                                id: rec.pointID,
+                                name: rec.pointName,
+                                interval: DateInterval(start: start, end: max(start.addingTimeInterval(3600), end)),
+                                unit: rec.unitText
+                            ))
+                        } else {
+                            openReport()
+                        }
+                    },
+                    onCopyText: { text, toast in
+                        UIPasteboard.general.string = text
+                        Haptics.success()
+                        app.show(toast)
+                    }
+                )
+            } else {
             if showsInlineAlertBanner && !alerts.isEmpty {
                 SCADALimitAlarmBanner(alerts: alerts) { alert in
                     if let matched = allReadingsList.first(where: { $0.id == alert.id }) {
@@ -196,7 +234,7 @@ struct HomePlantReadings: View {
                 .padding(.top, 4)
                 .padding(.bottom, 6)
             }
-            if waitingInitial && readings.isEmpty {
+            if waitingInitial && activeReadings.isEmpty {
                 let placeholderAlpha: Double = colorScheme == .dark ? 0.13 : 0.08
                 VStack(spacing: 0) {
                     ForEach(0..<4, id: \.self) { idx in
@@ -220,7 +258,7 @@ struct HomePlantReadings: View {
                 }
                 .padding(.vertical, 4)
                 .allowsHitTesting(false)
-            } else if let error = error, readings.isEmpty {
+            } else if let error = error, activeReadings.isEmpty {
                 VStack(spacing: 8) {
                     Text(error)
                         .font(.footnote)
@@ -234,7 +272,7 @@ struct HomePlantReadings: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 20)
                 .padding(.horizontal, 16)
-            } else if let rows = readings[currentCategory], !rows.isEmpty {
+            } else if let rows = activeReadings[currentCategory], !rows.isEmpty {
                 if !removalRates.isEmpty {
                     removalRateStrip(removalRates)
                 }
@@ -246,10 +284,10 @@ struct HomePlantReadings: View {
                         let parsed = Double(r.value.trimmingCharacters(in: .whitespacesAndNewlines))
                         let code: Double? = (parsed?.isFinite == true) ? parsed : nil
                         if PlantReadingIcon.isFaultChannel(r.name) {
-                            if code == 1 { fault += 1 }
+                            if let code, code > 0 { fault += 1 }
                         } else if let code {
-                            if code == 0 || code == -1 { stopped += 1 }
-                            else { running += 1 }
+                            if code > 0 { running += 1 }
+                            else { stopped += 1 }
                         }
                     }
                     return (running + stopped + fault > 0) ? (running, stopped, fault) : nil
@@ -290,7 +328,7 @@ struct HomePlantReadings: View {
                                 Button {
                                     onSelectReading?(row)
                                 } label: {
-                                    Label("查看历史曲线", systemImage: "chart.xyaxis.line")
+                                    Label("查看历史曲线", systemImage: Self.historyChartSymbol)
                                 }
                             }
                         }
@@ -335,9 +373,6 @@ struct HomePlantReadings: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 24)
             }
-            if let onOpenDataAnomaly {
-                Divider().padding(.horizontal, 12)
-                HomeDataAnomalyFooterRow(plantID: unit, action: onOpenDataAnomaly)
             }
         }
         .background(
@@ -353,14 +388,15 @@ struct HomePlantReadings: View {
             }
         )
         .onAppear {
-            if displayedUnit != unit, !unit.isEmpty, let cached = Self.loadCachedReadings(unit: unit) {
-                readings = cached.readings
-                displayedUnit = unit
-                updatedAt = cached.savedAt
-                isFromCache = true
-                error = nil
+            if displayedUnit != unit, !unit.isEmpty {
+                syncUnitStateFromCache(for: unit)
             }
             publishSnapshot()
+        }
+        .onChange(of: unit) { nextUnit in
+            if displayedUnit != nextUnit {
+                syncUnitStateFromCache(for: nextUnit)
+            }
         }
         .onChange(of: limitStore.limits) { _ in
             publishSnapshot()
@@ -372,7 +408,8 @@ struct HomePlantReadings: View {
                 publishSnapshot()
                 return
             }
-            let ok = await load(quiet: displayedUnit == unit && !readings.isEmpty)
+            let forceFresh = (refreshTrigger > 0 || lastLoadedKey.hasPrefix("\(unit)|"))
+            let ok = await load(quiet: displayedUnit == unit && !readings.isEmpty, maxAge: forceFresh ? 0 : 25)
             if ok && !Task.isCancelled && error == nil && displayedUnit == unit {
                 lastLoadedKey = key
             }
@@ -557,10 +594,49 @@ struct HomePlantReadings: View {
         .contentShape(Rectangle())
     }
 
+    private static var historyChartSymbol: String {
+        if #available(iOS 16.0, *) { return "chart.xyaxis.line" }
+        return "chart.line.uptrend.xyaxis"
+    }
+
+    private func syncUnitStateFromCache(for targetUnit: String) {
+        if !targetUnit.isEmpty, let cached = Self.loadCachedReadings(unit: targetUnit) {
+            readings = cached.readings
+            displayedUnit = targetUnit
+            updatedAt = cached.savedAt
+            let isRecentMemoryHit = cached.savedAt.map { Date().timeIntervalSince($0) <= 25 } ?? false
+            isFromCache = !isRecentMemoryHit
+            error = nil
+        } else {
+            readings = [:]
+            displayedUnit = targetUnit
+            updatedAt = nil
+            isFromCache = false
+            error = nil
+        }
+        publishSnapshot()
+    }
+
+    private final class SingleFlightReadingFetch {
+        let background: Bool
+        let generation: UInt64
+        let task: Task<[Category: [Reading]], Error>
+        var waiters: [UUID: CheckedContinuation<[Category: [Reading]], Error>] = [:]
+        var isFinished = false
+
+        init(background: Bool, generation: UInt64, task: Task<[Category: [Reading]], Error>) {
+            self.background = background
+            self.generation = generation
+            self.task = task
+        }
+    }
+
+    @MainActor
+    private static var cacheGeneration: UInt64 = 0
     @MainActor
     private static var memoryCache: [String: (readings: [Category: [Reading]], savedAt: Date)] = [:]
     @MainActor
-    private static var inFlightFetches: [String: Task<[Category: [Reading]], Error>] = [:]
+    private static var inFlightFetches: [String: SingleFlightReadingFetch] = [:]
 
     @MainActor
     static func cachedMemoryReadings(unit: String, maxAge: TimeInterval = 300) -> [Category: [Reading]]? {
@@ -570,32 +646,95 @@ struct HomePlantReadings: View {
     }
 
     /// Single-flight cached fetch shared by HomePlantReadings, ProductionBoardScreen, and ComparePointPickerSheet.
+    /// Waiter-tracked so cancelling one caller never cancels or stalls concurrent waiters.
     @MainActor
     static func fetchOrCached(unit: String, maxAge: TimeInterval = 0, background: Bool = false) async throws -> [Category: [Reading]] {
+        try Task.checkCancellation()
         if maxAge > 0, let cached = cachedMemoryReadings(unit: unit, maxAge: maxAge) {
             return cached
         }
         let key = readingsCacheKey(unit: unit) ?? unit
-        if let existing = inFlightFetches[key] {
-            return try await existing.value
+        let gen = cacheGeneration
+        let entry: SingleFlightReadingFetch
+        // 前台请求绝不复用后台低优在途任务，防止优先级反转
+        if let existing = inFlightFetches[key], !existing.isFinished, existing.generation == gen, (background || !existing.background) {
+            entry = existing
+        } else {
+            let task = Task<[Category: [Reading]], Error> {
+                try await Self.fetch(unit: unit, background: background)
+            }
+            let created = SingleFlightReadingFetch(background: background, generation: gen, task: task)
+            inFlightFetches[key] = created
+            Task { @MainActor in
+                do {
+                    let fresh = try await task.value
+                    if cacheGeneration == gen, !fresh.isEmpty, let cKey = readingsCacheKey(unit: unit) {
+                        memoryCache[cKey] = (fresh, Date())
+                    }
+                    completeSingleFlight(key: key, entry: created, result: .success(fresh))
+                } catch {
+                    completeSingleFlight(key: key, entry: created, result: .failure(error))
+                }
+            }
+            entry = created
         }
-        let task = Task<[Category: [Reading]], Error> {
-            try await Self.fetch(unit: unit, background: background)
+
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled || entry.isFinished {
+                    continuation.resume(throwing: CancellationError())
+                    if entry.waiters.isEmpty && !entry.isFinished {
+                        entry.isFinished = true
+                        if inFlightFetches[key] === entry { inFlightFetches.removeValue(forKey: key) }
+                        entry.task.cancel()
+                    }
+                    return
+                }
+                entry.waiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor in
+                guard let cont = entry.waiters.removeValue(forKey: waiterID) else { return }
+                cont.resume(throwing: CancellationError())
+                if entry.waiters.isEmpty && !entry.isFinished {
+                    entry.isFinished = true
+                    if inFlightFetches[key] === entry { inFlightFetches.removeValue(forKey: key) }
+                    entry.task.cancel()
+                }
+            }
         }
-        inFlightFetches[key] = task
-        defer { inFlightFetches.removeValue(forKey: key) }
-        let fresh = try await task.value
-        if !fresh.isEmpty, let cKey = readingsCacheKey(unit: unit) {
-            memoryCache[cKey] = (fresh, Date())
+    }
+
+    @MainActor
+    private static func completeSingleFlight(key: String, entry: SingleFlightReadingFetch, result: Result<[Category: [Reading]], Error>) {
+        guard !entry.isFinished else { return }
+        entry.isFinished = true
+        if inFlightFetches[key] === entry {
+            inFlightFetches.removeValue(forKey: key)
         }
-        return fresh
+        let waiters = entry.waiters
+        entry.waiters.removeAll()
+        for (_, cont) in waiters {
+            cont.resume(with: result)
+        }
     }
 
     @MainActor
     static func clearMemoryCache() {
+        cacheGeneration &+= 1
         memoryCache.removeAll()
-        for task in inFlightFetches.values { task.cancel() }
+        let active = inFlightFetches
         inFlightFetches.removeAll()
+        for (_, entry) in active {
+            entry.isFinished = true
+            entry.task.cancel()
+            let waiters = entry.waiters
+            entry.waiters.removeAll()
+            for (_, cont) in waiters {
+                cont.resume(throwing: CancellationError())
+            }
+        }
     }
 
     @MainActor
@@ -654,7 +793,7 @@ struct HomePlantReadings: View {
     }
 
     @discardableResult
-    private func load(quiet: Bool = false) async -> Bool {
+    private func load(quiet: Bool = false, maxAge: TimeInterval = 0) async -> Bool {
         guard !unit.isEmpty, unit == app.unit else { return false }
         var effectiveQuiet = quiet
         if displayedUnit != unit {
@@ -664,7 +803,8 @@ struct HomePlantReadings: View {
             if let cached = Self.loadCachedReadings(unit: unit) {
                 readings = cached.readings
                 updatedAt = cached.savedAt
-                isFromCache = true
+                let isRecentMemoryHit = cached.savedAt.map { Date().timeIntervalSince($0) <= 25 } ?? false
+                isFromCache = !isRecentMemoryHit
                 effectiveQuiet = true
             } else {
                 readings = [:]
@@ -687,7 +827,7 @@ struct HomePlantReadings: View {
             }
         }
         do {
-            let next = try await Self.fetchOrCached(unit: unit, maxAge: 0)
+            let next = try await Self.fetchOrCached(unit: unit, maxAge: maxAge)
             try Task.checkCancellation()
             guard loadID == id, unit == app.unit else { return false }
             let now = Date()
@@ -912,7 +1052,7 @@ struct PlantReadingValue: View {
         let parsed = Double(value.trimmingCharacters(in: .whitespacesAndNewlines))
         let code: Double? = (parsed?.isFinite == true) ? parsed : nil
         if isFault {
-            if code == 1 {
+            if let code, code > 0 {
                 let mild = name.contains("警告") || name.contains("需维护") || name.contains("超时")
                 return (mild ? C.warnOrange : C.dangerRed, true, mild ? "预警" : "故障报警")
             }
@@ -921,7 +1061,7 @@ struct PlantReadingValue: View {
         guard let code else {
             return (Color(uiColor: .systemGray3), false, "无状态")
         }
-        if code == 0 || code == -1 {
+        if code <= 0 {
             return (C.dangerRed, true, "停止")
         }
         return (C.okGreen, true, "运行")
@@ -991,7 +1131,7 @@ struct PlantReadingValue: View {
                     .font(.system(size: numberSize, weight: numberWeight))
                     .monospacedDigit()
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .minimumScaleFactor(0.78)
                     .foregroundColor(valueColor)
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -999,13 +1139,14 @@ struct PlantReadingValue: View {
                         .font(.system(size: numberSize, weight: numberWeight))
                         .monospacedDigit()
                         .lineLimit(1)
+                        .minimumScaleFactor(0.78)
                         .foregroundColor(valueColor)
                     Text(parts.unit)
                         .font(.system(size: unitSize, weight: .regular))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                         .foregroundColor(C.sub)
                 }
-                .fixedSize(horizontal: true, vertical: false)
             }
         }
     }
@@ -1013,7 +1154,7 @@ struct PlantReadingValue: View {
 
 /// 通用矢量微章组件（深浅模式自适应底板 + 半透圆角矩形 + 精细描边 + 高清矢量图标/化学简写）
 /// 零位图糊边、零深色模式刺眼白底，且纯原生矢量绘制确保列表 120fps 丝滑滚动。
-struct AdaptiveIconBadge: View {
+struct AdaptiveIconBadge: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme
 
     enum Content: Equatable {
@@ -1025,6 +1166,10 @@ struct AdaptiveIconBadge: View {
     let accent: Color
     var size: CGFloat = 30
     var cornerRatio: CGFloat = 0.30
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.content == rhs.content && lhs.size == rhs.size && lhs.cornerRatio == rhs.cornerRatio && lhs.accent == rhs.accent
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: size * cornerRatio, style: .continuous)
@@ -1379,6 +1524,242 @@ struct PlantReadingIcon: View, Equatable {
             accent: spec.palette.color,
             size: size
         )
+    }
+}
+
+/// 首页「水质 / 水量 / 仪表 / 设备 / 月报」中独立的「月报」页签面板：
+/// 单独观察 DataAnomalyStore，仅在切到「月报」页签时挂载，零父级重绘，直接展示真实超标与同值明细及一键复制发领导汇报。
+private struct HomeInlineAnomalyTabPanel: View {
+    @ObservedObject private var store = DataAnomalyStore.shared
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let plantID: String
+    let onOpenFullReport: () -> Void
+    let onTapRecord: (DataAnomalyRecord) -> Void
+    let onCopyText: (String, String) -> Void
+
+    private static var historyChartSymbol: String {
+        if #available(iOS 16.0, *) { return "chart.xyaxis.line" }
+        return "chart.line.uptrend.xyaxis"
+    }
+
+    var body: some View {
+        let monthKey = store.currentMonthKey
+        let summary = store.monthlySummary(monthKey: monthKey, plantID: plantID)
+        let ongoingList = store.allOngoingRecords(plantID: plantID)
+        let monthItems = store.records(forMonth: monthKey, plantID: plantID).filter(\.isEffectiveReport)
+        let pillAlpha: Double = colorScheme == .dark ? 0.20 : 0.12
+        // 优先置顶跨月/当月未恢复项，再拼接本月其余记录（最多显示 8 条，完整历史点右上角「完整报告」）
+        let mergedItems: [DataAnomalyRecord] = {
+            var seen = Set<String>()
+            var out: [DataAnomalyRecord] = []
+            for r in ongoingList where seen.insert(r.id).inserted { out.append(r) }
+            for r in monthItems where seen.insert(r.id).inserted { out.append(r) }
+            return Array(out.prefix(8))
+        }()
+
+        VStack(alignment: .leading, spacing: 0) {
+            // 顶部精简汇总条（左侧可横滑，右侧「完整报告」永不挤爆）
+            HStack(spacing: 6) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Text("本月 \(summary.effectiveTotal) 份")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(summary.effectiveTotal > 0 ? C.text : C.sub)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        if summary.exceedanceCount > 0 {
+                            Text("超标 \(summary.exceedanceCount)")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(C.dangerRed)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(C.dangerRed.opacity(pillAlpha), in: Capsule())
+                        }
+                        if summary.flatlineCount > 0 {
+                            Text("同值 \(summary.flatlineCount)")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(C.warnOrange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(C.warnOrange.opacity(pillAlpha), in: Capsule())
+                        }
+                        if !ongoingList.isEmpty {
+                            Text("\(ongoingList.count) 未恢复")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(C.dangerRedSolid, in: Capsule())
+                        }
+                    }
+                }
+                Button {
+                    Haptics.selection()
+                    onOpenFullReport()
+                } label: {
+                    HStack(spacing: 2) {
+                        Text("完整报告")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(C.barAccent)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 34)
+                    .background(C.barAccent.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 2)
+            .padding(.bottom, 6)
+
+            if mergedItems.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.system(size: 26))
+                        .foregroundStyle(C.okGreen)
+                    Text("本月出水达标，暂无超标或同值异常")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(C.text)
+                        .multilineTextAlignment(.center)
+                    Text("自动记录超标、同值及恢复时间，按月归档留存。")
+                        .font(.caption2)
+                        .foregroundStyle(C.sub)
+                        .multilineTextAlignment(.center)
+                    Button {
+                        Haptics.selection()
+                        onOpenFullReport()
+                    } label: {
+                        Text("打开月度异常报告 / 立即巡检")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(C.barAccent)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 36)
+                            .background(C.barAccent.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                    .padding(.top, 2)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 20)
+            } else {
+                Divider().padding(.horizontal, 12)
+                LazyVStack(spacing: 0) {
+                    ForEach(mergedItems) { rec in
+                        let accent: Color = rec.kind == .exceedance ? C.dangerRed : (rec.kind == .flatline ? C.warnOrange : C.barAccent)
+                        HStack(alignment: .center, spacing: 6) {
+                            Button {
+                                Haptics.selection()
+                                onTapRecord(rec)
+                            } label: {
+                                HStack(alignment: .center, spacing: 10) {
+                                    AdaptiveIconBadge(content: .symbol(rec.kind.symbol), accent: accent, size: 30)
+                                    VStack(alignment: .leading, spacing: 2.5) {
+                                        HStack(spacing: 5) {
+                                            Text(rec.pointName)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(C.text)
+                                                .lineLimit(1)
+                                            Text(rec.isRecovered ? "已恢复" : "未恢复")
+                                                .font(.caption2.weight(.semibold))
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                                .foregroundStyle(rec.isRecovered ? C.okGreen : C.dangerRed)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background((rec.isRecovered ? C.okGreen : C.dangerRed).opacity(0.12), in: Capsule())
+                                        }
+                                        if !rec.observedValue.isEmpty {
+                                            Text(rec.kind == .flatline
+                                                 ? "恒定 \(rec.observedValue) · 连续 \(DataAnomalyRecord.formatDuration(minutes: rec.durationMinutes))"
+                                                 : rec.observedValue)
+                                                .font(.caption.weight(.bold).monospacedDigit())
+                                                .foregroundStyle(accent)
+                                                .lineLimit(1)
+                                        }
+                                        Text(rec.leaderBriefText)
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(C.sub)
+                                            .lineLimit(2)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .padding(.leading, 12)
+                                .padding(.vertical, 9)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+
+                            Button {
+                                onCopyText(rec.leaderBriefText, "已复制汇报，可直接粘贴发给领导")
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(C.barAccent)
+                                    .frame(width: 34, height: 34)
+                                    .background(C.barAccent.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Circle())
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
+                            .padding(.trailing, 4)
+                            .accessibilityLabel("复制汇报：\(rec.leaderBriefText)")
+                        }
+                        .contextMenu {
+                            Button {
+                                onCopyText(rec.leaderBriefText, "已复制汇报，可直接粘贴发给领导")
+                            } label: {
+                                Label("复制精简汇报（发领导）", systemImage: "doc.on.doc")
+                            }
+                            Button {
+                                onCopyText(rec.leaderDetailText, "已复制详细汇报（含数值）")
+                            } label: {
+                                Label("复制详细汇报（含数值）", systemImage: "doc.text")
+                            }
+                            Button {
+                                onTapRecord(rec)
+                            } label: {
+                                Label("查看历史曲线", systemImage: Self.historyChartSymbol)
+                            }
+                        }
+                        if rec.id != mergedItems.last?.id {
+                            Divider().padding(.leading, 52)
+                        }
+                    }
+                }
+                Divider().padding(.horizontal, 12)
+                Button {
+                    Haptics.selection()
+                    onOpenFullReport()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("查看全部 \(summary.effectiveTotal) 份异常报告与月度统计")
+                            .font(.caption.weight(.semibold))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundStyle(C.barAccent)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+            }
+        }
     }
 }
 

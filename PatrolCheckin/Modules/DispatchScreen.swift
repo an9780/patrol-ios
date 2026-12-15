@@ -178,7 +178,7 @@ final class DispatchStore: ObservableObject {
         cachedStepImagesByStepID = snap.stepImages
         detailRows = Self.fields(for: snap.entity, steps: snap.steps, userDirectory: UserDirectoryCache.shared.namesByID)
         if !snap.allImages.isEmpty {
-            AttachmentMediaCache.shared.prefetchImages(snap.allImages, limit: 9)
+            AttachmentMediaCache.shared.prefetchImages(snap.allImages, limit: 3)
         }
         return true
     }
@@ -343,9 +343,9 @@ final class DispatchStore: ObservableObject {
         cachedAllImageItems = built.all
         cachedStepImagesByStepID = built.byStep
         detailRows = Self.fields(for: be, steps: out, userDirectory: UserDirectoryCache.shared.namesByID)
-        // Warm all visible SV30/detail thumbnails concurrently via the upgraded AttachmentMediaCache!
+        // Warm only the top 3 thumbnails gently; visible tiles & gallery pager drive the rest without saturating server bandwidth!
         if !built.all.isEmpty {
-            AttachmentMediaCache.shared.prefetchImages(built.all, limit: 9)
+            AttachmentMediaCache.shared.prefetchImages(built.all, limit: 3)
         }
         Self.detailCache[id] = CachedDetailSnapshot(
             contents: contents,
@@ -405,11 +405,13 @@ final class DispatchStore: ObservableObject {
     func removeOrder(businessId: String) {
         if !businessId.isEmpty { deletedBusinessIDs.insert(businessId) }
         orders.removeAll { $0.businessId == businessId }
+        DiskSWRCache.shared.remove(namespace: DiskSWRCache.currentNamespace(), key: "dispatch_list")
     }
 
     func removeTask(taskId: String) {
         guard !taskId.isEmpty else { return }
         orders.removeAll { $0.taskId == taskId }
+        DiskSWRCache.shared.remove(namespace: DiskSWRCache.currentNamespace(), key: "dispatch_list")
     }
 
 }
@@ -420,6 +422,7 @@ struct DispatchScreen: View {
     @StateObject private var store = DispatchStore()
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @State private var lastLoadedKey = ""
+    @State private var lastLoadedRefreshKey = ""
     @State private var ignoredDispatchRevision = -1
     @State private var activeAlert: ActiveAlert?
     @State private var deletingOrderID: String?
@@ -471,6 +474,26 @@ struct DispatchScreen: View {
                 )
             } else {
                 LazyVStack(spacing: 10) {
+                    if let error = store.listError, !store.lastFailedWasNextPage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.footnote)
+                                .foregroundColor(C.dangerRed)
+                            Text(error)
+                                .font(.footnote)
+                                .foregroundColor(C.dangerRed)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button("重试") {
+                                Task { await store.loadList() }
+                            }
+                            .font(.footnote.weight(.semibold))
+                            .foregroundColor(C.barAccent)
+                            .frame(minWidth: 44, minHeight: 44)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .background(C.dangerRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
                     ForEach(items) { order in
                         let isDeleting = deletingOrderID == order.businessId
                         Button {
@@ -507,14 +530,16 @@ struct DispatchScreen: View {
                             if deletingOrderID == nil {
                                 Button(role: .destructive) {
                                     Haptics.selection()
-                                    activeAlert = .confirmDelete(order)
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                        activeAlert = .confirmDelete(order)
+                                    }
                                 } label: {
                                     Label("删除调度单", systemImage: "trash")
                                 }
                             }
                         }
                         .onAppear {
-                            if store.hasMore && !store.loading && store.listError == nil && order.id == items.last?.id {
+                            if isActive && store.hasMore && !store.loading && store.listError == nil && order.id == items.last?.id {
                                 Task { await store.loadList(nextPage: true) }
                             }
                         }
@@ -537,15 +562,20 @@ struct DispatchScreen: View {
         .task(id: "\(isActive)|\(app.foregroundRefresh)|\(app.dispatchRevision)|\(refreshTrigger)") {
             guard isActive else { return }
             Task { await userDirectory.ensureLoaded() }
-            if app.dispatchRevision == ignoredDispatchRevision && store.updatedAt != nil && store.listError == nil {
-                lastLoadedKey = "\(app.foregroundRefresh)|\(app.dispatchRevision)|\(refreshTrigger)"
-                return
+            let refreshKey = "\(app.foregroundRefresh)|\(refreshTrigger)"
+            let key = "\(refreshKey)|\(app.dispatchRevision)"
+            if app.dispatchRevision == ignoredDispatchRevision {
+                ignoredDispatchRevision = -1
+                if store.updatedAt != nil && store.listError == nil && lastLoadedRefreshKey == refreshKey {
+                    lastLoadedKey = key
+                    return
+                }
             }
-            let key = "\(app.foregroundRefresh)|\(app.dispatchRevision)|\(refreshTrigger)"
             if store.updatedAt != nil && store.listError == nil && lastLoadedKey == key { return }
             await store.loadList()
             if !Task.isCancelled && store.listError == nil {
                 lastLoadedKey = key
+                lastLoadedRefreshKey = refreshKey
             }
         }
         .alert(item: $activeAlert) { alert in
@@ -787,7 +817,24 @@ struct DispatchDetailScreen: View {
                         .elevatedCard(cornerRadius: 14)
                     } else {
                         if let error = store.detailError {
-                            Text(error).font(.footnote).foregroundColor(C.dangerRed)
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.footnote)
+                                    .foregroundColor(C.dangerRed)
+                                Text(error)
+                                    .font(.footnote)
+                                    .foregroundColor(C.dangerRed)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button("重试") {
+                                    Task { await store.loadDetail(orderId) }
+                                }
+                                .font(.footnote.weight(.semibold))
+                                .foregroundColor(C.barAccent)
+                                .frame(minWidth: 44, minHeight: 44)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                            .background(C.dangerRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
                         timeline
                     }
@@ -811,7 +858,8 @@ struct DispatchDetailScreen: View {
             }
         }
         .onDisappear {
-            if !store.cachedAllImageItems.isEmpty {
+            // 仅在真正离开调度单详情时取消预取；弹出全屏图片浏览器或 QuickLook 期间绝不杀掉后台邻图下载！
+            if gallerySession == nil && previewItem == nil && !store.cachedAllImageItems.isEmpty {
                 AttachmentMediaCache.shared.cancelGalleryPrefetches(for: store.cachedAllImageItems)
             }
         }
@@ -983,9 +1031,9 @@ struct DispatchDetailScreen: View {
                         }
                         .foregroundColor(C.barAccent)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.vertical, 6)
                         .background(C.barAccent.opacity(0.14), in: Capsule())
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
@@ -1033,8 +1081,10 @@ struct DispatchDetailScreen: View {
                             AttachmentThumbnailGrid(
                                 items: stepImages,
                                 onTap: { tapped in
+                                    AttachmentMediaCache.shared.prewarmFullImage(for: tapped)
+                                    let fallbackIndex = stepImages.firstIndex(where: { $0.id == tapped.id }) ?? 0
                                     gallerySession = AttachmentGallerySession.make(items: allImages, tapped: tapped)
-                                        ?? AttachmentGallerySession(items: stepImages, initialIndex: 0)
+                                        ?? AttachmentGallerySession(items: stepImages, initialIndex: fallbackIndex)
                                 }
                             )
                             .padding(.top, 2)
@@ -1163,7 +1213,9 @@ struct CameraPicker: UIViewControllerRepresentable {
             guard let img else { return }
             Task { @MainActor in
                 let resized = await Task.detached(priority: .userInitiated) {
-                    img.normalizedUpForEditing(maxSide: 1600)
+                    autoreleasepool {
+                        img.normalizedUpForEditing(maxSide: 1600)
+                    }
                 }.value
                 parent.images.append(resized)
             }
@@ -1182,10 +1234,12 @@ extension UIImage {
         let encoding = Task.detached(priority: .userInitiated) {
             try images.enumerated().map { index, image in
                 try Task.checkCancellation()
-                guard let data = image.resized(maxSide: 1600).jpegData(compressionQuality: quality) else {
-                    throw APIError.message("第 \(index + 1) 张照片无法读取")
+                return try autoreleasepool {
+                    guard let data = image.resized(maxSide: 1600).jpegData(compressionQuality: quality) else {
+                        throw APIError.message("第 \(index + 1) 张照片无法读取")
+                    }
+                    return data
                 }
-                return data
             }
         }
         return try await withTaskCancellationHandler {

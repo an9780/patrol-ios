@@ -166,6 +166,9 @@ final class FaultStore: ObservableObject {
                 cache[key] = entry
             }
         }
+        if let filter, let dKey = Self.diskKey(for: filter) {
+            DiskSWRCache.shared.remove(namespace: DiskSWRCache.currentNamespace(), key: dKey)
+        }
     }
 
     func load(tab: FaultTab, unit: String, search: String, nextPage: Bool = false, force: Bool = false) async {
@@ -330,13 +333,13 @@ struct FaultScreen: View {
                         .foregroundStyle(.white)
                         .frame(width: 36, height: 36)
                         .liquidGlassVividHeader(in: Circle(), interactive: true, fillOpacity: 0.16)
-                        .frame(width: 38, height: 44)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 } else {
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 38, height: 44)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
             }
@@ -346,7 +349,7 @@ struct FaultScreen: View {
                 systemName: "square.and.pencil",
                 accessibilityLabel: "上报异常",
                 fontSize: 15.5,
-                hitWidth: 38
+                hitWidth: 44
             ) {
                 openFaultReport()
             }
@@ -362,7 +365,7 @@ struct FaultScreen: View {
                     .foregroundColor(.white)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
-                    .padding(.horizontal, 112)
+                    .padding(.horizontal, 124)
                     .accessibilityAddTraits(.isHeader)
 
                 AdaptiveGlassContainer(spacing: 6) {
@@ -397,7 +400,7 @@ struct FaultScreen: View {
                                     .padding(.horizontal, 9)
                                     .padding(.vertical, 6)
                                 }
-                                .frame(maxWidth: 100, minHeight: 44, alignment: .leading)
+                                .frame(maxWidth: 118, minHeight: 44, alignment: .leading)
                             }
                             .accessibilityLabel("切换厂区")
                             .accessibilityValue(app.unitName)
@@ -452,17 +455,30 @@ struct FaultScreen: View {
                     .submitLabel(.search)
                     .onSubmit {
                         appliedSearch = search.trimmingCharacters(in: .whitespacesAndNewlines)
-                        Task { await reload(force: true) }
+                        tabLoadTask?.cancel()
+                        tabLoadTask = Task { await reload(force: true) }
+                    }
+                    .onChange(of: search) { newValue in
+                        if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !appliedSearch.isEmpty {
+                            appliedSearch = ""
+                            if tab != .dispatch {
+                                tabLoadTask?.cancel()
+                                tabLoadTask = Task { await reload(force: true) }
+                            }
+                        }
                     }
                 if !search.isEmpty {
                     Button {
                         search = ""
                         appliedSearch = ""
-                        Task { await reload(force: true) }
+                        if tab != .dispatch {
+                            tabLoadTask?.cancel()
+                            tabLoadTask = Task { await reload(force: true) }
+                        }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
-                            .frame(width: 34, height: 34)
+                            .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -470,8 +486,8 @@ struct FaultScreen: View {
                 }
             }
             .padding(.leading, 12)
-            .padding(.trailing, search.isEmpty ? 12 : 4)
-            .frame(minHeight: 38)
+            .padding(.trailing, search.isEmpty ? 12 : 0)
+            .frame(minHeight: 44)
             .adaptiveSearchField()
             .padding(.horizontal, 12)
             .padding(.top, 8)
@@ -495,9 +511,13 @@ struct FaultScreen: View {
                     visitedDispatch = true
                 } else {
                     store.prepareTabSwitch(tab: newTab, unit: app.unit, search: appliedSearch)
-                    // 45 秒内的热缓存切换秒出，避免反复切换子标签刷爆服务端
+                    // 45 秒内的热缓存切换秒出，同步更新 lastLoadedKey 防止切回底部 Tab 时误触发全量重拉
                     if !store.isCacheFresh(tab: newTab, unit: app.unit, search: appliedSearch, maxAge: 45) {
                         tabLoadTask = Task { await reload(force: true) }
+                    } else {
+                        let effectiveUnit = newTab == .abnormity ? app.unit : ""
+                        let globalKey = "\(app.foregroundRefresh)|\(app.faultListRevision)"
+                        lastLoadedKey = "\(effectiveUnit)|\(globalKey)"
                     }
                 }
             }
@@ -638,17 +658,58 @@ struct FaultScreen: View {
                     }
                     return appliedSearch.isEmpty ? "暂无工单" : "未找到匹配「\(appliedSearch)」的工单"
                 }()
-                EmptyHint(
-                    text: emptyText,
-                    systemImage: store.error == nil && !appliedSearch.isEmpty ? "magnifyingglass" : nil,
-                    isError: store.error != nil,
-                    actionTitle: store.error != nil ? "重新加载" : (ownershipFilter != .all ? "查看全部" : (appliedSearch.isEmpty ? nil : "清除搜索")),
-                    action: store.error != nil
-                        ? { Task { await reload(force: true) } }
-                        : (ownershipFilter != .all ? { ownershipFilter = .all } : (appliedSearch.isEmpty ? nil : { search = ""; appliedSearch = ""; Task { await reload(force: true) } }))
-                )
+                VStack(spacing: 12) {
+                    EmptyHint(
+                        text: emptyText,
+                        systemImage: store.error == nil && !appliedSearch.isEmpty ? "magnifyingglass" : nil,
+                        isError: store.error != nil,
+                        actionTitle: store.error != nil ? "重新加载" : (ownershipFilter != .all ? "查看全部" : (appliedSearch.isEmpty ? nil : "清除搜索")),
+                        action: store.error != nil
+                            ? { Task { await reload(force: true) } }
+                            : (ownershipFilter != .all ? { ownershipFilter = .all } : (appliedSearch.isEmpty ? nil : { search = ""; appliedSearch = ""; Task { await reload(force: true) } }))
+                    )
+                    if store.error == nil && ownershipFilter != .all && store.hasMore {
+                        Button {
+                            Task { await reload(nextPage: true) }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if store.loadingMore {
+                                    ProgressView().scaleEffect(0.8)
+                                }
+                                Text(store.loadingMore ? "正在加载下一页…" : "加载下一页继续查找")
+                                    .font(.footnote.weight(.medium))
+                            }
+                            .foregroundColor(C.barAccent)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .background(C.barAccent.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                        .disabled(store.loadingMore)
+                    }
+                }
             } else {
                 LazyVStack(spacing: 10) {
+                    if let err = store.error, !store.lastFailedWasNextPage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.footnote)
+                                .foregroundColor(C.dangerRed)
+                            Text(err)
+                                .font(.footnote)
+                                .foregroundColor(C.dangerRed)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button("重试") {
+                                Task { await reload(force: true) }
+                            }
+                            .font(.footnote.weight(.semibold))
+                            .foregroundColor(C.barAccent)
+                            .frame(minWidth: 44, minHeight: 44)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .background(C.dangerRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
                     ForEach(items) { row in
                         Button {
                             app.pushRootView {
@@ -659,7 +720,7 @@ struct FaultScreen: View {
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         .onAppear {
-                            if store.hasMore && !store.loading && store.error == nil && row.id == items.last?.id {
+                            if isTabActive && tab != .dispatch && store.hasMore && !store.loading && store.error == nil && row.id == items.last?.id {
                                 Task { await reload(nextPage: true) }
                             }
                         }
@@ -765,7 +826,8 @@ struct FaultScreen: View {
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if !r.status.isEmpty {
-                    StatusPill(text: statusText(r.status), color: C.barAccent)
+                    let resolvedStatus = statusText(r.status)
+                    StatusPill(text: resolvedStatus, color: resolvedStatus == "待认领" ? C.warnOrange : C.barAccent)
                 }
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
@@ -794,13 +856,14 @@ struct FaultScreen: View {
                 }
             }
 
-            let hasStatusPills = isUnclaimed || isMine || !assigneeName.isEmpty || (overdueDays ?? 0) > 0
+            let showUnclaimedPill = isUnclaimed && statusText(r.status) != "待认领"
+            let hasStatusPills = showUnclaimedPill || isMine || !assigneeName.isEmpty || (overdueDays ?? 0) > 0
             let showPlannedDue = !plannedDue.isEmpty && (overdueDays ?? 0) <= 0
             let hasTimingMeta = showPlannedDue || !waitText.isEmpty || attachmentCount > 0
 
             if hasStatusPills {
                 HStack(spacing: 6) {
-                    if isUnclaimed {
+                    if showUnclaimedPill {
                         StatusPill(text: "待认领", color: C.warnOrange)
                     } else if isMine {
                         StatusPill(text: "我负责", color: C.okGreen)

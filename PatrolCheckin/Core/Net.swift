@@ -189,12 +189,20 @@ final class Net {
     nonisolated static let server = "https://omp.gdgyep.com"
     let base: String
     private let session: URLSession
+    private let backgroundSession: URLSession
+    private let bulkTransferSession: URLSession
     private let authSession: URLSession
     private let uploadSession: URLSession
     private let usesCustomSession: Bool
     private let attachmentEngine = AttachmentDownloadEngine()
     private let pathMonitor = NetPathMonitorBridge()
     private var refreshID = UUID()
+    private(set) var activeForegroundRequestCount: Int = 0
+
+    /// 供后台低优巡检/预取感知当前是否有前台用户请求正在执行，避免抢占慢服务器与下行带宽
+    var hasActiveForegroundTraffic: Bool {
+        activeForegroundRequestCount > 0
+    }
 
     private final class SingleFlightEntry {
         let task: Task<Any, Error>
@@ -227,13 +235,15 @@ final class Net {
         self.base = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if let session {
             self.session = session
+            self.backgroundSession = session
+            self.bulkTransferSession = session
             self.authSession = session
             self.uploadSession = session
             self.usesCustomSession = true
             return
         }
         let redirectDelegate = SameOriginHTTPSRedirectDelegate()
-        // 合并原 session 与 backgroundSession 为统一热连接池（共享 TCP/TLS/HTTP2，改用 URLSessionTask.priority 区分前后台优先级）
+        // 前台交互专用热连接池（8 连接独占，绝不被后台巡检、监控批量探活或大附件下载堵死）
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 35
@@ -241,6 +251,24 @@ final class Net {
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.session = URLSession(configuration: cfg, delegate: redirectDelegate, delegateQueue: nil)
+
+        // 独立后台会话（6 连接，供监控在线探活快速并发且与前台 8 连接 API 池完全物理隔离；后台曲线巡检已限单路并避让探活）
+        let bgCfg = URLSessionConfiguration.default
+        bgCfg.timeoutIntervalForRequest = 15
+        bgCfg.timeoutIntervalForResource = 35
+        bgCfg.httpMaximumConnectionsPerHost = 6
+        bgCfg.urlCache = nil
+        bgCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.backgroundSession = URLSession(configuration: bgCfg, delegate: redirectDelegate, delegateQueue: nil)
+
+        // 独立大包/附件传输会话（ArcGIS GeoJSON / 办公附件下载与 API 池物理隔离）
+        let bulkCfg = URLSessionConfiguration.default
+        bulkCfg.timeoutIntervalForRequest = 30
+        bulkCfg.timeoutIntervalForResource = 120
+        bulkCfg.httpMaximumConnectionsPerHost = 4
+        bulkCfg.urlCache = nil
+        bulkCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.bulkTransferSession = URLSession(configuration: bulkCfg, delegate: redirectDelegate, delegateQueue: nil)
 
         // 独立短超时认证会话：确保 401 静默续签绝不被慢查询排队阻塞
         let authCfg = URLSessionConfiguration.default
@@ -261,9 +289,18 @@ final class Net {
         self.usesCustomSession = false
 
         let apiPool = self.session
+        let bgPool = self.backgroundSession
+        let bulkPool = self.bulkTransferSession
+        let authPool = self.authSession
+        let upPool = self.uploadSession
         let engine = self.attachmentEngine
+        // 使用 flush 而非 reset：仅回收失效空闲连接，绝不清空 HTTPCookieStorage.shared 引发无谓冷握手或 401 重登
         pathMonitor.start {
-            apiPool.reset {}
+            apiPool.flush {}
+            bgPool.flush {}
+            bulkPool.flush {}
+            authPool.flush {}
+            upPool.flush {}
             engine.resetConnections()
         }
         engine.prewarm()
@@ -274,25 +311,31 @@ final class Net {
         attachmentEngine.invalidate()
         if !usesCustomSession {
             session.finishTasksAndInvalidate()
+            backgroundSession.finishTasksAndInvalidate()
+            bulkTransferSession.finishTasksAndInvalidate()
             authSession.finishTasksAndInvalidate()
             uploadSession.finishTasksAndInvalidate()
         }
     }
 
-    /// 回到前台且经过后台驻留时异步冲刷可能已失效的空闲 keep-alive 连接，防止首批请求撞 -1005 或半开死连
+    /// 回到前台且经过后台驻留时异步冲刷可能已失效的空闲 keep-alive 连接，防止首批请求撞 -1005 或半开死连（保留 Cookie）
     func handleForegroundResume(elapsed: TimeInterval) {
         guard !usesCustomSession, elapsed >= 15 else { return }
-        session.reset {}
+        session.flush {}
+        backgroundSession.flush {}
+        bulkTransferSession.flush {}
+        authSession.flush {}
+        uploadSession.flush {}
         attachmentEngine.resetConnections()
     }
 
-    /// 供同源外部只读数据（如管网 ArcGIS GeoJSON）复用暖连接池与结构化取消
+    /// 供同源外部只读数据（如管网 ArcGIS GeoJSON）走独立大包会话，避免与前台页面 API 争抢连接
     func fetchRawData(
         _ request: URLRequest,
         priority: Float = URLSessionTask.defaultPriority
     ) async throws -> (Data, URLResponse) {
         try Task.checkCancellation()
-        return try await Self.performDataRequest(request, on: session, priority: priority)
+        return try await Self.performDataRequest(request, on: bulkTransferSession, priority: priority)
     }
 
     private func apply(_ session: LoginResp) {
@@ -380,8 +423,12 @@ final class Net {
             storage.cookies(for: url)?.forEach { storage.deleteCookie($0) }
         }
         if !usesCustomSession && !preserveCookies {
-            session.reset {}
-            authSession.reset {}
+            session.flush {}
+            backgroundSession.flush {}
+            bulkTransferSession.flush {}
+            authSession.flush {}
+            uploadSession.flush {}
+            attachmentEngine.resetConnections()
         }
         if self === Net.shared {
             AttachmentMediaCache.shared.clearMemoryCache()
@@ -400,10 +447,10 @@ final class Net {
         clear()
         if let request {
             let ephemeral = URLSession(configuration: .ephemeral)
-            Task {
-                _ = try? await ephemeral.data(for: request)
+            let logoutTask = ephemeral.dataTask(with: request) { _, _, _ in
                 ephemeral.finishTasksAndInvalidate()
             }
+            logoutTask.resume()
         }
     }
 
@@ -413,6 +460,7 @@ final class Net {
         refreshID = UUID()
         refreshTask?.cancel()
         refreshTask = nil
+        failAllRefreshWaiters(with: CancellationError())
         sessionPassword = password
         lastSpeculativeRefreshAttempt = nil
         lastAuthRefreshAttempt = nil
@@ -515,7 +563,16 @@ final class Net {
             let preUploadRev = tokenRevision
             var code = try await uploadPart(to: target)
             if code == 401 || code == 403 || code == 302 {
-                let recovered = (try? await restoreSession(identity: identity, revision: preUploadRev, speculative: code != 401)) ?? false
+                let recovered: Bool
+                do {
+                    recovered = try await restoreSession(identity: identity, revision: preUploadRev, speculative: code != 401)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch where Self.isUnconfirmedNetworkError(error) {
+                    throw Self.friendlyNetworkError(error)
+                } catch {
+                    recovered = false
+                }
                 try Task.checkCancellation()
                 guard sessionID == identity else { throw CancellationError() }
                 if recovered {
@@ -605,7 +662,16 @@ final class Net {
             let preUploadRev = tokenRevision
             var code = try await uploadPart(to: target)
             if code == 401 || code == 403 || code == 302 {
-                let recovered = (try? await restoreSession(identity: identity, revision: preUploadRev, speculative: code != 401)) ?? false
+                let recovered: Bool
+                do {
+                    recovered = try await restoreSession(identity: identity, revision: preUploadRev, speculative: code != 401)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch where Self.isUnconfirmedNetworkError(error) {
+                    throw Self.friendlyNetworkError(error)
+                } catch {
+                    recovered = false
+                }
                 try Task.checkCancellation()
                 guard sessionID == identity else { throw CancellationError() }
                 if recovered {
@@ -1175,7 +1241,7 @@ final class Net {
         let temporary: URL
         let response: URLResponse
         do {
-            (temporary, response) = try await session.download(for: request, delegate: AttachmentDownloadDelegate())
+            (temporary, response) = try await bulkTransferSession.download(for: request, delegate: AttachmentDownloadDelegate())
         } catch {
             throw Self.friendlyNetworkError(error)
         }
@@ -1228,7 +1294,7 @@ final class Net {
                 let retryTemp: URL
                 let retryResp: URLResponse
                 do {
-                    (retryTemp, retryResp) = try await session.download(for: retry, delegate: AttachmentDownloadDelegate())
+                    (retryTemp, retryResp) = try await bulkTransferSession.download(for: retry, delegate: AttachmentDownloadDelegate())
                 } catch {
                     throw Self.friendlyNetworkError(error)
                 }
@@ -1254,6 +1320,9 @@ final class Net {
                 notifySessionExpiredIfNeeded(identity: identity)
                 throw APIError.authenticationRequired
             }
+        }
+        if statusCode >= 400 {
+            throw Self.friendlyHTTPStatus(statusCode)
         }
         throw APIError.message("服务器未返回可下载的附件")
     }
@@ -1400,7 +1469,7 @@ final class Net {
                     return .authExpired
                 }
                 let serverMsg = Self.message(decoded, fallback: "")
-                if !serverMsg.isEmpty {
+                if !serverMsg.isEmpty && !Self.isGenericEnglishHTTPPhrase(serverMsg) {
                     return .httpError(statusCode: http.statusCode, serverMsg: serverMsg)
                 }
             }
@@ -1417,8 +1486,13 @@ final class Net {
                       using customSession: URLSession? = nil,
                       background: Bool = false) async throws -> Any {
         let identity = sessionID
-        let activeSession = customSession ?? session
+        let activeSession = customSession ?? (background ? backgroundSession : session)
         let taskPriority: Float = background ? 0.20 : 0.85
+        let tracksForeground = !background && customSession == nil
+        if tracksForeground { activeForegroundRequestCount += 1 }
+        defer {
+            if tracksForeground { activeForegroundRequestCount = max(0, activeForegroundRequestCount - 1) }
+        }
         let outcome = try await Self.executeAndDecode(
             req,
             on: activeSession,
@@ -1484,13 +1558,25 @@ final class Net {
         if trimmed.isEmpty || low.hasPrefix("<") || low.contains("<html") || low.contains("<!doctype") || low.contains("<body") {
             throw APIError.network(.captivePortalOrMalformedHTML)
         }
-        // 过滤原始 Java 堆栈 / 畸形 JSON 文本，避免把代码/堆栈直接弹给现场人员
+        // 过滤原始 Java 堆栈 / 英文 HTTP 网关短语 / 畸形 JSON 文本，避免把代码/堆栈直接弹给现场人员
         let hasCJK = trimmed.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
-        if !hasCJK && (low.contains("exception") || low.contains("stacktrace") || low.contains("bad gateway")
+        if !hasCJK && (low.contains("exception") || low.contains("stacktrace") || Self.isGenericEnglishHTTPPhrase(trimmed)
                        || trimmed.hasPrefix("{") || trimmed.hasPrefix("[")) {
             throw APIError.network(.captivePortalOrMalformedHTML)
         }
         throw APIError.message(String(trimmed.prefix(100)))
+    }
+
+    nonisolated private static func isGenericEnglishHTTPPhrase(_ text: String) -> Bool {
+        let low = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hasCJK = text.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+        guard !hasCJK else { return false }
+        let phrases = [
+            "bad gateway", "service unavailable", "gateway timeout", "gateway time-out",
+            "internal server error", "bad request", "unauthorized", "forbidden",
+            "not found", "method not allowed", "too many requests", "nginx", "tomcat"
+        ]
+        return phrases.contains { low == $0 || low.contains($0) }
     }
 
     private func sendQueryWithTransientRetry(
@@ -1534,7 +1620,7 @@ final class Net {
         }
     }
 
-    private func singleFlightKey(for request: URLRequest) -> String? {
+    private func singleFlightKey(for request: URLRequest, background: Bool) -> String? {
         guard let urlString = request.url?.absoluteString else { return nil }
         // 海康取流接口返回一次性签名令牌，不可合并复用
         if urlString.contains("getCameraPreview.do") || urlString.contains("getCameraBack.do") {
@@ -1547,7 +1633,8 @@ final class Net {
         } else {
             bodyHash = ""
         }
-        return "\(sessionID.uuidString)|\(method)|\(urlString)|\(bodyHash)"
+        let tier = background ? "bg" : "fg"
+        return "\(sessionID.uuidString)|\(tier)|\(method)|\(urlString)|\(bodyHash)"
     }
 
     private func sendQuery(
@@ -1557,8 +1644,8 @@ final class Net {
         retryOnConnectionLost: Bool = true
     ) async throws -> Any {
         try Task.checkCancellation()
-        // 对完全相同的只读并发查询执行 Single-Flight 合并（支持单调用方 0ms 独立取消，防止重复大包打爆后端）
-        if let sfKey = singleFlightKey(for: request) {
+        // 对完全相同的只读并发查询执行 Single-Flight 合并（区分前后台池防止优先级反转，支持单调用方 0ms 独立取消）
+        if let sfKey = singleFlightKey(for: request, background: background) {
             if let existing = inFlightQueries[sfKey], !existing.isFinished {
                 return try await waitOnSingleFlight(entry: existing, key: sfKey)
             }
@@ -1608,6 +1695,13 @@ final class Net {
             try await withCheckedThrowingContinuation { continuation in
                 if Task.isCancelled || entry.isFinished {
                     continuation.resume(throwing: CancellationError())
+                    if entry.waiters.isEmpty && !entry.isFinished {
+                        entry.isFinished = true
+                        if inFlightQueries[key] === entry {
+                            inFlightQueries.removeValue(forKey: key)
+                        }
+                        entry.task.cancel()
+                    }
                     return
                 }
                 entry.waiters[waiterID] = continuation
@@ -1895,14 +1989,14 @@ final class Net {
         if let num = raw as? NSNumber {
             guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
             let dbl = num.doubleValue
-            guard dbl.isFinite, dbl >= Double(Int.min), dbl <= Double(Int.max) else { return nil }
+            guard dbl.isFinite, dbl >= Double(Int.min), dbl < Double(Int.max) else { return nil }
             return num.intValue
         }
         if let s = raw as? String {
             let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
             if let v = Int(t) { return v }
             if let d = Double(t), d.isFinite, d.rounded() == d,
-               d >= Double(Int.min), d <= Double(Int.max) {
+               d >= Double(Int.min), d < Double(Int.max) {
                 return Int(d)
             }
         }
@@ -2050,6 +2144,18 @@ private final class AttachmentDownloadEngine: NSObject, URLSessionDownloadDelega
             self.onProgress = onProgress
             self.onProgressiveData = onProgressiveData
         }
+
+        deinit {
+            if let handle = spillHandle {
+                try? handle.close()
+            }
+            if let spill = spillFileURL {
+                try? FileManager.default.removeItem(at: spill)
+            }
+            if let staged = stagedURL, !committedDirectly {
+                try? FileManager.default.removeItem(at: staged)
+            }
+        }
     }
 
     private let lock = NSLock()
@@ -2087,15 +2193,26 @@ private final class AttachmentDownloadEngine: NSObject, URLSessionDownloadDelega
 
     func resetConnections() {
         let existing = withLock { _session }
-        existing?.reset {}
+        existing?.flush {}
     }
 
     func invalidate() {
         lock.lock()
         let existing = _session
         _session = nil
+        let orphanEntries = entries
+        entries.removeAll()
         lock.unlock()
         existing?.invalidateAndCancel()
+        for (_, entry) in orphanEntries {
+            lock.lock()
+            entry.isCompleted = true
+            entry.completionError = CancellationError()
+            let cont = entry.continuation
+            entry.continuation = nil
+            lock.unlock()
+            cont?.resume(throwing: CancellationError())
+        }
     }
 
     private func withLock<T>(_ body: () -> T) -> T {
@@ -2112,17 +2229,20 @@ private final class AttachmentDownloadEngine: NSObject, URLSessionDownloadDelega
         onProgress: (@Sendable (Double) -> Void)?
     ) async throws -> (URL?, URLResponse, Bool) {
         try Task.checkCancellation()
-        let activeSession = withLock { sessionLocked(createIfNeeded: true)! }
-        let task = activeSession.downloadTask(with: request)
-        task.priority = priority
-        return try await runTask(
-            task,
+        let entry = Entry(
             destinationURL: destinationURL,
             isStreaming: false,
-            onTaskCreated: onTaskCreated,
             onProgress: onProgress,
             onProgressiveData: nil
         )
+        let task: URLSessionDownloadTask = withLock {
+            let activeSession = sessionLocked(createIfNeeded: true)!
+            let created = activeSession.downloadTask(with: request)
+            created.priority = priority
+            entries[created.taskIdentifier] = entry
+            return created
+        }
+        return try await runTask(task, entry: entry, onTaskCreated: onTaskCreated)
     }
 
     func downloadImageStreaming(
@@ -2134,35 +2254,28 @@ private final class AttachmentDownloadEngine: NSObject, URLSessionDownloadDelega
         onProgressiveData: (@Sendable (Data) -> Void)?
     ) async throws -> (URL?, URLResponse, Bool) {
         try Task.checkCancellation()
-        let activeSession = withLock { sessionLocked(createIfNeeded: true)! }
-        let task = activeSession.dataTask(with: request)
-        task.priority = priority
-        return try await runTask(
-            task,
+        let entry = Entry(
             destinationURL: destinationURL,
             isStreaming: true,
-            onTaskCreated: onTaskCreated,
             onProgress: onProgress,
             onProgressiveData: onProgressiveData
         )
+        let task: URLSessionDataTask = withLock {
+            let activeSession = sessionLocked(createIfNeeded: true)!
+            let created = activeSession.dataTask(with: request)
+            created.priority = priority
+            entries[created.taskIdentifier] = entry
+            return created
+        }
+        return try await runTask(task, entry: entry, onTaskCreated: onTaskCreated)
     }
 
     private func runTask(
         _ task: URLSessionTask,
-        destinationURL: URL?,
-        isStreaming: Bool,
-        onTaskCreated: (@Sendable (URLSessionTask) -> Void)?,
-        onProgress: (@Sendable (Double) -> Void)?,
-        onProgressiveData: (@Sendable (Data) -> Void)?
+        entry: Entry,
+        onTaskCreated: (@Sendable (URLSessionTask) -> Void)?
     ) async throws -> (URL?, URLResponse, Bool) {
         let taskID = task.taskIdentifier
-        let entry = Entry(
-            destinationURL: destinationURL,
-            isStreaming: isStreaming,
-            onProgress: onProgress,
-            onProgressiveData: onProgressiveData
-        )
-        withLock { entries[taskID] = entry }
 
         onTaskCreated?(task)
         return try await withTaskCancellationHandler {
@@ -2274,18 +2387,35 @@ private final class AttachmentDownloadEngine: NSObject, URLSessionDownloadDelega
             if entry.spillHandle == nil {
                 let spill = FileManager.default.temporaryDirectory
                     .appendingPathComponent("att-spill-\(UUID().uuidString)")
-                if FileManager.default.createFile(atPath: spill.path, contents: nil),
-                   let handle = try? FileHandle(forWritingTo: spill) {
-                    if !entry.buffer.isEmpty {
-                        try? handle.write(contentsOf: entry.buffer)
-                        entry.buffer.removeAll(keepingCapacity: false)
+                if FileManager.default.createFile(atPath: spill.path, contents: nil) {
+                    do {
+                        let handle = try FileHandle(forWritingTo: spill)
+                        if !entry.buffer.isEmpty {
+                            try handle.write(contentsOf: entry.buffer)
+                            entry.buffer.removeAll(keepingCapacity: false)
+                        }
+                        entry.spillFileURL = spill
+                        entry.spillHandle = handle
+                    } catch {
+                        try? FileManager.default.removeItem(at: spill)
+                        entry.stageError = error
+                        dataTask.cancel()
+                        return
                     }
-                    entry.spillFileURL = spill
-                    entry.spillHandle = handle
+                } else {
+                    entry.stageError = APIError.message("临时存储空间不足，无法保存附件")
+                    dataTask.cancel()
+                    return
                 }
             }
             if let handle = entry.spillHandle {
-                try? handle.write(contentsOf: data)
+                do {
+                    try handle.write(contentsOf: data)
+                } catch {
+                    entry.stageError = error
+                    dataTask.cancel()
+                    return
+                }
             }
         }
 

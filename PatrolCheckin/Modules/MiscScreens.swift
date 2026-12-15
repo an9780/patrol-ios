@@ -39,12 +39,16 @@ struct ChangePasswordScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "修改密码", back: { if !busy { dismiss() } })
+            BlueHeader(title: "修改密码", back: {
+                guard !busy else { return }
+                focused = nil
+                dismiss()
+            })
             Form {
                 Section(header: Text("原密码")) {
                     HStack(spacing: 8) {
                         passwordField("请输入原密码", text: $oldPwd, field: .old, contentType: .password, submit: .next) {
-                            focused = .new
+                            focused = showPasswords ? .newPlain : .new
                         }
                         Button {
                             Haptics.selection()
@@ -77,7 +81,7 @@ struct ChangePasswordScreen: View {
 
                 Section(header: Text("新密码"), footer: Text("8–20 位，须同时包含大写字母、小写字母、数字和特殊符号。")) {
                     passwordField("请输入新密码", text: $newPwd, field: .new, contentType: .newPassword, submit: .next) {
-                        focused = .confirm
+                        focused = showPasswords ? .confirmPlain : .confirm
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
@@ -117,17 +121,17 @@ struct ChangePasswordScreen: View {
             .onChange(of: oldPwd) { _ in if message != nil && !ok { message = nil } }
             .onChange(of: newPwd) { _ in if message != nil && !ok { message = nil } }
             .onChange(of: confirmPwd) { _ in if message != nil && !ok { message = nil } }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                WorkOrderSubmitBar(
-                    title: ok ? "修改成功" : "确认修改",
-                    busy: busy,
-                    busyTitle: "修改中…",
-                    disabled: busy || ok || oldPwd.isEmpty || newPwd.isEmpty || confirmPwd.isEmpty || newPwd != confirmPwd,
-                    notice: message,
-                    noticeIsError: !ok
-                ) {
-                    Task { await submit() }
-                }
+
+            WorkOrderSubmitBar(
+                title: ok ? "修改成功" : "确认修改",
+                busy: busy,
+                busyTitle: "修改中…",
+                disabled: busy || ok || oldPwd.isEmpty || newPwd.isEmpty || confirmPwd.isEmpty || newPwd != confirmPwd,
+                notice: message,
+                noticeIsError: !ok
+            ) {
+                UIApplication.shared.endEditing()
+                Task { await submit() }
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
@@ -161,6 +165,7 @@ struct ChangePasswordScreen: View {
                 .onSubmit(onSubmit)
                 .opacity(showPasswords ? 1 : 0)
                 .allowsHitTesting(showPasswords)
+                .disabled(!showPasswords)
                 .accessibilityHidden(!showPasswords)
 
             SecureField(placeholder, text: text)
@@ -170,6 +175,7 @@ struct ChangePasswordScreen: View {
                 .onSubmit(onSubmit)
                 .opacity(showPasswords ? 0 : 1)
                 .allowsHitTesting(!showPasswords)
+                .disabled(showPasswords)
                 .accessibilityHidden(showPasswords)
         }
     }
@@ -665,6 +671,7 @@ struct KnowledgeTreeScreen: View {
                                     Button("重试") { Task { await load(quiet: true) } }
                                         .font(.footnote.weight(.medium))
                                         .foregroundColor(C.barAccent)
+                                        .frame(minWidth: 44, minHeight: 44)
                                 }
                             }
                             .listRowBackground(C.surface)
@@ -733,7 +740,10 @@ struct KnowledgeTreeScreen: View {
                     .hideScrollBackground()
                     .background(C.bg)
                     .softScrollEdges(.vertical)
-                    .refreshable { await load(quiet: true) }
+                    .refreshable {
+                        let task = Task { await load(quiet: true) }
+                        await task.value
+                    }
                 }
             }
         }
@@ -859,12 +869,11 @@ struct KnowledgeDocScreen: View {
     @State private var lastFailedWasNextPage = false
     @State private var favoritesOnly = false
     @State private var favoriteIDs: Set<String> = []
+    @State private var favoriteDocs: [CachedDoc] = []
     private let pageSize = 50
 
     private var visibleDocs: [CachedDoc] {
-        let base: [CachedDoc] = favoritesOnly
-            ? KnowledgeOfflineCache.favoriteDocs()
-            : docs
+        let base: [CachedDoc] = favoritesOnly ? favoriteDocs : docs
         let q = appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (showingOfflineCache || favoritesOnly), !q.isEmpty else { return base }
         return base.filter {
@@ -889,6 +898,14 @@ struct KnowledgeDocScreen: View {
                             Task { await load() }
                         }
                     }
+                    .onChange(of: query) { newValue in
+                        if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !appliedQuery.isEmpty {
+                            appliedQuery = ""
+                            if !favoritesOnly {
+                                Task { await load() }
+                            }
+                        }
+                    }
                 if !query.isEmpty {
                     Button {
                         query = ""
@@ -900,7 +917,7 @@ struct KnowledgeDocScreen: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
-                            .frame(width: 30, height: 34)
+                            .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -908,8 +925,8 @@ struct KnowledgeDocScreen: View {
                 }
             }
             .padding(.leading, 14)
-            .padding(.trailing, query.isEmpty ? 14 : 4)
-            .frame(height: 38)
+            .padding(.trailing, query.isEmpty ? 14 : 0)
+            .frame(minHeight: 44)
             .adaptiveSearchField()
             .padding(.horizontal, 12)
             .padding(.top, 8)
@@ -926,12 +943,15 @@ struct KnowledgeDocScreen: View {
                         .padding(.horizontal, 12)
                         .frame(minHeight: 34)
                         .liquidGlassChip(selected: !favoritesOnly, tint: C.bar)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
 
                 Button {
                     Haptics.selection()
-                    favoriteIDs = KnowledgeOfflineCache.favoriteDocIDs()
+                    favoriteDocs = KnowledgeOfflineCache.favoriteDocs()
+                    favoriteIDs = Set(favoriteDocs.map(\.id))
                     favoritesOnly = true
                 } label: {
                     HStack(spacing: 4) {
@@ -944,14 +964,17 @@ struct KnowledgeDocScreen: View {
                     .padding(.horizontal, 12)
                     .frame(minHeight: 34)
                     .liquidGlassChip(selected: favoritesOnly, tint: C.warnOrangeSolid)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 12)
-            .padding(.bottom, 6)
+            .padding(.bottom, 4)
             .onAppear {
-                favoriteIDs = KnowledgeOfflineCache.favoriteDocIDs()
+                favoriteDocs = KnowledgeOfflineCache.favoriteDocs()
+                favoriteIDs = Set(favoriteDocs.map(\.id))
             }
 
             PullRefreshScrollView(
@@ -1072,7 +1095,8 @@ struct KnowledgeDocScreen: View {
                                 Button {
                                     Haptics.selection()
                                     let starred = KnowledgeOfflineCache.toggleFavorite(r)
-                                    favoriteIDs = KnowledgeOfflineCache.favoriteDocIDs()
+                                    favoriteDocs = KnowledgeOfflineCache.favoriteDocs()
+                                    favoriteIDs = Set(favoriteDocs.map(\.id))
                                     app.show(starred ? "已加入离线收藏" : "已取消离线收藏", style: starred ? .success : .info)
                                 } label: {
                                     Image(systemName: favoriteIDs.contains(r.id) ? "star.fill" : "star")
@@ -1146,6 +1170,8 @@ struct KnowledgeDocScreen: View {
         .task {
             if !hasLoaded {
                 if !docs.isEmpty && KnowledgeOfflineCache.isDocsFresh(forTypeId: typeId) {
+                    page = 1
+                    hasMore = docs.count >= pageSize
                     hasLoaded = true
                 } else {
                     await load(quiet: !docs.isEmpty)
@@ -1237,13 +1263,15 @@ struct KnowledgeDocScreen: View {
             hasLoaded = true
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && loadRequestID == reqID {
+                var hydratedOffline = false
                 if !nextPage && docs.isEmpty {
                     let cached = KnowledgeOfflineCache.loadDocs(forTypeId: typeId)
                     if !cached.isEmpty {
                         docs = cached
+                        hydratedOffline = true
                     }
                 }
-                showingOfflineCache = !nextPage && !docs.isEmpty
+                showingOfflineCache = !nextPage && !docs.isEmpty && (hydratedOffline || updatedAt == nil)
                 self.error = error.localizedDescription
                 self.lastFailedWasNextPage = nextPage
             }
@@ -1364,7 +1392,7 @@ struct EquipmentSearchScreen: View {
                     }
                     .foregroundColor(.primary)
                     .padding(.horizontal, 14)
-                    .frame(minHeight: 40)
+                    .frame(minHeight: 44)
                     .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
                 }
 
@@ -1394,7 +1422,7 @@ struct EquipmentSearchScreen: View {
                         }
                         .foregroundStyle(C.barAccent)
                         .padding(.horizontal, 12)
-                        .frame(maxWidth: 132, minHeight: 40)
+                        .frame(maxWidth: 132, minHeight: 44)
                         .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
                     }
                 }
@@ -1442,6 +1470,26 @@ struct EquipmentSearchScreen: View {
                 } else {
                     let items = indexedRows
                     LazyVStack(spacing: 10) {
+                        if let err = error, !lastFailedWasNextPage {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.footnote)
+                                    .foregroundColor(C.dangerRed)
+                                Text(err)
+                                    .font(.footnote)
+                                    .foregroundColor(C.dangerRed)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button("重试") {
+                                    Task { await search(quiet: true) }
+                                }
+                                .font(.footnote.weight(.semibold))
+                                .foregroundColor(C.barAccent)
+                                .frame(minWidth: 44, minHeight: 44)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                            .background(C.dangerRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
                         if totalCount > 0 {
                             HStack {
                                 Text("共 \(totalCount) 台设备")
@@ -1494,6 +1542,11 @@ struct EquipmentSearchScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
+        .onChange(of: keyword) { newValue in
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !activeKeyword.isEmpty {
+                Task { await search() }
+            }
+        }
         .push(item: $selectedEquipment) { item in
             EquipmentCardScreen(equipment: item.data)
                 .environmentObject(app)

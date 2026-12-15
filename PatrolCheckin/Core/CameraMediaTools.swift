@@ -38,8 +38,14 @@ final class CameraBackgroundTaskGuard: @unchecked Sendable {
         taskID = .invalid
         lock.unlock()
         guard id != .invalid else { return }
-        Task { @MainActor in
-            UIApplication.shared.endBackgroundTask(id)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                UIApplication.shared.endBackgroundTask(id)
+            }
+        } else {
+            DispatchQueue.main.async {
+                UIApplication.shared.endBackgroundTask(id)
+            }
         }
     }
 }
@@ -76,7 +82,7 @@ private final class CameraAudioSessionWorker: @unchecked Sendable {
             case .inactive:
                 try? session.setActive(false, options: .notifyOthersOnDeactivation)
             case .ambientMix:
-                try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
+                try? session.setCategory(.ambient, mode: .default, options: [])
                 try? session.setActive(true, options: [])
             case .audiblePlayback:
                 try? session.setCategory(.playback, mode: .moviePlayback, options: [])
@@ -485,16 +491,40 @@ final class CameraMotionEventStore: ObservableObject {
         if changed { saveIndex() }
     }
 
+    func markRead(eventID: String) {
+        guard let idx = events.firstIndex(where: { $0.id == eventID }), events[idx].unread else { return }
+        events[idx].unread = false
+        saveIndex()
+    }
+
+    private static func downsampledThumbnail(_ image: UIImage, maxPixel: CGFloat = 320) -> UIImage {
+        let size = image.size
+        let longest = max(size.width * image.scale, size.height * image.scale)
+        guard longest > maxPixel, longest.isFinite else { return image }
+        let ratio = maxPixel / longest
+        let target = CGSize(width: max(1, (size.width * image.scale * ratio).rounded()),
+                            height: max(1, (size.height * image.scale * ratio).rounded()))
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        fmt.opaque = true
+        return UIGraphicsImageRenderer(size: target, format: fmt).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+
     @discardableResult
     func recordEvent(cameraKey: String, cameraTitle: String, image: UIImage, score: Double) -> CameraMotionEvent {
         let id = UUID().uuidString
         let fileName = "evt_\(id).jpg"
-        thumbCache.setObject(image, forKey: fileName as NSString, cost: Self.imageCost(image))
+        let thumb = Self.downsampledThumbnail(image, maxPixel: 320)
+        thumbCache.setObject(thumb, forKey: fileName as NSString, cost: Self.imageCost(thumb))
         if let dir = baseDir {
             let target = dir.appendingPathComponent(fileName)
             ioQueue.async {
-                if let jpeg = image.jpegData(compressionQuality: 0.80) {
-                    try? jpeg.write(to: target, options: .atomic)
+                autoreleasepool {
+                    if let jpeg = image.jpegData(compressionQuality: 0.80) {
+                        try? jpeg.write(to: target, options: .atomic)
+                    }
                 }
             }
         }
@@ -620,10 +650,9 @@ final class CameraMotionEventStore: ObservableObject {
         let expectedEpoch = sessionEpoch
         loadingThumbs.insert(fileName)
         ioQueue.async { [weak self] in
-            let decoded: UIImage? = {
-                guard let data = try? Data(contentsOf: url) else { return nil }
-                return UIImage(data: data)
-            }()
+            let decoded: UIImage? = autoreleasepool {
+                AttachmentMediaCache.downsampleImage(at: url, maxPixelSize: 320)
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.loadingThumbs.remove(fileName)
@@ -1043,10 +1072,30 @@ final class CameraMP4Recorder: @unchecked Sendable {
         }
 
         autoreleasepool {
-            guard let pool = adaptor.pixelBufferPool else { return }
+            // `startSession(atSourceTime:)` MUST be called before reading `adaptor.pixelBufferPool` (which is nil until session starts)
+            // and must NEVER be called a second time if frame append fails.
+            if isFirstFrame {
+                writer.startSession(atSourceTime: .zero)
+                pts = .zero
+                lock.lock()
+                sessionStarted = true
+                startHostTime = effectiveStartT
+                lock.unlock()
+            }
+            guard let pool = adaptor.pixelBufferPool else {
+                if isFirstFrame {
+                    handleEncoderFailure(writer.error ?? APIError.message("视频像素缓冲池初始化失败"))
+                }
+                return
+            }
             var pixelBufferOut: CVPixelBuffer?
             let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBufferOut)
-            guard status == kCVReturnSuccess, let pb = pixelBufferOut else { return }
+            guard status == kCVReturnSuccess, let pb = pixelBufferOut else {
+                if isFirstFrame {
+                    handleEncoderFailure(APIError.message("视频帧缓冲创建失败"))
+                }
+                return
+            }
 
             CVPixelBufferLockBaseAddress(pb, [])
             defer { CVPixelBufferUnlockBaseAddress(pb, []) }
@@ -1069,20 +1118,15 @@ final class CameraMP4Recorder: @unchecked Sendable {
             ctx.interpolationQuality = .medium
             ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
-            if isFirstFrame {
-                writer.startSession(atSourceTime: .zero)
-                pts = .zero
-            }
             if adaptor.append(pb, withPresentationTime: pts) {
                 lock.lock()
-                if isFirstFrame { sessionStarted = true }
                 startHostTime = effectiveStartT
                 lastPTS = pts
                 lastHostTime = capturedAt
                 frameCount += 1
                 if captureThumb { firstThumbnail = image }
                 lock.unlock()
-            } else if writer.status == .failed {
+            } else if writer.status == .failed || isFirstFrame {
                 let err = writer.error ?? APIError.message("录像写入失败，请检查存储空间")
                 handleEncoderFailure(err)
             }
@@ -1130,19 +1174,45 @@ final class CameraMP4Recorder: @unchecked Sendable {
         isStopping = true
         lock.unlock()
 
-        final class BackgroundTaskToken {
+        final class BackgroundTaskToken: @unchecked Sendable {
+            private let lock = NSLock()
             var id: UIBackgroundTaskIdentifier = .invalid
-        }
-        let bgToken = BackgroundTaskToken()
-        let endBgTask: @MainActor () -> Void = {
-            if bgToken.id != .invalid {
-                UIApplication.shared.endBackgroundTask(bgToken.id)
-                bgToken.id = .invalid
+            func take() -> UIBackgroundTaskIdentifier {
+                lock.lock()
+                defer { lock.unlock() }
+                let current = id
+                id = .invalid
+                return current
+            }
+            func set(_ newID: UIBackgroundTaskIdentifier) {
+                lock.lock()
+                id = newID
+                lock.unlock()
             }
         }
-        bgToken.id = UIApplication.shared.beginBackgroundTask(withName: "PatrolFinishMP4") {
-            Task { @MainActor in endBgTask() }
+        let bgToken = BackgroundTaskToken()
+        let endBgTaskSync: @Sendable () -> Void = {
+            let id = bgToken.take()
+            guard id != .invalid else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+            }
         }
+        let endBgTask: @MainActor () -> Void = {
+            let id = bgToken.take()
+            if id != .invalid {
+                UIApplication.shared.endBackgroundTask(id)
+            }
+        }
+        bgToken.set(UIApplication.shared.beginBackgroundTask(withName: "PatrolFinishMP4") {
+            endBgTaskSync()
+        })
 
         // Strongly capture `self` for the one-shot finalization so caller clearing `activeRecorder = nil`
         // NEVER deallocates the recorder before `finishWriting` flushes and fires `completion`.
@@ -1315,7 +1385,8 @@ struct CameraClipPlayerSheet: UIViewControllerRepresentable {
         player.isMuted = true
         context.coordinator.loadedURL = url
         let token = context.coordinator.audioToken
-        context.coordinator.muteObservation = player.observe(\.isMuted, options: [.initial, .new]) { observed, _ in
+        CameraAudioSessionCoordinator.shared.register(token: token, wantsAudio: false)
+        context.coordinator.muteObservation = player.observe(\.isMuted, options: [.new]) { observed, _ in
             let wantsAudio = !observed.isMuted
             Task { @MainActor in
                 CameraAudioSessionCoordinator.shared.register(token: token, wantsAudio: wantsAudio)
@@ -1358,11 +1429,18 @@ struct CameraFileShareSheet: UIViewControllerRepresentable {
         let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
         if let popover = controller.popoverPresentationController {
             popover.permittedArrowDirections = []
-            if let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
-               let rootView = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController?.view {
-                popover.sourceView = rootView
-                popover.sourceRect = CGRect(x: rootView.bounds.midX, y: rootView.bounds.midY, width: 1, height: 1)
-            }
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let activeWindow = scenes
+                .flatMap(\.windows)
+                .first(where: \.isKeyWindow) ?? scenes.first?.windows.first
+            let anchorView = activeWindow?.rootViewController?.view ?? controller.view
+            popover.sourceView = anchorView
+            popover.sourceRect = CGRect(
+                x: anchorView?.bounds.midX ?? 0,
+                y: anchorView?.bounds.midY ?? 0,
+                width: 1,
+                height: 1
+            )
         }
         return controller
     }
@@ -1505,6 +1583,8 @@ struct CameraMotionEventsPanel: View {
                             .overlay(
                                 Capsule().strokeBorder(active ? Color.clear : C.cardHairline, lineWidth: 0.7)
                             )
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -1520,7 +1600,8 @@ struct CameraMotionEventsPanel: View {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(C.sub)
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -1554,9 +1635,11 @@ struct CameraMotionEventsPanel: View {
                             Text("查看全部记录")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 6)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
                                 .background(C.bar, in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -1674,8 +1757,10 @@ struct CameraMotionEventsPanel: View {
                                     .lineLimit(1)
                             }
                             .foregroundStyle(alertSoundEnabled ? .white : C.sub)
-                            .frame(maxWidth: .infinity, minHeight: 34)
+                            .frame(maxWidth: .infinity, minHeight: 38)
                             .background(alertSoundEnabled ? C.bar : C.cardBg, in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                         .accessibilityAddTraits(alertSoundEnabled ? .isSelected : [])
@@ -1692,8 +1777,10 @@ struct CameraMotionEventsPanel: View {
                                     .lineLimit(1)
                             }
                             .foregroundStyle(autoRecordClip ? .white : C.sub)
-                            .frame(maxWidth: .infinity, minHeight: 34)
+                            .frame(maxWidth: .infinity, minHeight: 38)
                             .background(autoRecordClip ? C.dangerRedSolid : C.cardBg, in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                         .accessibilityAddTraits(autoRecordClip ? .isSelected : [])
@@ -1711,6 +1798,7 @@ struct CameraMotionEventsPanel: View {
         return Button {
             Haptics.selection()
             unreadSnapshot.remove(event.id)
+            store.markRead(eventID: event.id)
             onSelectEvent(event)
         } label: {
             VStack(spacing: 0) {
@@ -1872,7 +1960,7 @@ struct CameraMotionEventDetailSheet: View {
         let image = loadedImage ?? store.image(for: liveEvent)
         let clipURL = store.clipURL(for: liveEvent)
 
-        return StackNavigation {
+        return StackNavigation(lightStatusBar: false) {
             ScrollView {
                 Group {
                     if verticalSizeClass == .compact {
@@ -1997,6 +2085,20 @@ struct CameraMotionEventDetailSheet: View {
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .overlay {
                     ProgressView()
+                }
+        } else {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(C.surface)
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .overlay {
+                    VStack(spacing: 6) {
+                        Image(systemName: "photo")
+                            .font(.title2)
+                            .foregroundStyle(C.sub)
+                        Text("抓拍图片暂不可用")
+                            .font(.caption)
+                            .foregroundStyle(C.sub)
+                    }
                 }
         }
     }
@@ -2576,6 +2678,9 @@ enum RTSPStreamProber {
     private static let digestQopRegex = try? NSRegularExpression(
         pattern: #"(?:^|[,\s])qop\s*=\s*(?:"([^"]*)"|([^,\s]+))"#, options: .caseInsensitive
     )
+    private static let digestOpaqueRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[,\s])opaque\s*=\s*(?:"([^"]*)"|([^,\s]+))"#, options: .caseInsensitive
+    )
 
     static func buildAuthorizationHeader(
         wwwAuthenticate: String,
@@ -2602,14 +2707,18 @@ enum RTSPStreamProber {
             guard let realm = matchRegex(digestRealmRegex), let nonce = matchRegex(digestNonceRegex) else { return nil }
             let ha1 = md5Hex("\(user):\(realm):\(password)")
             let ha2 = md5Hex("\(method):\(uri)")
-            if let qop = matchRegex(digestQopRegex), qop.lowercased().contains("auth") {
+            let opaquePart = matchRegex(digestOpaqueRegex).map { #", opaque="\#($0)""# } ?? ""
+            let qopTokens = (matchRegex(digestQopRegex) ?? "")
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            if qopTokens.contains("auth") {
                 let nc = String(format: "%08x", max(1, nonceCount))
                 let cnonce = String(UUID().uuidString.prefix(12)).lowercased()
                 let resp = md5Hex("\(ha1):\(nonce):\(nc):\(cnonce):auth:\(ha2)")
-                return #"Digest username="\#(user)", realm="\#(realm)", nonce="\#(nonce)", uri="\#(uri)", qop=auth, nc=\#(nc), cnonce="\#(cnonce)", response="\#(resp)""#
+                return #"Digest username="\#(user)", realm="\#(realm)", nonce="\#(nonce)", uri="\#(uri)", qop=auth, nc=\#(nc), cnonce="\#(cnonce)", response="\#(resp)""# + opaquePart
             } else {
                 let resp = md5Hex("\(ha1):\(nonce):\(ha2)")
-                return #"Digest username="\#(user)", realm="\#(realm)", nonce="\#(nonce)", uri="\#(uri)", response="\#(resp)""#
+                return #"Digest username="\#(user)", realm="\#(realm)", nonce="\#(nonce)", uri="\#(uri)", response="\#(resp)""# + opaquePart
             }
         }
         if trimmed.lowercased().hasPrefix("basic") {

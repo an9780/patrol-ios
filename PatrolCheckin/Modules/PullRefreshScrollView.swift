@@ -105,10 +105,13 @@ private struct RefreshControlHost: UIViewRepresentable {
     }
 
     func updateUIView(_ probe: ScrollProbe, context: Context) {
-        context.coordinator.refresh = refresh
-        context.coordinator.updatedAt = updatedAt
-        context.coordinator.updateTitle()
-        probe.findScrollView()
+        let coord = context.coordinator
+        coord.refresh = refresh
+        coord.updatedAt = updatedAt
+        DispatchQueue.main.async { [weak probe, weak coord] in
+            coord?.updateTitle()
+            probe?.findScrollView()
+        }
     }
 
     static func dismantleUIView(_ probe: ScrollProbe, coordinator: Coordinator) {
@@ -125,7 +128,9 @@ private struct RefreshControlHost: UIViewRepresentable {
             if window == nil {
                 attachedScroll = nil
             } else {
-                findScrollView()
+                DispatchQueue.main.async { [weak self] in
+                    self?.findScrollView()
+                }
             }
         }
 
@@ -151,6 +156,8 @@ private struct RefreshControlHost: UIViewRepresentable {
         private var previousBounces = true
         private var previousAlwaysBounce = false
         private var task: Task<Void, Never>?
+        private var activeToken: UUID?
+        private var pendingEndRefreshing = false
         private var completed = false
         var updatedAt: Date?
         var refresh: @MainActor () async -> Void
@@ -171,11 +178,18 @@ private struct RefreshControlHost: UIViewRepresentable {
             view.bounces = true
             view.alwaysBounceVertical = true
             if view.refreshControl !== control { view.refreshControl = control }
+            if pendingEndRefreshing && view.window != nil {
+                pendingEndRefreshing = false
+                control.endRefreshing()
+                updateTitle()
+            }
         }
 
         func detach() {
             task?.cancel()
             task = nil
+            activeToken = nil
+            pendingEndRefreshing = false
             completed = false
             control.endRefreshing()
             if scroll?.refreshControl === control {
@@ -203,24 +217,33 @@ private struct RefreshControlHost: UIViewRepresentable {
                 guard completed else { return }
                 task?.cancel()
                 task = nil
+                activeToken = nil
                 completed = false
             }
             let refresh = refresh
             let previousUpdate = updatedAt
+            let token = UUID()
+            activeToken = token
+            pendingEndRefreshing = false
             updateTitle()
             task = Task { @MainActor [weak self] in
                 defer {
-                    if let self {
+                    if let self, self.activeToken == token {
                         self.completed = false
-                        self.control.endRefreshing()
+                        if self.scroll?.window != nil {
+                            self.control.endRefreshing()
+                        } else {
+                            self.pendingEndRefreshing = true
+                        }
                         self.updateTitle()
                         self.task = nil
+                        self.activeToken = nil
                     }
                 }
                 await refresh()
                 // Give SwiftUI time to deliver the updated timestamp to the refresh control.
                 try? await Task.sleep(nanoseconds: 150_000_000)
-                guard let self, !Task.isCancelled else { return }
+                guard let self, self.activeToken == token, !Task.isCancelled else { return }
                 if let updatedAt = self.updatedAt, updatedAt != previousUpdate {
                     self.completed = true
                     self.updateTitle()

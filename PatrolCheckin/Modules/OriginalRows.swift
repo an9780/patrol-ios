@@ -34,6 +34,19 @@ struct HistoryTaskRow: View {
     let status: String
     let fields: [(String, String)]
 
+    private var statusColor: Color {
+        if status.contains("退回") || status.contains("驳回") || status.contains("失败") || status.contains("异常") {
+            return C.dangerRed
+        }
+        if status.contains("待") || status.contains("未") {
+            return C.warnOrange
+        }
+        if status.contains("处理中") || status.contains("进行中") || status.contains("办理中") {
+            return C.barAccent
+        }
+        return C.okGreen
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -42,7 +55,9 @@ struct HistoryTaskRow: View {
                     .foregroundStyle(C.text)
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                StatusPill(text: status, color: C.okGreen)
+                if !status.isEmpty {
+                    StatusPill(text: status, color: statusColor)
+                }
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)

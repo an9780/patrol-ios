@@ -53,6 +53,9 @@ final class ScheduleListStore: ObservableObject {
 
     func removeRow(id: String) {
         updateRows(rows.filter { Net.str($0, "id") != id })
+        if let unit = filters["targetCompanyId"] {
+            DiskSWRCache.shared.remove(namespace: DiskSWRCache.currentNamespace(), key: "schedule_list|\(unit)")
+        }
     }
 
     private func loadPage(requestedPage: Int, unit: String, keyword: String) async {
@@ -135,6 +138,7 @@ struct ScheduleListScreen: View {
     @Environment(\.dismiss) private var dismiss
     @State private var creating = false
     @State private var lastLoadedKey = ""
+    @State private var lastLoadedContextKey = ""
     @State private var ignoredDispatchRevision = -1
     @State private var selectedRow: SelectedScheduleRow?
     @State private var deletingID: String?
@@ -239,6 +243,11 @@ struct ScheduleListScreen: View {
                     .onSubmit {
                         triggerSearch(keyword)
                     }
+                    .onChange(of: keyword) { newValue in
+                        if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !appliedKeyword.isEmpty {
+                            triggerSearch("")
+                        }
+                    }
                 if !keyword.isEmpty {
                     Button {
                         keyword = ""
@@ -246,22 +255,23 @@ struct ScheduleListScreen: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
-                            .frame(width: 32, height: 32)
+                            .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("清除搜索")
                 }
                 Button("搜索") {
-                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    UIApplication.shared.endEditing()
                     triggerSearch(keyword)
                 }
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(C.barAccent)
+                    .frame(minHeight: 44)
                     .disabled(store.loading)
             }
             .padding(.horizontal, 14)
-            .frame(minHeight: 38)
+            .frame(minHeight: 44)
             .adaptiveSearchField()
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -284,6 +294,28 @@ struct ScheduleListScreen: View {
                     )
                 } else {
                     LazyVStack(spacing: 0) {
+                        if let err = store.error, !store.lastFailedWasNextPage {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.footnote)
+                                    .foregroundColor(C.dangerRed)
+                                Text(err)
+                                    .font(.footnote)
+                                    .foregroundColor(C.dangerRed)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button("重试") {
+                                    Task { await store.load(unit: app.unit, keyword: appliedKeyword) }
+                                }
+                                .font(.footnote.weight(.semibold))
+                                .foregroundColor(C.barAccent)
+                                .frame(minWidth: 44, minHeight: 44)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                            .background(C.dangerRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                        }
                         let indexedRows = store.indexedRows
                         ForEach(indexedRows) { entry in
                             let d = entry.raw
@@ -366,13 +398,21 @@ struct ScheduleListScreen: View {
         }
         .task(id: [app.unit, String(app.foregroundRefresh), String(app.dispatchRevision)]) {
             Task { await userDirectory.ensureLoaded() }
-            if app.dispatchRevision == ignoredDispatchRevision { return }
-            let key = "\(app.unit)|\(app.foregroundRefresh)|\(app.dispatchRevision)"
+            let contextKey = "\(app.unit)|\(app.foregroundRefresh)"
+            let key = "\(contextKey)|\(app.dispatchRevision)"
+            if app.dispatchRevision == ignoredDispatchRevision {
+                ignoredDispatchRevision = -1
+                if store.updatedAt != nil && store.error == nil && lastLoadedContextKey == contextKey {
+                    lastLoadedKey = key
+                    return
+                }
+            }
             if store.updatedAt != nil && store.error == nil && lastLoadedKey == key { return }
             await store.load(unit: app.unit, keyword: appliedKeyword)
             userDirectory.learn(from: store.rows)
             if !Task.isCancelled && store.error == nil {
                 lastLoadedKey = key
+                lastLoadedContextKey = contextKey
             }
         }
     }
@@ -426,12 +466,6 @@ struct ScheduleListScreen: View {
                             .foregroundStyle(C.text)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        if let overdueDays, overdueDays > 0 {
-                            StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
-                        }
-                        if let levelInfo {
-                            StatusPill(text: levelInfo.text, color: levelInfo.color)
-                        }
                         if !rowStatus.isEmpty {
                             StatusPill(text: rowStatus, color: statusColor)
                         }
@@ -439,6 +473,17 @@ struct ScheduleListScreen: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.tertiary)
                             .accessibilityHidden(true)
+                    }
+                    if levelInfo != nil || (overdueDays ?? 0) > 0 {
+                        HStack(spacing: 6) {
+                            if let levelInfo {
+                                StatusPill(text: levelInfo.text, color: levelInfo.color)
+                            }
+                            if let overdueDays, overdueDays > 0 {
+                                StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
+                            }
+                            Spacer(minLength: 0)
+                        }
                     }
                     Text(contents)
                         .font(.subheadline)
@@ -520,7 +565,7 @@ struct ScheduleListScreen: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(C.dangerRed.opacity(0.11), in: Capsule())
-                        .frame(minHeight: 34)
+                        .frame(minHeight: 44)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
@@ -537,7 +582,9 @@ struct ScheduleListScreen: View {
             if !rowID.isEmpty && deletingID == nil {
                 Button(role: .destructive) {
                     Haptics.selection()
-                    activeAlert = .confirmDelete(PendingDeleteRow(id: rowID, contents: contents))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        activeAlert = .confirmDelete(PendingDeleteRow(id: rowID, contents: contents))
+                    }
                 } label: {
                     Label("删除调度单", systemImage: "trash")
                 }

@@ -78,6 +78,8 @@ struct TaskRemarksDialog: View {
                             .contentShape(Rectangle())
                             .onTapGesture { handleBackdropTap() }
                         dialogBody
+                            .contentShape(Rectangle())
+                            .onTapGesture {}
                             .frame(maxWidth: 380)
                             .padding(.horizontal, 24)
                             .padding(.vertical, 16)
@@ -120,7 +122,7 @@ struct TaskRemarksDialog: View {
                     .focused($editorFocused)
                     .hideScrollBackground()
                     .tint(C.barAccent)
-                    .font(.system(size: 15))
+                    .font(.body)
                     .foregroundColor(C.text)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
@@ -128,7 +130,7 @@ struct TaskRemarksDialog: View {
                     .accessibilityLabel("任务备注")
                 if remarks.isEmpty {
                     Text("填写任务备注或未巡检说明…")
-                        .font(.system(size: 15))
+                        .font(.body)
                         .foregroundColor(C.sub.opacity(0.8))
                         .padding(.horizontal, 15)
                         .padding(.vertical, 16)

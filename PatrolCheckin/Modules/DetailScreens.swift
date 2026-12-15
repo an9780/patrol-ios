@@ -50,15 +50,20 @@ final class UserDirectoryCache: ObservableObject {
         if !forceRefresh && !cachedTreeUsers.isEmpty && !cachedTreeRows.isEmpty {
             return (cachedTreeUsers, cachedTreeRows)
         }
+        let generation = sessionGeneration
         let ns = DiskSWRCache.currentNamespace()
         if !forceRefresh,
            let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: "user_tree_rows", maxStaleTTL: 7 * 86400) {
+            try Task.checkCancellation()
+            guard sessionGeneration == generation else { throw CancellationError() }
             let parsed = await Task.detached(priority: .userInitiated) { () -> TreeParseResult in
                 let decoded = (try? JSONSerialization.jsonObject(with: hit.data)) ?? []
                 let rows = Net.objectRows(decoded) ?? []
                 let opts = FormOption.treeOptions(from: rows, users: true)
                 return TreeParseResult(options: opts, treeRows: rows)
             }.value
+            try Task.checkCancellation()
+            guard sessionGeneration == generation else { throw CancellationError() }
             if !parsed.options.isEmpty && !parsed.treeRows.isEmpty {
                 cachedTreeUsers = parsed.options
                 cachedTreeRows = parsed.treeRows
@@ -69,7 +74,6 @@ final class UserDirectoryCache: ObservableObject {
             let res = try await existing.value
             return (res.options, res.treeRows)
         }
-        let generation = sessionGeneration
         let task = Task<TreeParseResult, Error> {
             let raw = try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do")
             try Task.checkCancellation()
@@ -167,8 +171,10 @@ final class UserDirectoryCache: ObservableObject {
                 defaults.set(Date().timeIntervalSince1970, forKey: tsKey)
             }
         } catch {
-            lastFailureAt = Date()
-            // Silently ignore network errors; cached names and payload fields remain usable.
+            if !Task.isCancelled && !(error is CancellationError) && sessionGeneration == generation {
+                lastFailureAt = Date()
+            }
+            // Silently ignore network/cancel errors; cached names and payload fields remain usable.
         }
     }
 
@@ -725,18 +731,72 @@ struct WorkOrderFlowEntry: Identifiable {
     }
 }
 
+struct WorkOrderPreviewDoc: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+struct WorkOrderPendingDeletion: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+    let onConfirm: () -> Void
+}
+
+/// 挂载在 Form 外层的共享弹窗宿主状态，彻底避免 iOS 15 将 Section 上的 .sheet/.fullScreenCover/.alert 复制到每个 UITableViewCell。
+@MainActor
+final class WorkOrderMediaPresenter: ObservableObject {
+    @Published var previewDoc: WorkOrderPreviewDoc?
+    @Published var gallerySession: AttachmentGallerySession?
+    @Published var pendingDeletion: WorkOrderPendingDeletion?
+
+    var isPresentingMedia: Bool {
+        previewDoc != nil || gallerySession != nil
+    }
+}
+
+private struct WorkOrderMediaHostModifier: ViewModifier {
+    @ObservedObject var presenter: WorkOrderMediaPresenter
+
+    func body(content: Content) -> some View {
+        content
+            .environmentObject(presenter)
+            .background {
+                Color.clear.sheet(item: $presenter.previewDoc) { doc in
+                    DarkAdaptedQuickLookSheet(url: doc.url)
+                        .ignoresSafeArea()
+                }
+            }
+            .background {
+                Color.clear.transparentFullScreenCover(item: $presenter.gallerySession) { session in
+                    AttachmentGalleryViewer(items: session.items, initialIndex: session.initialIndex)
+                }
+            }
+            .background {
+                Color.clear.alert(item: $presenter.pendingDeletion) { item in
+                    Alert(
+                        title: Text(item.title),
+                        message: Text(item.message),
+                        primaryButton: .destructive(Text("删除"), action: item.onConfirm),
+                        secondaryButton: .cancel()
+                    )
+                }
+            }
+    }
+}
+
+extension View {
+    func workOrderMediaHost(_ presenter: WorkOrderMediaPresenter) -> some View {
+        modifier(WorkOrderMediaHostModifier(presenter: presenter))
+    }
+}
+
 struct WorkOrderFlowSection: View {
     let flow: [WorkOrderFlowEntry]
+    @EnvironmentObject private var mediaPresenter: WorkOrderMediaPresenter
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @State private var openingFile: String?
-    @State private var previewItem: PreviewDocumentItem?
-    @State private var gallerySession: AttachmentGallerySession?
     @State private var attachmentError: String?
-
-    private struct PreviewDocumentItem: Identifiable {
-        let id = UUID()
-        let url: URL
-    }
 
     private var allFlowImages: [RemoteAttachmentItem] {
         RemoteAttachmentItem.deduplicatedImages(from: flow.flatMap(\.imageItems))
@@ -745,88 +805,99 @@ struct WorkOrderFlowSection: View {
     var body: some View {
         let allImages = allFlowImages
         Section {
-            if flow.isEmpty {
-                Text("暂无流程记录").foregroundStyle(.secondary)
-                    .listRowBackground(C.surface)
-            } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(flow.enumerated()), id: \.element.id) { index, entry in
-                        let isLatest = index == flow.count - 1
-                        let stepImages = entry.imageItems
-                        let docFiles = entry.docFiles
-                        HStack(alignment: .top, spacing: 10) {
-                            VStack(spacing: 0) {
-                                Image(systemName: isLatest ? "circle.inset.filled" : "circle.fill")
-                                    .font(.system(size: isLatest ? 11 : 8))
-                                    .foregroundStyle(isLatest ? C.barAccent : C.sub.opacity(0.65))
-                                    .frame(width: 12, height: 18)
-                                    .accessibilityHidden(true)
-                                if !isLatest {
-                                    Rectangle()
-                                        .fill(C.line)
-                                        .frame(width: 1.5)
-                                        .frame(maxHeight: .infinity)
-                                }
-                            }
-                            .frame(width: 12)
-                            VStack(alignment: .leading, spacing: 6) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(entry.node.isEmpty ? "流程节点" : entry.node)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(C.text)
-                                    if !entry.record.isEmpty {
-                                        Text(entry.record)
-                                            .font(.subheadline)
-                                            .foregroundStyle(C.bodyText)
-                                            .textSelection(.enabled)
-                                    }
-                                    let resolvedUser = userDirectory.namesByID[entry.user] ?? (WorkOrderIssuerInfo.isReadableHumanName(entry.user) ? entry.user : "")
-                                    let metadata = [resolvedUser, WorkOrderIssuerInfo.cleanTimestamp(entry.time)].filter { !$0.isEmpty }.joined(separator: "  ")
-                                    if !metadata.isEmpty {
-                                        Text(metadata)
-                                            .font(.footnote.monospacedDigit())
-                                            .foregroundStyle(C.sub)
+            VStack(alignment: .leading, spacing: 8) {
+                if flow.isEmpty {
+                    Text("暂无流程记录").foregroundStyle(.secondary)
+                } else {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(flow.enumerated()), id: \.element.id) { index, entry in
+                            let isLatest = index == flow.count - 1
+                            let stepImages = entry.imageItems
+                            let docFiles = entry.docFiles
+                            HStack(alignment: .top, spacing: 10) {
+                                VStack(spacing: 0) {
+                                    Image(systemName: isLatest ? "circle.inset.filled" : "circle.fill")
+                                        .font(.system(size: isLatest ? 11 : 8))
+                                        .foregroundStyle(isLatest ? C.barAccent : C.sub.opacity(0.65))
+                                        .frame(width: 12, height: 18)
+                                        .accessibilityHidden(true)
+                                    if !isLatest {
+                                        Rectangle()
+                                            .fill(C.line)
+                                            .frame(width: 1.5)
+                                            .frame(maxHeight: .infinity)
                                     }
                                 }
-                                .accessibilityElement(children: .combine)
-                                if !stepImages.isEmpty {
-                                    AttachmentThumbnailGrid(
-                                        items: stepImages,
-                                        onTap: { tapped in
-                                            gallerySession = AttachmentGallerySession.make(items: allImages, tapped: tapped)
-                                                ?? AttachmentGallerySession(items: stepImages, initialIndex: 0)
+                                .frame(width: 12)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(entry.node.isEmpty ? "流程节点" : entry.node)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(C.text)
+                                        if !entry.record.isEmpty {
+                                            Text(entry.record)
+                                                .font(.subheadline)
+                                                .foregroundStyle(C.bodyText)
+                                                .textSelection(.enabled)
                                         }
-                                    )
-                                    .padding(.top, 2)
-                                }
-                                ForEach(docFiles) { file in
-                                    Button { Task { await openFlowFile(file) } } label: {
-                                        HStack(spacing: 6) {
-                                            Label(file.filename, systemImage: "paperclip")
-                                                .font(.footnote.weight(.medium))
-                                                .foregroundStyle(C.barAccent)
-                                            if openingFile == file.id { ProgressView().scaleEffect(0.8) }
+                                        let resolvedUser = userDirectory.namesByID[entry.user] ?? (WorkOrderIssuerInfo.isReadableHumanName(entry.user) ? entry.user : "")
+                                        let metadata = [resolvedUser, WorkOrderIssuerInfo.cleanTimestamp(entry.time)].filter { !$0.isEmpty }.joined(separator: "  ")
+                                        if !metadata.isEmpty {
+                                            Text(metadata)
+                                                .font(.footnote.monospacedDigit())
+                                                .foregroundStyle(C.sub)
                                         }
-                                        .frame(minHeight: 34, alignment: .leading)
-                                        .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.borderless)
+                                    .accessibilityElement(children: .combine)
+                                    if !stepImages.isEmpty {
+                                        AttachmentThumbnailGrid(
+                                            items: stepImages,
+                                            onTap: { tapped in
+                                                AttachmentMediaCache.shared.prewarmFullImage(for: tapped)
+                                                mediaPresenter.gallerySession = AttachmentGallerySession.make(items: allImages, tapped: tapped)
+                                                    ?? AttachmentGallerySession(items: [tapped], initialIndex: 0)
+                                            }
+                                        )
+                                        .padding(.top, 2)
+                                    }
+                                    ForEach(docFiles) { file in
+                                        Button { Task { await openFlowFile(file) } } label: {
+                                            HStack(spacing: 6) {
+                                                Label(file.filename, systemImage: "paperclip")
+                                                    .font(.footnote.weight(.medium))
+                                                    .foregroundStyle(C.barAccent)
+                                                if openingFile == file.id { ProgressView().scaleEffect(0.8) }
+                                            }
+                                            .frame(minHeight: 44, alignment: .leading)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
                                 }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.bottom, isLatest ? 2 : 12)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.bottom, isLatest ? 2 : 12)
-                        }
-                        if !isLatest {
-                            Divider().padding(.leading, 22).padding(.bottom, 10)
+                            if !isLatest {
+                                Divider().padding(.leading, 22).padding(.bottom, 10)
+                            }
                         }
                     }
+                    .padding(.vertical, 4)
                 }
-                .padding(.vertical, 4)
-                .listRowBackground(C.surface)
+                if let attachmentError {
+                    Text(attachmentError).font(.footnote).foregroundColor(C.dangerRed)
+                }
             }
-            if let attachmentError {
-                Text(attachmentError).font(.footnote).foregroundColor(C.dangerRed)
-                    .listRowBackground(C.surface)
+            .listRowBackground(C.surface)
+            .task(id: allImages.map(\.id)) {
+                if !allImages.isEmpty {
+                    AttachmentMediaCache.shared.prefetchImages(allImages, limit: 3)
+                }
+            }
+            .onDisappear {
+                if !mediaPresenter.isPresentingMedia && !allImages.isEmpty {
+                    AttachmentMediaCache.shared.cancelGalleryPrefetches(for: allImages)
+                }
             }
         } header: {
             HStack {
@@ -835,48 +906,31 @@ struct WorkOrderFlowSection: View {
                 if allImages.count >= 2 {
                     Button {
                         Haptics.selection()
-                        gallerySession = AttachmentGallerySession(items: allImages, initialIndex: 0)
+                        if let first = allImages.first {
+                            AttachmentMediaCache.shared.prewarmFullImage(for: first)
+                        }
+                        mediaPresenter.gallerySession = AttachmentGallerySession(items: allImages, initialIndex: 0)
                     } label: {
                         Text("共 \(allImages.count) 张图")
                             .font(.caption.weight(.medium))
                             .foregroundColor(C.barAccent)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
                             .background(C.barAccent.opacity(0.12), in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .textCase(nil)
                 }
             }
-        }
-        .task(id: allImages.map(\.id)) {
-            if !allImages.isEmpty {
-                AttachmentMediaCache.shared.prefetchImages(allImages, limit: 9)
-            }
-        }
-        .onDisappear {
-            if !allImages.isEmpty {
-                AttachmentMediaCache.shared.cancelGalleryPrefetches(for: allImages)
-            }
-        }
-        .background {
-            Color.clear
-                .sheet(item: $previewItem) { doc in
-                    DarkAdaptedQuickLookSheet(url: doc.url)
-                        .ignoresSafeArea()
-                }
-        }
-        .background {
-            Color.clear
-                .transparentFullScreenCover(item: $gallerySession) { session in
-                    AttachmentGalleryViewer(items: session.items, initialIndex: session.initialIndex)
-                }
         }
     }
 
     private func openFlowFile(_ file: FlowFileItem) async {
         let item = RemoteAttachmentItem(source: .taskMaterial(path: file.filepath), filename: file.filename)
         if item.isImage {
-            gallerySession = AttachmentGallerySession.make(items: allFlowImages, tapped: item)
+            AttachmentMediaCache.shared.prewarmFullImage(for: item)
+            mediaPresenter.gallerySession = AttachmentGallerySession.make(items: allFlowImages, tapped: item)
                 ?? AttachmentGallerySession(items: [item], initialIndex: 0)
             return
         }
@@ -886,7 +940,7 @@ struct WorkOrderFlowSection: View {
                 attachmentError = "当前设备暂不支持直接预览该格式附件"
                 return
             }
-            previewItem = PreviewDocumentItem(url: cached)
+            mediaPresenter.previewDoc = WorkOrderPreviewDoc(url: cached)
             return
         }
         guard openingFile == nil else { return }
@@ -900,7 +954,7 @@ struct WorkOrderFlowSection: View {
                 attachmentError = "当前设备暂不支持直接预览该格式附件"
                 return
             }
-            previewItem = PreviewDocumentItem(url: url)
+            mediaPresenter.previewDoc = WorkOrderPreviewDoc(url: url)
         } catch {
             if !Task.isCancelled && !(error is CancellationError) {
                 attachmentError = error.localizedDescription
@@ -913,6 +967,7 @@ struct HistoryDetailScreen: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var app: AppState
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
+    @StateObject private var mediaPresenter = WorkOrderMediaPresenter()
     let record: [String: Any]
     let abnormal: Bool
     @State private var detail: [String: Any] = [:]
@@ -988,6 +1043,8 @@ struct HistoryDetailScreen: View {
         let durationText = finish.isEmpty ? "" : WorkOrderIssuerInfo.elapsedDurationText(from: issuerInfo.time, to: finish)
         let scheduleTag: (text: String, color: Color)? = {
             guard !plannedDue.isEmpty else { return nil }
+            let isClosedOrDone = (status == "1" || status == "3" || status == "4")
+            if isClosedOrDone && finish.isEmpty { return nil }
             let refDate = WorkOrderIssuerInfo.parseFlexibleDate(finish) ?? Date()
             guard let diff = WorkOrderIssuerInfo.overdueDays(deadlineRaw: plannedDue, comparedTo: refDate) else { return nil }
             if diff > 0 { return ("逾期 \(diff) 天", C.dangerRed) }
@@ -1106,6 +1163,7 @@ struct HistoryDetailScreen: View {
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
+        .workOrderMediaHost(mediaPresenter)
         .task(id: recordID) {
             Task { await userDirectory.ensureLoaded() }
             if hasLoaded && loadedRecordID == recordID && error == nil { return }

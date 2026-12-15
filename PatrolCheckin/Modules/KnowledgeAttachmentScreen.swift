@@ -16,6 +16,7 @@ struct KnowledgeAttachmentScreen: View {
     @State private var updatedAt = ""
     @State private var loading = true
     @State private var hasLoaded = false
+    @State private var loadedFromCache = false
     @State private var showingOfflineCache = false
     @State private var downloadingPath: String?
     @State private var cachingAll = false
@@ -89,6 +90,11 @@ struct KnowledgeAttachmentScreen: View {
                             fileCount: attachments.count
                         )
                         isFavorite = KnowledgeOfflineCache.toggleFavorite(doc)
+                        if isFavorite {
+                            for att in attachments {
+                                AttachmentMediaCache.shared.pinKey(remoteItem(for: att).cacheKey)
+                            }
+                        }
                         showOfflineToast(isFavorite ? "已收藏此操作规程并开启防淘汰保护" : "已取消离线收藏")
                     } label: {
                         Image(systemName: isFavorite ? "star.fill" : "star")
@@ -104,6 +110,24 @@ struct KnowledgeAttachmentScreen: View {
                 ) : nil,
                 back: { dismiss() }
             )
+            if let downloadError = downloadError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundColor(C.dangerRed)
+                    Text(downloadError)
+                        .font(.footnote)
+                        .foregroundColor(C.dangerRed)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("关闭") { self.downloadError = nil }
+                        .font(.footnote.weight(.medium))
+                        .foregroundColor(C.sub)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 2)
+                .background(C.dangerRed.opacity(0.09))
+            }
             Group {
                 if loading && !hasLoaded && attachments.isEmpty {
                     ProgressView("正在读取文档详情…")
@@ -141,6 +165,7 @@ struct KnowledgeAttachmentScreen: View {
                                     Button("重试") { Task { await load(quiet: true) } }
                                         .font(.footnote.weight(.medium))
                                         .foregroundColor(C.barAccent)
+                                        .frame(minWidth: 44, minHeight: 44)
                                 }
                             }
                             .listRowBackground(C.surface)
@@ -162,25 +187,15 @@ struct KnowledgeAttachmentScreen: View {
                             }
                             .listRowBackground(C.surface)
                         }
-                        if let downloadError = downloadError {
-                            Section {
-                                HStack(spacing: 8) {
-                                    Text(downloadError).font(.footnote).foregroundColor(C.dangerRed)
-                                    Spacer()
-                                    Button("关闭") { self.downloadError = nil }
-                                        .font(.footnote)
-                                        .foregroundColor(C.sub)
-                                }
-                            }
-                            .listRowBackground(C.surface)
-                        }
                         if !imageItems.isEmpty {
                             Section("图片附件（\(imageItems.count)）") {
                                 AttachmentThumbnailGrid(
                                     items: imageItems,
                                     onTap: { tapped in
+                                        AttachmentMediaCache.shared.prewarmFullImage(for: tapped)
+                                        let fallbackIdx = imageItems.firstIndex(where: { $0.id == tapped.id }) ?? 0
                                         gallerySession = AttachmentGallerySession.make(items: imageItems, tapped: tapped)
-                                            ?? AttachmentGallerySession(items: imageItems, initialIndex: 0)
+                                            ?? AttachmentGallerySession(items: imageItems, initialIndex: fallbackIdx)
                                     }
                                 )
                                 .padding(.vertical, 4)
@@ -258,7 +273,10 @@ struct KnowledgeAttachmentScreen: View {
                     .hideScrollBackground()
                     .background(C.bg)
                     .softScrollEdges(.vertical)
-                    .refreshable { await load(quiet: hasLoaded) }
+                    .refreshable {
+                        let task = Task { await load(quiet: hasLoaded) }
+                        await task.value
+                    }
                 }
             }
         }
@@ -302,6 +320,7 @@ struct KnowledgeAttachmentScreen: View {
                 version = cached.version
                 updatedAt = cached.updatedAt
                 attachments = cached.attachments
+                loadedFromCache = true
             }
         }
         .onDisappear {
@@ -323,11 +342,13 @@ struct KnowledgeAttachmentScreen: View {
                         version = cached.version
                         updatedAt = cached.updatedAt
                         attachments = cached.attachments
+                        loadedFromCache = true
                     } else {
                         summary = initialSummary
                         version = initialVersion
                         updatedAt = initialUpdatedAt
                         attachments = []
+                        loadedFromCache = false
                     }
                 }
                 error = nil
@@ -453,6 +474,7 @@ struct KnowledgeAttachmentScreen: View {
                 .init(summary: parsedSummary, version: parsedVersion, updatedAt: parsedUpdated, attachments: parsedFiles),
                 forDocId: documentID
             )
+            loadedFromCache = false
             hasLoaded = true
         } catch {
             if loadRequestID == reqID && !Task.isCancelled && !(error is CancellationError) {
@@ -461,8 +483,9 @@ struct KnowledgeAttachmentScreen: View {
                     version = cached.version
                     updatedAt = cached.updatedAt
                     attachments = cached.attachments
+                    loadedFromCache = true
                 }
-                showingOfflineCache = !attachments.isEmpty || !summary.isEmpty
+                showingOfflineCache = loadedFromCache && (!attachments.isEmpty || !summary.isEmpty)
                 self.error = error.localizedDescription
             }
         }

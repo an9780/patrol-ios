@@ -82,7 +82,7 @@ final class ProcessSectionStore {
 
     private let freshTTL: TimeInterval = 30 * 60
     private let maxStaleTTL: TimeInterval = 7 * 86400
-    private var inFlight: [String: Task<[ProcessSectionItem], Error>] = [:]
+    private var inFlight: [String: (token: UUID, task: Task<[ProcessSectionItem], Error>)] = [:]
     private var generation: UInt64 = 0
 
     private init() {}
@@ -121,23 +121,22 @@ final class ProcessSectionStore {
             return hit.value
         }
         let flightKey = "\(ns)|\(unitId)"
-        if let existing = inFlight[flightKey] {
-            return try await existing.value
+        if forceRefresh, let stale = inFlight.removeValue(forKey: flightKey) {
+            stale.task.cancel()
+        } else if let existing = inFlight[flightKey] {
+            return try await existing.task.value
         }
         let gen = generation
+        let taskToken = UUID()
         let task = Task<[ProcessSectionItem], Error> {
-            var collected: [ProcessSectionItem] = []
-            var seenCodes = Set<String>()
-            var seenIDs = Set<String>()
             let pageSize = 100
-            var page = 1
-            while page <= 5 {
+            func fetchPage(_ page: Int) async throws -> (items: [ProcessSectionItem], rawCount: Int, total: Int) {
                 let raw = try await Net.shared.query(
                     "SIPAIIS_DataCenter/work/processSection/getlist.do",
                     ["unitId": unitId, "page": String(page), "rows": String(pageSize)]
                 )
                 try Task.checkCancellation()
-                let decoded = try await Task.detached(priority: .userInitiated) { () throws -> (items: [ProcessSectionItem], rawCount: Int, total: Int) in
+                return try await Task.detached(priority: .userInitiated) { () throws -> (items: [ProcessSectionItem], rawCount: Int, total: Int) in
                     let root = Net.dict(raw)
                     let records = root["rows"] ?? Net.dict(root["result"])["rows"] ?? root["result"] ?? raw
                     guard let rows = Net.objectRows(records) else {
@@ -158,20 +157,43 @@ final class ProcessSectionStore {
                     }
                     return (pageItems, rows.count, total)
                 }.value
-                for item in decoded.items {
-                    if seenCodes.insert(item.code).inserted || seenIDs.insert(item.id).inserted {
+            }
+
+            let first = try await fetchPage(1)
+            var orderedPages: [Int: [ProcessSectionItem]] = [1: first.items]
+            if first.rawCount >= pageSize && first.total > pageSize {
+                let totalPages = min(5, max(1, (first.total + pageSize - 1) / pageSize))
+                if totalPages >= 2 {
+                    try await withThrowingTaskGroup(of: (Int, [ProcessSectionItem]).self) { group in
+                        for p in 2...totalPages {
+                            group.addTask {
+                                let res = try await fetchPage(p)
+                                return (p, res.items)
+                            }
+                        }
+                        for try await (p, items) in group {
+                            orderedPages[p] = items
+                        }
+                    }
+                }
+            }
+            var collected: [ProcessSectionItem] = []
+            var seenCodes = Set<String>()
+            var seenIDs = Set<String>()
+            for p in orderedPages.keys.sorted() {
+                for item in orderedPages[p] ?? [] {
+                    let isNewCode = seenCodes.insert(item.code).inserted
+                    let isNewID = seenIDs.insert(item.id).inserted
+                    if isNewCode && isNewID {
                         collected.append(item)
                     }
                 }
-                let hasMorePages = decoded.rawCount >= pageSize && (decoded.total == 0 || page * pageSize < decoded.total)
-                if !hasMorePages { break }
-                page += 1
             }
             return collected
         }
-        inFlight[flightKey] = task
+        inFlight[flightKey] = (token: taskToken, task: task)
         defer {
-            if generation == gen {
+            if generation == gen && inFlight[flightKey]?.token == taskToken {
                 inFlight.removeValue(forKey: flightKey)
             }
         }
@@ -184,7 +206,7 @@ final class ProcessSectionStore {
 
     func clear() {
         generation &+= 1
-        for t in inFlight.values { t.cancel() }
+        for entry in inFlight.values { entry.task.cancel() }
         inFlight.removeAll()
     }
 }
@@ -333,6 +355,32 @@ struct ProductionMonitoringScreen: View {
         }
     }
 
+    private static var chartCurveSymbol: String {
+        if #available(iOS 16.0, *) { return "chart.xyaxis.line" }
+        return "chart.line.uptrend.xyaxis"
+    }
+
+    private var selectedSectionTitle: String {
+        if sections.isEmpty { return "工艺段" }
+        if sectionCode.isEmpty { return "请选择工艺段" }
+        return sections.first(where: { $0.id == sectionCode })?.name ?? "工艺段"
+    }
+
+    private var selectedSignalTitle: String {
+        switch signal {
+        case "AI": return "模拟量输入 (AI)"
+        case "DI": return "开关量输入 (DI)"
+        case "AO": return "模拟量输出 (AO)"
+        case "DO": return "开关量输出 (DO)"
+        default: return "全部信号"
+        }
+    }
+
+    private var selectedGroupTitle: String {
+        if groups.isEmpty { return "暂无监视范围" }
+        return groups.first(where: { $0.id == group })?.name ?? groups.first?.name ?? "监视范围"
+    }
+
     private var singlePlantBody: some View {
         VStack(spacing: 0) {
             BlueHeader(
@@ -407,7 +455,7 @@ struct ProductionMonitoringScreen: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
-                                .frame(width: 34, height: 34)
+                                .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -415,8 +463,8 @@ struct ProductionMonitoringScreen: View {
                     }
                 }
                 .padding(.leading, 12)
-                .padding(.trailing, searchText.isEmpty ? 12 : 4)
-                .frame(minHeight: 38)
+                .padding(.trailing, searchText.isEmpty ? 12 : 0)
+                .frame(minHeight: 44)
                 .adaptiveSearchField()
 
                 Button {
@@ -432,9 +480,10 @@ struct ProductionMonitoringScreen: View {
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     .foregroundStyle(C.barAccent)
-                    .padding(.horizontal, 11)
-                    .frame(minHeight: 38)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
                     .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                 .accessibilityLabel("数据异常报告")
@@ -489,27 +538,47 @@ struct ProductionMonitoringScreen: View {
             let unitKey = app.unit
             guard !app.isAggregateUnit, !unitKey.isEmpty else { return }
             if lastLoadedUnit == unitKey && loadedGroupsUnit == unitKey { return }
+            let unitChanged = (lastLoadedUnit != unitKey)
             lastLoadedUnit = unitKey
-            searchText = ""
-            lastLoadedAllFilter = nil
-            lastLoadedCentralKey = ""
-            loadedCentralGroupKey = ""
+            if unitChanged {
+                searchText = ""
+                lastLoadedAllFilter = nil
+                lastLoadedCentralKey = ""
+                loadedCentralGroupKey = ""
+                loadedSectionsUnit = ""
+            }
             loadedGroupsUnit = ""
-            loadedSectionsUnit = ""
             let ns = DiskSWRCache.currentNamespace()
             let rememberedGroup = MonitoringSelectionStore.savedGroup(for: unitKey, userID: Net.shared.userid)
+            let rememberedSection = MonitoringSelectionStore.savedSection(for: unitKey, userID: Net.shared.userid)
+
+            // 并行读取集控分组磁盘缓存与工艺段磁盘缓存，彻底消除冷启动「正在读取工艺段…」卡顿
+            let needGroupDisk = (groupCache[unitKey] ?? []).isEmpty
+                && DiskSWRCache.shared.peekMemory([FormOption].self, namespace: ns, key: "scada_groups|\(unitKey)", freshTTL: 30 * 60) == nil
+            let needSectionDisk = (unitChanged || !sectionsLoaded)
+                && ProcessSectionStore.shared.peekCached(unitId: unitKey) == nil
+            async let diskGroupHit: DiskSWRCache.EntryResult<[FormOption]>? = needGroupDisk
+                ? DiskSWRCache.shared.load([FormOption].self, namespace: ns, key: "scada_groups|\(unitKey)", freshTTL: 30 * 60)
+                : nil
+            async let diskSectionHit: DiskSWRCache.EntryResult<[ProcessSectionItem]>? = needSectionDisk
+                ? ProcessSectionStore.shared.loadCached(unitId: unitKey)
+                : nil
+
             var hydratedGroups = groupCache[unitKey] ?? []
             var groupsAreFresh = false
             if hydratedGroups.isEmpty {
                 if let memHit = DiskSWRCache.shared.peekMemory([FormOption].self, namespace: ns, key: "scada_groups|\(unitKey)", freshTTL: 30 * 60) {
                     hydratedGroups = memHit.value
                     groupsAreFresh = memHit.isFresh
-                } else if let diskHit = await DiskSWRCache.shared.load([FormOption].self, namespace: ns, key: "scada_groups|\(unitKey)", freshTTL: 30 * 60) {
+                } else if let diskHit = await diskGroupHit {
                     guard app.unit == unitKey else { return }
                     hydratedGroups = diskHit.value
                     groupsAreFresh = diskHit.isFresh
                 }
             }
+            let resolvedSectionHit = ProcessSectionStore.shared.peekCached(unitId: unitKey) ?? (await diskSectionHit)
+            guard app.unit == unitKey else { return }
+
             if !hydratedGroups.isEmpty {
                 groupCache[unitKey] = hydratedGroups
                 groups = hydratedGroups
@@ -538,24 +607,26 @@ struct ProductionMonitoringScreen: View {
                 centralPoints = []
                 centralLoading = true
             }
-            let rememberedSection = MonitoringSelectionStore.savedSection(for: unitKey, userID: Net.shared.userid)
-            sectionCode = rememberedSection
-            if let secHit = ProcessSectionStore.shared.peekCached(unitId: unitKey), !secHit.value.isEmpty {
-                sections = secHit.value.map(\.optionByCode)
-                sectionsLoaded = true
-                loadedSectionsUnit = unitKey
-                if !rememberedSection.isEmpty,
-                   let ptHit = DiskSWRCache.shared.peekMemory(AllPointsPageCache.self, namespace: ns, key: "scada_all|\(unitKey)|\(rememberedSection)|\(signal)", freshTTL: 30) {
-                    points = ptHit.value.points
-                    more = ptHit.value.more
-                    page = ptHit.value.points.isEmpty ? 0 : 1
-                } else {
+
+            if unitChanged || !sectionsLoaded {
+                sectionCode = rememberedSection
+                if let secHit = resolvedSectionHit, !secHit.value.isEmpty {
+                    sections = secHit.value.map(\.optionByCode)
+                    sectionsLoaded = true
+                    loadedSectionsUnit = unitKey
+                    if !rememberedSection.isEmpty,
+                       let ptHit = DiskSWRCache.shared.peekMemory(AllPointsPageCache.self, namespace: ns, key: "scada_all|\(unitKey)|\(rememberedSection)|\(signal)", freshTTL: 30) {
+                        points = ptHit.value.points
+                        more = ptHit.value.more
+                        page = ptHit.value.points.isEmpty ? 0 : 1
+                    } else if unitChanged {
+                        points = []
+                    }
+                } else if unitChanged {
                     points = []
+                    sections = []
+                    sectionsLoaded = false
                 }
-            } else {
-                points = []
-                sections = []
-                sectionsLoaded = false
             }
             // 仅负责加载集控分组（工艺段由 allPointsMonitoring 的唯一 .task 负责，杜绝重复请求与自取消）
             if !groupsAreFresh {
@@ -583,9 +654,9 @@ struct ProductionMonitoringScreen: View {
                 intervalSeconds: 30
             ) {
                 if tab == 0 && !centralLoading {
-                    await loadGroupPoints(quiet: true)
+                    await loadGroupPoints(quiet: true, silentError: true)
                 } else if tab == 1 && !loading {
-                    await load(page: 1, quiet: true)
+                    await load(page: 1, quiet: true, silentError: true)
                 }
             }
         )
@@ -595,36 +666,92 @@ struct ProductionMonitoringScreen: View {
     }
 
     private func allPointsMonitoring(alerts allAlerts: [SCADALimitAlarmBanner.AlertItem]) -> some View {
-        VStack(spacing: 0) {
+        let showSectionGrid = sectionsLoaded && sectionError == nil && sectionCode.isEmpty && !sections.isEmpty
+        return VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Picker("工艺段", selection: $sectionCode) {
-                    Text(sections.isEmpty ? "工艺段" : (sectionCode.isEmpty ? "请选择工艺段" : "返回选择工艺段")).tag("")
-                    ForEach(sections) { section in Text(section.name).tag(section.id) }
+                Menu {
+                    Button {
+                        if !sectionCode.isEmpty {
+                            Haptics.selection()
+                            sectionCode = ""
+                        }
+                    } label: {
+                        let resetTitle = sections.isEmpty ? "工艺段" : (sectionCode.isEmpty ? "请选择工艺段" : "返回选择工艺段")
+                        if sectionCode.isEmpty { Label(resetTitle, systemImage: "checkmark") }
+                        else { Text(resetTitle) }
+                    }
+                    ForEach(sections) { section in
+                        Button {
+                            if sectionCode != section.id {
+                                Haptics.selection()
+                                sectionCode = section.id
+                            }
+                        } label: {
+                            if sectionCode == section.id { Label(section.name, systemImage: "checkmark") }
+                            else { Text(section.name) }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(selectedSectionTitle)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 2)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .foregroundStyle(sectionsLoaded ? C.text : .secondary)
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+                    .contentShape(Capsule())
                 }
-                .pickerStyle(.menu)
-                .labelsHidden()
                 .accessibilityLabel("工艺段")
-                .frame(maxWidth: .infinity, minHeight: 38)
-                .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+                .accessibilityValue(selectedSectionTitle)
                 .onChange(of: sectionCode) { newCode in
                     guard sectionsLoaded && loadedSectionsUnit == app.unit else { return }
-                    Haptics.selection()
                     MonitoringSelectionStore.saveSection(newCode, for: app.unit, userID: Net.shared.userid)
                 }
 
-                Picker("信号类型", selection: $signal) {
-                    Text("全部信号").tag("")
-                    Text("模拟量输入 (AI)").tag("AI")
-                    Text("开关量输入 (DI)").tag("DI")
-                    Text("模拟量输出 (AO)").tag("AO")
-                    Text("开关量输出 (DO)").tag("DO")
+                Menu {
+                    ForEach([
+                        ("", "全部信号"),
+                        ("AI", "模拟量输入 (AI)"),
+                        ("DI", "开关量输入 (DI)"),
+                        ("AO", "模拟量输出 (AO)"),
+                        ("DO", "开关量输出 (DO)")
+                    ], id: \.0) { code, title in
+                        Button {
+                            if signal != code {
+                                Haptics.selection()
+                                signal = code
+                            }
+                        } label: {
+                            if signal == code { Label(title, systemImage: "checkmark") }
+                            else { Text(title) }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(selectedSignalTitle)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 2)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .foregroundStyle(sectionsLoaded ? C.text : .secondary)
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+                    .contentShape(Capsule())
                 }
-                .pickerStyle(.menu)
-                .labelsHidden()
                 .accessibilityLabel("信号类型")
-                .frame(maxWidth: .infinity, minHeight: 38)
-                .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
-                .onChange(of: signal) { _ in Haptics.selection() }
+                .accessibilityValue(selectedSignalTitle)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
@@ -639,37 +766,8 @@ struct ProductionMonitoringScreen: View {
                 .padding(.bottom, 8)
             }
 
-            List {
-                if !sectionsLoaded && sectionError == nil && sectionCode.isEmpty && points.isEmpty {
-                    HStack {
-                        Spacer()
-                        ProgressView("正在读取工艺段…")
-                            .font(.footnote)
-                        Spacer()
-                    }
-                    .padding(.vertical, 24)
-                    .listRowBackground(C.bg)
-                    .listRowSeparator(.hidden)
-                }
-                if let sectionError = sectionError {
-                    EmptyHint(
-                        text: sectionError,
-                        isError: true,
-                        actionTitle: "重试读取工艺段",
-                        action: { Task { await loadSections() } }
-                    )
-                    .listRowBackground(C.bg)
-                    .listRowSeparator(.hidden)
-                } else if let error = error, points.isEmpty {
-                    EmptyHint(
-                        text: error,
-                        isError: true,
-                        actionTitle: "重试",
-                        action: { Task { await load(page: 1) } }
-                    )
-                    .listRowBackground(C.bg)
-                    .listRowSeparator(.hidden)
-                } else if sectionsLoaded && sectionCode.isEmpty && !sections.isEmpty {
+            if showSectionGrid {
+                ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("请选择工艺段查看测点")
                             .font(.subheadline.weight(.medium))
@@ -699,7 +797,7 @@ struct ProductionMonitoringScreen: View {
                                             .foregroundStyle(C.text)
                                             .lineLimit(2)
                                             .multilineTextAlignment(.center)
-                                            .frame(maxWidth: .infinity, minHeight: 40, maxHeight: .infinity)
+                                            .frame(maxWidth: .infinity, minHeight: 44, maxHeight: .infinity)
                                             .padding(.horizontal, 8)
                                             .padding(.vertical, 6)
                                             .background(C.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -707,73 +805,124 @@ struct ProductionMonitoringScreen: View {
                                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                                                     .strokeBorder(C.cardHairline, lineWidth: 0.7)
                                             )
+                                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                     }
                                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                                 }
                             }
                         }
                     }
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .listRowBackground(C.bg)
-                    .listRowSeparator(.hidden)
-                } else if sectionsLoaded && filteredAllPoints.isEmpty && !loading {
-                    EmptyHint(
-                        text: searchText.isEmpty ? "暂无测点" : "未找到匹配「\(searchText)」的测点",
-                        systemImage: "waveform.path.ecg",
-                        actionTitle: searchText.isEmpty ? nil : "清除筛选",
-                        action: searchText.isEmpty ? nil : { searchText = "" }
-                    )
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 24)
-                    .listRowBackground(C.bg)
-                    .listRowSeparator(.hidden)
                 }
-                if let error, !points.isEmpty, !lastFailedWasNextPage {
-                    Text(error).foregroundColor(C.dangerRed).font(.footnote)
+                .background(C.bg)
+                .softScrollEdges(.vertical)
+                .refreshable {
+                    await loadSections(quiet: sectionsLoaded, forceRefresh: true)
+                }
+            } else {
+                List {
+                    if !sectionsLoaded && sectionError == nil && sectionCode.isEmpty && points.isEmpty {
+                        HStack {
+                            Spacer()
+                            ProgressView("正在读取工艺段…")
+                                .font(.footnote)
+                            Spacer()
+                        }
+                        .padding(.vertical, 24)
                         .listRowBackground(C.bg)
                         .listRowSeparator(.hidden)
-                }
-                ForEach(filteredAllPoints) { point in
-                    readingLink(point)
-                        .onAppear {
-                            if searchText.isEmpty && more && !loading && error == nil && point.id == points.last?.id {
-                                Task { await load(page: page + 1) }
-                            }
-                        }
-                }
-                if !sectionCode.isEmpty {
-                    ListPaginationFooter(
-                        loadingMore: loading && !points.isEmpty,
-                        hasMore: more,
-                        error: lastFailedWasNextPage ? error : nil,
-                        count: filteredAllPoints.count,
-                        itemUnit: "个测点",
-                        onLoadMore: { Task { await load(page: page + 1) } }
-                    )
-                    .listRowBackground(C.bg)
-                    .listRowSeparator(.hidden)
-                }
-                if loading && points.isEmpty && !sectionCode.isEmpty {
-                    HStack {
-                        Spacer()
-                        ProgressView("正在读取测点…")
-                            .font(.footnote)
-                        Spacer()
                     }
-                    .padding(.vertical, 20)
-                    .listRowBackground(C.bg)
-                    .listRowSeparator(.hidden)
+                    if let sectionError = sectionError {
+                        EmptyHint(
+                            text: sectionError,
+                            isError: true,
+                            actionTitle: "重试读取工艺段",
+                            action: { Task { await loadSections(forceRefresh: true) } }
+                        )
+                        .listRowBackground(C.bg)
+                        .listRowSeparator(.hidden)
+                    } else if let error = error, points.isEmpty {
+                        EmptyHint(
+                            text: error,
+                            isError: true,
+                            actionTitle: "重试",
+                            action: { Task { await load(page: 1) } }
+                        )
+                        .listRowBackground(C.bg)
+                        .listRowSeparator(.hidden)
+                    } else if sectionsLoaded && filteredAllPoints.isEmpty && !loading {
+                        EmptyHint(
+                            text: searchText.isEmpty ? "暂无测点" : "未找到匹配「\(searchText)」的测点",
+                            systemImage: "waveform.path.ecg",
+                            actionTitle: searchText.isEmpty ? nil : "清除筛选",
+                            action: searchText.isEmpty ? nil : { searchText = "" }
+                        )
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                        .listRowBackground(C.bg)
+                        .listRowSeparator(.hidden)
+                    }
+                    if let error, !points.isEmpty, !lastFailedWasNextPage {
+                        HStack(spacing: 8) {
+                            Text(error)
+                                .foregroundColor(C.dangerRed)
+                                .font(.footnote)
+                                .lineLimit(2)
+                            Spacer(minLength: 4)
+                            Button("重试") {
+                                Task { await load(page: 1, quiet: true) }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(C.barAccent)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .listRowBackground(C.bg)
+                        .listRowSeparator(.hidden)
+                    }
+                    ForEach(filteredAllPoints) { point in
+                        readingLink(point)
+                            .onAppear {
+                                if searchText.isEmpty && more && !loading && error == nil && point.id == points.last?.id {
+                                    Task { await load(page: page + 1) }
+                                }
+                            }
+                    }
+                    if !sectionCode.isEmpty {
+                        ListPaginationFooter(
+                            loadingMore: loading && !points.isEmpty,
+                            hasMore: more,
+                            error: lastFailedWasNextPage ? error : nil,
+                            count: filteredAllPoints.count,
+                            itemUnit: "个测点",
+                            onLoadMore: { Task { await load(page: page + 1) } }
+                        )
+                        .listRowBackground(C.bg)
+                        .listRowSeparator(.hidden)
+                    }
+                    if loading && points.isEmpty && !sectionCode.isEmpty {
+                        HStack {
+                            Spacer()
+                            ProgressView("正在读取测点…")
+                                .font(.footnote)
+                            Spacer()
+                        }
+                        .padding(.vertical, 20)
+                        .listRowBackground(C.bg)
+                        .listRowSeparator(.hidden)
+                    }
                 }
-            }
-            .listStyle(.plain)
-            .hideScrollBackground()
-            .background(C.bg)
-            .softScrollEdges(.vertical)
-            .refreshable {
-                if sectionCode.isEmpty || !sectionsLoaded {
-                    await loadSections(quiet: sectionsLoaded, forceRefresh: true)
-                } else {
-                    await load(page: 1, quiet: !points.isEmpty)
+                .listStyle(.plain)
+                .hideScrollBackground()
+                .background(C.bg)
+                .softScrollEdges(.vertical)
+                .refreshable {
+                    if sectionCode.isEmpty || !sectionsLoaded {
+                        await loadSections(quiet: sectionsLoaded, forceRefresh: true)
+                    } else {
+                        await load(page: 1, quiet: !points.isEmpty)
+                    }
                 }
             }
         }
@@ -812,13 +961,41 @@ struct ProductionMonitoringScreen: View {
 
     private func centralMonitoring(alerts centralAlerts: [SCADALimitAlarmBanner.AlertItem]) -> some View {
         VStack(spacing: 0) {
-            Picker("监视范围", selection: $group) {
-                if groups.isEmpty { Text("暂无监视范围").tag("") }
-                ForEach(groups) { item in Text(item.name).tag(item.id) }
+            Menu {
+                if groups.isEmpty {
+                    Text("暂无监视范围")
+                } else {
+                    ForEach(groups) { item in
+                        Button {
+                            if group != item.id {
+                                Haptics.selection()
+                                group = item.id
+                            }
+                        } label: {
+                            if group == item.id { Label(item.name, systemImage: "checkmark") }
+                            else { Text(item.name) }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(selectedGroupTitle)
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .foregroundStyle(groups.isEmpty ? .secondary : C.text)
+                .padding(.horizontal, 14)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+                .contentShape(Capsule())
             }
-            .pickerStyle(.menu)
-            .frame(maxWidth: .infinity, minHeight: 38)
-            .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+            .accessibilityLabel("监视范围")
+            .accessibilityValue(selectedGroupTitle)
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
             .disabled(groups.isEmpty)
@@ -848,7 +1025,7 @@ struct ProductionMonitoringScreen: View {
                     .listRowBackground(C.bg)
                     .listRowSeparator(.hidden)
                 }
-                if let error = centralError {
+                if let error = centralError, centralPoints.isEmpty {
                     EmptyHint(
                         text: error,
                         isError: true,
@@ -869,6 +1046,24 @@ struct ProductionMonitoringScreen: View {
                         actionTitle: searchText.isEmpty ? nil : "清除筛选",
                         action: searchText.isEmpty ? nil : { searchText = "" }
                     )
+                    .listRowBackground(C.bg)
+                    .listRowSeparator(.hidden)
+                }
+                if let error = centralError, !centralPoints.isEmpty {
+                    HStack(spacing: 8) {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundColor(C.dangerRed)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button("重试") {
+                            Task { await loadGroupPoints(quiet: true) }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(C.barAccent)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
                     .listRowBackground(C.bg)
                     .listRowSeparator(.hidden)
                 }
@@ -904,13 +1099,15 @@ struct ProductionMonitoringScreen: View {
             app.pushRoot(.pointHistory(id: point.id, name: point.name, unit: point.unit))
         } label: {
             Group {
-                if dynamicTypeSize.isAccessibilitySize {
+                if dynamicTypeSize >= .xxLarge {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 9) {
                             PlantReadingIcon(name: point.name, size: 28).equatable()
                             Text(point.name)
-                                .font(.system(size: 14.5, weight: violation != nil ? .semibold : .regular))
+                                .font(.subheadline.weight(violation != nil ? .semibold : .regular))
                                 .foregroundColor(violation != nil ? C.dangerRed : C.bodyText)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 4)
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
@@ -947,18 +1144,19 @@ struct ProductionMonitoringScreen: View {
                         PlantReadingIcon(name: point.name, size: 28).equatable()
                         VStack(alignment: .leading, spacing: 2.5) {
                             Text(point.name)
-                                .font(.system(size: 14.5, weight: violation != nil ? .semibold : .regular))
+                                .font(.subheadline.weight(violation != nil ? .semibold : .regular))
                                 .foregroundColor(violation != nil ? C.dangerRed : C.bodyText)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
                             if let violation {
                                 HStack(spacing: 4) {
                                     Image(systemName: "exclamationmark.triangle.fill")
-                                        .font(.system(size: 9.5, weight: .bold))
+                                        .font(.caption2.weight(.bold))
                                     Text(violation.detailText)
-                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .font(.caption2.weight(.semibold))
                                 }
                                 .foregroundColor(.white)
                                 .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(C.dangerRedSolid, in: Capsule())
@@ -966,6 +1164,7 @@ struct ProductionMonitoringScreen: View {
                                 Text("警戒 \(configuredLimit.compactRangeText)")
                                     .font(.caption2)
                                     .foregroundColor(C.sub)
+                                    .lineLimit(1)
                             }
                         }
                         Spacer(minLength: 6)
@@ -979,6 +1178,7 @@ struct ProductionMonitoringScreen: View {
                             numberWeight: violation != nil ? .bold : .medium
                         )
                         .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                         Image(systemName: "chevron.right")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.tertiary)
@@ -1001,7 +1201,7 @@ struct ProductionMonitoringScreen: View {
             Button {
                 app.pushRoot(.pointHistory(id: point.id, name: point.name, unit: point.unit))
             } label: {
-                Label("查看历史曲线", systemImage: "chart.xyaxis.line")
+                Label("查看历史曲线", systemImage: Self.chartCurveSymbol)
             }
         }
         .listRowBackground(
@@ -1019,6 +1219,21 @@ struct ProductionMonitoringScreen: View {
         let reqID = groupReqID
         centralError = nil
         if centralPoints.isEmpty { centralLoading = true }
+        defer {
+            if groupReqID == reqID {
+                let willLoadPointsNext = !Task.isCancelled
+                    && centralError == nil
+                    && requestedUnit == app.unit
+                    && tab == 0
+                    && !group.isEmpty
+                    && centralPoints.isEmpty
+                    && loadedGroupsUnit == requestedUnit
+                    && lastLoadedCentralKey != "\(requestedUnit)|\(group)|\(app.foregroundRefresh)"
+                if !willLoadPointsNext {
+                    centralLoading = false
+                }
+            }
+        }
         do {
             let response = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/scadaPic/getlist4Combo.do",
@@ -1066,7 +1281,7 @@ struct ProductionMonitoringScreen: View {
         }
     }
 
-    private func loadGroupPoints(quiet: Bool = false) async {
+    private func loadGroupPoints(quiet: Bool = false, silentError: Bool = false) async {
         let requestedUnit = app.unit
         let requestedGroup = group
         guard !app.isAggregateUnit, !requestedUnit.isEmpty, !requestedGroup.isEmpty else {
@@ -1088,15 +1303,16 @@ struct ProductionMonitoringScreen: View {
                 cached = diskHit.value
                 centralCache[cacheKey] = cached
             }
+            guard !Task.isCancelled, centralReqID == reqID, requestedGroup == group, requestedUnit == app.unit else { return }
             centralPoints = cached
             loadedCentralGroupKey = cached.isEmpty ? "" : cacheKey
             centralError = nil
         }
         let showSpinner = !quiet && centralPoints.isEmpty
-        let suppressError = quiet && !centralPoints.isEmpty
+        let suppressError = silentError && !centralPoints.isEmpty
         if showSpinner { centralLoading = true }
-        if !quiet { centralError = nil }
-        defer { if centralReqID == reqID && requestedGroup == group && requestedUnit == app.unit { centralLoading = false } }
+        if !silentError { centralError = nil }
+        defer { if centralReqID == reqID { centralLoading = false } }
         do {
             let response = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/scadaPic/getMPointList.do",
@@ -1134,7 +1350,7 @@ struct ProductionMonitoringScreen: View {
             }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && centralReqID == reqID && requestedGroup == group && requestedUnit == app.unit {
-                if !suppressError && centralPoints.isEmpty {
+                if !suppressError {
                     centralError = error.localizedDescription
                 }
             }
@@ -1169,7 +1385,7 @@ struct ProductionMonitoringScreen: View {
                        digital: digital)
     }
 
-    private func load(page requestedPage: Int, quiet: Bool = false) async {
+    private func load(page requestedPage: Int, quiet: Bool = false, silentError: Bool = false) async {
         let current = filter
         guard !current.unit.isEmpty, !current.section.isEmpty else {
             if current.section.isEmpty {
@@ -1191,12 +1407,13 @@ struct ProductionMonitoringScreen: View {
         var hydratedFromCache = false
         if requestedPage == 1 && !quiet {
             if let hit = await DiskSWRCache.shared.load(AllPointsPageCache.self, namespace: ns, key: page1CacheKey, freshTTL: 30) {
-                guard requestNumber == request && filter == current else { return }
+                guard !Task.isCancelled, requestNumber == request, filter == current else { return }
                 points = hit.value.points
                 more = hit.value.more
                 page = hit.value.points.isEmpty ? 0 : 1
                 hydratedFromCache = !hit.value.points.isEmpty
             } else {
+                guard !Task.isCancelled, requestNumber == request, filter == current else { return }
                 points = []
                 page = 0
                 more = false
@@ -1207,8 +1424,11 @@ struct ProductionMonitoringScreen: View {
             loading = true
             error = nil
             lastFailedWasNextPage = false
+        } else if !silentError {
+            error = nil
+            lastFailedWasNextPage = false
         }
-        defer { if requestNumber == request && filter == current { loading = false } }
+        defer { if requestNumber == request { loading = false } }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/processSection/getMPointByProcessSection4APP.do",
@@ -1224,7 +1444,12 @@ struct ProductionMonitoringScreen: View {
                 guard let rows = Net.objectRows(payload) else {
                     throw APIError.message(Net.message(raw, fallback: "服务未返回测点列表"))
                 }
-                let decoded = rows.compactMap { Self.makeReading($0, sectionName: sectionName) }
+                var seenIDs = Set<String>()
+                let decoded = rows.compactMap { row -> Reading? in
+                    guard let reading = Self.makeReading(row, sectionName: sectionName),
+                          seenIDs.insert(reading.id).inserted else { return nil }
+                    return reading
+                }
                 let total = max(Net.int(root, "total"), Net.int(result, "total"))
                 return (decoded, rows.count, total)
             }.value
@@ -1260,7 +1485,7 @@ struct ProductionMonitoringScreen: View {
             if lastFailedWasNextPage { lastFailedWasNextPage = false }
             if tab == 1 { checkThresholdAlarms(decoded) }
         } catch {
-            if !Task.isCancelled && !(error is CancellationError) && requestNumber == request && filter == current && (!effectiveQuiet || points.isEmpty) {
+            if !Task.isCancelled && !(error is CancellationError) && requestNumber == request && filter == current && (!silentError || points.isEmpty) {
                 self.error = error.localizedDescription
                 self.lastFailedWasNextPage = requestedPage > 1
             }

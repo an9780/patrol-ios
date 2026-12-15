@@ -334,8 +334,11 @@ final class PatrolAndSessionTests: XCTestCase {
         let tn = SCADALimitPresets.presets(for: "出水 TN")
         XCTAssertEqual(tn.map(\.upper), [15])
 
-        let ss = SCADALimitPresets.presets(for: "出水 SS")
-        XCTAssertEqual(ss.map(\.upper), [10])
+        // 已去除 SS / 悬浮物标准，且进水不提供排放超标预设
+        XCTAssertTrue(SCADALimitPresets.presets(for: "出水 SS").isEmpty)
+        XCTAssertTrue(SCADALimitPresets.presets(for: "出水悬浮物").isEmpty)
+        XCTAssertTrue(SCADALimitPresets.presets(for: "进水 COD").isEmpty)
+        XCTAssertTrue(SCADALimitPresets.presets(for: "进水氨氮").isEmpty)
 
         let ph = SCADALimitPresets.presets(for: "出水 PH")
         XCTAssertEqual(ph.first?.lower, 6.0)
@@ -748,7 +751,7 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertTrue(SCADALimitPresets.presets(for: "进水Phase电流").isEmpty)
         XCTAssertFalse(SCADALimitPresets.isPHName("ThreePhase电压"))
         XCTAssertTrue(SCADALimitPresets.isPHName("出水pH"))
-        XCTAssertEqual(SCADALimitPresets.presets(for: "出水SS").first?.upper, 10)
+        XCTAssertTrue(SCADALimitPresets.presets(for: "出水SS").isEmpty)
     }
 
     @MainActor
@@ -1446,7 +1449,7 @@ final class PatrolAndSessionTests: XCTestCase {
             plantID: "p1",
             plantName: "那霍镇",
             pointID: "m3",
-            pointName: "进水流量",
+            pointName: "出水流量",
             unitText: "m³/h",
             startedAt: base.addingTimeInterval(3600),
             endedAt: base.addingTimeInterval(18000),
@@ -1516,7 +1519,6 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("出水 TN", kind: .exceedance)), "总氮超标")
         XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("进水 NH3-N", kind: .flatline)), "氨氮同值")
         XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("出水 TP", kind: .exceedance)), "总磷超标")
-        XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("出水 SS", kind: .exceedance)), "SS超标")
         XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("出水 pH", kind: .exceedance)), "pH超标")
         XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("进水流量", kind: .flatline)), "流量同值")
         XCTAssertEqual(PatrolAlarmLiveActivityManager.compactTag(for: makeRec("好氧池 DO", kind: .exceedance)), "溶氧超标")
@@ -1568,9 +1570,71 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertTrue(cfg.alarmAlertEnabled)
         XCTAssertTrue(cfg.liveActivityEnabled)
         XCTAssertEqual(cfg.flatlineHours, 3)
-        XCTAssertTrue(cfg.syncServerAlarms)
+        XCTAssertFalse(cfg.syncServerAlarms)
         XCTAssertTrue(cfg.inflowOutflowOnly)
         XCTAssertTrue(cfg.ignoreZeroFlowFlatline)
+    }
+
+    @MainActor
+    func testDataAnomalyStorePurgesLegacyServerAlarmsAndRejectsNewOnes() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PatrolDataAnomalyPurge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let legacyJSON = """
+        [
+          {
+            "id": "srv-1",
+            "dedupKey": "alarm|p1|ph|1",
+            "kind": "exceedance",
+            "source": "serverAlarm",
+            "status": "confirmed",
+            "plantID": "p1",
+            "plantName": "那霍镇",
+            "pointID": "ph-1",
+            "pointName": "出水 PH",
+            "startedAt": "2026-12-15T14:00:00Z",
+            "endedAt": "2026-12-15T14:18:00Z",
+            "thresholdText": "触发下限报警(限值为 6.5000)，当前值为 6.4450"
+          },
+          {
+            "id": "real-1",
+            "dedupKey": "exceed|p1|tn-1|hi|2026-12-15-1800",
+            "kind": "exceedance",
+            "source": "autoScan",
+            "status": "pending",
+            "plantID": "p1",
+            "plantName": "那霍镇",
+            "pointID": "tn-1",
+            "pointName": "出水总氮",
+            "startedAt": "2026-12-15T10:00:00Z",
+            "endedAt": "2026-12-15T11:00:00Z",
+            "peakNumeric": 16.4,
+            "observedValue": "峰值 16.4 mg/L",
+            "thresholdText": "一级A ≤15"
+          }
+        ]
+        """.data(using: .utf8)!
+        try legacyJSON.write(to: tempDir.appendingPathComponent("records_v1.json"))
+
+        let store = DataAnomalyStore(directory: tempDir)
+        XCTAssertEqual(store.records.count, 1)
+        XCTAssertEqual(store.records.first?.id, "real-1")
+        store.flushPendingWritesForTesting()
+
+        // 再次加载确认已从磁盘永久清理且不接受新增 serverAlarm
+        let reloaded = DataAnomalyStore(directory: tempDir)
+        XCTAssertEqual(reloaded.records.count, 1)
+        let blocked = DataAnomalyRecord(
+            id: "srv-2", dedupKey: "alarm|2", kind: .exceedance, source: .serverAlarm,
+            status: .confirmed, plantID: "p1", plantName: "那霍镇", pointID: "ph-1",
+            pointName: "出水 PH", unitText: "", startedAt: Date(), endedAt: Date(),
+            detectedAt: Date(), durationMinutes: 5, sampleCount: 1, observedValue: "",
+            thresholdText: "触发下限报警", reason: "", operatorName: ""
+        )
+        XCTAssertEqual(reloaded.upsert(blocked), .unchanged)
+        XCTAssertEqual(reloaded.records.count, 1)
     }
 
     func testCurveAnomalyImportPickableDownsampling() {
@@ -1614,22 +1678,61 @@ final class PatrolAndSessionTests: XCTestCase {
     func testInflowOutflowAliasExclusionZeroFlowAndGapSafety() {
         let base = Date(timeIntervalSince1970: 1_797_000_000)
 
-        // 1. 进水/入水/中段工艺/工艺参考DO/累计/试剂绝不自动套用出水一级A
+        // 1. 进水/入水/SS/中段工艺/工艺参考DO/累计/试剂绝不判超标（即使传入 customLimit，进水与 SS 也绝不判超标）
+        let fakeLimit = SCADALimitRange(lower: nil, upper: 40, label: "自定义")
         XCTAssertTrue(DataAnomalyDetector.isInflowPoint("入水 COD"))
         XCTAssertTrue(DataAnomalyDetector.isInflowPoint("进水氨氮"))
         XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "入水 COD", customLimit: nil))
+        XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "进水 COD", customLimit: fakeLimit))
+        XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "进水氨氮", customLimit: fakeLimit))
+        XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "出水 SS", customLimit: nil))
+        XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "出水 SS", customLimit: fakeLimit))
         XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "好氧池 COD", customLimit: nil))
         XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "出水溶解氧", customLimit: nil))
         XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "出水COD试剂余量", customLimit: nil))
         XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "COD", customLimit: nil))
         XCTAssertEqual(DataAnomalyDetector.effectiveStandardLimit(for: "总排口 COD", customLimit: nil)?.upper, 40)
+        XCTAssertEqual(DataAnomalyDetector.effectiveStandardLimit(for: "出水氨氮", customLimit: nil)?.upper, 5)
+        XCTAssertEqual(DataAnomalyDetector.effectiveStandardLimit(for: "出水 TP", customLimit: nil)?.upper, 0.5)
+        XCTAssertEqual(DataAnomalyDetector.effectiveStandardLimit(for: "出水 TN", customLimit: nil)?.upper, 15)
 
-        // 2. 词边界 + 入水累计图标识别
-        XCTAssertTrue(DataAnomalyDetector.isInflowOutflowMonitoredPoint("入水氨氮"))
+        // 2. 出入水全覆盖规则：出水5项+流量全纳入，进水仅统计COD与氨氮（进水pH、进水流量、进水TN/TP、SS与中段工艺全排除）
+        XCTAssertTrue(DataAnomalyDetector.isInflowOutflowMonitoredPoint("出水 COD"))
+        XCTAssertTrue(DataAnomalyDetector.isInflowOutflowMonitoredPoint("出水氨氮"))
+        XCTAssertTrue(DataAnomalyDetector.isInflowOutflowMonitoredPoint("出水 TP"))
         XCTAssertTrue(DataAnomalyDetector.isInflowOutflowMonitoredPoint("出水TN浓度"))
+        XCTAssertTrue(DataAnomalyDetector.isInflowOutflowMonitoredPoint("出水 PH"))
+        XCTAssertTrue(DataAnomalyDetector.isInflowOutflowMonitoredPoint("出水流量"))
+        XCTAssertTrue(DataAnomalyDetector.isInflowOutflowMonitoredPoint("进水 COD"))
+        XCTAssertTrue(DataAnomalyDetector.isInflowOutflowMonitoredPoint("入水氨氮"))
+        XCTAssertFalse(DataAnomalyDetector.isInflowOutflowMonitoredPoint("进水流量"))
+        XCTAssertFalse(DataAnomalyDetector.isInflowOutflowMonitoredPoint("进水 PH"))
+        XCTAssertFalse(DataAnomalyDetector.isInflowOutflowMonitoredPoint("进水 pH"))
+        XCTAssertFalse(DataAnomalyDetector.isInflowOutflowMonitoredPoint("进水 TN"))
+        XCTAssertFalse(DataAnomalyDetector.isInflowOutflowMonitoredPoint("进水 TP"))
+        XCTAssertFalse(DataAnomalyDetector.isInflowOutflowMonitoredPoint("出水 SS"))
+        XCTAssertFalse(DataAnomalyDetector.isInflowOutflowMonitoredPoint("出水悬浮物"))
+        XCTAssertFalse(DataAnomalyDetector.isInflowOutflowMonitoredPoint("今日进水量"))
         XCTAssertFalse(DataAnomalyDetector.isInflowOutflowMonitoredPoint("好氧池MLSS"))
         XCTAssertFalse(DataAnomalyDetector.isInflowOutflowMonitoredPoint("DO通道1"))
         XCTAssertEqual(PlantReadingIcon.resolveSpec(name: "今日入水累计", isWaterVolume: false).kind, .waterVolume)
+
+        // 2b. 进水 COD 高值（82.75 mg/L）连续 4 小时恒定 -> 仅记录 1 份同值异常，绝不记录超标
+        let inflowFlatSamples = [
+            HistorySample(time: base, value: 82.75),
+            HistorySample(time: base.addingTimeInterval(3600), value: 82.75),
+            HistorySample(time: base.addingTimeInterval(7200), value: 82.75),
+            HistorySample(time: base.addingTimeInterval(10800), value: 82.75),
+            HistorySample(time: base.addingTimeInterval(14400), value: 96.2)
+        ]
+        let inflowRecs = DataAnomalyDetector.analyzeSeries(
+            samples: inflowFlatSamples, pointID: "in-cod", pointName: "进水 COD", unitText: "mg/L",
+            plantID: "p1", plantName: "那霍镇", customLimit: fakeLimit, flatlineHours: 3.0,
+            source: .autoScan, operatorName: "测试", now: base
+        )
+        XCTAssertEqual(inflowRecs.count, 1)
+        XCTAssertEqual(inflowRecs.first?.kind, .flatline)
+        XCTAssertEqual(inflowRecs.first?.recoveredValue, "96.2 mg/L")
 
         // 3. 10 小时通讯断档（仅有 10:00 和 20:00 两点同值）不误报同值；NaN/Inf 安全过滤
         let outageSamples = [
@@ -1642,7 +1745,7 @@ final class PatrolAndSessionTests: XCTestCase {
         // 4. 夜间停泵零流量（0.0 m³/h）忽略同值误报，而出水 COD 恒定 0.0 必须检出断流故障
         let zeroRun = (0...4).map { HistorySample(time: base.addingTimeInterval(Double($0) * 3600), value: 0.0) }
         let flowRecs = DataAnomalyDetector.analyzeSeries(
-            samples: zeroRun, pointID: "f1", pointName: "进水流量", unitText: "m³/h",
+            samples: zeroRun, pointID: "f1", pointName: "出水流量", unitText: "m³/h",
             plantID: "p1", plantName: "那霍镇", customLimit: nil, flatlineHours: 3.0,
             source: .autoScan, operatorName: "测试", now: base
         )
@@ -1705,6 +1808,241 @@ final class PatrolAndSessionTests: XCTestCase {
         store.updateAuthorizedPlants(["pA"])
         XCTAssertEqual(store.allOngoingRecords().count, 1)
         XCTAssertEqual(store.records(forMonth: "2026-03", plantID: "pA").count, 1)
+    }
+
+    @MainActor
+    func testDataAnomalyLeaderBriefFormattingMatchesBossWeChatStyle() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        func cst(_ month: Int, _ day: Int, _ hour: Int, _ minute: Int = 0) -> Date {
+            cal.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour, minute: minute))!
+        }
+
+        // 1. 测点名转自然中文名（SCADA 缩写自动转中文 + 词边界保护）
+        XCTAssertEqual(DataAnomalyRecord.leaderPointName(for: "出水 TP"), "出水总磷")
+        XCTAssertEqual(DataAnomalyRecord.leaderPointName(for: "出水总磷(TP)"), "出水总磷")
+        XCTAssertEqual(DataAnomalyRecord.leaderPointName(for: "出水 TN"), "出水总氮")
+        XCTAssertEqual(DataAnomalyRecord.leaderPointName(for: "进水 NH3-N"), "进水氨氮")
+        XCTAssertEqual(DataAnomalyRecord.leaderPointName(for: "出水 COD"), "出水COD")
+        XCTAssertEqual(DataAnomalyRecord.leaderPointName(for: "出水 PH"), "出水pH")
+        XCTAssertEqual(DataAnomalyRecord.leaderPointName(for: "HTTP接口"), "HTTP接口")
+        XCTAssertEqual(DataAnomalyRecord.leaderPointName(for: "ThreePhase电压"), "ThreePhase电压")
+        XCTAssertEqual(DataAnomalyRecord.leaderPointName(for: "Partner指标"), "Partner指标")
+
+        // 2. 当天超标并恢复：严格符合「12月12日19时出水总磷超标，21时恢复正常」
+        let tpSameDay = DataAnomalyRecord(
+            id: "tp-1",
+            dedupKey: "tp-1",
+            kind: .exceedance,
+            source: .autoScan,
+            status: .confirmed,
+            plantID: "p1",
+            plantName: "那霍镇",
+            pointID: "pt-tp",
+            pointName: "出水 TP",
+            unitText: "mg/L",
+            startedAt: cst(12, 12, 19, 0),
+            endedAt: cst(12, 12, 21, 0),
+            recoveredAt: cst(12, 12, 21, 0),
+            recoveredValue: "0.28 mg/L",
+            detectedAt: cst(12, 12, 19, 5),
+            durationMinutes: 120,
+            sampleCount: 3,
+            observedValue: "峰值 0.62 mg/L",
+            thresholdText: "≤0.5 mg/L",
+            reason: "",
+            operatorName: "值班员"
+        )
+        XCTAssertEqual(tpSameDay.leaderBriefText, "12月12日19时出水总磷超标，21时恢复正常")
+        XCTAssertEqual(tpSameDay.leaderDetailText, "12月12日19时出水总磷超标，21时恢复正常（峰值 0.62 mg/L，恢复值：0.28 mg/L）")
+
+        // 3. 跨天恢复含分钟
+        let crossDay = DataAnomalyRecord(
+            id: "tp-2",
+            dedupKey: "tp-2",
+            kind: .exceedance,
+            source: .autoScan,
+            status: .pending,
+            plantID: "p1",
+            plantName: "那霍镇",
+            pointID: "pt-tp",
+            pointName: "出水总磷",
+            unitText: "mg/L",
+            startedAt: cst(12, 12, 23, 0),
+            endedAt: cst(12, 13, 1, 30),
+            recoveredAt: cst(12, 13, 1, 30),
+            recoveredValue: "0.31 mg/L",
+            detectedAt: cst(12, 12, 23, 5),
+            durationMinutes: 150,
+            sampleCount: 4,
+            observedValue: "峰值 0.58 mg/L",
+            thresholdText: "≤0.5 mg/L",
+            reason: "",
+            operatorName: "值班员"
+        )
+        XCTAssertEqual(crossDay.leaderBriefText, "12月12日23时出水总磷超标，12月13日1时30分恢复正常")
+
+        // 4. 尚未恢复
+        let ongoing = DataAnomalyRecord(
+            id: "tp-3",
+            dedupKey: "tp-3",
+            kind: .exceedance,
+            source: .passiveLive,
+            status: .pending,
+            plantID: "p1",
+            plantName: "那霍镇",
+            pointID: "pt-tn",
+            pointName: "出水 TN",
+            unitText: "mg/L",
+            startedAt: cst(12, 12, 18, 0),
+            endedAt: cst(12, 12, 18, 0),
+            recoveredAt: nil,
+            recoveredValue: "",
+            detectedAt: cst(12, 12, 18, 0),
+            durationMinutes: 0,
+            sampleCount: 1,
+            observedValue: "16.4 mg/L",
+            thresholdText: "≤15 mg/L",
+            reason: "",
+            operatorName: "值班员"
+        )
+        XCTAssertEqual(ongoing.leaderBriefText, "12月12日18时出水总氮超标，目前尚未恢复")
+
+        // 5. 同值无变化并恢复
+        let flat = DataAnomalyRecord(
+            id: "flat-1",
+            dedupKey: "flat-1",
+            kind: .flatline,
+            source: .autoScan,
+            status: .confirmed,
+            plantID: "p1",
+            plantName: "那霍镇",
+            pointID: "pt-nh3",
+            pointName: "进水氨氮",
+            unitText: "mg/L",
+            startedAt: cst(12, 12, 14, 0),
+            endedAt: cst(12, 12, 18, 0),
+            recoveredAt: cst(12, 12, 18, 0),
+            recoveredValue: "21.2 mg/L",
+            detectedAt: cst(12, 12, 18, 0),
+            durationMinutes: 240,
+            sampleCount: 5,
+            observedValue: "18.5 mg/L",
+            thresholdText: "连续 ≥4 小时同值无变化",
+            reason: "",
+            operatorName: "值班员"
+        )
+        XCTAssertEqual(flat.leaderBriefText, "12月12日14时进水氨氮连续4小时同值无变化，18时恢复正常")
+
+        // 6. Store 月度领导简报清单格式化
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("patrol-leader-brief-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let limitSuite = "patrol.leader.limits.\(UUID().uuidString)"
+        let limitDefaults = UserDefaults(suiteName: limitSuite)!
+        defer { limitDefaults.removePersistentDomain(forName: limitSuite) }
+        let isolatedLimitStore = SCADALimitStore(defaults: limitDefaults, storageKey: "limits", namespaceProvider: { "https://leader.test" })
+        let store = DataAnomalyStore(directory: tempDir, limitStore: isolatedLimitStore)
+        store.updateAuthorizedPlants(["p1"])
+        XCTAssertEqual(store.upsert(tpSameDay), .inserted)
+        XCTAssertEqual(
+            store.formatLeaderBriefListText(monthKey: "2026-12", plantID: "p1", plantLabel: "那霍镇"),
+            "12月12日19时出水总磷超标，21时恢复正常"
+        )
+        XCTAssertEqual(store.upsert(flat), .inserted)
+        let listText = store.formatLeaderBriefListText(monthKey: "2026-12", plantID: "p1", plantLabel: "那霍镇")
+        XCTAssertEqual(
+            listText,
+            "1. 12月12日14时进水氨氮连续4小时同值无变化，18时恢复正常\n2. 12月12日19时出水总磷超标，21时恢复正常"
+        )
+    }
+
+    @MainActor
+    func testCustomOutflowFlowExceedanceLimitPerPlantAndGlobal() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        func cst(_ month: Int, _ day: Int, _ hour: Int, _ minute: Int = 0) -> Date {
+            cal.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour, minute: minute))!
+        }
+
+        // 1. 配置编解码兼容 + 单厂/全局回退优先级
+        var cfg = try JSONDecoder().decode(DataAnomalyConfig.self, from: "{}".data(using: .utf8)!)
+        XCTAssertNil(cfg.outflowFlowUpperLimit)
+        XCTAssertTrue(cfg.outflowFlowUpperLimitByPlant.isEmpty)
+        XCTAssertNil(cfg.effectiveOutflowFlowUpperLimit(forPlantID: "p1"))
+
+        cfg.setOutflowFlowUpperLimit(200, forPlantID: "")
+        XCTAssertEqual(cfg.effectiveOutflowFlowUpperLimit(forPlantID: "p1"), 200)
+        cfg.setOutflowFlowUpperLimit(120, forPlantID: "p1")
+        XCTAssertEqual(cfg.effectiveOutflowFlowUpperLimit(forPlantID: "p1"), 120)
+        XCTAssertEqual(cfg.effectiveOutflowFlowUpperLimit(forPlantID: "p2"), 200)
+        cfg.setOutflowFlowUpperLimit(nil, forPlantID: "p1")
+        XCTAssertEqual(cfg.effectiveOutflowFlowUpperLimit(forPlantID: "p1"), 200)
+
+        // 2. 未设上限时出水流量不报超标；设上限 120 后超过即报超标且自动识别恢复时刻
+        let samples = [
+            HistorySample(time: cst(12, 12, 18, 0), value: 98.0),
+            HistorySample(time: cst(12, 12, 19, 0), value: 138.5),
+            HistorySample(time: cst(12, 12, 20, 0), value: 145.2),
+            HistorySample(time: cst(12, 12, 21, 0), value: 92.0)
+        ]
+        XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "出水流量", customLimit: nil, outflowFlowUpperLimit: nil))
+        let noLimitRecs = DataAnomalyDetector.analyzeSeries(
+            samples: samples, pointID: "out-flow", pointName: "出水流量", unitText: "m³/h",
+            plantID: "p1", plantName: "那霍镇", customLimit: nil, flatlineHours: 3.0,
+            source: .autoScan, operatorName: "测试", now: cst(12, 12, 22, 0),
+            outflowFlowUpperLimit: nil
+        )
+        XCTAssertTrue(noLimitRecs.isEmpty)
+
+        let limitedRecs = DataAnomalyDetector.analyzeSeries(
+            samples: samples, pointID: "out-flow", pointName: "出水流量", unitText: "m³/h",
+            plantID: "p1", plantName: "那霍镇", customLimit: nil, flatlineHours: 3.0,
+            source: .autoScan, operatorName: "测试", now: cst(12, 12, 22, 0),
+            outflowFlowUpperLimit: 120
+        )
+        XCTAssertEqual(limitedRecs.count, 1)
+        XCTAssertEqual(limitedRecs.first?.kind, .exceedance)
+        XCTAssertEqual(limitedRecs.first?.leaderBriefText, "12月12日19时出水流量超标，21时恢复正常")
+        XCTAssertEqual(limitedRecs.first?.recoveredValue, "92 m³/h")
+
+        // 3. 实时读数触发与恢复 + 进水流量即使高值也绝不建档
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("patrol-flow-limit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let limitSuite = "patrol.flow.limits.\(UUID().uuidString)"
+        let limitDefaults = UserDefaults(suiteName: limitSuite)!
+        defer { limitDefaults.removePersistentDomain(forName: limitSuite) }
+        let isolatedLimitStore = SCADALimitStore(defaults: limitDefaults, storageKey: "limits", namespaceProvider: { "https://flow.test" })
+        let store = DataAnomalyStore(directory: tempDir, limitStore: isolatedLimitStore)
+        store.updateAuthorizedPlants(["p1"])
+        store.config.setOutflowFlowUpperLimit(120, forPlantID: "p1")
+
+        let t19 = cst(12, 12, 19, 0)
+        let t21 = cst(12, 12, 21, 0)
+        store.observeLiveReadings(
+            plantID: "p1",
+            plantName: "那霍镇",
+            readings: [
+                (pointID: "out-flow", name: "出水流量", valueText: "135 m³/h", digital: false),
+                (pointID: "in-flow", name: "进水流量", valueText: "260 m³/h", digital: false)
+            ],
+            operatorName: "测试",
+            now: t19,
+            playFeedback: false
+        )
+        XCTAssertEqual(store.records.count, 1)
+        XCTAssertEqual(store.records.first?.pointName, "出水流量")
+        XCTAssertNil(store.records.first?.recoveredAt)
+
+        store.observeLiveReadings(
+            plantID: "p1",
+            plantName: "那霍镇",
+            readings: [(pointID: "out-flow", name: "出水流量", valueText: "95 m³/h", digital: false)],
+            operatorName: "测试",
+            now: t21,
+            playFeedback: false
+        )
+        XCTAssertEqual(store.records.first?.recoveredAt, t21)
+        XCTAssertEqual(store.records.first?.leaderBriefText, "12月12日19时出水流量超标，21时恢复正常")
     }
 }
 

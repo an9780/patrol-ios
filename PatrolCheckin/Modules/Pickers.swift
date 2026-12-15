@@ -51,7 +51,7 @@ struct UserPickerScreen: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundColor(C.sub)
-                                .frame(width: 34, height: 34)
+                                .frame(width: 44, height: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -59,13 +59,13 @@ struct UserPickerScreen: View {
                     }
                 }
                 .padding(.leading, 12)
-                .padding(.trailing, keyword.isEmpty ? 12 : 4)
-                .frame(minHeight: 38)
+                .padding(.trailing, keyword.isEmpty ? 12 : 0)
+                .frame(minHeight: 44)
                 .adaptiveSearchField()
                 .padding(12)
 
-                if loading && users.isEmpty {
-                    ProgressView().padding(.top, 50); Spacer()
+                if loading && filtered.isEmpty {
+                    ProgressView("正在加载人员…").padding(.top, 50); Spacer()
                 } else if filtered.isEmpty {
                     VStack(spacing: 10) {
                         if !users.isEmpty {
@@ -83,9 +83,13 @@ struct UserPickerScreen: View {
                                     .tint(C.barAccent)
                             }
                         } else {
+                            let emptyPersonSymbol: String = {
+                                if #available(iOS 17.0, *) { return "person.2.slash" }
+                                return "person.2"
+                            }()
                             EmptyHint(
                                 text: error ?? "暂无可选人员",
-                                systemImage: error != nil ? nil : "person.2.slash",
+                                systemImage: error != nil ? nil : emptyPersonSymbol,
                                 isError: error != nil,
                                 actionTitle: error != nil ? "重试" : nil,
                                 action: error != nil ? { Task { await load() } } : nil
@@ -424,7 +428,7 @@ struct PhotoGrid: View {
                                 .frame(width: 22, height: 22)
                                 .background(Color.black.opacity(0.72), in: Circle())
                                 .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.9))
-                                .frame(width: 40, height: 40, alignment: .topTrailing)
+                                .frame(width: 44, height: 44, alignment: .topTrailing)
                                 .padding(4)
                                 .contentShape(Rectangle())
                         }
@@ -473,7 +477,7 @@ struct PhotoGrid: View {
                             .strokeBorder(C.cardBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
                     )
                 }
-                .disabled(importingCount > 0)
+                .disabled(importingCount > 0 || photos.count >= 18)
                 .accessibilityLabel("添加照片")
             }
             .padding(.horizontal, 8)
@@ -482,7 +486,7 @@ struct PhotoGrid: View {
             Color.clear
                 .fullScreenCover(isPresented: $showCameraPicker, onDismiss: {
                     photoPickerDismissed = true
-                    presentPendingReviewIfReady()
+                    DispatchQueue.main.async { presentPendingReviewIfReady() }
                 }) {
                     SingleCameraDraftPicker(
                         quality: 0.72,
@@ -499,10 +503,10 @@ struct PhotoGrid: View {
             Color.clear
                 .sheet(isPresented: $showLibraryPicker, onDismiss: {
                     photoPickerDismissed = true
-                    presentPendingReviewIfReady()
+                    DispatchQueue.main.async { presentPendingReviewIfReady() }
                 }) {
                     OrderedPhotoLibraryPicker(
-                        selectionLimit: 18,
+                        selectionLimit: max(1, 18 - photos.count),
                         quality: 0.72,
                         onStartImport: { count in
                             activeLibraryBatchCount += count
@@ -530,7 +534,8 @@ struct PhotoGrid: View {
                 onConfirm: { finalDrafts in
                     if presentation.mode == .confirmBatch {
                         let deduped = UploadPhotoDraft.deduplicate(incoming: finalDrafts, existing: photos)
-                        photos.append(contentsOf: deduped.accepted)
+                        let remaining = max(0, 18 - photos.count)
+                        photos.append(contentsOf: deduped.accepted.prefix(remaining))
                     } else {
                         photos = finalDrafts
                     }

@@ -60,16 +60,18 @@ struct ZoomableImageViewer: View {
                                         .font(.subheadline.weight(.medium))
                                 }
                                 .foregroundStyle(.white)
+                                .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
                                 .padding(.horizontal, 14)
                                 .frame(minHeight: 44)
                                 .liquidGlassMedia(
                                     in: Capsule(),
-                                    tint: Color.black.opacity(0.24),
+                                    tint: Color.black.opacity(0.62),
                                     interactive: true,
-                                    fallbackFill: Color.black.opacity(0.46)
+                                    fallbackFill: Color.black.opacity(0.76)
                                 )
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75))
                             }
-                            .buttonStyle(AdaptivePressButtonStyle())
+                            .buttonStyle(.plain)
                             .accessibilityLabel("关闭")
 
                             Spacer()
@@ -88,16 +90,18 @@ struct ZoomableImageViewer: View {
                                         .font(.subheadline.weight(.medium))
                                 }
                                 .foregroundStyle(.white)
+                                .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
                                 .padding(.horizontal, 14)
                                 .frame(minHeight: 44)
                                 .liquidGlassMedia(
                                     in: Capsule(),
-                                    tint: Color.black.opacity(0.24),
+                                    tint: Color.black.opacity(0.62),
                                     interactive: true,
-                                    fallbackFill: Color.black.opacity(0.46)
+                                    fallbackFill: Color.black.opacity(0.76)
                                 )
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75))
                             }
-                            .buttonStyle(AdaptivePressButtonStyle())
+                            .buttonStyle(.plain)
                             .disabled(saving)
                             .accessibilityLabel("保存到相册")
                         }
@@ -105,8 +109,9 @@ struct ZoomableImageViewer: View {
                     .padding(.horizontal, 14)
                     .padding(.top, 10)
                     .background(
-                        LinearGradient(colors: [.black.opacity(0.45), .clear], startPoint: .top, endPoint: .bottom)
+                        LinearGradient(colors: [.black.opacity(0.76), .black.opacity(0.36), .clear], startPoint: .top, endPoint: .bottom)
                             .ignoresSafeArea(edges: [.top, .horizontal])
+                            .allowsHitTesting(false)
                     )
                     .transition(.opacity)
                 }
@@ -343,7 +348,7 @@ private struct ZoomableImageScrollView: UIViewRepresentable {
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   let scroll = scrollView else { return true }
-            guard scroll.zoomScale <= 1.02 else { return false }
+            guard scroll.zoomScale <= 1.001 else { return false }
             let v = pan.velocity(in: scroll)
             return v.y > 40 && abs(v.y) > abs(v.x) * 1.5
         }
@@ -356,7 +361,8 @@ private struct ZoomableImageScrollView: UIViewRepresentable {
             case .changed:
                 let progress = max(0, min(1, t.y / max(220, scroll.bounds.height * 0.42)))
                 let scale = max(0.58, 1.0 - progress * 0.34)
-                scroll.transform = CGAffineTransform(translationX: t.x * 0.5, y: max(0, t.y))
+                let tx: CGFloat = t.y > 0 ? t.x * 0.5 : 0
+                scroll.transform = CGAffineTransform(translationX: tx, y: max(0, t.y))
                     .scaledBy(x: scale, y: scale)
                 parent.onDragDismissProgress(progress)
             case .ended:

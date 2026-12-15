@@ -78,7 +78,8 @@ struct PersistedSession: Codable {
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        if SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess,
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        if status == errSecSuccess,
            let data = result as? Data,
            let session = try? JSONDecoder().decode(PersistedSession.self, from: data),
            session.server == Net.server,
@@ -86,6 +87,10 @@ struct PersistedSession: Codable {
            !session.userid.isEmpty {
             setCached(session)
             return session
+        }
+        if status == errSecInteractionNotAllowed {
+            // Do not permanently cache `nil` while Keychain is locked (e.g. background launch before first unlock)
+            return nil
         }
         if let fileURL = fallbackFileURL,
            let data = try? Data(contentsOf: fileURL),
@@ -184,8 +189,11 @@ struct PersistedSession: Codable {
     static func save(_ session: PersistedSession) -> Bool {
         let sanitized = sanitize(session)
         UserDefaults.standard.set(true, forKey: activeHintDefaultsKey)
-        setCached(sanitized, bumpGeneration: true)
-        return writeKeychain(sanitized)
+        let gen = setCached(sanitized, bumpGeneration: true)
+        return ioQueue.sync {
+            guard currentWriteGeneration() == gen else { return true }
+            return writeKeychain(sanitized)
+        }
     }
 
     static func saveAsync(_ session: PersistedSession) {
@@ -198,38 +206,65 @@ struct PersistedSession: Codable {
         }
     }
 
+    private static func mutateCachedSession(_ transform: (PersistedSession) -> PersistedSession?) {
+        _ = load()
+        cacheLock.lock()
+        guard let existing = cachedValue, let updated = transform(existing) else {
+            cacheLock.unlock()
+            return
+        }
+        let sanitized = sanitize(updated)
+        cachedValue = sanitized
+        hasLoadedCache = true
+        writeGeneration &+= 1
+        let gen = writeGeneration
+        cacheLock.unlock()
+        UserDefaults.standard.set(true, forKey: activeHintDefaultsKey)
+        ioQueue.async {
+            guard currentWriteGeneration() == gen else { return }
+            _ = writeKeychain(sanitized)
+        }
+    }
+
     static func updateToken(_ token: String, userid: String) {
-        guard let existing = load(), existing.userid == userid else { return }
-        saveAsync(PersistedSession(
-            server: existing.server, user: existing.user, password: "",
-            token: token, userid: existing.userid, caption: existing.caption,
-            bizid: existing.bizid, roleIDs: existing.roleIDs, unit: existing.unit,
-            totalLoginHours: existing.totalLoginHours, lastLogin: existing.lastLogin
-        ))
+        mutateCachedSession { existing in
+            guard existing.userid == userid else { return nil }
+            return PersistedSession(
+                server: existing.server, user: existing.user, password: "",
+                token: token, userid: existing.userid, caption: existing.caption,
+                bizid: existing.bizid, roleIDs: existing.roleIDs, unit: existing.unit,
+                totalLoginHours: existing.totalLoginHours, lastLogin: existing.lastLogin
+            )
+        }
     }
 
     static func updateFromLogin(_ resp: LoginResp) {
-        guard let existing = load(), existing.userid == resp.userid else { return }
-        saveAsync(PersistedSession(
-            server: existing.server, user: existing.user, password: "",
-            token: resp.token, userid: resp.userid,
-            caption: resp.caption.isEmpty ? existing.caption : resp.caption,
-            bizid: resp.bizid.isEmpty ? existing.bizid : resp.bizid,
-            roleIDs: resp.roleIDs.isEmpty ? existing.roleIDs : resp.roleIDs,
-            unit: existing.unit,
-            totalLoginHours: resp.totalLoginHours.isEmpty ? existing.totalLoginHours : resp.totalLoginHours,
-            lastLogin: resp.lastLogin.isEmpty ? existing.lastLogin : resp.lastLogin
-        ))
+        mutateCachedSession { existing in
+            guard existing.userid == resp.userid else { return nil }
+            return PersistedSession(
+                server: existing.server, user: existing.user, password: "",
+                token: resp.token, userid: resp.userid,
+                caption: resp.caption.isEmpty ? existing.caption : resp.caption,
+                bizid: resp.bizid.isEmpty ? existing.bizid : resp.bizid,
+                roleIDs: resp.roleIDs.isEmpty ? existing.roleIDs : resp.roleIDs,
+                unit: existing.unit,
+                totalLoginHours: resp.totalLoginHours.isEmpty ? existing.totalLoginHours : resp.totalLoginHours,
+                lastLogin: resp.lastLogin.isEmpty ? existing.lastLogin : resp.lastLogin
+            )
+        }
     }
 
     static func updateUnit(_ unit: String) {
-        guard !unit.isEmpty, let existing = load(), existing.unit != unit else { return }
-        saveAsync(PersistedSession(
-            server: existing.server, user: existing.user, password: "",
-            token: existing.token, userid: existing.userid, caption: existing.caption,
-            bizid: existing.bizid, roleIDs: existing.roleIDs, unit: unit,
-            totalLoginHours: existing.totalLoginHours, lastLogin: existing.lastLogin
-        ))
+        guard !unit.isEmpty else { return }
+        mutateCachedSession { existing in
+            guard existing.unit != unit else { return nil }
+            return PersistedSession(
+                server: existing.server, user: existing.user, password: "",
+                token: existing.token, userid: existing.userid, caption: existing.caption,
+                bizid: existing.bizid, roleIDs: existing.roleIDs, unit: unit,
+                totalLoginHours: existing.totalLoginHours, lastLogin: existing.lastLogin
+            )
+        }
     }
 
     static func updatePassword(_ password: String, for user: String) {
@@ -286,7 +321,13 @@ enum RememberedLogin {
             return hit
         }
         cacheLock.unlock()
-        let credential = read(account: k) ?? read(account: Net.server)
+        let (primaryCred, primaryLocked) = readWithStatus(account: k)
+        let (legacyCred, legacyLocked) = primaryCred == nil ? readWithStatus(account: Net.server) : (nil, false)
+        if primaryLocked || legacyLocked {
+            // Keychain locked: do not permanently cache `nil`
+            return nil
+        }
+        let credential = primaryCred ?? legacyCred
         let resolved = credential?.user == trimmed ? credential?.password : nil
         cacheLock.lock()
         if cachedPasswords[k] == nil {
@@ -344,13 +385,21 @@ enum RememberedLogin {
     private static func key(for user: String) -> String { Net.server + "\n" + user }
 
     private static func read(account: String) -> Credential? {
+        readWithStatus(account: account).credential
+    }
+
+    private static func readWithStatus(account: String) -> (credential: Credential?, locked: Bool) {
         var request = query(account)
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else { return nil }
-        return try? JSONDecoder().decode(Credential.self, from: data)
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        if status == errSecInteractionNotAllowed {
+            return (nil, true)
+        }
+        guard status == errSecSuccess,
+              let data = result as? Data else { return (nil, false) }
+        return (try? JSONDecoder().decode(Credential.self, from: data), false)
     }
 
     @discardableResult
@@ -365,8 +414,10 @@ enum RememberedLogin {
         let saved: Bool
         if status == errSecSuccess {
             saved = true
+        } else if status == errSecInteractionNotAllowed {
+            saved = false
         } else {
-            if status != errSecItemNotFound {
+            if status != errSecItemNotFound && status != errSecMissingEntitlement {
                 SecItemDelete(request as CFDictionary)
             }
             var item = request
@@ -389,11 +440,16 @@ enum RememberedLogin {
         let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         let k = key(for: trimmed)
-        cacheLock.lock()
-        cachedPasswords.updateValue(password, forKey: k)
-        writeGenerations[k, default: 0] &+= 1
-        cacheLock.unlock()
-        return writeKeychain(trimmed: trimmed, key: k, password: password)
+        let gen: UInt64 = withCacheLock {
+            cachedPasswords.updateValue(password, forKey: k)
+            writeGenerations[k, default: 0] &+= 1
+            return writeGenerations[k, default: 0]
+        }
+        return ioQueue.sync {
+            let current = withCacheLock { writeGenerations[k, default: 0] }
+            guard current == gen else { return true }
+            return writeKeychain(trimmed: trimmed, key: k, password: password)
+        }
     }
 
     static func saveAsync(user: String, password: String) {

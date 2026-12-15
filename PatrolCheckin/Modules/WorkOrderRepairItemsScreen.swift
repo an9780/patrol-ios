@@ -14,10 +14,20 @@ struct WorkOrderRepairItemsScreen: View {
     @State private var loadedDeviceID = ""
     @State private var message: String?
     @State private var messageIsError = true
+    private enum RepairAlert: Identifiable {
+        case discardBack
+        case switchDevice(String)
+        var id: String {
+            switch self {
+            case .discardBack: return "discard-back"
+            case .switchDevice(let next): return "switch-\(next)"
+            }
+        }
+    }
+
     @State private var initialSnapshot: DraftSnapshot?
     @State private var cachedCatalogParts: [String: [EquipmentPartOption]] = [:]
-    @State private var pendingSwitchDeviceID: String?
-    @State private var confirmDiscardBack = false
+    @State private var activeAlert: RepairAlert?
 
     private struct DraftSnapshot: Equatable {
         let taskDescription: String
@@ -51,6 +61,7 @@ struct WorkOrderRepairItemsScreen: View {
     private struct Part: Identifiable, Equatable {
         let id: String
         let name: String
+        var detail: String = ""
         var quantity: String
     }
 
@@ -58,7 +69,7 @@ struct WorkOrderRepairItemsScreen: View {
         VStack(spacing: 0) {
             BlueHeader(title: "故障部件登记", back: {
                 guard !saving else { return }
-                if hasUnsavedChanges { confirmDiscardBack = true } else { dismiss() }
+                if hasUnsavedChanges { activeAlert = .discardBack } else { dismiss() }
             })
             Form {
                 if !devices.isEmpty {
@@ -67,7 +78,7 @@ struct WorkOrderRepairItemsScreen: View {
                         set: { nextID in
                             guard nextID != selectedID else { return }
                             if hasUnsavedChanges {
-                                pendingSwitchDeviceID = nextID
+                                activeAlert = .switchDevice(nextID)
                             } else {
                                 selectedID = nextID
                             }
@@ -75,6 +86,7 @@ struct WorkOrderRepairItemsScreen: View {
                     )) {
                         ForEach(devices) { Text($0.name).tag($0.id) }
                     }
+                    .pickerStyle(.menu)
                     .disabled(saving)
                     .listRowBackground(C.surface)
                 }
@@ -83,6 +95,11 @@ struct WorkOrderRepairItemsScreen: View {
                         .listRowBackground(C.surface)
                 }
                 if !loading && loadedDeviceID.isEmpty {
+                    if devices.isEmpty && !messageIsError {
+                        Text(message ?? "此工单暂无可登记的设备")
+                            .foregroundStyle(.secondary)
+                            .listRowBackground(C.surface)
+                    }
                     Button("重新读取") {
                         Task {
                             if devices.isEmpty { await loadDevices() }
@@ -111,8 +128,16 @@ struct WorkOrderRepairItemsScreen: View {
                     Section("更换备件") {
                         ForEach($parts) { $part in
                             HStack(spacing: 8) {
-                                Text(part.name)
-                                    .foregroundStyle(C.text)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(part.name)
+                                        .foregroundStyle(C.text)
+                                    if !part.detail.isEmpty {
+                                        Text(part.detail)
+                                            .font(.caption2)
+                                            .foregroundStyle(C.sub)
+                                            .lineLimit(1)
+                                    }
+                                }
                                 Spacer(minLength: 6)
                                 let qty = NumericInputParser.parseNonNegativeInt(part.quantity) ?? 0
                                 HStack(spacing: 2) {
@@ -172,6 +197,7 @@ struct WorkOrderRepairItemsScreen: View {
                     notice: message,
                     noticeIsError: messageIsError
                 ) {
+                    UIApplication.shared.endEditing()
                     Task { await save() }
                 }
             }
@@ -180,25 +206,23 @@ struct WorkOrderRepairItemsScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .navigationPopGuard(disableEdgePop: saving || hasUnsavedChanges)
-        .alert("放弃未保存的修改？", isPresented: $confirmDiscardBack) {
-            Button("继续编辑", role: .cancel) {}
-            Button("放弃并返回", role: .destructive) { dismiss() }
-        } message: {
-            Text("当前故障部件登记尚未保存，返回后未保存的修改将丢失。")
-        }
-        .alert("放弃未保存的修改？", isPresented: Binding(
-            get: { pendingSwitchDeviceID != nil },
-            set: { if !$0 { pendingSwitchDeviceID = nil } }
-        )) {
-            Button("继续编辑", role: .cancel) { pendingSwitchDeviceID = nil }
-            Button("切换设备", role: .destructive) {
-                if let next = pendingSwitchDeviceID {
-                    pendingSwitchDeviceID = nil
-                    selectedID = next
-                }
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .discardBack:
+                return Alert(
+                    title: Text("放弃未保存的修改？"),
+                    message: Text("当前故障部件登记尚未保存，返回后未保存的修改将丢失。"),
+                    primaryButton: .destructive(Text("放弃并返回")) { dismiss() },
+                    secondaryButton: .cancel(Text("继续编辑"))
+                )
+            case .switchDevice(let next):
+                return Alert(
+                    title: Text("放弃未保存的修改？"),
+                    message: Text("当前设备的故障部件登记尚未保存，切换设备后未保存的修改将丢失。"),
+                    primaryButton: .destructive(Text("切换设备")) { selectedID = next },
+                    secondaryButton: .cancel(Text("继续编辑"))
+                )
             }
-        } message: {
-            Text("当前设备的故障部件登记尚未保存，切换设备后未保存的修改将丢失。")
         }
         .task {
             if devices.isEmpty { await loadDevices() }
@@ -318,7 +342,7 @@ struct WorkOrderRepairItemsScreen: View {
                 let key = option.partsId
                 guard !key.isEmpty, partIDs.insert(key).inserted else { return nil }
                 let name = option.partsName
-                return Part(id: key, name: name.isEmpty ? key : name, quantity: quantities[key] ?? "")
+                return Part(id: key, name: name.isEmpty ? key : name, detail: option.detailText, quantity: quantities[key] ?? "")
             }
             for (key, quantity) in quantities.sorted(by: { $0.key < $1.key }) where !key.isEmpty && !partIDs.contains(key) {
                 parts.append(Part(id: key, name: key, quantity: quantity))

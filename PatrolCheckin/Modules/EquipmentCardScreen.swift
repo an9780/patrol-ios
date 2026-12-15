@@ -9,7 +9,7 @@ struct EquipmentCardScreen: View {
     @ObservedObject private var limitStore = SCADALimitStore.shared
     let equipment: [String: Any]
 
-    private struct PartItem: Identifiable {
+    private struct PartItem: Identifiable, Codable {
         let id: String
         let name: String
         let spec: String
@@ -123,7 +123,7 @@ struct EquipmentCardScreen: View {
             MonitoringTabs(titles: tabTitles, selection: $tab)
 
             PullRefreshScrollView(updatedAt: updatedAt, softEdges: .vertical, refresh: { await reload(forceRefresh: true) }) {
-                LazyVStack(spacing: 10) {
+                VStack(spacing: 10) {
                     switch tab {
                     case 0: detailTab
                     case 1: recordTab
@@ -175,6 +175,7 @@ struct EquipmentCardScreen: View {
                 records = []
                 maintainRecords = []
                 parts = []
+                loadingDetail = true
                 hasLoadedDetail = false
                 hasLoadedRecords = false
                 detailError = nil
@@ -224,6 +225,8 @@ struct EquipmentCardScreen: View {
                     Button("重试") { Task { await loadDetail() } }
                         .font(.footnote.weight(.medium))
                         .foregroundColor(C.barAccent)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
@@ -711,6 +714,8 @@ struct EquipmentCardScreen: View {
                     Button("重试") { Task { await loadRecords() } }
                         .font(.footnote.weight(.medium))
                         .foregroundColor(C.barAccent)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
@@ -856,7 +861,7 @@ struct EquipmentCardScreen: View {
                         Button { pointQuery = "" } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(C.sub)
-                                .frame(width: 32, height: 32)
+                                .frame(width: 44, height: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -864,8 +869,8 @@ struct EquipmentCardScreen: View {
                     }
                 }
                 .padding(.leading, 12)
-                .padding(.trailing, pointQuery.isEmpty ? 12 : 4)
-                .frame(minHeight: 38)
+                .padding(.trailing, pointQuery.isEmpty ? 12 : 0)
+                .frame(minHeight: 44)
                 .adaptiveSearchField()
             }
 
@@ -996,16 +1001,16 @@ struct EquipmentCardScreen: View {
     private func reload(includeRecords: Bool? = nil, forceRefresh: Bool = false) async {
         let shouldLoadRecords = includeRecords ?? (tab == 1 || hasLoadedRecords)
         if app.isAggregateUnit && reportTargetUnitId.isEmpty {
+            // 汇总层级尚未拿到归属厂区时，先完成设备详情解析出真实 unitId，再并发拉备件与维保记录，避免回退查询误传汇总 unitId
+            async let users: Void = userDirectory.ensureLoaded()
             await loadDetail(forceRefresh: forceRefresh)
             guard !Task.isCancelled else { return }
             if shouldLoadRecords {
                 async let repair: Void = loadRecords()
                 async let spareParts: Void = loadParts(forceRefresh: forceRefresh)
-                async let users: Void = userDirectory.ensureLoaded()
                 _ = await (repair, spareParts, users)
             } else {
                 async let spareParts: Void = loadParts(forceRefresh: forceRefresh)
-                async let users: Void = userDirectory.ensureLoaded()
                 _ = await (spareParts, users)
             }
         } else {
@@ -1095,16 +1100,24 @@ struct EquipmentCardScreen: View {
         guard !equipmentId.isEmpty else { return }
         let reqID = UUID()
         partsRequestID = reqID
-        if !forceRefresh, let cached = await EquipmentPartsCatalogCache.shared.load(equipmentId: equipmentId) {
+        let ns = DiskSWRCache.currentNamespace()
+        let cardCacheKey = "eq_parts_card_v1|\(equipmentId)"
+        if !forceRefresh,
+           let cachedItems = await DiskSWRCache.shared.load([PartItem].self, namespace: ns, key: cardCacheKey, freshTTL: 120, maxStaleTTL: 24 * 3600) {
             guard !Task.isCancelled, partsRequestID == reqID else { return }
-            parts = cached.value.map { option in
-                let specParts = [
-                    option.partsId.isEmpty ? "" : "编码 \(option.partsId)",
-                    option.partsSpecification
-                ].filter { !$0.isEmpty }
-                return PartItem(id: option.id, name: option.partsName, spec: specParts.joined(separator: " · "), stock: "")
+            parts = cachedItems.value
+            if cachedItems.isFresh { return }
+        } else if !forceRefresh, let cached = await EquipmentPartsCatalogCache.shared.load(equipmentId: equipmentId) {
+            guard !Task.isCancelled, partsRequestID == reqID else { return }
+            if parts.isEmpty {
+                parts = cached.value.map { option in
+                    let specParts = [
+                        option.partsId.isEmpty ? "" : "编码 \(option.partsId)",
+                        option.partsSpecification
+                    ].filter { !$0.isEmpty }
+                    return PartItem(id: option.id, name: option.partsName, spec: specParts.joined(separator: " · "), stock: "")
+                }
             }
-            if cached.isFresh { return }
         }
         var rows: [[String: Any]] = []
         var succeeded = false
@@ -1139,7 +1152,7 @@ struct EquipmentCardScreen: View {
         guard !Task.isCancelled, partsRequestID == reqID, succeeded else { return }
         EquipmentPartsCatalogCache.shared.save(EquipmentPartOption.decodeRows(rows), equipmentId: equipmentId)
         var seen = Set<String>()
-        parts = rows.enumerated().compactMap { idx, row in
+        let builtParts: [PartItem] = rows.enumerated().compactMap { idx, row in
             let pid = value(row, "partsId").isEmpty ? value(row, "id") : value(row, "partsId")
             let name = value(row, "partsName").isEmpty ? value(row, "name") : value(row, "partsName")
             guard !name.isEmpty else { return nil }
@@ -1162,6 +1175,8 @@ struct EquipmentCardScreen: View {
             let stock = num.isEmpty ? "" : (unit.isEmpty ? "数量 \(num)" : "\(num) \(unit)")
             return PartItem(id: dedup, name: name, spec: spec, stock: stock)
         }
+        parts = builtParts
+        DiskSWRCache.shared.save(builtParts, namespace: ns, key: cardCacheKey)
     }
 
     private func loadRecords() async {

@@ -235,7 +235,7 @@ struct PipelineEditorScreen: View {
                         Button { query = "" } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundColor(C.sub)
-                                .frame(width: 32, height: 32)
+                                .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -243,8 +243,8 @@ struct PipelineEditorScreen: View {
                     }
                 }
                 .padding(.leading, 12)
-                .padding(.trailing, query.isEmpty ? 12 : 4)
-                .frame(minHeight: 38)
+                .padding(.trailing, query.isEmpty ? 12 : 0)
+                .frame(minHeight: 44)
                 .adaptiveSearchField()
                 if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     HStack {
@@ -434,119 +434,119 @@ struct PipelineAssetForm: View {
                 if currentEdits.isEmpty { dismiss() }
                 else { activeAlert = .confirmDiscard }
             })
-            Form {
-                Section("归属信息") {
-                    workOrderValue("所属厂区", plant)
-                    workOrderValue("设施类型", asset.kind.rawValue)
-                }
-                .listRowBackground(C.surface)
-
-                let lastKey = allFieldKeys.last
-                ForEach(asset.kind.fieldGroups) { group in
-                    Section(group.title) {
-                        ForEach(group.fields.indices, id: \.self) { index in
-                            let field = group.fields[index]
-                            let original = PlantReadingValue.clean(Net.str(asset.attributes, field.key))
-                            let changed = currentEdits[field.key] != nil
-                            let kind = Self.inputKind(for: field.key)
-                            let isLastField = field.key == lastKey
-                            let textField = TextField("未填写", text: Binding(
-                                get: { drafts[field.key] ?? original },
-                                set: { value in
-                                    drafts[field.key] = value
-                                    if error != nil { error = nil }
-                                }))
-                                .font(.body)
-                                .foregroundColor(C.text)
-                                .keyboardType(Self.keyboardType(for: kind))
-                                .focused($focusedFieldKey, equals: field.key)
-                                .multilineTextAlignment(dynamicTypeSize.isAccessibilitySize ? .leading : .trailing)
-                                .submitLabel(isLastField ? .done : .next)
-                                .onSubmit {
-                                    if isLastField { focusedFieldKey = nil }
-                                    else { stepFocus(delta: 1) }
-                                }
-                                .accessibilityLabel(field.label)
-
-                            Group {
-                                if dynamicTypeSize.isAccessibilitySize {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        HStack(spacing: 6) {
-                                            Text(field.label)
-                                                .font(.body.weight(changed ? .semibold : .regular))
-                                                .foregroundColor(changed ? C.barAccent : C.text)
-                                            if changed {
-                                                changedTag(for: field.key)
-                                            }
-                                        }
-                                        textField
-                                    }
-                                } else {
-                                    HStack(spacing: 8) {
-                                        HStack(spacing: 4) {
-                                            Text(field.label)
-                                                .font(.body.weight(changed ? .semibold : .regular))
-                                                .foregroundColor(changed ? C.barAccent : C.text)
-                                                .fixedSize(horizontal: true, vertical: false)
-                                            if changed {
-                                                changedTag(for: field.key)
-                                            }
-                                        }
-                                        .frame(minWidth: 84, alignment: .leading)
-                                        textField
-                                    }
-                                }
-                            }
-                        }
+            ScrollViewReader { scrollProxy in
+                Form {
+                    Section("归属信息") {
+                        workOrderValue("所属厂区", plant)
+                        workOrderValue("设施类型", asset.kind.rawValue)
                     }
                     .listRowBackground(C.surface)
+
+                    let lastKey = allFieldKeys.last
+                    ForEach(asset.kind.fieldGroups) { group in
+                        Section(group.title) {
+                            ForEach(group.fields.indices, id: \.self) { index in
+                                let field = group.fields[index]
+                                let original = PlantReadingValue.clean(Net.str(asset.attributes, field.key))
+                                let changed = currentEdits[field.key] != nil
+                                let kind = Self.inputKind(for: field.key)
+                                let isLastField = field.key == lastKey
+                                let textField = TextField("未填写", text: Binding(
+                                    get: { drafts[field.key] ?? original },
+                                    set: { value in
+                                        drafts[field.key] = value
+                                        if error != nil { error = nil }
+                                    }))
+                                    .font(.body)
+                                    .foregroundColor(C.text)
+                                    .keyboardType(Self.keyboardType(for: kind))
+                                    .focused($focusedFieldKey, equals: field.key)
+                                    .multilineTextAlignment(dynamicTypeSize.isAccessibilitySize ? .leading : .trailing)
+                                    .submitLabel(isLastField ? .done : .next)
+                                    .onSubmit {
+                                        if isLastField { focusedFieldKey = nil }
+                                        else { stepFocus(delta: 1) }
+                                    }
+                                    .accessibilityLabel(field.label)
+
+                                Group {
+                                    if dynamicTypeSize.isAccessibilitySize {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            HStack(spacing: 6) {
+                                                Text(field.label)
+                                                    .font(.body.weight(changed ? .semibold : .regular))
+                                                    .foregroundColor(changed ? C.barAccent : C.text)
+                                                changedTag(for: field.key, visible: changed)
+                                            }
+                                            textField
+                                        }
+                                    } else {
+                                        HStack(spacing: 8) {
+                                            HStack(spacing: 4) {
+                                                Text(field.label)
+                                                    .font(.body.weight(changed ? .semibold : .regular))
+                                                    .foregroundColor(changed ? C.barAccent : C.text)
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                                changedTag(for: field.key, visible: changed)
+                                            }
+                                            .frame(minWidth: 84, alignment: .leading)
+                                            textField
+                                        }
+                                    }
+                                }
+                                .id(field.key)
+                            }
+                        }
+                        .listRowBackground(C.surface)
+                    }
+                }
+                .hideScrollBackground()
+                .background(C.bg)
+                .softScrollEdges(.bottom)
+                .dismissKeyboardOnDrag()
+                .disabled(saving)
+                .onChange(of: focusedFieldKey) { nextKey in
+                    guard let nextKey else { return }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        scrollProxy.scrollTo(nextKey, anchor: .center)
+                    }
+                }
+                .toolbar {
+                    ToolbarItemGroup(placement: .keyboard) {
+                        Button {
+                            stepFocus(delta: -1)
+                        } label: {
+                            Image(systemName: "chevron.up")
+                        }
+                        .accessibilityLabel("上一项")
+
+                        Button {
+                            stepFocus(delta: 1)
+                        } label: {
+                            Image(systemName: "chevron.down")
+                        }
+                        .accessibilityLabel("下一项")
+
+                        Spacer()
+                        Button("完成") {
+                            focusedFieldKey = nil
+                        }
+                        .font(.body.weight(.semibold))
+                        .tint(C.barAccent)
+                    }
                 }
             }
-            .hideScrollBackground()
-            .background(C.bg)
-            .softScrollEdges(.bottom)
-            .dismissKeyboardOnDrag()
-            .disabled(saving)
-            .toolbar {
-                ToolbarItemGroup(placement: .keyboard) {
-                    let keys = allFieldKeys
-                    let idx = focusedFieldKey.flatMap { keys.firstIndex(of: $0) }
-                    Button {
-                        stepFocus(delta: -1)
-                    } label: {
-                        Image(systemName: "chevron.up")
-                    }
-                    .disabled(idx == nil || idx == 0)
-                    .accessibilityLabel("上一项")
-
-                    Button {
-                        stepFocus(delta: 1)
-                    } label: {
-                        Image(systemName: "chevron.down")
-                    }
-                    .disabled(idx == nil || idx == keys.count - 1)
-                    .accessibilityLabel("下一项")
-
-                    Spacer()
-                    Button("完成") {
-                        focusedFieldKey = nil
-                    }
-                    .font(.body.weight(.semibold))
-                    .tint(C.barAccent)
-                }
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                WorkOrderSubmitBar(
-                    title: currentEdits.isEmpty ? "暂无修改" : "保存修改（\(currentEdits.count) 项）",
-                    busy: saving,
-                    busyTitle: "保存中…",
-                    disabled: currentEdits.isEmpty || saving,
-                    notice: error,
-                    noticeIsError: true
-                ) {
-                    if validate(currentEdits) {
-                        activeAlert = .confirmSave
-                    }
+            WorkOrderSubmitBar(
+                title: currentEdits.isEmpty ? "暂无修改" : "保存修改（\(currentEdits.count) 项）",
+                busy: saving,
+                busyTitle: "保存中…",
+                disabled: currentEdits.isEmpty || saving,
+                notice: error,
+                noticeIsError: true
+            ) {
+                focusedFieldKey = nil
+                if validate(currentEdits) {
+                    activeAlert = .confirmSave
                 }
             }
         }
@@ -573,7 +573,7 @@ struct PipelineAssetForm: View {
         }
     }
 
-    private func changedTag(for key: String) -> some View {
+    private func changedTag(for key: String, visible: Bool) -> some View {
         Button {
             Haptics.selection()
             drafts.removeValue(forKey: key)
@@ -591,10 +591,15 @@ struct PipelineAssetForm: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
             .background(C.barAccent.opacity(0.16), in: Capsule())
-            .frame(minHeight: 32)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
+        .frame(width: visible ? nil : 0, height: visible ? nil : 0)
+        .clipped()
+        .opacity(visible ? 1 : 0)
+        .allowsHitTesting(visible)
+        .accessibilityHidden(!visible)
         .accessibilityLabel("撤销此项修改")
     }
 
@@ -673,6 +678,7 @@ struct PipelineAssetForm: View {
     }
 
     private func save() async {
+        focusedFieldKey = nil
         let pendingEdits = dirtyEdits
         guard !saving, !pendingEdits.isEmpty, validate(pendingEdits) else { return }
         guard !Net.shared.token.isEmpty else {

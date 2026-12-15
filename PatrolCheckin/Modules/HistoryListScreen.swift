@@ -203,7 +203,7 @@ struct HistoryListScreen: View {
                             .padding(.horizontal, 12)
                             .frame(minHeight: 32)
                             .liquidGlassChip(selected: selected)
-                            .frame(minHeight: 40)
+                            .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
@@ -276,19 +276,42 @@ struct HistoryListScreen: View {
             } else {
                 let items = indexedRows
                 LazyVStack(spacing: 0) {
+                    if let err = store.error, !store.lastFailedWasNextPage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.footnote)
+                                .foregroundColor(C.dangerRed)
+                            Text(err)
+                                .font(.footnote)
+                                .foregroundColor(C.dangerRed)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button("重试") {
+                                Task { await reload() }
+                            }
+                            .font(.footnote.weight(.semibold))
+                            .foregroundColor(C.barAccent)
+                            .frame(minWidth: 44, minHeight: 44)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .background(C.dangerRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                    }
                     ForEach(items) { item in
                         let d = item.data
+                        let canOpen = !Net.str(d, "id").isEmpty
                         Button {
                             selectedRecord = item
                         } label: {
                             if abnormal {
-                                abnormalCard(d)
+                                abnormalCard(d, canOpen: canOpen)
                             } else {
-                                defectCard(d)
+                                defectCard(d, canOpen: canOpen)
                             }
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
-                        .disabled(Net.str(d, "id").isEmpty)
+                        .disabled(!canOpen)
                         .onAppear {
                             if store.hasMore && !store.loading && store.error == nil && item.index >= items.count - 3 {
                                 Task { await reload(nextPage: true) }
@@ -335,7 +358,7 @@ struct HistoryListScreen: View {
         ].filter { !$0.1.isEmpty }
     }
 
-    private func defectCard(_ row: [String: Any]) -> some View {
+    private func defectCard(_ row: [String: Any], canOpen: Bool) -> some View {
         let number = displayNumber(row)
         let rawStatus = PlantReadingValue.clean(Net.str(row, "status"))
         let statusMap = ["0": "处理中", "1": "已完成", "2": "待处理", "3": "已关闭", "4": "已退回"]
@@ -366,8 +389,10 @@ struct HistoryListScreen: View {
         let finish = WorkOrderIssuerInfo.cleanTimestamp(finishRaw)
         let duration = finish.isEmpty ? "" : WorkOrderIssuerInfo.elapsedDurationText(from: issuer.time, to: finish)
         let plannedDue = WorkOrderIssuerInfo.cleanTimestamp(Net.str(row, "plannedenddt"))
+        let isCompletedOrClosed = rawStatus == "1" || rawStatus == "3" || rawStatus.isEmpty
         let scheduleTag: (text: String, color: Color)? = {
             guard !plannedDue.isEmpty else { return nil }
+            if isCompletedOrClosed && finish.isEmpty { return nil }
             let ref = WorkOrderIssuerInfo.parseFlexibleDate(finish) ?? Date()
             guard let diff = WorkOrderIssuerInfo.overdueDays(deadlineRaw: plannedDue, comparedTo: ref) else { return nil }
             if diff > 0 { return ("逾期 \(diff) 天", C.dangerRed) }
@@ -394,11 +419,13 @@ struct HistoryListScreen: View {
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 StatusPill(text: statusLabel, color: statusColor)
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-                    .padding(.top, 3)
-                    .accessibilityHidden(true)
+                if canOpen {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .padding(.top, 3)
+                        .accessibilityHidden(true)
+                }
             }
             if !contextMeta.isEmpty || !number.isEmpty {
                 HStack(spacing: 6) {
@@ -470,7 +497,7 @@ struct HistoryListScreen: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func abnormalCard(_ row: [String: Any]) -> some View {
+    private func abnormalCard(_ row: [String: Any], canOpen: Bool) -> some View {
         let unit = PlantReadingValue.clean(Net.str(Net.dict(row["unit"]), "name"))
         let section = Net.dict(row["processSection"])
         let shortSection = PlantReadingValue.clean(Net.str(section, "sname"))
@@ -479,9 +506,9 @@ struct HistoryListScreen: View {
         let issuer = WorkOrderIssuerInfo.resolve(dicts: [row], userDirectory: userDirectory.namesByID)
         let description = PlantReadingValue.clean(Net.str(row, "abnormityDescription"))
         let remark = PlantReadingValue.clean(Net.str(row, "remark"))
-        let rawStatus = Net.str(row, "status")
+        let rawStatus = PlantReadingValue.clean(Net.str(row, "status"))
         let statusMap = ["0": "工单处理中", "1": "已完成", "2": "待处理", "3": "已关闭", "4": "已退回"]
-        let statusLabel = statusMap[rawStatus] ?? ""
+        let statusLabel = statusMap[rawStatus] ?? rawStatus
         let statusColor: Color = (rawStatus == "1" || rawStatus == "3") ? C.okGreen
             : (rawStatus == "4" ? C.dangerRed : (rawStatus == "2" ? C.warnOrange : C.barAccent))
         let contextMeta = [unit.isEmpty ? app.unitName : unit, location, equipment]
@@ -499,11 +526,13 @@ struct HistoryListScreen: View {
                 if !statusLabel.isEmpty {
                     StatusPill(text: statusLabel, color: statusColor)
                 }
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-                    .padding(.top, 3)
-                    .accessibilityHidden(true)
+                if canOpen {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .padding(.top, 3)
+                        .accessibilityHidden(true)
+                }
             }
             if !contextMeta.isEmpty && contextMeta != headline {
                 Text(contextMeta)

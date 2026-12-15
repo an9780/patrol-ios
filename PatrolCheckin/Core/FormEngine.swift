@@ -152,9 +152,19 @@ final class FormStore: ObservableObject {
     @Published var error: String?
     @Published var done = false
 
+    private struct OptionLoadSpec {
+        let path: String
+        let params: [String: String]
+        let idKey: String
+        let nameKey: String
+    }
+
+    private var optionLoadSpecs: [String: OptionLoadSpec] = [:]
+
     /// 加载某个 picker 字段的选项（兼容 NSArray/NSDictionary 与自动去重）
     func loadOptions(field: String, path: String, params: [String: String],
                      idKey: String = "id", nameKey: String = "name") async {
+        optionLoadSpecs[field] = OptionLoadSpec(path: path, params: params, idKey: idKey, nameKey: nameKey)
         failedOptionFields.remove(field)
         do {
             let raw = try await Net.shared.query(path, params)
@@ -190,8 +200,17 @@ final class FormStore: ObservableObject {
         }
     }
 
+    func retryLoadOptions(field: String) async {
+        guard let spec = optionLoadSpecs[field] else { return }
+        error = nil
+        await loadOptions(field: field, path: spec.path, params: spec.params, idKey: spec.idKey, nameKey: spec.nameKey)
+    }
+
     func value(_ k: String) -> String { values[k] ?? "" }
-    func set(_ k: String, _ v: String) { values[k] = v }
+    func set(_ k: String, _ v: String) {
+        values[k] = v
+        if error != nil { error = nil }
+    }
 
     func validate(_ fields: [FormField]) -> Bool {
         for f in fields where f.required {
@@ -220,6 +239,7 @@ struct FormView: View {
         let initialIndex: Int
     }
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showCamera = false
     @State private var showLibrary = false
     @State private var importingPhotoCount = 0
@@ -227,6 +247,10 @@ struct FormView: View {
     @State private var photoPickerDismissed = true
     @State private var pendingBatchReview: [UploadPhotoDraft]?
     @State private var reviewPresentation: PhotoReviewPresentation?
+
+    private var inputFieldBackground: Color {
+        colorScheme == .dark ? C.bg : C.cardBg
+    }
 
     private var hasDraftInput: Bool {
         !store.photos.isEmpty || store.values.values.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -258,6 +282,7 @@ struct FormView: View {
                 notice: store.error,
                 noticeIsError: true
             ) {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                 Task {
                     guard !store.submitting else { return }
                     guard store.validate(fields) else {
@@ -378,9 +403,10 @@ struct FormView: View {
                           text: Binding(get: { store.value(f.key) },
                                         set: { store.set(f.key, $0) }))
                     .font(.system(size: 15))
-                    .padding(.horizontal, 12).padding(.vertical, 11)
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+                    .frame(minHeight: 44)
                     .background(
-                        C.cardBg,
+                        inputFieldBackground,
                         in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                     )
                     .overlay(
@@ -405,7 +431,7 @@ struct FormView: View {
                     }
                 }
                 .background(
-                    C.cardBg,
+                    inputFieldBackground,
                     in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                 )
                 .overlay(
@@ -416,81 +442,102 @@ struct FormView: View {
             case .picker:
                 let opts = store.options[f.key] ?? f.options
                 let selectedName = store.value(f.key + "_name")
+                let optionFailed = store.failedOptionFields.contains(f.key)
                 let emptyHint: String = {
-                    if store.failedOptionFields.contains(f.key) { return "选项加载失败" }
+                    if optionFailed { return "选项加载失败，点此重试" }
                     if store.loadedOptionFields.contains(f.key) || !f.options.isEmpty { return "暂无可选项" }
                     return "加载中…"
                 }()
-                Menu {
-                    if opts.isEmpty {
-                        Text(emptyHint)
-                    } else {
-                        ForEach(opts) { o in
-                            Button {
-                                Haptics.selection()
-                                store.set(f.key, o.id)
-                                store.set(f.key + "_name", o.name)
-                            } label: {
-                                if store.value(f.key) == o.id {
-                                    Label(o.name, systemImage: "checkmark")
-                                } else {
-                                    Text(o.name)
+                if optionFailed && opts.isEmpty {
+                    Button {
+                        Haptics.selection()
+                        Task { await store.retryLoadOptions(field: f.key) }
+                    } label: {
+                        HStack {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(C.dangerRed)
+                            Text(emptyHint)
+                                .font(.system(size: 15))
+                                .foregroundColor(C.dangerRed)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(
+                            inputFieldBackground,
+                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(C.dangerRed.opacity(0.45), lineWidth: 0.8)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("重新加载\(f.label)选项")
+                } else {
+                    Menu {
+                        if opts.isEmpty {
+                            Text(emptyHint)
+                        } else {
+                            ForEach(opts) { o in
+                                Button {
+                                    Haptics.selection()
+                                    store.set(f.key, o.id)
+                                    store.set(f.key + "_name", o.name)
+                                } label: {
+                                    if store.value(f.key) == o.id {
+                                        Label(o.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(o.name)
+                                    }
                                 }
                             }
                         }
+                    } label: {
+                        HStack {
+                            Text(selectedName.isEmpty
+                                 ? (opts.isEmpty ? emptyHint : "请选择")
+                                 : selectedName)
+                                .font(.system(size: 15))
+                                .foregroundColor(selectedName.isEmpty ? C.sub : C.text)
+                            Spacer()
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(C.sub)
+                                .accessibilityHidden(true)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(
+                            inputFieldBackground,
+                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(C.controlBorder, lineWidth: 0.65)
+                        )
                     }
-                } label: {
-                    HStack {
-                        Text(selectedName.isEmpty
-                             ? (opts.isEmpty ? emptyHint : "请选择")
-                             : selectedName)
-                            .font(.system(size: 15))
-                            .foregroundColor(selectedName.isEmpty ? C.sub : C.text)
-                        Spacer()
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(C.sub)
-                            .accessibilityHidden(true)
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 44)
-                    .background(
-                        C.cardBg,
-                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(C.controlBorder, lineWidth: 0.65)
-                    )
+                    .accessibilityLabel(f.label)
+                    .accessibilityValue(selectedName.isEmpty ? "未选择" : selectedName)
                 }
-                .accessibilityLabel(f.label)
-                .accessibilityValue(selectedName.isEmpty ? "未选择" : selectedName)
 
             case .date:
-                HStack(spacing: 8) {
-                    Image(systemName: "calendar")
-                        .font(.subheadline)
-                        .foregroundStyle(C.sub)
-                        .accessibilityHidden(true)
-                    BusinessDateButton(title: f.label, date: store.value(f.key).isEmpty ? nil : FormView.parseDate(store.value(f.key))) {
-                        store.set(f.key, FormView.formatDate($0))
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
+                BusinessDateButton(title: f.label, date: store.value(f.key).isEmpty ? nil : FormView.parseDate(store.value(f.key))) {
+                    store.set(f.key, FormView.formatDate($0))
                 }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .padding(.horizontal, 12)
-                .frame(minHeight: 44)
                 .background(
-                    C.cardBg,
+                    inputFieldBackground,
                     in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(C.controlBorder, lineWidth: 0.65)
                 )
+                .contentShape(Rectangle())
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

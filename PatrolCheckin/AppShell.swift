@@ -1,3 +1,4 @@
+import ObjectiveC.runtime
 import QuartzCore
 import SwiftUI
 import UIKit
@@ -39,7 +40,7 @@ enum C {
     static let pointArea = Color(uiColor: .secondaryLabel)
     static let errorYellow = warnOrange
     static let grayText = sub
-    static let tabSel = bar
+    static let tabSel = barAccent
     static let tabUnsel = Color(uiColor: .secondaryLabel)
     static let doingBg = adaptive(light: 0xE5F0FF, dark: 0x1D2E4C)
     static let tabTextGray = sub
@@ -690,6 +691,9 @@ final class AppState: ObservableObject {
             loadPlantsTask?.cancel()
             loadPlantsTask = nil
             loadingPlants = false
+        } else if let existing = loadPlantsTask {
+            await existing.value
+            return
         } else if loadingPlants {
             return
         }
@@ -983,23 +987,28 @@ final class ProMotion120Hz: NSObject {
         }
     }
 
-    @objc private func handleWindowDidBecomeKey() {
-        attachToCurrentWindows()
+    @objc nonisolated private func handleWindowDidBecomeKey() {
+        Task { @MainActor in self.attachToCurrentWindows() }
     }
 
-    @objc private func handlePauseNotification() {
-        pauseNow()
+    @objc nonisolated private func handlePauseNotification() {
+        Task { @MainActor in self.pauseNow() }
     }
 
-    @objc private func handlePowerOrThermalChange() {
-        if shouldThrottleForPowerOrThermal {
-            pauseNow()
+    @objc nonisolated private func handlePowerOrThermalChange() {
+        Task { @MainActor in
+            if self.shouldThrottleForPowerOrThermal {
+                self.pauseNow()
+            }
         }
     }
 
-    @objc private func handleTick(_ link: CADisplayLink) {
-        if CACurrentMediaTime() >= boostUntil || shouldThrottleForPowerOrThermal {
-            link.isPaused = true
+    @objc nonisolated private func handleTick(_ link: CADisplayLink) {
+        let now = CACurrentMediaTime()
+        Task { @MainActor in
+            if now >= self.boostUntil || self.shouldThrottleForPowerOrThermal {
+                link.isPaused = true
+            }
         }
     }
 }
@@ -1029,9 +1038,9 @@ struct PatrolCheckinApp: App {
             for layout in [tabAppearance.stackedLayoutAppearance, tabAppearance.inlineLayoutAppearance, tabAppearance.compactInlineLayoutAppearance] {
                 layout.normal.titleTextAttributes = fontAttrs
                 layout.selected.titleTextAttributes = fontAttrs
-                layout.normal.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -2)
-                layout.selected.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -2)
             }
+            tabAppearance.stackedLayoutAppearance.normal.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -2)
+            tabAppearance.stackedLayoutAppearance.selected.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -2)
             UITabBar.appearance().standardAppearance = tabAppearance
             UITabBar.appearance().scrollEdgeAppearance = tabAppearance
             UITabBar.appearance().tintColor = UIColor { traits in
@@ -1169,12 +1178,15 @@ struct RootView: View {
                 pendingAnomalyDeepLink = true
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
             let today = AppState.today()
             if app.date != today {
                 app.date = today
                 if app.loggedIn { app.refreshAfterReturningToForeground() }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification).receive(on: DispatchQueue.main)) { _ in
+            AttachmentMediaCache.shared.handleMemoryPressure(isBackground: false)
         }
         .onChange(of: scenePhase) { phase in
             if phase == .background {
@@ -1182,7 +1194,10 @@ struct RootView: View {
                 foregroundResumeTask?.cancel()
                 ProMotion120Hz.shared.pauseNow()
                 VideoCatalogScreen.clearPrefetchedStreamURLs()
-                CameraMP4Recorder.cleanupStaleTempFiles(olderThanSeconds: 900)
+                AttachmentMediaCache.shared.handleMemoryPressure(isBackground: true)
+                DispatchQueue.global(qos: .utility).async {
+                    CameraMP4Recorder.cleanupStaleTempFiles(olderThanSeconds: 900)
+                }
                 DataAnomalyStore.shared.handleAppBackgrounded()
             } else if phase == .active {
                 ProMotion120Hz.shared.installIfNeeded()
@@ -1243,7 +1258,7 @@ private struct ToastOverlay: View {
     }
 
     private var toastBottomPadding: CGFloat {
-        if verticalSizeClass == .compact { return 18 }
+        if verticalSizeClass == .compact { return loggedIn ? 54 : 18 }
         if #available(iOS 26.0, *) {
             return loggedIn ? 94 : 42
         } else {
@@ -1413,32 +1428,39 @@ struct LoginView: View {
             }
             .ignoresSafeArea()
         }
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .task {
             let saved = await app.savedPasswordAsync()
             password = saved
             passwordFromKeychain = !saved.isEmpty
             await app.loginOnLaunch(password: password)
         }
-        .sheet(isPresented: $showSettings, onDismiss: {
-            preview = requestedPreview
-            requestedPreview = nil
-        }) {
-            settingsSheetContent
-        }
-        .fullScreenCover(item: $preview) { selection in
-            if selection == .schedule {
-                ScheduleAuditScreen(
-                    taskId: "", businessId: "",
-                    previewContents: "下班前请测量药剂投加量，并上传图片。",
-                    previewOrder: ["targetCompany": ["name": "演示厂区"], "typeName": "其他调度",
-                                   "adjustmentLevel": "2", "stdt": app.date, "eddt": app.date],
-                    previewOnly: true
-                ).environmentObject(app)
-            } else {
-                patrolPreview
-            }
-        }
+        .background(
+            Color.clear
+                .sheet(isPresented: $showSettings, onDismiss: {
+                    guard let next = requestedPreview else { return }
+                    requestedPreview = nil
+                    DispatchQueue.main.async { preview = next }
+                }) {
+                    settingsSheetContent
+                }
+        )
+        .background(
+            Color.clear
+                .fullScreenCover(item: $preview) { selection in
+                    if selection == .schedule {
+                        ScheduleAuditScreen(
+                            taskId: "", businessId: "",
+                            previewContents: "下班前请测量药剂投加量，并上传图片。",
+                            previewOrder: ["targetCompany": ["name": "演示厂区"], "typeName": "其他调度",
+                                           "adjustmentLevel": "2", "stdt": app.date, "eddt": app.date],
+                            previewOnly: true
+                        ).environmentObject(app)
+                    } else {
+                        patrolPreview
+                    }
+                }
+        )
     }
 
     @ViewBuilder
@@ -1691,7 +1713,7 @@ struct LoginView: View {
                 .foregroundColor(.white)
         }
         .padding(.leading, 14)
-        .padding(.trailing, 6)
+        .padding(.trailing, 10)
         .frame(minHeight: 50)
         .adaptiveVividInputField(
             in: RoundedRectangle(cornerRadius: 14, style: .continuous),
@@ -1705,6 +1727,7 @@ struct LoginView: View {
                 .font(.subheadline)
                 .foregroundColor(.white.opacity(checked ? 1 : 0.88))
                 .frame(minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(checked ? .isSelected : [])
@@ -1789,17 +1812,6 @@ struct MainTabView: View {
             }
     }
 
-    private static let compactTabIcons: [String: UIImage] = {
-        let config = UIImage.SymbolConfiguration(pointSize: 16, weight: .regular, scale: .medium)
-        var map: [String: UIImage] = [:]
-        for name in ["house", "house.fill", "wrench", "wrench.fill", "chart.bar", "chart.bar.fill", "person", "person.fill"] {
-            if let img = UIImage(systemName: name, withConfiguration: config)?.withRenderingMode(.alwaysTemplate) {
-                map[name] = img
-            }
-        }
-        return map
-    }()
-
     @ViewBuilder
     private func tabLabel(_ title: String, systemName: String, tag: Int) -> some View {
         if #available(iOS 26.0, *) {
@@ -1811,13 +1823,7 @@ struct MainTabView: View {
                     .font(.system(size: 16, weight: .regular))
             }
         } else {
-            let key = tabRouter.selected == tag ? "\(systemName).fill" : systemName
-            Label {
-                Text(title)
-            } icon: {
-                Image(uiImage: Self.compactTabIcons[key] ?? Self.compactTabIcons[systemName] ?? UIImage())
-                    .renderingMode(.template)
-            }
+            Label(title, systemImage: systemName)
         }
     }
 
@@ -1830,13 +1836,13 @@ struct MainTabView: View {
         StackNavigation {
             tabBarRoot
                 .hideSystemNavBar()
-                .background(alignment: .top) {
-                    Color.clear.frame(height: 1)
-                        .background(colorScheme == .dark ? C.bg : C.headerTop, ignoresSafeAreaEdges: .top)
-                }
                 .push(item: $tabRouter.rootDestination) { target in
-                    rootDestinationView(for: target)
-                        .id(target.id)
+                    if #available(iOS 16.0, *) {
+                        rootDestinationView(for: target)
+                            .id(target.id)
+                    } else {
+                        rootDestinationView(for: target)
+                    }
                 }
         }
     }
@@ -1867,6 +1873,7 @@ struct MainTabView: View {
                     tabLabel("我的", systemName: "person", tag: 3)
                 }
             }
+            .tabViewStyle(.tabBarOnly)
         } else {
             TabView(selection: $tabRouter.selected) {
                 HomeScreen(isTabActive: tabRouter.selected == 0 && !rootOverlayOpen)
@@ -1930,6 +1937,128 @@ struct MainTabView: View {
     }
 }
 
+private var pcLightStatusBarAssocKey: UInt8 = 0
+private var pcEdgePopDelegateAssocKey: UInt8 = 0
+
+/// Forces `.lightContent` status bar style on hidden-navbar dark-blue header hierarchies across iOS 15–27
+/// while preserving `.default` status bar appearance on Light/Dark modal sheets (`lightStatusBar: false`).
+@MainActor
+private enum StatusBarAppearanceBridge {
+    private static var patchedClasses: Set<ObjectIdentifier> = []
+
+    static func apply(lightStatusBar: Bool?, on vc: UIViewController) {
+        if let lightStatusBar {
+            objc_setAssociatedObject(vc, &pcLightStatusBarAssocKey, lightStatusBar, .OBJC_ASSOCIATION_COPY_NONATOMIC)
+        } else {
+            objc_setAssociatedObject(vc, &pcLightStatusBarAssocKey, nil, .OBJC_ASSOCIATION_ASSIGN)
+        }
+        if lightStatusBar == true {
+            patchClassIfNeeded(type(of: vc))
+        }
+        vc.setNeedsStatusBarAppearanceUpdate()
+    }
+
+    private static func patchClassIfNeeded(_ cls: AnyClass) {
+        guard patchedClasses.insert(ObjectIdentifier(cls)).inserted else { return }
+        patchPreferredStatusBarStyle(on: cls)
+        patchChildForStatusBarStyle(on: cls)
+    }
+
+    private static func patchPreferredStatusBarStyle(on cls: AnyClass) {
+        let sel = #selector(getter: UIViewController.preferredStatusBarStyle)
+        guard let method = class_getInstanceMethod(cls, sel) else { return }
+        let origIMP = method_getImplementation(method)
+        typealias OrigFn = @convention(c) (AnyObject, Selector) -> Int
+        let origFn = unsafeBitCast(origIMP, to: OrigFn.self)
+        let block: @convention(block) (AnyObject) -> Int = { obj in
+            if (objc_getAssociatedObject(obj, &pcLightStatusBarAssocKey) as? Bool) == true {
+                return UIStatusBarStyle.lightContent.rawValue
+            }
+            return origFn(obj, sel)
+        }
+        let newIMP = imp_implementationWithBlock(block)
+        if !class_addMethod(cls, sel, newIMP, method_getTypeEncoding(method)) {
+            method_setImplementation(method, newIMP)
+        }
+    }
+
+    private static func patchChildForStatusBarStyle(on cls: AnyClass) {
+        let sel = #selector(getter: UIViewController.childForStatusBarStyle)
+        guard let method = class_getInstanceMethod(cls, sel) else { return }
+        let origIMP = method_getImplementation(method)
+        typealias OrigFn = @convention(c) (AnyObject, Selector) -> Unmanaged<UIViewController>?
+        let origFn = unsafeBitCast(origIMP, to: OrigFn.self)
+        let block: @convention(block) (AnyObject) -> UIViewController? = { obj in
+            if (objc_getAssociatedObject(obj, &pcLightStatusBarAssocKey) as? Bool) == true {
+                return nil
+            }
+            return origFn(obj, sel)?.takeUnretainedValue()
+        }
+        let newIMP = imp_implementationWithBlock(block)
+        if !class_addMethod(cls, sel, newIMP, method_getTypeEncoding(method)) {
+            method_setImplementation(method, newIMP)
+        }
+    }
+}
+
+/// Persistent edge-pop delegate retained on the `UINavigationController` via associated object.
+/// Never resets `interactivePopGestureRecognizer.delegate` to `nil` (which permanently wedges root-VC navigation on iOS 15–18).
+private final class PersistentEdgePopDelegate: NSObject, UIGestureRecognizerDelegate {
+    private weak var navigation: UINavigationController?
+
+    init(navigation: UINavigationController) {
+        self.navigation = navigation
+        super.init()
+    }
+
+    private func hasActiveModalPresentation(in nav: UINavigationController) -> Bool {
+        if nav.topViewController?.presentedViewController != nil { return true }
+        var current: UIViewController? = nav
+        while let vc = current {
+            if vc.presentedViewController != nil { return true }
+            current = vc.parent
+        }
+        return false
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let nav = navigation,
+              gestureRecognizer === nav.interactivePopGestureRecognizer else {
+            return true
+        }
+        return nav.viewControllers.count > 1
+            && nav.transitionCoordinator == nil
+            && !hasActiveModalPresentation(in: nav)
+            && !NavigationPopGuardRegistry.policy(for: nav.topViewController).disableEdge
+            && AppOrientationDelegate.orientationMask == .portrait
+            && !AppOrientationDelegate.isAnySceneLandscape
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let nav = navigation,
+              gestureRecognizer === nav.interactivePopGestureRecognizer else { return false }
+        guard nav.viewControllers.count > 1,
+              nav.transitionCoordinator == nil,
+              !hasActiveModalPresentation(in: nav),
+              !NavigationPopGuardRegistry.policy(for: nav.topViewController).disableEdge,
+              AppOrientationDelegate.orientationMask == .portrait,
+              !AppOrientationDelegate.isAnySceneLandscape else {
+            return false
+        }
+        // Preserve iOS 26+ native full-content swipe-back (`interactiveContentPopGestureRecognizer`)
+        // without forcing it to stall waiting for the edge recognizer to fail first.
+        if #available(iOS 26.0, *) {
+            let contentPop: UIGestureRecognizer? = nav.interactiveContentPopGestureRecognizer
+            if let contentPop, otherGestureRecognizer === contentPop {
+                return false
+            }
+        }
+        // Only require failure of UIScrollView pan gestures so map/canvas drags never stall.
+        return (otherGestureRecognizer is UIPanGestureRecognizer) && (otherGestureRecognizer.view is UIScrollView)
+    }
+}
+
 private struct NavigationTransitionBackground: UIViewRepresentable {
     var lightStatusBar: Bool = true
 
@@ -1944,21 +2073,23 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: Probe, coordinator: ()) {
-        uiView.detachDelegateIfOwned()
+        uiView.cleanupStatusBarHostIfNeeded()
     }
 
-    final class Probe: UIView, UIGestureRecognizerDelegate {
+    final class Probe: UIView {
         var lightStatusBar = true
         private weak var attachedNavigation: UINavigationController?
+        private weak var attachedRootHost: UIViewController?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
             attachIfNeeded()
         }
 
-        func detachDelegateIfOwned() {
-            if let edgePop = attachedNavigation?.interactivePopGestureRecognizer, edgePop.delegate === self {
-                edgePop.delegate = nil
+        func cleanupStatusBarHostIfNeeded() {
+            if let rootHost = attachedRootHost {
+                StatusBarAppearanceBridge.apply(lightStatusBar: nil, on: rootHost)
+                attachedRootHost = nil
             }
         }
 
@@ -1980,61 +2111,35 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
             if navigation.view.backgroundColor != C.bgUIColor {
                 navigation.view.backgroundColor = C.bgUIColor
             }
+            if #unavailable(iOS 16.0), lightStatusBar {
+                navigation.navigationBar.prefersLargeTitles = false
+                if !navigation.isNavigationBarHidden {
+                    navigation.setNavigationBarHidden(true, animated: false)
+                }
+            }
             let targetStyle: UIBarStyle = lightStatusBar ? .black : .default
             if navigation.navigationBar.barStyle != targetStyle {
                 navigation.navigationBar.barStyle = targetStyle
-                navigation.setNeedsStatusBarAppearanceUpdate()
+            }
+            StatusBarAppearanceBridge.apply(lightStatusBar: lightStatusBar, on: navigation)
+            if let rootHost = navigation.parent, rootHost.parent == nil {
+                attachedRootHost = rootHost
+                StatusBarAppearanceBridge.apply(lightStatusBar: lightStatusBar, on: rootHost)
             }
             if let edgePop = navigation.interactivePopGestureRecognizer {
-                if edgePop.delegate !== self { edgePop.delegate = self }
-            }
-            NavigationPopGuardRegistry.reconcile(navigation)
-        }
-
-        private func hasActiveModalPresentation(in nav: UINavigationController) -> Bool {
-            if nav.topViewController?.presentedViewController != nil { return true }
-            var current: UIViewController? = nav
-            while let vc = current {
-                if vc.presentedViewController != nil { return true }
-                current = vc.parent
-            }
-            return false
-        }
-
-        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let nav = attachedNavigation,
-                  gestureRecognizer === nav.interactivePopGestureRecognizer else {
-                return super.gestureRecognizerShouldBegin(gestureRecognizer)
-            }
-            return nav.viewControllers.count > 1
-                && nav.transitionCoordinator == nil
-                && !hasActiveModalPresentation(in: nav)
-                && !NavigationPopGuardRegistry.policy(for: nav.topViewController).disableEdge
-                && AppOrientationDelegate.orientationMask == .portrait
-                && !AppOrientationDelegate.isAnySceneLandscape
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
-                               shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let nav = attachedNavigation,
-                  gestureRecognizer === nav.interactivePopGestureRecognizer else { return false }
-            guard nav.viewControllers.count > 1,
-                  nav.transitionCoordinator == nil,
-                  !hasActiveModalPresentation(in: nav),
-                  !NavigationPopGuardRegistry.policy(for: nav.topViewController).disableEdge,
-                  AppOrientationDelegate.orientationMask == .portrait,
-                  !AppOrientationDelegate.isAnySceneLandscape else {
-                return false
-            }
-            // Preserve iOS 26+ native full-content swipe-back (`interactiveContentPopGestureRecognizer`)
-            // without forcing it to stall waiting for the edge recognizer to fail first.
-            if #available(iOS 26.0, *) {
-                let contentPop: UIGestureRecognizer? = nav.interactiveContentPopGestureRecognizer
-                if let contentPop, otherGestureRecognizer === contentPop {
-                    return false
+                let delegate: PersistentEdgePopDelegate
+                if let existing = objc_getAssociatedObject(navigation, &pcEdgePopDelegateAssocKey) as? PersistentEdgePopDelegate {
+                    delegate = existing
+                } else {
+                    let created = PersistentEdgePopDelegate(navigation: navigation)
+                    objc_setAssociatedObject(navigation, &pcEdgePopDelegateAssocKey, created, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+                    delegate = created
+                }
+                if edgePop.delegate !== delegate {
+                    edgePop.delegate = delegate
                 }
             }
-            return otherGestureRecognizer is UIPanGestureRecognizer
+            NavigationPopGuardRegistry.reconcile(navigation)
         }
     }
 }
@@ -2111,10 +2216,17 @@ extension View {
         } else {
             background {
                 NavigationLink(isActive: isPresented) {
-                    destination()
-                        .hideTabBar()
-                        .hideSystemNavBar()
+                    ZStack {
+                        if isPresented.wrappedValue {
+                            destination()
+                                .hideTabBar()
+                                .hideSystemNavBar()
+                        }
+                    }
+                    .hideTabBar()
+                    .hideSystemNavBar()
                 } label: { EmptyView() }
+                    .isDetailLink(false)
                     .accessibilityHidden(true)
             }
         }
@@ -2183,6 +2295,9 @@ private struct NavigationDestinationItemModifier<Item, Destination: View>: ViewM
                         destination(selected)
                             .hideTabBar()
                             .hideSystemNavBar()
+                            .onDisappear {
+                                if item == nil { lastItem = nil }
+                            }
                     }
                 }
                 .hideTabBar()
@@ -2223,12 +2338,20 @@ private struct RetainedNavigationLink<Item, Destination: View>: View {
         NavigationLink(isActive: Binding(get: { isActive }, set: { active in
             if !active, let selected = item { lastItem = selected; item = nil }
         })) {
-            if let selected = item ?? lastItem {
-                destination(selected)
-                    .hideTabBar()
-                    .hideSystemNavBar()
+            ZStack {
+                if let selected = item ?? lastItem {
+                    destination(selected)
+                        .hideTabBar()
+                        .hideSystemNavBar()
+                        .onDisappear {
+                            if item == nil { lastItem = nil }
+                        }
+                }
             }
+            .hideTabBar()
+            .hideSystemNavBar()
         } label: { EmptyView() }
+        .isDetailLink(false)
         .accessibilityHidden(true)
         .onAppear {
             if let current = item { lastItem = current }
@@ -2247,7 +2370,7 @@ private struct RetainedNavigationLink<Item, Destination: View>: View {
                     if item == nil { lastItem = nil }
                 }
                 clearWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: work)
             }
         }
     }
@@ -2314,6 +2437,7 @@ struct BlueHeader: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var leadingW: CGFloat = 0
     @State private var trailingW: CGFloat = 0
+    @State private var useInlineStack: Bool = false
     let title: String
     var subtitle: String? = nil
     var leading: AnyView? = nil
@@ -2325,32 +2449,56 @@ struct BlueHeader: View {
         return 44
     }
 
+    private func updateLayoutMode(leadingWidth: CGFloat, trailingWidth: CGFloat, hasLeading: Bool, hasTrailing: Bool) {
+        let effectiveL = hasLeading ? leadingWidth : 0
+        let effectiveT = (hasTrailing && trailingWidth > 0) ? (trailingWidth + 10) : 0
+        let total = effectiveL + effectiveT
+        if !useInlineStack && total > 204 {
+            useInlineStack = true
+        } else if useInlineStack && total < 176 {
+            useInlineStack = false
+        }
+    }
+
     var body: some View {
         let hasLeading = back != nil || leading != nil
         let hasTrailing = trailing != nil
         let fallbackPad: CGFloat = (hasLeading && hasTrailing) ? 98 : ((hasLeading || hasTrailing) ? 62 : 20)
         // 右侧包含 .padding(.trailing, 10) 与安全间距 8pt，避免 375pt 屏上标题贴撞右侧玻璃胶囊
-        let effectiveTrailing = trailingW > 0 ? (trailingW + 10) : 0
-        let measuredSideMax = max(leadingW, effectiveTrailing)
-        let useInlineStack = (leadingW + effectiveTrailing) > 192
+        let effectiveLeading = hasLeading ? leadingW : 0
+        let effectiveTrailing = (hasTrailing && trailingW > 0) ? (trailingW + 10) : 0
+        let measuredSideMax = max(effectiveLeading, effectiveTrailing)
 
         Group {
             if useInlineStack {
                 AdaptiveGlassContainer(spacing: 6) {
                     HStack(spacing: 6) {
                         leadingView
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
                             .background(GeometryReader { g in
                                 Color.clear.preference(key: HeaderLeadingWidthKey.self, value: g.size.width)
                             })
-                            .onPreferenceChange(HeaderLeadingWidthKey.self) { leadingW = $0 }
+                            .onPreferenceChange(HeaderLeadingWidthKey.self) { newWidth in
+                                guard abs(leadingW - newWidth) > 0.5 else { return }
+                                leadingW = newWidth
+                                updateLayoutMode(leadingWidth: newWidth, trailingWidth: trailingW, hasLeading: hasLeading, hasTrailing: hasTrailing)
+                            }
                         titleBlock
                             .frame(maxWidth: .infinity, alignment: .center)
                         trailingView
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
                             .background(GeometryReader { g in
                                 Color.clear.preference(key: HeaderTrailingWidthKey.self, value: g.size.width)
                             })
-                            .onPreferenceChange(HeaderTrailingWidthKey.self) { trailingW = $0 }
+                            .onPreferenceChange(HeaderTrailingWidthKey.self) { newWidth in
+                                guard abs(trailingW - newWidth) > 0.5 else { return }
+                                trailingW = newWidth
+                                updateLayoutMode(leadingWidth: leadingW, trailingWidth: newWidth, hasLeading: hasLeading, hasTrailing: hasTrailing)
+                            }
                     }
+                    .padding(.leading, hasLeading ? 0 : 12)
                     .padding(.trailing, 10)
                 }
             } else {
@@ -2360,16 +2508,28 @@ struct BlueHeader: View {
                     AdaptiveGlassContainer(spacing: 8) {
                         HStack(spacing: 0) {
                             leadingView
+                                .fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(1)
                                 .background(GeometryReader { g in
                                     Color.clear.preference(key: HeaderLeadingWidthKey.self, value: g.size.width)
                                 })
-                                .onPreferenceChange(HeaderLeadingWidthKey.self) { leadingW = $0 }
+                                .onPreferenceChange(HeaderLeadingWidthKey.self) { newWidth in
+                                    guard abs(leadingW - newWidth) > 0.5 else { return }
+                                    leadingW = newWidth
+                                    updateLayoutMode(leadingWidth: newWidth, trailingWidth: trailingW, hasLeading: hasLeading, hasTrailing: hasTrailing)
+                                }
                             Spacer(minLength: 4)
                             trailingView
+                                .fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(1)
                                 .background(GeometryReader { g in
                                     Color.clear.preference(key: HeaderTrailingWidthKey.self, value: g.size.width)
                                 })
-                                .onPreferenceChange(HeaderTrailingWidthKey.self) { trailingW = $0 }
+                                .onPreferenceChange(HeaderTrailingWidthKey.self) { newWidth in
+                                    guard abs(trailingW - newWidth) > 0.5 else { return }
+                                    trailingW = newWidth
+                                    updateLayoutMode(leadingWidth: leadingW, trailingWidth: newWidth, hasLeading: hasLeading, hasTrailing: hasTrailing)
+                                }
                         }
                         .padding(.trailing, 10)
                     }

@@ -99,6 +99,12 @@ struct FaultLibraryPicker: View {
                             .disableAutocorrection(true)
                             .submitLabel(.search)
                             .onSubmit { triggerSearch() }
+                            .onChange(of: keyword) { newValue in
+                                if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !searchedKeyword.isEmpty {
+                                    searchedKeyword = ""
+                                    searchNonce &+= 1
+                                }
+                            }
                         if !keyword.isEmpty {
                             Button {
                                 keyword = ""
@@ -107,7 +113,7 @@ struct FaultLibraryPicker: View {
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 32, height: 32)
+                                    .frame(width: 44, height: 44)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -116,10 +122,11 @@ struct FaultLibraryPicker: View {
                         Button("搜索") { triggerSearch() }
                             .font(.subheadline.weight(.medium))
                             .foregroundColor(C.barAccent)
+                            .frame(minHeight: 44)
                             .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 12)
-                    .frame(minHeight: 38)
+                    .frame(minHeight: 44)
                     .adaptiveSearchField()
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -131,6 +138,7 @@ struct FaultLibraryPicker: View {
                             Picker("设备分类", selection: $categoryID) {
                                 ForEach(categories) { Text($0.name).tag($0.id) }
                             }
+                            .pickerStyle(.menu)
                             .onChange(of: categoryID) { _ in Haptics.selection() }
                         }
                         .listRowBackground(C.surface)
@@ -277,7 +285,7 @@ struct FaultLibraryPicker: View {
     }
 
     private func triggerSearch() {
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        UIApplication.shared.endEditing()
         searchedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         searchNonce &+= 1
     }
@@ -335,7 +343,9 @@ struct FaultLibraryPicker: View {
                 loading = false
             }
         } catch {
-            loading = false
+            if !quiet && !Task.isCancelled {
+                loading = false
+            }
             if !Task.isCancelled && !(error is CancellationError) && categories.isEmpty {
                 self.error = error.localizedDescription
             }

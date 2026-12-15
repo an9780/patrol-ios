@@ -32,9 +32,9 @@ final class ScheduleOptionsCache {
         return entries[key(for: unit)]
     }
 
-    func loadDiskEntry(for unit: String) async -> Entry? {
+    func loadDiskEntry(for unit: String) async -> (entry: Entry, isFresh: Bool)? {
         guard !unit.isEmpty else { return nil }
-        if let mem = entry(for: unit) { return mem }
+        if let mem = entry(for: unit) { return (mem, true) }
         let hit = await DiskSWRCache.shared.load(
             Entry.self,
             namespace: DiskSWRCache.currentNamespace(),
@@ -42,9 +42,9 @@ final class ScheduleOptionsCache {
             freshTTL: 30 * 60,
             maxStaleTTL: 7 * 86400
         )
-        if let val = hit?.value {
-            entries[key(for: unit)] = val
-            return val
+        if let hit {
+            entries[key(for: unit)] = hit.value
+            return (hit.value, hit.isFresh)
         }
         return nil
     }
@@ -76,11 +76,14 @@ struct ScheduleCreateScreen: View {
     @State private var end: Date? = Date()
     @State private var content = ""
     @State private var loadingOptions = false
+    @State private var loadGeneration = 0
     @State private var loadedUnit = ""
     @State private var busy = false
     @State private var message: String?
+    @State private var reviewerLoadFailed = false
     @State private var showReviewerSheet = false
     @State private var reviewerQuery = ""
+    @State private var confirmDiscard = false
 
     private var reviewer: String { selectedReviewer ?? app.currentUserOption?.id ?? "" }
 
@@ -101,7 +104,14 @@ struct ScheduleCreateScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "调度单申请", back: { if !busy { dismiss() } })
+            BlueHeader(title: "调度单申请", back: {
+                guard !busy else { return }
+                if hasDraftContent {
+                    confirmDiscard = true
+                } else {
+                    dismiss()
+                }
+            })
             Form {
                 Section("基本设置") {
                     optionsRow("调度厂区", options: plants, selection: $plant)
@@ -150,7 +160,7 @@ struct ScheduleCreateScreen: View {
             .dismissKeyboardOnDrag()
             .disabled(busy)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                let needsReload = plants.isEmpty || types.isEmpty || reviewerOptions.isEmpty
+                let needsReload = plants.isEmpty || types.isEmpty || reviewers.isEmpty || reviewerLoadFailed
                 let canShowRetry = message != nil && needsReload && !loadingOptions
                 WorkOrderSubmitBar(
                     title: busy ? "提交中…" : (loadingOptions ? "正在读取选项…" : "提交申请"),
@@ -162,6 +172,7 @@ struct ScheduleCreateScreen: View {
                     noticeActionTitle: canShowRetry ? "重试" : nil,
                     noticeAction: canShowRetry ? { Task { await loadOptions() } } : nil
                 ) {
+                    UIApplication.shared.endEditing()
                     Task { await submit() }
                 }
             }
@@ -171,6 +182,12 @@ struct ScheduleCreateScreen: View {
         .keyboardDoneToolbar()
         .interactiveDismissDisabled(busy)
         .navigationPopGuard(disableEdgePop: busy || hasDraftContent)
+        .alert("放弃当前编辑？", isPresented: $confirmDiscard) {
+            Button("继续编辑", role: .cancel) {}
+            Button("放弃并返回", role: .destructive) { dismiss() }
+        } message: {
+            Text("已填写的调度内容尚未提交，返回后将不会保留。")
+        }
         .onChange(of: start) { newStart in
             if let newStart, let curEnd = end,
                DateRangeBar.calendar.startOfDay(for: curEnd) < DateRangeBar.calendar.startOfDay(for: newStart) {
@@ -197,12 +214,14 @@ struct ScheduleCreateScreen: View {
             if applyCachedOptionsIfAvailable() { return }
             if let diskHit = await ScheduleOptionsCache.shared.loadDiskEntry(for: app.unit) {
                 guard !Task.isCancelled else { return }
-                plants = diskHit.plants
-                reviewers = diskHit.reviewers
-                types = diskHit.types
+                plants = diskHit.entry.plants
+                reviewers = diskHit.entry.reviewers
+                types = diskHit.entry.types
                 loadedUnit = app.unit
                 if plant.isEmpty, plants.contains(where: { $0.id == app.unit }) { plant = app.unit }
                 if type.isEmpty { type = types.first?.id ?? "" }
+                if diskHit.isFresh { return }
+                await loadOptions(quiet: true)
                 return
             }
             await loadOptions()
@@ -229,7 +248,7 @@ struct ScheduleCreateScreen: View {
                     .foregroundStyle(.tertiary)
                     .accessibilityHidden(true)
             }
-            .frame(minHeight: 36)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -256,7 +275,7 @@ struct ScheduleCreateScreen: View {
                         Button { reviewerQuery = "" } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
-                                .frame(width: 32, height: 32)
+                                .frame(width: 44, height: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -264,8 +283,8 @@ struct ScheduleCreateScreen: View {
                     }
                 }
                 .padding(.leading, 12)
-                .padding(.trailing, reviewerQuery.isEmpty ? 12 : 4)
-                .frame(minHeight: 38)
+                .padding(.trailing, reviewerQuery.isEmpty ? 12 : 0)
+                .frame(minHeight: 44)
                 .adaptiveSearchField()
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -350,7 +369,7 @@ struct ScheduleCreateScreen: View {
                     .foregroundColor(C.sub)
                     .accessibilityHidden(true)
             }
-            .frame(minHeight: 36)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .disabled(options.isEmpty)
@@ -396,7 +415,7 @@ struct ScheduleCreateScreen: View {
                 .foregroundStyle(C.sub)
                 .accessibilityHidden(true)
         }
-        .frame(minHeight: 36)
+        .frame(minHeight: 44)
 
         return Group {
             if dynamicTypeSize.isAccessibilitySize {
@@ -422,68 +441,125 @@ struct ScheduleCreateScreen: View {
         return FormOption.treeOptions(from: data, users: false)
     }
 
-    private func loadOptions() async {
-        guard !loadingOptions else { return }
-        let targetUnit = app.unit
-        loadingOptions = true
-        message = nil
-        defer { loadingOptions = false }
-        do {
-            let cachedPlants = app.plants
-            let cachedUsers = UserDirectoryCache.shared.cachedTreeUsers
+    private enum OptionBatchResult {
+        case plants(Result<[FormOption], Error>)
+        case types(Result<[FormOption], Error>)
+        case reviewers(Result<[FormOption], Error>)
+    }
 
-            async let plantTask = fetchPlantsIfNeeded(cached: cachedPlants)
-            async let reviewerResult: Result<[FormOption], Error> = {
-                if !cachedUsers.isEmpty { return .success(cachedUsers) }
-                do {
-                    let tree = try await UserDirectoryCache.shared.loadTreeIfNeeded()
-                    return .success(tree.users)
-                } catch {
-                    return .failure(error)
-                }
-            }()
-            async let typeData = Net.shared.query("SIPAIIS_Base/base/dict/data.do",
-                                                ["dictType": "Business_ProcessAdjustment", "unitId": targetUnit])
-            let fetchedPlants = try await plantTask
-            let revOutcome = await reviewerResult
-            let fetchedTypes = try Net.array(await typeData, key: "result").compactMap { row -> FormOption? in
-                let id = Net.str(row, "value")
-                let name = Net.str(row, "label")
-                guard !id.isEmpty, !name.isEmpty else { return nil }
-                return FormOption(id: id, name: name)
+    private func loadOptions(quiet: Bool = false) async {
+        loadGeneration &+= 1
+        let gen = loadGeneration
+        let targetUnit = app.unit
+        if !quiet {
+            loadingOptions = true
+            message = nil
+        }
+        reviewerLoadFailed = false
+        defer {
+            if loadGeneration == gen {
+                loadingOptions = false
             }
-            try Task.checkCancellation()
-            guard targetUnit == app.unit else { return }
-            plants = fetchedPlants
-            types = fetchedTypes
-            var reviewerErr: String?
-            switch revOutcome {
-            case .success(let fetchedReviewers):
-                reviewers = fetchedReviewers
-                if cachedUsers.isEmpty {
-                    UserDirectoryCache.shared.learn(pairs: fetchedReviewers.map { (id: $0.id, name: $0.name) })
-                }
-            case .failure(let err):
-                if !(err is CancellationError) {
-                    reviewerErr = err.localizedDescription
-                }
-            }
-            loadedUnit = targetUnit
+        }
+        let cachedPlants = app.plants
+        let cachedUsers = UserDirectoryCache.shared.cachedTreeUsers
+        if !cachedPlants.isEmpty && plants.isEmpty {
+            plants = cachedPlants
             if plant.isEmpty, plants.contains(where: { $0.id == targetUnit }) {
                 plant = targetUnit
             }
-            if type.isEmpty { type = types.first?.id ?? "" }
-            if !plants.isEmpty && !types.isEmpty && !reviewers.isEmpty {
-                ScheduleOptionsCache.shared.store(
-                    .init(plants: plants, reviewers: reviewers, types: types),
-                    for: targetUnit
-                )
+        }
+        if !cachedUsers.isEmpty && reviewers.isEmpty {
+            reviewers = cachedUsers
+        }
+
+        // 真正渐进式 TaskGroup：三组选项并发请求，谁先返回立刻刷新对应下拉项，绝不串行等待慢接口
+        var firstErr: String?
+        await withTaskGroup(of: OptionBatchResult.self) { group in
+            group.addTask {
+                if !cachedPlants.isEmpty { return .plants(.success(cachedPlants)) }
+                do {
+                    let data = try await Net.shared.getQuery("SIPAIIS_Base/user/getUnitForTree_Workshop.do", [:])
+                    return .plants(.success(FormOption.treeOptions(from: data, users: false)))
+                } catch {
+                    return .plants(.failure(error))
+                }
             }
-            if plants.isEmpty || reviewerOptions.isEmpty || types.isEmpty {
-                message = reviewerErr ?? "部分选项未加载成功，请点击「重试」。"
+            group.addTask {
+                do {
+                    let raw = try await Net.shared.query(
+                        "SIPAIIS_Base/base/dict/data.do",
+                        ["dictType": "Business_ProcessAdjustment", "unitId": targetUnit]
+                    )
+                    let parsed = Net.array(raw, key: "result").compactMap { row -> FormOption? in
+                        let id = Net.str(row, "value")
+                        let name = Net.str(row, "label")
+                        guard !id.isEmpty, !name.isEmpty else { return nil }
+                        return FormOption(id: id, name: name)
+                    }
+                    return .types(.success(parsed))
+                } catch {
+                    return .types(.failure(error))
+                }
             }
-        } catch {
-            if !Task.isCancelled && !(error is CancellationError) { message = error.localizedDescription }
+            group.addTask {
+                if !cachedUsers.isEmpty { return .reviewers(.success(cachedUsers)) }
+                do {
+                    let tree = try await UserDirectoryCache.shared.loadTreeIfNeeded()
+                    return .reviewers(.success(tree.users))
+                } catch {
+                    return .reviewers(.failure(error))
+                }
+            }
+
+            for await result in group {
+                guard !Task.isCancelled, loadGeneration == gen, targetUnit == app.unit else { return }
+                switch result {
+                case .plants(.success(let fetchedPlants)):
+                    if !fetchedPlants.isEmpty {
+                        plants = fetchedPlants
+                        if plant.isEmpty, plants.contains(where: { $0.id == targetUnit }) {
+                            plant = targetUnit
+                        }
+                    }
+                case .plants(.failure(let err)):
+                    if !(err is CancellationError) && firstErr == nil { firstErr = err.localizedDescription }
+                case .types(.success(let fetchedTypes)):
+                    if !fetchedTypes.isEmpty {
+                        types = fetchedTypes
+                        if type.isEmpty { type = types.first?.id ?? "" }
+                    }
+                case .types(.failure(let err)):
+                    if !(err is CancellationError) && firstErr == nil { firstErr = err.localizedDescription }
+                case .reviewers(.success(let fetchedReviewers)):
+                    if !fetchedReviewers.isEmpty {
+                        reviewers = fetchedReviewers
+                        if cachedUsers.isEmpty {
+                            UserDirectoryCache.shared.learn(pairs: fetchedReviewers.map { (id: $0.id, name: $0.name) })
+                        }
+                    }
+                case .reviewers(.failure(let err)):
+                    if !(err is CancellationError) {
+                        reviewerLoadFailed = true
+                        if firstErr == nil { firstErr = err.localizedDescription }
+                    }
+                }
+            }
+        }
+        guard !Task.isCancelled, loadGeneration == gen, targetUnit == app.unit else { return }
+        loadedUnit = targetUnit
+        if !plants.isEmpty && !types.isEmpty && !reviewers.isEmpty {
+            ScheduleOptionsCache.shared.store(
+                .init(plants: plants, reviewers: reviewers, types: types),
+                for: targetUnit
+            )
+        }
+        if !quiet {
+            if plants.isEmpty || types.isEmpty || (reviewers.isEmpty && reviewerLoadFailed) {
+                message = firstErr ?? "部分选项未加载成功，请点击「重试」。"
+            } else if reviewerLoadFailed && reviewers.isEmpty {
+                message = "审核人列表加载失败（当前仅可选本人），可点击「重试」。"
+            }
         }
     }
 
@@ -524,7 +600,11 @@ struct ScheduleCreateScreen: View {
             dismiss()
         } catch {
             Haptics.error()
-            message = error.localizedDescription
+            if Net.isUnconfirmedNetworkError(error) {
+                message = "提交结果未确认，请返回调度列表刷新查看，避免重复提交。"
+            } else {
+                message = error.localizedDescription
+            }
         }
     }
 }

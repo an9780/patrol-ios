@@ -143,6 +143,7 @@ final class AlarmStore: ObservableObject {
     @Published var rows: [[String: Any]] = []
     @Published private(set) var parsedRecords: [AlarmParsedRecord] = []
     @Published var loading = false
+    @Published private(set) var isRefreshing = false
     @Published private(set) var loadingMore = false
     @Published var error: String?
     @Published private(set) var lastFailedWasNextPage = false
@@ -158,6 +159,7 @@ final class AlarmStore: ObservableObject {
     private var seeded = false
     private let pageSize = 30
     private var currentUnit = ""
+    private var currentDefaultCacheKey = ""
     private var isDefaultQuery = false
 
     var loadedPageCount: Int { page }
@@ -178,6 +180,10 @@ final class AlarmStore: ObservableObject {
 
     nonisolated private static func looksLikeOpaqueID(_ value: String) -> Bool {
         let stripped = value.replacingOccurrences(of: "-", with: "")
+        guard !stripped.isEmpty else { return true }
+        if stripped.unicodeScalars.allSatisfy({ $0.isASCII && $0.value >= 48 && $0.value <= 57 }) {
+            return true
+        }
         guard stripped.count >= 24 else { return false }
         return stripped.unicodeScalars.allSatisfy { scalar in
             scalar.isASCII && (
@@ -326,8 +332,12 @@ final class AlarmStore: ObservableObject {
         var nextFilters = nextCore
         nextFilters["eddt"] = nextEddt
         let defaultScope = trimmedQuery.isEmpty && level.isEmpty && category.isEmpty
+        let startDay = String(nextCore["stdt"]?.prefix(10) ?? "")
+        let endDay = String(nextEddt.prefix(10))
+        let cacheKey = defaultScope && !unit.isEmpty ? "alarm_p1_v2|\(unit)|\(startDay)|\(endDay)" : ""
         currentUnit = unit
         isDefaultQuery = defaultScope
+        currentDefaultCacheKey = cacheKey
         let isForwardSlideOnly = (coreFilters == nextCore && !lastEndTime.isEmpty && nextEddt >= lastEndTime)
         if filters != nextFilters {
             filters = nextFilters
@@ -346,20 +356,21 @@ final class AlarmStore: ObservableObject {
         }
         requestNumber += 1
         let req = requestNumber
-        if defaultScope && rows.isEmpty && !unit.isEmpty {
-            await hydrateDefaultPage1FromDisk(unit: unit, request: req)
+        if !cacheKey.isEmpty && rows.isEmpty {
+            await hydrateDefaultPage1FromDisk(cacheKey: cacheKey, request: req)
         }
+        guard !Task.isCancelled, requestNumber == req else { return }
         await loadPage(1, request: req)
     }
 
-    private func hydrateDefaultPage1FromDisk(unit: String, request: Int) async {
+    private func hydrateDefaultPage1FromDisk(cacheKey: String, request: Int) async {
         guard let hit = await DiskSWRCache.shared.loadRawData(
             namespace: DiskSWRCache.currentNamespace(),
-            key: "alarm_p1_v1|\(unit)",
+            key: cacheKey,
             freshTTL: 30,
             maxStaleTTL: 24 * 3600
         ) else { return }
-        guard requestNumber == request, rows.isEmpty else { return }
+        guard !Task.isCancelled, requestNumber == request, rows.isEmpty else { return }
         let parsed: ([[String: Any]], [AlarmParsedRecord], Set<String>)? = await Task.detached(priority: .userInitiated) {
             guard let obj = try? JSONSerialization.jsonObject(with: hit.value),
                   let rawRows = Net.objectRows(obj) else { return nil }
@@ -377,12 +388,11 @@ final class AlarmStore: ObservableObject {
             }
             return (kept, recs, seen)
         }.value
-        guard let (kept, recs, seen) = parsed, requestNumber == request, rows.isEmpty else { return }
+        guard !Task.isCancelled, let (kept, recs, seen) = parsed, requestNumber == request, rows.isEmpty else { return }
         rows = kept
         parsedRecords = recs
         loadedRowKeys = seen
         knownAlarmKeys.formUnion(seen)
-        seeded = true
         updatedAt = hit.savedAt
     }
 
@@ -392,20 +402,36 @@ final class AlarmStore: ObservableObject {
             if index < parsedRecords.count {
                 parsedRecords[index] = AlarmParsedRecord.parse(rows[index])
             }
+            if isDefaultQuery && !currentDefaultCacheKey.isEmpty {
+                let page1Rows = Array(rows.prefix(pageSize))
+                if JSONSerialization.isValidJSONObject(page1Rows),
+                   let data = try? JSONSerialization.data(withJSONObject: page1Rows) {
+                    DiskSWRCache.shared.saveRawData(
+                        data,
+                        namespace: DiskSWRCache.currentNamespace(),
+                        key: currentDefaultCacheKey
+                    )
+                }
+            }
         }
     }
 
     func loadMore() async {
-        guard hasMore, !loading else { return }
+        guard hasMore, !loading, !loadingMore else { return }
         requestNumber += 1
         await loadPage(page + 1, request: requestNumber)
     }
 
     private func loadPage(_ nextPage: Int, request: Int) async {
+        guard !Task.isCancelled, requestNumber == request else { return }
         var parameters = filters
         parameters["page"] = String(nextPage)
         let quietHydrated = (nextPage == 1 && !rows.isEmpty)
-        if !quietHydrated { loading = true }
+        if quietHydrated {
+            isRefreshing = true
+        } else {
+            loading = true
+        }
         if nextPage > 1 { loadingMore = true }
         error = nil
         lastFailedWasNextPage = false
@@ -413,6 +439,7 @@ final class AlarmStore: ObservableObject {
             if requestNumber == request {
                 loading = false
                 loadingMore = false
+                isRefreshing = false
             }
         }
         do {
@@ -451,13 +478,13 @@ final class AlarmStore: ObservableObject {
                 loadedRowKeys = nextKeys
                 updatedAt = Date()
                 notifyIfNewAlarms(filteredRecs)
-                if isDefaultQuery && !currentUnit.isEmpty,
+                if isDefaultQuery && !currentDefaultCacheKey.isEmpty,
                    JSONSerialization.isValidJSONObject(filteredRows),
                    let data = try? JSONSerialization.data(withJSONObject: filteredRows) {
                     DiskSWRCache.shared.saveRawData(
                         data,
                         namespace: DiskSWRCache.currentNamespace(),
-                        key: "alarm_p1_v1|\(currentUnit)"
+                        key: currentDefaultCacheKey
                     )
                 }
             } else {
@@ -627,13 +654,19 @@ struct AlarmScreen: View {
     @State private var start = DateRangeBar.calendar.date(byAdding: .day, value: -7, to: Date()) ?? Date()
     @State private var end = Date()
     @State private var pendingAlert: AlarmAlert?
-    @State private var confirmingID: String?
+    @State private var confirmingIDs: Set<String> = []
+    @State private var postConfirmReloadTask: Task<Void, Never>?
     @State private var confirmationError: String?
     @State private var lastFailedConfirmID: String?
     @State private var lastLoadedKey = ""
     @State private var selectedPoint: AlarmPointTarget?
     @State private var isScreenVisible = false
     @State private var pendingForegroundReload = false
+
+    private static var chartCurveSymbol: String {
+        if #available(iOS 16.0, *) { return "chart.xyaxis.line" }
+        return "chart.line.uptrend.xyaxis"
+    }
 
     init(initialQuery: String = "") {
         let trimmed = initialQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -852,7 +885,8 @@ struct AlarmScreen: View {
                             }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(C.barAccent)
-                            .frame(minHeight: 32)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                     }
                     Spacer()
@@ -867,6 +901,8 @@ struct AlarmScreen: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
                                 .background(Color(uiColor: .secondarySystemFill), in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -881,9 +917,11 @@ struct AlarmScreen: View {
                     Button("重新加载") { Task { await reload() } }
                         .font(.caption.weight(.semibold))
                         .foregroundColor(C.barAccent)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 4)
+                .padding(.vertical, 2)
             }
             if let confirmationError {
                 HStack(spacing: 8) {
@@ -895,6 +933,8 @@ struct AlarmScreen: View {
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundColor(C.barAccent)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     Button {
                         self.confirmationError = nil
@@ -903,12 +943,14 @@ struct AlarmScreen: View {
                         Image(systemName: "xmark.circle.fill")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("关闭错误提示")
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 4)
+                .padding(.vertical, 2)
             }
             PullRefreshScrollView(updatedAt: store.updatedAt,
                                   centerShortContent: !showInitialLoading && items.isEmpty,
@@ -938,12 +980,12 @@ struct AlarmScreen: View {
                         if store.error == nil {
                             HStack(spacing: 10) {
                                 if store.hasMore {
-                                    Button(store.loading ? "加载中…" : "继续加载更多") {
+                                    Button((store.loading || store.loadingMore) ? "加载中…" : "继续加载更多") {
                                         Task { await store.loadMore() }
                                     }
                                     .buttonStyle(.bordered)
                                     .tint(C.barAccent)
-                                    .disabled(store.loading)
+                                    .disabled(store.loading || store.loadingMore)
                                 }
                                 if snapshot.hiddenInLoadedCount > 0 || hiddenTotal > 0 {
                                     Button("恢复已删") {
@@ -1011,6 +1053,8 @@ struct AlarmScreen: View {
         }
         .onDisappear {
             isScreenVisible = false
+            postConfirmReloadTask?.cancel()
+            postConfirmReloadTask = nil
         }
         .onChange(of: app.unit) { _ in
             plantFilter = ""
@@ -1118,8 +1162,9 @@ struct AlarmScreen: View {
             }
             .foregroundStyle(C.barAccent)
             .padding(.horizontal, 10)
-            .frame(maxWidth: fullWidth ? .infinity : 114, minHeight: 38)
+            .frame(maxWidth: fullWidth ? .infinity : 114, minHeight: 44)
             .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+            .contentShape(Capsule())
         }
         .accessibilityLabel("切换厂区")
         .accessibilityValue(app.unitName)
@@ -1149,8 +1194,9 @@ struct AlarmScreen: View {
             }
             .foregroundStyle(C.barAccent)
             .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: 38)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+            .contentShape(Capsule())
         }
         .accessibilityLabel("报警类别")
         .accessibilityValue(category.title)
@@ -1191,8 +1237,9 @@ struct AlarmScreen: View {
             }
             .foregroundStyle(C.barAccent)
             .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: 38)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+            .contentShape(Capsule())
         }
         .accessibilityLabel("报警级别")
         .accessibilityValue(levelTitle)
@@ -1230,7 +1277,8 @@ struct AlarmScreen: View {
                     lineWidth: 0.7
                 )
             )
-            .contentShape(Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
         .accessibilityLabel("\(title) \(count) 条")
@@ -1254,27 +1302,35 @@ struct AlarmScreen: View {
             .padding(.horizontal, 9)
             .frame(minHeight: 30)
             .background(selected ? C.bar : C.barAccent.opacity(0.12), in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
     private func confirmAlarm(_ id: String) async {
-        guard confirmingID == nil, !id.isEmpty else { return }
-        confirmingID = id
+        guard !id.isEmpty, !confirmingIDs.contains(id) else { return }
+        confirmingIDs.insert(id)
         confirmationError = nil
         lastFailedConfirmID = nil
-        defer { confirmingID = nil }
+        defer { confirmingIDs.remove(id) }
         do {
             let raw = try await Net.shared.get("SIPAIIS_DataCenter/work/scadaAlarm/confirm.do", ["alarmId": id])
             guard Net.isOK(raw) || Net.str(Net.dict(raw), "code") == "1" else {
                 throw APIError.message(Net.message(raw, fallback: "报警确认未完成，请重试"))
             }
             store.markConfirmed(id: id)
+            confirmingIDs.remove(id)
             Haptics.success()
             app.show("报警已确认")
             if store.loadedPageCount <= 1 {
-                await reload()
+                postConfirmReloadTask?.cancel()
+                postConfirmReloadTask = Task {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    guard !Task.isCancelled else { return }
+                    await reload()
+                }
             }
         } catch {
             Haptics.error()
@@ -1287,7 +1343,7 @@ struct AlarmScreen: View {
     private func alarmRow(_ rec: AlarmParsedRecord, resolvedPlantName: String) -> some View {
         let state = rec.status
         let stateText = ["0": "报警中", "1": "已确认", "2": "已恢复"][state] ?? state
-        let stateColor: Color = state == "0" ? C.dangerRed : (state == "2" ? C.okGreen : PlantReadingIcon.PaletteToken.ocean.color)
+        let stateColor: Color = state == "0" ? C.dangerRed : (state == "2" ? C.okGreen : C.barAccent)
         let id = rec.id
         let key = rec.key
         let pointID = rec.pointID
@@ -1318,7 +1374,7 @@ struct AlarmScreen: View {
                     let levelText = levelName(rec.alarmLevel)
                     if !levelText.isEmpty {
                         Text(levelText)
-                            .font(.system(size: 14.5, weight: .semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundColor(state == "0" ? C.dangerRed : C.text)
                             .lineLimit(1)
                     }
@@ -1357,7 +1413,7 @@ struct AlarmScreen: View {
                 }
 
                 Text(desc)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(C.text)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1401,6 +1457,7 @@ struct AlarmScreen: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
         .elevatedCard(
             cornerRadius: 14,
@@ -1419,14 +1476,18 @@ struct AlarmScreen: View {
             }
             if state == "0", !id.isEmpty {
                 Button {
-                    pendingAlert = .confirm(id: id)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        pendingAlert = .confirm(id: id)
+                    }
                 } label: {
                     Label("确认报警", systemImage: "checkmark.circle")
                 }
             }
             if !key.isEmpty && key != "|" {
                 Button(role: .destructive) {
-                    pendingAlert = .deleteSingle(key: key)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        pendingAlert = .deleteSingle(key: key)
+                    }
                 } label: {
                     Label("删除记录", systemImage: "trash")
                 }
@@ -1449,7 +1510,7 @@ struct AlarmScreen: View {
                 )
             } label: {
                 HStack(spacing: 3) {
-                    Image(systemName: "chart.xyaxis.line")
+                    Image(systemName: Self.chartCurveSymbol)
                         .font(.system(size: 11, weight: .semibold))
                     Text("曲线")
                         .font(.caption.weight(.semibold))
@@ -1467,17 +1528,18 @@ struct AlarmScreen: View {
             .accessibilityLabel("查看\(pointName)历史曲线")
         }
         if state == "0", !id.isEmpty {
+            let isConfirming = confirmingIDs.contains(id)
             Button {
-                guard confirmingID == nil else { return }
+                guard !isConfirming else { return }
                 pendingAlert = .confirm(id: id)
             } label: {
                 HStack(spacing: 4) {
-                    if confirmingID == id {
+                    if isConfirming {
                         ProgressView()
                             .tint(.white)
                             .scaleEffect(0.72)
                     }
-                    Text(confirmingID == id ? "确认中…" : "确认报警")
+                    Text(isConfirming ? "确认中…" : "确认报警")
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
                 }
@@ -1490,7 +1552,7 @@ struct AlarmScreen: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
-            .disabled(confirmingID != nil)
+            .disabled(isConfirming)
         }
         if !key.isEmpty && key != "|" {
             Button {

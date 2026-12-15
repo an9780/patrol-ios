@@ -228,7 +228,6 @@ struct ProductionBoardScreen: View {
     @State private var loadID = UUID()
     @State private var selectedHistory: HistoryTarget?
     @State private var lastLoadedKey = ""
-    @State private var lastLoadedRange = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -255,6 +254,8 @@ struct ProductionBoardScreen: View {
                     .padding(.bottom, 2)
                 DateRangeBar(start: $start, end: $end, includesTime: false)
                     .padding(.bottom, 4)
+                    .onChange(of: start) { _ in validateDateRangeIfFlow() }
+                    .onChange(of: end) { _ in validateDateRangeIfFlow() }
             }
             List {
                 if !app.unit.isEmpty {
@@ -392,7 +393,7 @@ struct ProductionBoardScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .softScrollEdges(.vertical)
-            .refreshable { await load(quiet: !groups.isEmpty) }
+            .refreshable { await load(quiet: !groups.isEmpty, forceRefresh: true) }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
@@ -404,17 +405,15 @@ struct ProductionBoardScreen: View {
                         .hideTabBar()
                 }
         }
-        .task(id: [app.unit, kind.rawValue, kind == .flow ? fromDay : "", kind == .flow ? throughDay : "", String(app.foregroundRefresh), String(!embedded || isTabActive)]) {
+        .task(id: [app.unit, kind.rawValue, String(app.foregroundRefresh), String(!embedded || isTabActive)]) {
             if embedded && !isTabActive { return }
-            let rangeKey = kind == .flow ? "\(fromDay)|\(throughDay)" : "fixed"
-            let key = "\(app.unit)|\(kind.rawValue)|\(rangeKey)|\(app.foregroundRefresh)"
+            let key = "\(app.unit)|\(kind.rawValue)|\(app.foregroundRefresh)"
             if message == nil && lastLoadedKey == key { return }
-            // 「水量概况」本身不随日期变化；切换日期仅影响点进历史曲线的查询范围，无需清空画面转圈！
+            // 「水量概况」与切换页签优先命中 60s 内热缓存秒出，避免反复切换转圈！
             let sameUnitAndKind = !groups.isEmpty && lastLoadedKey.hasPrefix("\(app.unit)|\(kind.rawValue)|")
             let ok = await load(quiet: sameUnitAndKind)
             if ok && !Task.isCancelled && message == nil {
                 lastLoadedKey = key
-                lastLoadedRange = rangeKey
             }
         }
     }
@@ -520,7 +519,7 @@ struct ProductionBoardScreen: View {
                     }
                     Spacer(minLength: 8)
                     readingValue
-                        .fixedSize(horizontal: true, vertical: false)
+                        .minimumScaleFactor(0.8)
                     if clickable {
                         Image(systemName: "chevron.right")
                             .font(.caption.weight(.semibold))
@@ -547,38 +546,68 @@ struct ProductionBoardScreen: View {
         return DateInterval(start: first, end: max(first.addingTimeInterval(60), clampedEnd))
     }
 
+    private func validateDateRangeIfFlow() {
+        guard kind == .flow else { return }
+        if fromDay > throughDay {
+            message = "结束日期需等于或晚于开始日期"
+        } else if message == "结束日期需等于或晚于开始日期" {
+            message = nil
+            Task { await load(quiet: !groups.isEmpty) }
+        }
+    }
+
     @discardableResult
-    private func load(quiet: Bool = false) async -> Bool {
+    private func load(quiet: Bool = false, forceRefresh: Bool = false) async -> Bool {
         let id = UUID()
         loadID = id
         let unit = app.unit
         let selectedKind = kind
         let from = fromDay
         let through = throughDay
+        let validInput = !unit.isEmpty && (selectedKind != .flow || from <= through)
+        guard validInput else {
+            loading = false
+            if unit.isEmpty { groups = [] }
+            message = unit.isEmpty ? "请选择厂区" : "结束日期需等于或晚于开始日期"
+            return false
+        }
         let ns = DiskSWRCache.currentNamespace()
         let cacheKey = "prod_board|\(unit)|\(selectedKind.rawValue)"
         var hydratedFromCache = false
-        if !quiet && !unit.isEmpty {
-            if let hit = await DiskSWRCache.shared.load(BoardCacheEntry.self, namespace: ns, key: cacheKey, freshTTL: 60), !hit.value.groups.isEmpty {
-                guard loadID == id else { return false }
-                groups = hit.value.groups
-                snapshot = hit.value.snapshot
+        if !forceRefresh && !quiet {
+            if let memHit = DiskSWRCache.shared.peekMemory(BoardCacheEntry.self, namespace: ns, key: cacheKey, freshTTL: 60),
+               !memHit.value.groups.isEmpty {
+                groups = memHit.value.groups
+                snapshot = memHit.value.snapshot
                 hydratedFromCache = true
+                if memHit.isFresh {
+                    message = nil
+                    loading = false
+                    return true
+                }
             } else {
+                // 切换页签或厂区未命中内存热缓存时立即清旧列表并展示加载态，避免旧页签指标闪现
                 groups = []
                 snapshot = false
+                loading = true
+                if let hit = await DiskSWRCache.shared.load(BoardCacheEntry.self, namespace: ns, key: cacheKey, freshTTL: 60),
+                   !hit.value.groups.isEmpty {
+                    guard loadID == id else { return false }
+                    groups = hit.value.groups
+                    snapshot = hit.value.snapshot
+                    hydratedFromCache = true
+                    if hit.isFresh {
+                        message = nil
+                        loading = false
+                        return true
+                    }
+                }
             }
         }
         let effectiveQuiet = quiet || hydratedFromCache
         message = nil
-        let validInput = !unit.isEmpty && (selectedKind != .flow || from <= through)
-        if !effectiveQuiet { loading = validInput }
+        if !effectiveQuiet { loading = true }
         defer { if loadID == id { loading = false } }
-        guard validInput else {
-            groups = []
-            message = unit.isEmpty ? "请选择厂区" : "结束日期需等于或晚于开始日期"
-            return false
-        }
         func persistIfNonEmpty() {
             if !groups.isEmpty {
                 DiskSWRCache.shared.save(BoardCacheEntry(groups: groups, snapshot: snapshot), namespace: ns, key: cacheKey)
@@ -590,7 +619,7 @@ struct ProductionBoardScreen: View {
             if selectedKind == .quality && !aggregate {
                 // 单厂出水水质与首页使用同一组厂区实时指标。
                 do {
-                    try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
+                    try await loadSnapshot(unit: unit, kind: selectedKind, id: id, forceRefresh: forceRefresh)
                 } catch {
                     qualityReadError = error.localizedDescription
                     if Net.isUnconfirmedNetworkError(error) { throw error }
@@ -602,6 +631,9 @@ struct ProductionBoardScreen: View {
                     return true
                 }
                 if effectiveQuiet && !groups.isEmpty && qualityReadError != nil {
+                    if forceRefresh {
+                        app.show("刷新失败：\(qualityReadError ?? "")", style: .warning)
+                    }
                     // 静默刷新失败时保留现有单厂水质，不回退到多厂接口覆盖当前厂区快照
                     return false
                 }
@@ -609,7 +641,7 @@ struct ProductionBoardScreen: View {
             if selectedKind == .flow {
                 async let plantReadingsTask: [HomePlantReadings.Category: [HomePlantReadings.Reading]]? = {
                     guard !aggregate else { return nil }
-                    return try? await HomePlantReadings.fetchOrCached(unit: unit, maxAge: 120)
+                    return try? await HomePlantReadings.fetchOrCached(unit: unit, maxAge: forceRefresh ? 0 : 120)
                 }()
                 var visualGroups: [ProductionBoardGroup] = []
                 var visualError: Error?
@@ -649,7 +681,7 @@ struct ProductionBoardScreen: View {
                 result = try await selectedKind.fetch(unit: unit, from: from, through: through)
             } catch let error as ProductionBoardPayloadError {
                 if selectedKind != .quality && !aggregate {
-                    try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
+                    try await loadSnapshot(unit: unit, kind: selectedKind, id: id, forceRefresh: forceRefresh)
                     persistIfNonEmpty()
                 }
                 if loadID == id && groups.isEmpty { message = error.localizedDescription; return false }
@@ -658,7 +690,7 @@ struct ProductionBoardScreen: View {
             try Task.checkCancellation()
             guard loadID == id else { return false }
             if result.isEmpty, selectedKind != .quality, !aggregate {
-                try await loadSnapshot(unit: unit, kind: selectedKind, id: id)
+                try await loadSnapshot(unit: unit, kind: selectedKind, id: id, forceRefresh: forceRefresh)
                 persistIfNonEmpty()
             } else {
                 groups = result
@@ -671,14 +703,16 @@ struct ProductionBoardScreen: View {
             if !Task.isCancelled && !(error is CancellationError) && loadID == id {
                 if !effectiveQuiet || groups.isEmpty {
                     message = error.localizedDescription
+                } else if forceRefresh {
+                    app.show("刷新失败：\(error.localizedDescription)", style: .warning)
                 }
             }
             return false
         }
     }
 
-    private func loadSnapshot(unit: String, kind: ProductionBoardKind, id: UUID) async throws {
-        let readings = try await HomePlantReadings.fetchOrCached(unit: unit, maxAge: 90)
+    private func loadSnapshot(unit: String, kind: ProductionBoardKind, id: UUID, forceRefresh: Bool = false) async throws {
+        let readings = try await HomePlantReadings.fetchOrCached(unit: unit, maxAge: forceRefresh ? 0 : 90)
         try Task.checkCancellation()
         guard loadID == id else { return }
         groups = ProductionBoardGroup.snapshot(readings, kind: kind)

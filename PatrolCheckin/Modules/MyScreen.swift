@@ -37,6 +37,17 @@ struct MyScreen: View {
         return ZStack(alignment: .top) {
             if colorScheme == .dark {
                 C.bg.ignoresSafeArea()
+                VStack(spacing: 0) {
+                    LinearGradient(
+                        colors: [Color(hex: 0x1A1E2B), C.bg],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 180)
+                    Spacer(minLength: 0)
+                }
+                .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
             } else {
                 C.bg.ignoresSafeArea(.container, edges: .bottom)
                 VStack(spacing: 0) {
@@ -114,14 +125,6 @@ struct MyScreen: View {
                 }
             }
             .softScrollEdges(colorScheme == .dark ? .vertical : .bottom)
-
-            if colorScheme != .dark {
-                Color.clear
-                    .frame(height: 1)
-                    .frame(maxWidth: .infinity)
-                    .background(C.headerTop, ignoresSafeAreaEdges: .top)
-                    .allowsHitTesting(false)
-            }
         }
         .hideSystemNavBar()
         .onAppear {
@@ -302,7 +305,7 @@ struct MyScreen: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             Toggle("", isOn: $voiceOn)
                 .labelsHidden()
-                .tint(C.bar)
+                .tint(C.barAccent)
                 .accessibilityLabel("报警声音")
         }
         .padding(.horizontal, 14)
@@ -342,7 +345,7 @@ struct MyScreen: View {
     }
 
     private var rowDivider: some View {
-        Rectangle().fill(C.line).frame(height: 0.5).padding(.leading, 54)
+        Divider().padding(.leading, 54)
     }
 
     private func menuRow(_ title: String, systemName: String, accent: Color,

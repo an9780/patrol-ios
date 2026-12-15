@@ -121,8 +121,21 @@ final class FloatingCameraPIPManager: ObservableObject {
     private var resolveToken = UUID()
     private let audioToken = UUID()
     private var midStreamReconnectCount = 0
-    /// Synchronous teardown hook bound by `FloatingPIPVLCView.Coordinator` so `dismiss()` releases NVR channel immediately (0ms).
-    var stopCurrentPlayerImmediately: (() -> Void)?
+    /// Synchronous teardown hook bound by `FloatingPIPVLCView.Coordinator` (token-scoped so old coordinator teardown never wipes a newer one).
+    private var stopCurrentPlayerToken: UUID?
+    private var stopCurrentPlayerHandler: (() -> Void)?
+
+    func registerStopHandler(token: UUID, handler: @escaping () -> Void) {
+        stopCurrentPlayerToken = token
+        stopCurrentPlayerHandler = handler
+    }
+
+    func unregisterStopHandler(token: UUID) {
+        if stopCurrentPlayerToken == token {
+            stopCurrentPlayerToken = nil
+            stopCurrentPlayerHandler = nil
+        }
+    }
 
     @Published var activeStream: ActiveStream? = nil
     @Published var returnTarget: ReturnTarget? = nil
@@ -230,6 +243,7 @@ final class FloatingCameraPIPManager: ObservableObject {
         guard let stream = activeStream else { return }
         if Self.hasActivePresentedModal() {
             // 避免弹窗遮挡时先关闭小窗却无法弹出播放页导致双丢
+            Haptics.warning()
             return
         }
         Haptics.light()
@@ -274,8 +288,9 @@ final class FloatingCameraPIPManager: ObservableObject {
 
     private static func hasActivePresentedModal() -> Bool {
         for scene in UIApplication.shared.connectedScenes {
-            guard let ws = scene as? UIWindowScene else { continue }
-            for window in ws.windows where window.isKeyWindow {
+            guard let ws = scene as? UIWindowScene,
+                  ws.activationState == .foregroundActive || ws.activationState == .foregroundInactive else { continue }
+            for window in ws.windows where !window.isHidden && window.windowLevel == .normal {
                 if window.rootViewController?.presentedViewController != nil {
                     return true
                 }
@@ -292,7 +307,7 @@ final class FloatingCameraPIPManager: ObservableObject {
         resolveToken = UUID()
         midStreamReconnectCount = 0
         // Synchronously tear down VLC BEFORE SwiftUI's spring exit animation so the NVR channel is freed in 0ms
-        stopCurrentPlayerImmediately?()
+        stopCurrentPlayerHandler?()
         activeStream = nil
         isPlaying = false
         isResolvingURL = false
@@ -351,13 +366,8 @@ final class FloatingCameraPIPManager: ObservableObject {
         }
         hasTriedDecodeFallbackForCurrentStream = true
         softwareDecode.toggle()
-        let code = Net.str(cur.camera.raw, "cameraIndexCode").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !code.isEmpty {
-            statusText = "正在重连…"
-            reconnectActiveStream(resetFallback: false)
-        } else {
-            statusText = "正在重连…"
-        }
+        statusText = "正在重连…"
+        reconnectActiveStream(resetFallback: false)
     }
 
     func reconnectActiveStream(resetFallback: Bool = true) {
@@ -516,14 +526,16 @@ struct FloatingCameraPIPOverlay: View {
     }
 
     private func basePipSize(in screen: CGSize, topPad: CGFloat, bottomPad: CGFloat) -> CGSize {
-        let shortSide = min(screen.width, screen.height)
-        let maxWByWidth = max(158, floor(screen.width * 0.94))
-        let maxHAvail = max(96, screen.height - topPad - bottomPad - 12)
-        let maxWByHeight = max(158, floor(maxHAvail * 16.0 / 9.0))
-        let maxW = min(maxWByWidth, maxWByHeight)
-        let minW = min(maxW, max(158, floor(shortSide * 0.42)))
+        let safeW = max(160, screen.width)
+        let safeH = max(160, screen.height)
+        let shortSide = min(safeW, safeH)
+        let maxWByWidth = max(120, floor(safeW * 0.94))
+        let maxHAvail = max(72, safeH - topPad - bottomPad - 12)
+        let maxWByHeight = max(120, floor(maxHAvail * 16.0 / 9.0))
+        let maxW = max(120, min(maxWByWidth, maxWByHeight))
+        let minW = min(maxW, max(120, floor(shortSide * 0.42)))
         let w = clamp(floor(shortSide * manager.widthFraction), min: minW, max: maxW)
-        let h = floor(w * 9.0 / 16.0)
+        let h = max(68, floor(w * 9.0 / 16.0))
         return CGSize(width: w, height: h)
     }
 
@@ -531,102 +543,106 @@ struct FloatingCameraPIPOverlay: View {
         ZStack {
             if let stream = manager.activeStream {
                 GeometryReader { geo in
-                    let pads = verticalPads(in: geo)
-                    let size = basePipSize(in: geo.size, topPad: pads.top, bottomPad: pads.bottom)
-                    let shortSide = max(1, min(geo.size.width, geo.size.height))
-                    let maxW = min(
-                        max(158, floor(geo.size.width * 0.94)),
-                        max(158, floor(max(96, geo.size.height - pads.top - pads.bottom - 12) * 16.0 / 9.0))
-                    )
-                    let minW = min(maxW, max(158, floor(shortSide * 0.42)))
-                    let minScale = max(0.45, minW / max(1, size.width))
-                    let maxScale = max(1.0, min(1.8, maxW / max(1, size.width)))
-                    let clampedScale = clamp(pinchScale, min: minScale, max: maxScale)
-                    let scaledW = size.width * clampedScale
-                    let scaledH = size.height * clampedScale
-                    let basePos = restPosition(in: geo.size, pipSize: size, topPad: pads.top, bottomPad: pads.bottom)
-                    let livePosX = clamp(
-                        basePos.x + dragOffset.width,
-                        min: scaledW * 0.5 + 12,
-                        max: geo.size.width - scaledW * 0.5 - 12
-                    )
-                    let livePosY = clamp(
-                        basePos.y + dragOffset.height,
-                        min: scaledH * 0.5 + pads.top,
-                        max: geo.size.height - scaledH * 0.5 - pads.bottom
-                    )
+                    if geo.size.width > 1 && geo.size.height > 1 {
+                        let pads = verticalPads(in: geo)
+                        let size = basePipSize(in: geo.size, topPad: pads.top, bottomPad: pads.bottom)
+                        let shortSide = max(1, min(geo.size.width, geo.size.height))
+                        let maxW = max(120, min(
+                            max(120, floor(geo.size.width * 0.94)),
+                            max(120, floor(max(72, geo.size.height - pads.top - pads.bottom - 12) * 16.0 / 9.0))
+                        ))
+                        let minW = min(maxW, max(120, floor(shortSide * 0.42)))
+                        let minScale = max(0.45, min(1.0, minW / max(1, size.width)))
+                        let maxScale = max(minScale, min(1.8, maxW / max(1, size.width)))
+                        let clampedScale = clamp(pinchScale, min: minScale, max: maxScale)
+                        let scaledW = size.width * clampedScale
+                        let scaledH = size.height * clampedScale
+                        let basePos = restPosition(in: geo.size, pipSize: size, topPad: pads.top, bottomPad: pads.bottom)
+                        let livePosX = clamp(
+                            basePos.x + dragOffset.width,
+                            min: scaledW * 0.5 + 12,
+                            max: geo.size.width - scaledW * 0.5 - 12
+                        )
+                        let livePosY = clamp(
+                            basePos.y + dragOffset.height,
+                            min: scaledH * 0.5 + pads.top,
+                            max: geo.size.height - scaledH * 0.5 - pads.bottom
+                        )
 
-                    pipCard(stream: stream, pipWidth: size.width)
-                        .frame(width: size.width, height: size.height)
-                        // 纯 GPU 缩放（捏合过程中零 OpenGL framebuffer 重分配，满帧 120Hz 零卡顿）
-                        .scaleEffect(clampedScale)
-                        .gesture(
-                            DragGesture(minimumDistance: 10, coordinateSpace: .named("pipOverlay"))
-                                .onChanged { value in
-                                    guard !isPinching else { return }
-                                    if !isDragging {
-                                        isDragging = true
-                                        hideControlsTask?.cancel()
-                                        ProMotion120Hz.shared.boost(duration: 1.0)
+                        pipCard(stream: stream, pipWidth: size.width)
+                            .frame(width: size.width, height: size.height)
+                            // 纯 GPU 缩放（捏合过程中零 OpenGL framebuffer 重分配，满帧 120Hz 零卡顿）
+                            .scaleEffect(clampedScale)
+                            .gesture(
+                                DragGesture(minimumDistance: 10, coordinateSpace: .named("pipOverlay"))
+                                    .onChanged { value in
+                                        guard !isPinching else { return }
+                                        if !isDragging {
+                                            isDragging = true
+                                            hideControlsTask?.cancel()
+                                            ProMotion120Hz.shared.boost(duration: 1.0)
+                                        }
+                                        dragOffset = value.translation
                                     }
-                                    dragOffset = value.translation
-                                }
-                                .onEnded { value in
-                                    isDragging = false
-                                    guard !isPinching else {
-                                        dragOffset = .zero
-                                        return
-                                    }
-                                    ProMotion120Hz.shared.boost(duration: 0.7)
-                                    let predictedX = basePos.x + value.predictedEndTranslation.width
-                                    let minY = size.height * 0.5 + pads.top
-                                    let maxY = max(minY + 1, geo.size.height - size.height * 0.5 - pads.bottom)
-                                    let momentumY = value.translation.height + (value.predictedEndTranslation.height - value.translation.height) * 0.35
-                                    let finalY = clamp(basePos.y + momentumY, min: minY, max: maxY)
-                                    let nextVFrac = clamp((finalY - minY) / (maxY - minY), min: 0, max: 1)
-                                    let nextRight = predictedX >= geo.size.width * 0.5
-                                    Haptics.selection()
-                                    if reduceMotion {
-                                        dockedRight = nextRight
-                                        verticalFraction = nextVFrac
-                                        dragOffset = .zero
-                                    } else {
-                                        withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                                    .onEnded { value in
+                                        isDragging = false
+                                        guard !isPinching else {
+                                            dragOffset = .zero
+                                            return
+                                        }
+                                        ProMotion120Hz.shared.boost(duration: 0.7)
+                                        let predictedX = basePos.x + value.predictedEndTranslation.width
+                                        let minY = size.height * 0.5 + pads.top
+                                        let maxY = max(minY + 1, geo.size.height - size.height * 0.5 - pads.bottom)
+                                        let momentumY = value.translation.height + (value.predictedEndTranslation.height - value.translation.height) * 0.35
+                                        let finalY = clamp(basePos.y + momentumY, min: minY, max: maxY)
+                                        let nextVFrac = clamp((finalY - minY) / (maxY - minY), min: 0, max: 1)
+                                        let nextRight = predictedX >= geo.size.width * 0.5
+                                        Haptics.selection()
+                                        if reduceMotion {
                                             dockedRight = nextRight
                                             verticalFraction = nextVFrac
                                             dragOffset = .zero
+                                        } else {
+                                            withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                                                dockedRight = nextRight
+                                                verticalFraction = nextVFrac
+                                                dragOffset = .zero
+                                            }
                                         }
+                                        scheduleControlAutoHide()
                                     }
-                                    scheduleControlAutoHide()
-                                }
-                        )
-                        .simultaneousGesture(
-                            MagnificationGesture()
-                                .updating($isPinching) { _, state, _ in
-                                    state = true
-                                }
-                                .onChanged { value in
-                                    ProMotion120Hz.shared.boost(duration: 0.8)
-                                    if dragOffset != .zero { dragOffset = .zero }
-                                    pinchScale = value
-                                }
-                                .onEnded { value in
-                                    let effectiveScale = clamp(value, min: minScale, max: maxScale)
-                                    let next = manager.clampWidthFraction(manager.widthFraction * effectiveScale)
-                                    Haptics.selection()
-                                    // Commit exact pixel-matched frame & reset scale in one non-animated transaction
-                                    // so UIViewRepresentable never suffers a double-spring pop on finger lift!
-                                    var tx = Transaction()
-                                    tx.disablesAnimations = true
-                                    withTransaction(tx) {
-                                        manager.widthFraction = next
-                                        pinchScale = 1.0
-                                        dragOffset = .zero
+                            )
+                            .simultaneousGesture(
+                                MagnificationGesture()
+                                    .updating($isPinching) { _, state, _ in
+                                        state = true
                                     }
-                                    scheduleControlAutoHide()
-                                }
-                        )
-                        .position(x: livePosX, y: livePosY)
+                                    .onChanged { value in
+                                        ProMotion120Hz.shared.boost(duration: 0.8)
+                                        if dragOffset != .zero { dragOffset = .zero }
+                                        pinchScale = value
+                                    }
+                                    .onEnded { value in
+                                        let effectiveScale = clamp(value, min: minScale, max: maxScale)
+                                        let next = manager.clampWidthFraction(manager.widthFraction * effectiveScale)
+                                        Haptics.selection()
+                                        // Commit exact pixel-matched frame & reset scale in one non-animated transaction
+                                        // so UIViewRepresentable never suffers a double-spring pop on finger lift!
+                                        var tx = Transaction()
+                                        tx.disablesAnimations = true
+                                        withTransaction(tx) {
+                                            manager.widthFraction = next
+                                            pinchScale = 1.0
+                                            dragOffset = .zero
+                                        }
+                                        scheduleControlAutoHide()
+                                    }
+                            )
+                            .position(x: livePosX, y: livePosY)
+                    } else {
+                        Color.clear
+                    }
                 }
                 .coordinateSpace(name: "pipOverlay")
                 .ignoresSafeArea(.keyboard)
@@ -646,10 +662,12 @@ struct FloatingCameraPIPOverlay: View {
                     isDragging = false
                 }
                 .onChange(of: scenePhase) { phase in
-                    if phase == .background {
+                    if phase != .active {
                         isDragging = false
                         dragOffset = .zero
                         pinchScale = 1.0
+                    }
+                    if phase == .background {
                         wasBackgrounded = true
                         manager.handleSceneDeactivated(enteredBackground: true)
                     } else if phase == .active && wasBackgrounded {
@@ -669,8 +687,8 @@ struct FloatingCameraPIPOverlay: View {
 
     private func pipCard(stream: FloatingCameraPIPManager.ActiveStream, pipWidth: CGFloat) -> some View {
         let compact = pipWidth < 196
-        let btnSize: CGFloat = compact ? 24 : 28
-        let hitSize: CGFloat = compact ? 28 : 34
+        let btnSize: CGFloat = compact ? 26 : 30
+        let hitSize: CGFloat = compact ? 36 : 44
         let cornerRadius: CGFloat = {
             if #available(iOS 26.0, *) { return 18 }
             return 16
@@ -719,7 +737,7 @@ struct FloatingCameraPIPOverlay: View {
                                 manager.openPlayer(fullscreen: false)
                             } label: {
                                 HStack(spacing: 4) {
-                                    Image(systemName: manager.isPlaying ? "dot.radiowaves.left.and.right" : "hourglass")
+                                    Image(systemName: manager.isPlaying ? "dot.radiowaves.left.and.right" : (wasBackgrounded ? "pause.circle.fill" : "clock.fill"))
                                         .font(.system(size: 8.5, weight: .bold))
                                         .foregroundStyle(manager.isPlaying ? Color(hex: 0x34D399) : Color(hex: 0xFBBF24))
                                     Text(stream.cameraName)
@@ -781,7 +799,7 @@ struct FloatingCameraPIPOverlay: View {
                     .padding(.top, 2)
                     .padding(.bottom, 3)
                     .background(
-                        LinearGradient(colors: [Color.black.opacity(showControls ? 0.68 : 0.0), .clear], startPoint: .top, endPoint: .bottom)
+                        LinearGradient(colors: [Color.black.opacity(showControls ? 0.68 : 0.36), .clear], startPoint: .top, endPoint: .bottom)
                     )
 
                     Spacer(minLength: 0)
@@ -944,9 +962,6 @@ struct FloatingCameraPIPOverlay: View {
                     )
             )
             .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                manager.openPlayer(fullscreen: true)
-            }
             .onTapGesture {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
                     showControls.toggle()
@@ -1089,8 +1104,12 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
         private final class StopFlag: @unchecked Sendable {
             let lock = NSLock()
             var cancelled = false
+            var desiredMuted: Bool
+            init(muted: Bool) { self.desiredMuted = muted }
             func markCancelled() { lock.lock(); cancelled = true; lock.unlock() }
             var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+            func setMuted(_ m: Bool) { lock.lock(); desiredMuted = m; lock.unlock() }
+            var muted: Bool { lock.lock(); defer { lock.unlock() }; return desiredMuted }
         }
 
         var onStateChange: @MainActor (Bool, String) -> Void
@@ -1098,17 +1117,19 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
         var onRequestMidStreamReconnect: @MainActor () -> Void
         var onPlaybackStable: @MainActor () -> Void
 
+        private let registrationToken = UUID()
         private weak var containerView: PIPVideoHostView?
         private var activeRenderView: UIView?
         private var player: VLCMediaPlayer?
         private var activeQueue: DispatchQueue?
+        private var pollWork: DispatchWorkItem?
         private var currentURL: URL?
         private var currentRevision: UUID?
         private var currentActive = false
         private var currentSoftware = true
         private var currentMuted: Bool = true
         private var didFallback = false
-        private var stopFlag = StopFlag()
+        private var stopFlag = StopFlag(muted: true)
         private var hasReceivedPicture = false
         private var firstBytesReceivedAt: Date?
         private var receivedBytes = 0
@@ -1130,9 +1151,15 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             self.onPlaybackStable = onPlaybackStable
         }
 
+        private func notifyStateAsync(_ playing: Bool, _ text: String) {
+            DispatchQueue.main.async { [weak self] in
+                self?.onStateChange(playing, text)
+            }
+        }
+
         func attach(to view: PIPVideoHostView) {
             containerView = view
-            FloatingCameraPIPManager.shared.stopCurrentPlayerImmediately = { [weak self] in
+            FloatingCameraPIPManager.shared.registerStopHandler(token: registrationToken) { [weak self] in
                 self?.teardownPlayerOnly()
             }
         }
@@ -1140,11 +1167,12 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
         func configure(url: URL, revision: UUID, isActive: Bool, isPausedForBackground: Bool, softwareDecode: Bool, hasTriedFallback: Bool, muted: Bool) {
             if !isActive {
                 currentMuted = muted
+                stopFlag.setMuted(muted)
                 if currentActive || player != nil {
                     currentActive = false
                     teardownPlayerOnly()
                     if isPausedForBackground {
-                        onStateChange(false, "已暂停")
+                        notifyStateAsync(false, "已暂停")
                     }
                 }
                 return
@@ -1153,11 +1181,12 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                 // Always track mute even while player is still constructing on setupQueue!
                 if currentMuted != muted {
                     currentMuted = muted
+                    stopFlag.setMuted(muted)
                     if let player, let queue = activeQueue {
                         let flag = stopFlag
                         queue.async {
                             guard !flag.isCancelled else { return }
-                            player.audio?.isMuted = muted
+                            player.audio?.isMuted = flag.muted
                         }
                     }
                 }
@@ -1192,12 +1221,12 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             host.applyLayout()
             activeRenderView = renderView
 
-            let flag = StopFlag()
+            let flag = StopFlag(muted: muted)
             stopFlag = flag
             let queue = DispatchQueue(label: "com.patrol.checkin.pip.run.\(revision.uuidString.prefix(8))", qos: .userInitiated)
             activeQueue = queue
 
-            onStateChange(false, softwareDecode ? "连接中…" : "硬解连接中…")
+            notifyStateAsync(false, softwareDecode ? "连接中…" : "硬解连接中…")
 
             Self.setupQueue.async { [weak self] in
                 guard !flag.isCancelled else { return }
@@ -1226,15 +1255,15 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                     p.drawable = renderView
                     p.media = media
                     p.delegate = self
-                    let desiredMuted = self.currentMuted
                     queue.async {
                         guard !flag.isCancelled else { return }
+                        let desiredMuted = flag.muted
                         p.videoCropGeometry = nil
                         p.scaleFactor = 0
                         p.videoAspectRatio = nil
                         p.audio?.isMuted = desiredMuted
                         p.play()
-                        p.audio?.isMuted = desiredMuted
+                        p.audio?.isMuted = flag.muted
                     }
                     self.scheduleReadyPoll(player: p, media: media, queue: queue, flag: flag, revision: revision)
                 }
@@ -1270,10 +1299,14 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                                        queue: DispatchQueue,
                                        flag: StopFlag,
                                        revision: UUID) {
+            pollWork?.cancel()
             let interval: DispatchTimeInterval = hasReceivedPicture ? .milliseconds(2500) : .milliseconds(120)
-            queue.asyncAfter(deadline: .now() + interval) { [weak self] in
+            let work = DispatchWorkItem { [weak self] in
                 guard !flag.isCancelled else { return }
-                let actualMuted = player.audio?.isMuted
+                let desiredMuted = flag.muted
+                if let audio = player.audio, audio.isMuted != desiredMuted {
+                    audio.isMuted = desiredMuted
+                }
                 let stats = media.statistics
                 let displayed = stats.displayedPictures > 0
                 let decoded = Int(stats.decodedVideo)
@@ -1283,13 +1316,6 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                 let ready = displayed || (hasVideoOut && videoSize.width > 0 && videoSize.height > 0 && decoded > 0)
                 Task { @MainActor [weak self] in
                     guard let self, self.currentRevision == revision, !flag.isCancelled else { return }
-                    if let actualMuted, actualMuted != self.currentMuted {
-                        let liveMuted = self.currentMuted
-                        queue.async {
-                            guard !flag.isCancelled else { return }
-                            player.audio?.isMuted = liveMuted
-                        }
-                    }
                     if videoSize.width > 1 && videoSize.height > 1 {
                         self.containerView?.videoSize = videoSize
                     }
@@ -1339,6 +1365,8 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                     }
                 }
             }
+            pollWork = work
+            queue.asyncAfter(deadline: .now() + interval, execute: work)
         }
 
         nonisolated func mediaPlayerStateChanged(_ aNotification: Notification) {
@@ -1354,29 +1382,23 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                 queue.async { [weak self] in
                     guard !flag.isCancelled else { return }
                     let state = p.state
+                    if state == .esAdded || state == .playing {
+                        p.audio?.isMuted = flag.muted
+                        return
+                    }
+                    guard state == .error || state == .ended || state == .stopped else { return }
                     Task { @MainActor [weak self] in
                         guard let self, self.currentRevision == revision, !flag.isCancelled else { return }
-                        switch state {
-                        case .esAdded, .playing:
-                            let desiredMuted = self.currentMuted
-                            queue.async {
-                                guard !flag.isCancelled else { return }
-                                p.audio?.isMuted = desiredMuted
-                            }
-                        case .error, .ended, .stopped:
-                            if !self.hasReceivedPicture && !self.didFallback && self.receivedBytes > 0 {
-                                self.didFallback = true
-                                self.teardownPlayerOnly()
-                                self.onRequestDecodeFallback()
-                            } else if self.hasReceivedPicture {
-                                self.teardownPlayerOnly()
-                                self.onRequestMidStreamReconnect()
-                            } else {
-                                self.teardownPlayerOnly()
-                                self.onStateChange(false, "视频流已断开")
-                            }
-                        default:
-                            break
+                        if !self.hasReceivedPicture && !self.didFallback && self.receivedBytes > 0 {
+                            self.didFallback = true
+                            self.teardownPlayerOnly()
+                            self.onRequestDecodeFallback()
+                        } else if self.hasReceivedPicture {
+                            self.teardownPlayerOnly()
+                            self.onRequestMidStreamReconnect()
+                        } else {
+                            self.teardownPlayerOnly()
+                            self.onStateChange(false, "视频流已断开")
                         }
                     }
                 }
@@ -1390,10 +1412,9 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             fallbackTimer = nil
             let flag = stopFlag
             if let player, let queue = activeQueue {
-                let muted = currentMuted
                 queue.async {
                     guard !flag.isCancelled else { return }
-                    player.audio?.isMuted = muted
+                    player.audio?.isMuted = flag.muted
                 }
             }
             containerView?.applyLayout()
@@ -1407,6 +1428,8 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
 
         private func teardownPlayerOnly() {
             stopFlag.markCancelled()
+            pollWork?.cancel()
+            pollWork = nil
             fallbackTimer?.cancel()
             fallbackTimer = nil
             let old = player
@@ -1418,36 +1441,39 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             if let oldView, containerView?.renderView === oldView {
                 containerView?.renderView = nil
             }
-            if let old {
-                old.delegate = nil
-                NotificationCenter.default.removeObserver(old)
-            }
             if let oldView {
-                Self.removeObserversRecursively(from: oldView)
                 oldView.isHidden = true
-                oldView.removeFromSuperview()
             }
             if let old {
                 let bgGuard = CameraBackgroundTaskGuard(name: "PatrolPIPStopVLC")
+                // Keep VLCOpenGLES2VideoView observers intact until `stop()` finishes so background GL
+                // pause notifications remain active, then clear `drawable` & detach on MainActor.
                 queue.async {
-                    // 立即静音再异步 stop，防止死亡 VLC 播放器吐尾音；清 drawable/media 避免后台 OpenGL ES 崩溃
+                    old.delegate = nil
+                    NotificationCenter.default.removeObserver(old)
                     old.audio?.isMuted = true
                     old.stop()
-                    old.drawable = nil
                     old.media = nil
-                    withExtendedLifetime(old) {}
-                    bgGuard.end()
-                    if let oldView {
-                        Task { @MainActor in withExtendedLifetime(oldView) {} }
+                    DispatchQueue.main.async {
+                        old.drawable = nil
+                        if let oldView {
+                            Self.removeObserversRecursively(from: oldView)
+                            oldView.removeFromSuperview()
+                        }
+                        withExtendedLifetime(old) {}
+                        bgGuard.end()
                     }
                 }
+            } else if let oldView {
+                Self.removeObserversRecursively(from: oldView)
+                oldView.removeFromSuperview()
             }
         }
 
         func teardown() {
             teardownPlayerOnly()
             containerView = nil
-            FloatingCameraPIPManager.shared.stopCurrentPlayerImmediately = nil
+            FloatingCameraPIPManager.shared.unregisterStopHandler(token: registrationToken)
         }
     }
 }

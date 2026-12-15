@@ -104,14 +104,19 @@ private struct LiquidGlassChromeModifier<S: InsettableShape>: ViewModifier {
     let shadowOpacity: Double
 
     func body(content: Content) -> some View {
+        let isDark = colorScheme == .dark
         if #available(iOS 26.0, *) {
-            let base: Glass = clear ? .clear : .regular
-            let tinted: Glass = tint.map { base.tint($0) } ?? base
+            let base: Glass = {
+                if reduceTransparency {
+                    return Glass.regular.tint(isDark ? Color(white: 0.16) : Color(white: 0.96))
+                }
+                return clear ? .clear : .regular
+            }()
+            let tinted: Glass = reduceTransparency ? base : (tint.map { base.tint($0) } ?? base)
             let configured: Glass = (interactive && isEnabled) ? tinted.interactive() : tinted
             content
                 .glassEffect(configured, in: shape)
         } else {
-            let isDark = colorScheme == .dark
             let resolvedSurface: Color = isDark ? Color(hex: 0x191919) : .white
             content
                 .background {
@@ -120,7 +125,7 @@ private struct LiquidGlassChromeModifier<S: InsettableShape>: ViewModifier {
                             ZStack {
                                 shape.fill(resolvedSurface)
                                 if let tint {
-                                    shape.fill(tint.opacity(0.28))
+                                    shape.fill(tint.opacity(0.24))
                                 }
                             }
                         } else {
@@ -132,7 +137,7 @@ private struct LiquidGlassChromeModifier<S: InsettableShape>: ViewModifier {
                                 }
                                 shape.fill(resolvedSurface.opacity(clear ? 0.14 : (isDark ? 0.42 : 0.34)))
                                 if let tint {
-                                    shape.fill(tint.opacity(0.55))
+                                    shape.fill(tint.opacity(0.24))
                                 }
                             }
                         }
@@ -213,21 +218,21 @@ private struct LiquidGlassMediaModifier<S: InsettableShape>: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             let base: Glass = reduceTransparency ? Glass.regular.tint(Color(white: 0.14)) : .regular
-            let tinted: Glass = (!reduceTransparency ? tint.map { base.tint($0) } : nil) ?? base
+            let resolvedTint: Color = tint ?? Color.black.opacity(0.55)
+            let tinted: Glass = reduceTransparency ? base : base.tint(resolvedTint)
             let configured: Glass = (interactive && isEnabled) ? tinted.interactive() : tinted
             content
                 .glassEffect(configured, in: shape)
                 .environment(\.colorScheme, .dark)
         } else {
-            let resolvedFill = fallbackFill ?? Color.black.opacity(0.46)
+            let resolvedFill = fallbackFill ?? Color.black.opacity(0.68)
             content
                 .background {
                     if reduceTransparency {
                         ZStack {
-                            shape.fill(Color(white: 0.14))
-                            shape.fill(resolvedFill)
+                            shape.fill(fallbackFill ?? Color(white: 0.14))
                             if fallbackFill == nil, let tint {
-                                shape.fill(tint.opacity(0.28))
+                                shape.fill(tint.opacity(0.24))
                             }
                         }
                     } else {
@@ -284,8 +289,8 @@ private struct LiquidGlassVividHeaderModifier<S: InsettableShape>: ViewModifier 
             let configured: Glass = (interactive && isEnabled) ? base.interactive() : base
             if applyDarkSchemeToContent {
                 content
-                    .glassEffect(configured, in: shape)
                     .environment(\.colorScheme, .dark)
+                    .glassEffect(configured, in: shape)
             } else {
                 content
                     .glassEffect(configured, in: shape)
@@ -381,6 +386,7 @@ struct HeaderGlassPill<Content: View>: View {
                     .liquidGlassVividHeader(in: Capsule(), interactive: false, fillOpacity: 0.16)
             } else {
                 content()
+                    .environment(\.colorScheme, .dark)
             }
         }
         .opacity(isEnabled ? 1.0 : 0.44)
@@ -464,7 +470,7 @@ extension View {
     /// Frosted dark Liquid Glass over dark/variable media on iOS 26/27; authentic dark frosted AVPlayer glass on iOS 15–25.
     func liquidGlassMedia<S: InsettableShape>(
         in shape: S,
-        tint: Color? = Color.black.opacity(0.24),
+        tint: Color? = nil,
         interactive: Bool = true,
         fallbackFill: Color? = nil
     ) -> some View {
@@ -533,7 +539,8 @@ extension View {
         self
     }
 
-    /// Consistently hides the system navigation bar using modern toolbar API on iOS 16–27 (avoids mixing deprecated `.navigationBarHidden(true)` with `.toolbarVisibility` on iOS 26/27).
+    /// Consistently hides the system navigation bar using modern toolbar API on iOS 16–27
+    /// and collapses the UINavigationBar completely on iOS 15 (eliminating the blank large-title top gap).
     @ViewBuilder
     func hideSystemNavBar() -> some View {
         if #available(iOS 18.0, *) {
@@ -541,17 +548,30 @@ extension View {
         } else if #available(iOS 16.0, *) {
             toolbar(.hidden, for: .navigationBar)
         } else {
-            navigationBarHidden(true)
+            navigationTitle("")
+                .navigationBarTitleDisplayMode(.inline)
+                .navigationBarHidden(true)
+                .background(
+                    LegacyNavBarHider()
+                        .frame(width: 0, height: 0)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                )
         }
     }
 
-    /// Hides the default opaque `List`/`Form` backdrop on iOS 16+ so custom grouped gray backgrounds show cleanly.
+    /// Hides the default opaque `List`/`Form` backdrop on iOS 15–27 so custom grouped gray backgrounds show cleanly.
     @ViewBuilder
     func hideScrollBackground() -> some View {
         if #available(iOS 16.0, *) {
             scrollContentBackground(.hidden)
         } else {
-            self
+            background(
+                LegacyScrollBackgroundClearer()
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            )
         }
     }
 
@@ -689,6 +709,8 @@ struct AdaptiveSubmitButton: View {
                 .frame(minWidth: minWidth, maxWidth: fullWidth ? .infinity : nil, minHeight: height)
                 .contentShape(Capsule())
                 .glassEffect(glass, in: Capsule())
+                .frame(minHeight: max(44, height))
+                .contentShape(Capsule())
             } else {
                 let resolvedHeight = legacyHeight ?? (height >= 44 ? max(44, height - 2) : max(36, height - 2))
                 let labelColor: Color = (effectiveEnabled || busy)
@@ -722,6 +744,8 @@ struct AdaptiveSubmitButton: View {
                         style: .continuous
                     )
                 )
+                .frame(minHeight: max(44, resolvedHeight))
+                .contentShape(Rectangle())
             }
         }
         .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.97))
@@ -829,36 +853,58 @@ private struct FloatingBottomFadeScrimModifier: ViewModifier {
     }
 }
 
-/// Shared keyboard visibility tracker: updates synchronously on main queue (preventing UIKit keyboard animation snap)
-/// and detects hardware-keyboard / interactive-dismiss frame changes accurately.
+/// Shared keyboard visibility tracker: selector-based observers avoid Swift Concurrency
+/// `MainActor.assumeIsolated` SIGTRAP on iOS 15–16 and convert screen coordinates cleanly.
 @MainActor
-final class KeyboardVisibilityObserver: ObservableObject {
+final class KeyboardVisibilityObserver: NSObject, ObservableObject {
     static let shared = KeyboardVisibilityObserver()
     @Published private(set) var isVisible = false
-    nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
 
-    init() {
+    override init() {
+        super.init()
         let nc = NotificationCenter.default
-        tokens.append(nc.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { [weak self] note in
-            MainActor.assumeIsolated { self?.handleKeyboard(note, defaultVisible: true) }
-        })
-        tokens.append(nc.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] note in
-            MainActor.assumeIsolated { self?.handleKeyboard(note, defaultVisible: false) }
-        })
-        tokens.append(nc.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
-            MainActor.assumeIsolated { self?.handleKeyboard(note, defaultVisible: nil) }
-        })
+        nc.addObserver(self, selector: #selector(handleWillShow(_:)), name: UIResponder.keyboardWillShowNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleWillHide(_:)), name: UIResponder.keyboardWillHideNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleWillChangeFrame(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
     }
 
-    private func handleKeyboard(_ note: Notification, defaultVisible: Bool?) {
+    @objc nonisolated private func handleWillShow(_ note: Notification) {
+        dispatchKeyboard(note, defaultVisible: true)
+    }
+
+    @objc nonisolated private func handleWillHide(_ note: Notification) {
+        dispatchKeyboard(note, defaultVisible: false)
+    }
+
+    @objc nonisolated private func handleWillChangeFrame(_ note: Notification) {
+        dispatchKeyboard(note, defaultVisible: nil)
+    }
+
+    nonisolated private func dispatchKeyboard(_ note: Notification, defaultVisible: Bool?) {
+        let userInfo = note.userInfo
+        let endFrame = userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+        let duration = userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.handleKeyboard(endFrame: endFrame, duration: duration, defaultVisible: defaultVisible)
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.handleKeyboard(endFrame: endFrame, duration: duration, defaultVisible: defaultVisible)
+            }
+        }
+    }
+
+    private func handleKeyboard(endFrame: CGRect?, duration: Double?, defaultVisible: Bool?) {
         let nextVisible: Bool
-        if let endFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+        if let endFrame,
            let window = UIApplication.shared.connectedScenes
                .compactMap({ $0 as? UIWindowScene })
                .flatMap({ $0.windows })
                .first(where: { $0.isKeyWindow }) {
-            let intersection = window.bounds.intersection(endFrame)
-            nextVisible = intersection.height > 60
+            let localFrame = window.convert(endFrame, from: window.screen.coordinateSpace)
+            let intersection = window.bounds.intersection(localFrame)
+            nextVisible = !intersection.isNull && intersection.height > 60
         } else if let defaultVisible {
             nextVisible = defaultVisible
         } else {
@@ -868,16 +914,15 @@ final class KeyboardVisibilityObserver: ObservableObject {
         if UIAccessibility.isReduceMotionEnabled {
             isVisible = nextVisible
         } else {
-            let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.22
-            withAnimation(.easeOut(duration: max(0.12, min(0.32, duration)))) {
+            let resolvedDuration = duration ?? 0.22
+            withAnimation(.easeOut(duration: max(0.12, min(0.32, resolvedDuration)))) {
                 isVisible = nextVisible
             }
         }
     }
 
     deinit {
-        let nc = NotificationCenter.default
-        for token in tokens { nc.removeObserver(token) }
+        NotificationCenter.default.removeObserver(self)
     }
 }
 
@@ -1289,6 +1334,145 @@ struct NavigationPopGestureGuard: UIViewRepresentable {
     }
 }
 
+/// Direct dismissal hook injected into `.transparentFullScreenCover` content so closing a modal
+/// `UIHostingController` ALWAYS dismisses immediately on the first tap and clears the presenter's `$item` binding.
+private struct TransparentCoverDismissKey: EnvironmentKey {
+    static let defaultValue: (@MainActor () -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var transparentCoverDismiss: (@MainActor () -> Void)? {
+        get { self[TransparentCoverDismissKey.self] }
+        set { self[TransparentCoverDismissKey.self] = newValue }
+    }
+}
+
+/// iOS 15 UIKit bridge: guarantees `UINavigationController.setNavigationBarHidden(true, animated: false)`
+/// so SwiftUI's `NavigationView` never leaves a ~96pt blank top gap above custom `BlueHeader` / `HeaderArtwork`.
+private struct LegacyNavBarHider: UIViewControllerRepresentable {
+    final class HiderVC: UIViewController {
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            enforceHidden()
+        }
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            enforceHidden()
+        }
+
+        func enforceHidden() {
+            var cursor: UIViewController? = self
+            while let vc = cursor {
+                if let nav = vc.navigationController ?? (vc as? UINavigationController) {
+                    nav.navigationBar.prefersLargeTitles = false
+                    if !nav.isNavigationBarHidden {
+                        nav.setNavigationBarHidden(true, animated: false)
+                    }
+                    break
+                }
+                cursor = vc.parent
+            }
+        }
+    }
+
+    func makeUIViewController(context: Context) -> HiderVC {
+        let vc = HiderVC()
+        vc.view.backgroundColor = .clear
+        vc.view.isUserInteractionEnabled = false
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: HiderVC, context: Context) {
+        uiViewController.enforceHidden()
+    }
+}
+
+/// iOS 15 UIKit bridge: clears default opaque `UITableView` / `UICollectionView` / `UITextView` backgrounds
+/// when SwiftUI's iOS 16+ `.scrollContentBackground(.hidden)` is unavailable.
+private struct LegacyScrollBackgroundClearer: UIViewRepresentable {
+    final class ProbeView: UIView {
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            clearNearestScrollBackground()
+        }
+
+        func clearNearestScrollBackground() {
+            guard window != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window != nil else { return }
+                var ancestor: UIView? = self.superview
+                var depth = 0
+                while let view = ancestor, depth < 6 {
+                    if let table = view as? UITableView {
+                        table.backgroundColor = .clear
+                        table.backgroundView = nil
+                        return
+                    }
+                    if let collection = view as? UICollectionView {
+                        collection.backgroundColor = .clear
+                        collection.backgroundView = nil
+                        return
+                    }
+                    if let textView = view as? UITextView {
+                        textView.backgroundColor = .clear
+                        return
+                    }
+                    for sub in view.subviews {
+                        if let table = sub as? UITableView {
+                            table.backgroundColor = .clear
+                            table.backgroundView = nil
+                            return
+                        }
+                        if let textView = sub as? UITextView {
+                            textView.backgroundColor = .clear
+                            return
+                        }
+                    }
+                    ancestor = view.superview
+                    depth += 1
+                }
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> ProbeView {
+        let v = ProbeView()
+        v.backgroundColor = .clear
+        v.isUserInteractionEnabled = false
+        return v
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        uiView.clearNearestScrollBackground()
+    }
+}
+
+private final class TransparentCoverHostingController<Content: View>: UIHostingController<Content> {
+    var onDidDismiss: (@MainActor () -> Void)?
+
+    override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        modalPresentationCapturesStatusBarAppearance = true
+        setNeedsStatusBarAppearanceUpdate()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || presentingViewController == nil {
+            let callback = onDidDismiss
+            onDidDismiss = nil
+            if let callback {
+                DispatchQueue.main.async {
+                    callback()
+                }
+            }
+        }
+    }
+}
+
 /// Presents a SwiftUI view inside an `.overFullScreen` transparent `UIHostingController` so
 /// swipe-to-dismiss gestures fade the backdrop smoothly (`black.opacity(1 - progress)`) over the underlying page.
 private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: View>: UIViewControllerRepresentable {
@@ -1298,7 +1482,9 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
     @MainActor
     final class Coordinator {
         var presentedID: Item.ID?
-        weak var presentedController: UIHostingController<CoverContent>?
+        var pendingPresentationID: Item.ID?
+        weak var presentedController: TransparentCoverHostingController<AnyView>?
+        var isDismissing = false
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -1312,41 +1498,128 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
     func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
         let coord = context.coordinator
         if let current = item {
-            if coord.presentedID == current.id, let existing = coord.presentedController {
-                existing.rootView = content(current)
-                return
+            if coord.presentedID == current.id, let existing = coord.presentedController, !coord.isDismissing {
+                // Do NOT overwrite existing.rootView on unrelated parent redraws (e.g. background thumbnail progress ticks),
+                // which would reset/interrupt active button taps or zoom gestures inside the gallery!
+                if existing.presentingViewController != nil || existing.isBeingPresented || coord.pendingPresentationID == current.id {
+                    return
+                }
             }
-            if let existing = coord.presentedController, existing.presentingViewController != nil {
-                existing.dismiss(animated: false)
+            if let existing = coord.presentedController {
+                existing.onDidDismiss = nil
+                if existing.presentingViewController != nil {
+                    existing.dismiss(animated: false)
+                }
             }
-            let host = UIHostingController(rootView: content(current))
+            let expectedID = current.id
+            let itemBinding = _item
+            let dismissAction: @MainActor () -> Void = {
+                guard !coord.isDismissing else { return }
+                coord.isDismissing = true
+                let controllerToDismiss = coord.presentedController
+                controllerToDismiss?.onDidDismiss = nil
+                coord.presentedID = nil
+                coord.pendingPresentationID = nil
+                coord.presentedController = nil
+                if itemBinding.wrappedValue?.id == expectedID {
+                    itemBinding.wrappedValue = nil
+                }
+                if let controllerToDismiss, controllerToDismiss.presentingViewController != nil {
+                    controllerToDismiss.dismiss(animated: true) {
+                        coord.isDismissing = false
+                    }
+                } else {
+                    coord.isDismissing = false
+                }
+            }
+            let wrapped = AnyView(
+                content(current)
+                    .environment(\.transparentCoverDismiss, dismissAction)
+            )
+            let host = TransparentCoverHostingController(rootView: wrapped)
             host.modalPresentationStyle = .overFullScreen
             host.modalTransitionStyle = .crossDissolve
+            host.modalPresentationCapturesStatusBarAppearance = true
             host.view.backgroundColor = .clear
-            coord.presentedID = current.id
+            host.onDidDismiss = {
+                if coord.presentedID == expectedID {
+                    coord.presentedID = nil
+                    coord.pendingPresentationID = nil
+                    coord.presentedController = nil
+                }
+                coord.isDismissing = false
+                if itemBinding.wrappedValue?.id == expectedID {
+                    itemBinding.wrappedValue = nil
+                }
+            }
+            coord.isDismissing = false
+            coord.presentedID = expectedID
+            coord.pendingPresentationID = expectedID
             coord.presentedController = host
-            let expectedID = current.id
             Task { @MainActor in
                 guard coord.presentedID == expectedID, coord.presentedController === host else { return }
-                let presenter = Self.topPresenter(from: uiViewController)
-                guard presenter.presentedViewController == nil, !presenter.isBeingDismissed else { return }
-                presenter.present(host, animated: true)
+                let rootAnchor = uiViewController.viewIfLoaded?.window?.rootViewController ?? uiViewController
+                let presenter = Self.topPresenter(from: rootAnchor)
+                guard presenter.viewIfLoaded?.window != nil else {
+                    if coord.presentedID == expectedID {
+                        coord.presentedID = nil
+                        coord.pendingPresentationID = nil
+                        coord.presentedController = nil
+                    }
+                    return
+                }
+                let attemptPresent: @MainActor () -> Void = {
+                    guard coord.presentedID == expectedID, coord.presentedController === host else { return }
+                    let liveAnchor = uiViewController.viewIfLoaded?.window?.rootViewController ?? uiViewController
+                    let livePresenter = Self.topPresenter(from: liveAnchor)
+                    guard livePresenter.viewIfLoaded?.window != nil,
+                          livePresenter.presentedViewController == nil,
+                          !livePresenter.isBeingDismissed else {
+                        if coord.presentedID == expectedID {
+                            coord.presentedID = nil
+                            coord.pendingPresentationID = nil
+                            coord.presentedController = nil
+                        }
+                        return
+                    }
+                    coord.pendingPresentationID = nil
+                    livePresenter.present(host, animated: true)
+                }
+                if let transition = presenter.transitionCoordinator ?? presenter.presentedViewController?.transitionCoordinator {
+                    transition.animate(alongsideTransition: nil) { _ in
+                        Task { @MainActor in attemptPresent() }
+                    }
+                } else {
+                    attemptPresent()
+                }
             }
         } else if let existing = coord.presentedController {
+            existing.onDidDismiss = nil
             coord.presentedID = nil
+            coord.pendingPresentationID = nil
             coord.presentedController = nil
+            coord.isDismissing = true
             if existing.presentingViewController != nil {
-                existing.dismiss(animated: false)
+                existing.dismiss(animated: true) {
+                    coord.isDismissing = false
+                }
+            } else {
+                coord.isDismissing = false
             }
         }
     }
 
     static func dismantleUIViewController(_ uiViewController: UIViewController, coordinator: Coordinator) {
-        if let existing = coordinator.presentedController, existing.presentingViewController != nil {
-            existing.dismiss(animated: false)
+        if let existing = coordinator.presentedController {
+            existing.onDidDismiss = nil
+            if existing.presentingViewController != nil {
+                existing.dismiss(animated: false)
+            }
         }
         coordinator.presentedID = nil
+        coordinator.pendingPresentationID = nil
         coordinator.presentedController = nil
+        coordinator.isDismissing = false
     }
 
     @MainActor

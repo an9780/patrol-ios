@@ -14,13 +14,14 @@ struct PatrolAlarmLiveActivityWidget: Widget {
 
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: PatrolAlarmActivityAttributes.self) { context in
-            lockScreenView(state: context.state)
+            lockScreenView(state: context.state, isStale: context.isStale)
                 .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                 .activityBackgroundTint(backgroundTint(for: context.state))
                 .activitySystemActionForegroundColor(.white)
                 .widgetURL(Self.deepLinkURL)
         } dynamicIsland: { context in
             let state = context.state
+            let isStale = context.isStale
             let accent = accentColor(for: state)
             let pillBg = solidBadgeColor(for: state)
             return DynamicIsland {
@@ -42,7 +43,7 @@ struct PatrolAlarmLiveActivityWidget: Widget {
                         }
                     }
                     .padding(.leading, 4)
-                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                    .dynamicTypeSize(...DynamicTypeSize.xLarge)
                 }
 
                 DynamicIslandExpandedRegion(.trailing) {
@@ -53,6 +54,12 @@ struct PatrolAlarmLiveActivityWidget: Widget {
                                 .foregroundStyle(accent)
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
+                        } else if isStale {
+                            Text("数据待更新")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         } else {
                             HStack(spacing: 3) {
                                 Text("持续")
@@ -60,16 +67,12 @@ struct PatrolAlarmLiveActivityWidget: Widget {
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
-                                Text("00:00:00")
+                                Text(state.startedAt, style: .timer)
                                     .font(.caption.weight(.bold).monospacedDigit())
-                                    .hidden()
-                                    .overlay(alignment: .trailing) {
-                                        Text(state.startedAt, style: .timer)
-                                            .font(.caption.weight(.bold).monospacedDigit())
-                                            .foregroundStyle(accent)
-                                            .multilineTextAlignment(.trailing)
-                                            .lineLimit(1)
-                                    }
+                                    .foregroundStyle(accent)
+                                    .multilineTextAlignment(.trailing)
+                                    .lineLimit(1)
+                                    .frame(minWidth: 46, alignment: .trailing)
                             }
                             if state.ongoingCount > 1 {
                                 Text("共 \(state.ongoingCount) 项未恢复")
@@ -84,7 +87,7 @@ struct PatrolAlarmLiveActivityWidget: Widget {
                         }
                     }
                     .padding(.trailing, 4)
-                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                    .dynamicTypeSize(...DynamicTypeSize.xLarge)
                 }
 
                 DynamicIslandExpandedRegion(.bottom) {
@@ -105,12 +108,6 @@ struct PatrolAlarmLiveActivityWidget: Widget {
                             .font(.caption.weight(.medium).monospacedDigit())
                             .foregroundStyle(state.isRecovered ? accent : .white.opacity(0.92))
                             .lineLimit(1)
-                        if state.isRecovered && !state.recoveredValue.isEmpty {
-                            Text("恢复读数：\(state.recoveredValue)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(accent)
-                                .lineLimit(1)
-                        }
                     }
                     .padding(.horizontal, 6)
                     .padding(.top, 4)
@@ -125,7 +122,8 @@ struct PatrolAlarmLiveActivityWidget: Widget {
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(accent)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.75)
+                    .dynamicTypeSize(...DynamicTypeSize.large)
             } minimal: {
                 Image(systemName: symbolName(for: state))
                     .font(.system(size: 12, weight: .bold))
@@ -137,7 +135,7 @@ struct PatrolAlarmLiveActivityWidget: Widget {
     }
 
     @ViewBuilder
-    private func lockScreenView(state: PatrolAlarmActivityAttributes.ContentState) -> some View {
+    private func lockScreenView(state: PatrolAlarmActivityAttributes.ContentState, isStale: Bool) -> some View {
         let accent = accentColor(for: state)
         let pillBg = solidBadgeColor(for: state)
         VStack(alignment: .leading, spacing: 8) {
@@ -180,6 +178,11 @@ struct PatrolAlarmLiveActivityWidget: Widget {
                     .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(accent)
                     .lineLimit(1)
+                } else if isStale {
+                    Label("数据待更新，点按进入刷新", systemImage: "clock.arrow.circlepath")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.76))
+                        .lineLimit(1)
                 } else {
                     HStack(spacing: 4) {
                         Text("已持续")
@@ -187,15 +190,10 @@ struct PatrolAlarmLiveActivityWidget: Widget {
                             .foregroundStyle(.white.opacity(0.74))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
-                        Text("00:00:00")
+                        Text(state.startedAt, style: .timer)
                             .font(.caption2.weight(.bold).monospacedDigit())
-                            .hidden()
-                            .overlay(alignment: .leading) {
-                                Text(state.startedAt, style: .timer)
-                                    .font(.caption2.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(accent)
-                                    .lineLimit(1)
-                            }
+                            .foregroundStyle(accent)
+                            .lineLimit(1)
                     }
                     if state.ongoingCount > 1 {
                         Text("· 共 \(state.ongoingCount) 项未恢复")

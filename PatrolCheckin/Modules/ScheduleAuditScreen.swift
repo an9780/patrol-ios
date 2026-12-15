@@ -64,10 +64,12 @@ struct ScheduleAuditScreen: View {
 
     private enum AuditAlert: Identifiable {
         case confirmDelete
+        case discardDraft
         case deleteError(String)
         var id: String {
             switch self {
             case .confirmDelete: return "confirm-delete"
+            case .discardDraft: return "discard-draft"
             case .deleteError(let msg): return "delete-err-\(msg)"
             }
         }
@@ -164,7 +166,14 @@ struct ScheduleAuditScreen: View {
                     .disabled(busy || deleting)
                     .accessibilityLabel("删除调度单")
                 ) : nil,
-                back: { if !busy && !deleting { dismiss() } }
+                back: {
+                    guard !busy && !deleting else { return }
+                    if !previewOnly && hasDraftInput {
+                        activeAlert = .discardDraft
+                    } else {
+                        dismiss()
+                    }
+                }
             )
             Form {
                 details
@@ -185,8 +194,8 @@ struct ScheduleAuditScreen: View {
                     }
                     .listRowBackground(C.surface)
                 } else {
-                    approval.disabled(busy || deleting)
-                    attachments.disabled(busy || deleting)
+                    approval.disabled(busy || deleting || previewOnly)
+                    attachments.disabled(busy || deleting || previewOnly)
                 }
             }
             .hideScrollBackground()
@@ -222,7 +231,7 @@ struct ScheduleAuditScreen: View {
             Color.clear
                 .fullScreenCover(isPresented: $showCamera, onDismiss: {
                     photoPickerDismissed = true
-                    presentPendingReviewIfReady()
+                    DispatchQueue.main.async { presentPendingReviewIfReady() }
                 }) {
                     SingleCameraDraftPicker(
                         quality: 0.75,
@@ -239,10 +248,10 @@ struct ScheduleAuditScreen: View {
             Color.clear
                 .sheet(isPresented: $showLibrary, onDismiss: {
                     photoPickerDismissed = true
-                    presentPendingReviewIfReady()
+                    DispatchQueue.main.async { presentPendingReviewIfReady() }
                 }) {
                     OrderedPhotoLibraryPicker(
-                        selectionLimit: 0,
+                        selectionLimit: max(1, 18 - photos.count),
                         quality: 0.75,
                         onStartImport: { count in importingPhotoCount = count },
                         onComplete: { imported in
@@ -272,7 +281,8 @@ struct ScheduleAuditScreen: View {
                                 if deduped.skipped > 0 {
                                     app.show("已自动跳过 \(deduped.skipped) 张重复照片")
                                 }
-                                photos.append(contentsOf: deduped.accepted)
+                                let remaining = max(0, 18 - photos.count)
+                                photos.append(contentsOf: deduped.accepted.prefix(remaining))
                             } else {
                                 photos = finalDrafts
                             }
@@ -299,6 +309,15 @@ struct ScheduleAuditScreen: View {
                         Task { await deleteOrder() }
                     },
                     secondaryButton: .cancel(Text("取消"))
+                )
+            case .discardDraft:
+                return Alert(
+                    title: Text("放弃当前编辑？"),
+                    message: Text("已填写的审核意见或照片尚未提交，返回后将不会保留。"),
+                    primaryButton: .destructive(Text("放弃并返回")) {
+                        dismiss()
+                    },
+                    secondaryButton: .cancel(Text("继续编辑"))
                 )
             case .deleteError(let msg):
                 return Alert(
@@ -365,6 +384,7 @@ struct ScheduleAuditScreen: View {
             notice: submitError,
             noticeIsError: true
         ) {
+            UIApplication.shared.endEditing()
             Task { await submit() }
         }
     }
@@ -603,11 +623,11 @@ struct ScheduleAuditScreen: View {
                                             .frame(width: 20, height: 20)
                                             .background(Color.black.opacity(0.76), in: Circle())
                                             .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.8))
-                                            .frame(width: 28, height: 28, alignment: .topTrailing)
+                                            .frame(width: 44, height: 44, alignment: .topTrailing)
                                             .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.borderless)
-                                    .offset(x: 4, y: -4)
+                                    .offset(x: 6, y: -6)
                                     .accessibilityLabel("删除第 \(index + 1) 张附件")
                                 }
                             }
@@ -639,10 +659,10 @@ struct ScheduleAuditScreen: View {
                     } label: { Label("拍照", systemImage: "camera") }
                 }
             } label: {
-                Label(allPhotosUploaded ? "继续添加附件" : "添加附件", systemImage: "plus.circle")
-                    .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                Label(photos.count >= 18 ? "已达附件上限（18 张）" : (allPhotosUploaded ? "继续添加附件" : "添加附件"), systemImage: "plus.circle")
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             }
-            .disabled(importingPhotoCount > 0)
+            .disabled(busy || deleting || previewOnly || importingPhotoCount > 0 || photos.count >= 18)
         }
         .listRowSeparatorTint(Color(uiColor: .separator))
         .listRowBackground(C.surface)
@@ -672,7 +692,7 @@ struct ScheduleAuditScreen: View {
                     .foregroundStyle(.tertiary)
                     .accessibilityHidden(true)
             }
-            .frame(minHeight: 34)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
@@ -692,7 +712,7 @@ struct ScheduleAuditScreen: View {
                     Button { userQuery = "" } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundColor(C.sub)
-                            .frame(width: 34, height: 34)
+                            .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -700,8 +720,8 @@ struct ScheduleAuditScreen: View {
                 }
             }
             .padding(.leading, 12)
-            .padding(.trailing, userQuery.isEmpty ? 12 : 4)
-            .frame(minHeight: 38)
+            .padding(.trailing, userQuery.isEmpty ? 12 : 0)
+            .frame(minHeight: 44)
             .adaptiveSearchField()
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -766,6 +786,7 @@ struct ScheduleAuditScreen: View {
                         .foregroundStyle(C.barAccent)
                 }
             }
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .listRowBackground(C.surface)
@@ -776,6 +797,7 @@ struct ScheduleAuditScreen: View {
         let task: [String: Any]
         let order: [String: Any]
         let workTasks: [[String: Any]]
+        let flow: [WorkOrderFlowEntry]
         let savedAt: Date
     }
 
@@ -796,6 +818,7 @@ struct ScheduleAuditScreen: View {
             task = hit.task
             order = hit.order
             workTasks = hit.workTasks
+            flow = hit.flow
             if route.isEmpty { route = routes.first?.id ?? "" }
             loading = false
             loadError = nil
@@ -827,7 +850,7 @@ struct ScheduleAuditScreen: View {
             workTasks = Net.array(result, key: "workTasks")
             route = routes.first?.id ?? ""
             userDirectory.learn(from: [entity, metadata])
-            Self.auditDetailCache[cacheKey] = CachedAuditEntry(task: metadata, order: entity, workTasks: workTasks, savedAt: Date())
+            Self.auditDetailCache[cacheKey] = CachedAuditEntry(task: metadata, order: entity, workTasks: workTasks, flow: flow, savedAt: Date())
             if Self.auditDetailCache.count > 16,
                let oldest = Self.auditDetailCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key,
                oldest != cacheKey {
@@ -844,7 +867,9 @@ struct ScheduleAuditScreen: View {
             if currentIssuer.person.isEmpty || currentIssuer.time.isEmpty {
                 if let viewRaw = await loadViewRecordsQuietly(), !Task.isCancelled {
                     let viewResult = Net.dict(Net.dict(viewRaw)["result"])
-                    flow = WorkOrderFlowEntry.decode(viewResult)
+                    let decodedFlow = WorkOrderFlowEntry.decode(viewResult)
+                    flow = decodedFlow
+                    Self.auditDetailCache[cacheKey] = CachedAuditEntry(task: metadata, order: entity, workTasks: workTasks, flow: decodedFlow, savedAt: Date())
                     let viewRecords = Net.array(viewResult, key: "businessUnitRecords")
                     userDirectory.learn(from: [Net.dict(viewResult["businessEntity"])] + viewRecords)
                 }
@@ -982,6 +1007,11 @@ struct ScheduleAuditScreen: View {
                     for await (draftID, err) in group {
                         if let err {
                             if firstUploadError == nil { firstUploadError = err }
+                            if err is APIError, case APIError.authenticationRequired = err {
+                                group.cancelAll()
+                            } else if Net.isUnconfirmedNetworkError(err) {
+                                group.cancelAll()
+                            }
                         } else {
                             uploadedPhotoIDs.insert(draftID)
                             uploadProgressText = "正在上传照片 \(min(totalCount, uploadedPhotoIDs.count + 1))/\(totalCount)…"
@@ -1018,7 +1048,9 @@ struct ScheduleAuditScreen: View {
             onSubmitted()
             dismiss()
         } catch {
-            if allPhotosUploaded {
+            if Net.isUnconfirmedNetworkError(error) && (photos.isEmpty || allPhotosUploaded) {
+                submitError = "审核结果未确认，请返回调度列表刷新查看，避免重复提交。"
+            } else if allPhotosUploaded {
                 submitError = "附件已全部上传，审核未提交，请重试。\(error.localizedDescription)"
             } else if hasUploadedAnyPhoto {
                 submitError = "已上传 \(uploadedPhotoIDs.count)/\(photos.count) 张附件，重试将自动续传剩余照片（不会重复上传）。\(error.localizedDescription)"

@@ -32,6 +32,7 @@ final class DiskSWRCache: @unchecked Sendable {
 
     private let lock = NSLock()
     private var memory: [String: MemoryBox] = [:]
+    private var mutationEpoch: UInt64 = 0
     private let ioQueue = DispatchQueue(label: "com.patrol.checkin.diskSWRCache", qos: .utility)
     private var pendingPrune = false
     private var lastPruneUptime: TimeInterval = 0
@@ -90,9 +91,13 @@ final class DiskSWRCache: @unchecked Sendable {
             .appendingPathComponent("\(name).\(ext)")
     }
 
-    private func setMemory(_ value: Any, savedAt: Date, compositeKey: String) {
+    private func setMemory(_ value: Any, savedAt: Date, compositeKey: String, expectedEpoch: UInt64? = nil) {
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
+        if let expectedEpoch, mutationEpoch != expectedEpoch {
+            lock.unlock()
+            return
+        }
         memory[compositeKey] = MemoryBox(value: value, savedAt: savedAt, lastTouched: now)
         if memory.count > maxMemoryEntries {
             let overflow = memory.count - maxMemoryEntries
@@ -145,9 +150,19 @@ final class DiskSWRCache: @unchecked Sendable {
         }
         let url = fileURL(namespace: namespace, key: key, ext: "json")
         let ck = compositeMemoryKey(namespace: namespace, key: key)
+        lock.lock()
+        let loadEpoch = mutationEpoch
+        lock.unlock()
         return await withCheckedContinuation { continuation in
             ioQueue.async { [weak self] in
                 guard let self else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                self.lock.lock()
+                let stillValid = (self.mutationEpoch == loadEpoch)
+                self.lock.unlock()
+                guard stillValid else {
                     continuation.resume(returning: nil)
                     return
                 }
@@ -162,7 +177,7 @@ final class DiskSWRCache: @unchecked Sendable {
                     continuation.resume(returning: nil)
                     return
                 }
-                self.setMemory(env.payload, savedAt: env.savedAt, compositeKey: ck)
+                self.setMemory(env.payload, savedAt: env.savedAt, compositeKey: ck, expectedEpoch: loadEpoch)
                 continuation.resume(returning: EntryResult(
                     value: env.payload,
                     savedAt: env.savedAt,
@@ -246,6 +261,7 @@ final class DiskSWRCache: @unchecked Sendable {
     func remove(namespace: String, key: String) {
         let ck = compositeMemoryKey(namespace: namespace, key: key)
         lock.lock()
+        mutationEpoch &+= 1
         memory.removeValue(forKey: ck)
         lock.unlock()
         let jsonURL = fileURL(namespace: namespace, key: key, ext: "json")
@@ -258,6 +274,7 @@ final class DiskSWRCache: @unchecked Sendable {
 
     func clearMemory() {
         lock.lock()
+        mutationEpoch &+= 1
         memory.removeAll(keepingCapacity: false)
         lock.unlock()
     }
@@ -273,6 +290,7 @@ final class DiskSWRCache: @unchecked Sendable {
     func clearNamespace(_ namespace: String) {
         let prefix = "\(namespace)#"
         lock.lock()
+        mutationEpoch &+= 1
         memory = memory.filter { !$0.key.hasPrefix(prefix) }
         lock.unlock()
         let dir = rootDirectory.appendingPathComponent(Self.sha256Prefix(namespace, length: 20), isDirectory: true)

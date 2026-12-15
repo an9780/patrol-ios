@@ -7,6 +7,7 @@ struct FaultDetailScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
+    @StateObject private var mediaPresenter = WorkOrderMediaPresenter()
     let report: GenericRow
     let onChanged: () -> Void
 
@@ -21,8 +22,13 @@ struct FaultDetailScreen: View {
     @State private var chosenSolver: FormOption?
     @State private var fault: FormOption?
     @State private var activeSheet: ActiveSheet?
+    @State private var confirmDiscard = false
     @State private var busy = false
     @State private var message: String?
+
+    private var hasDraftInput: Bool {
+        !cost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || fault != nil
+    }
 
     private let methods = ["内部处理", "外包处理", "联合处理"]
     private var solver: FormOption? { chosenSolver ?? app.currentUserOption }
@@ -73,7 +79,10 @@ struct FaultDetailScreen: View {
             Net.str(report.raw, "equipmentName")
         )
         VStack(spacing: 0) {
-            BlueHeader(title: "异常详情", back: { if !busy { dismiss() } })
+            BlueHeader(title: "异常详情", back: {
+                guard !busy else { return }
+                if hasDraftInput { confirmDiscard = true } else { dismiss() }
+            })
             Form {
                 Section("上报信息") {
                     workOrderValue("所属厂区", unitText)
@@ -108,6 +117,7 @@ struct FaultDetailScreen: View {
                     Picker("处理方式", selection: $handling) {
                         ForEach(methods.indices, id: \.self) { Text(methods[$0]).tag($0) }
                     }
+                    .pickerStyle(.menu)
                     LabeledContentRow("计划完成日期") {
                         BusinessDateButton(title: "计划完成日期", date: due) { due = $0 }
                     }
@@ -153,7 +163,8 @@ struct FaultDetailScreen: View {
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .keyboardDoneToolbar()
-        .navigationPopGuard(disableEdgePop: busy || !cost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || fault != nil)
+        .workOrderMediaHost(mediaPresenter)
+        .navigationPopGuard(disableEdgePop: busy || hasDraftInput)
         .task {
             userDirectory.learn(from: [report.raw])
             await userDirectory.ensureLoaded()
@@ -164,6 +175,14 @@ struct FaultDetailScreen: View {
                 UserPickerScreen(multiple: false, preselected: solver.map { [$0] } ?? [], unitOverride: reportUnitID) { chosenSolver = $0.first }
             case .fault:
                 FaultLibraryPicker(selectedID: fault?.id) { fault = $0 }
+            }
+        }
+        .background {
+            Color.clear.alert("放弃未保存内容？", isPresented: $confirmDiscard) {
+                Button("继续编辑", role: .cancel) {}
+                Button("放弃", role: .destructive) { dismiss() }
+            } message: {
+                Text("当前已填写的缺陷生成信息尚未提交，返回将丢失这些内容。")
             }
         }
     }
@@ -350,6 +369,7 @@ struct FaultAuditScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
+    @StateObject private var mediaPresenter = WorkOrderMediaPresenter()
     let order: GenericRow
     let title: String
     let onChanged: () -> Void
@@ -358,6 +378,7 @@ struct FaultAuditScreen: View {
     @State private var detail: [String: Any] = [:]
     @State private var loading = true
     @State private var busy = false
+    @State private var confirmDiscard = false
     @State private var claimedBy = ""
     @State private var loadError: String?
     @State private var actionError: String?
@@ -497,7 +518,10 @@ struct FaultAuditScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: title, back: { if !busy { dismiss() } })
+            BlueHeader(title: title, back: {
+                guard !busy else { return }
+                if hasDraftInput { confirmDiscard = true } else { dismiss() }
+            })
             Form {
                 summary
                 if loading {
@@ -577,6 +601,7 @@ struct FaultAuditScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
+        .workOrderMediaHost(mediaPresenter)
         .navigationPopGuard(disableEdgePop: busy || hasDraftInput)
         .task(id: order.id) {
             Task { await userDirectory.ensureLoaded() }
@@ -598,11 +623,13 @@ struct FaultAuditScreen: View {
         .background {
             Color.clear.sheet(item: $activeSheet, onDismiss: {
                 photoSheetDismissed = true
-                if let chosen = pendingTransfer {
-                    pendingTransfer = nil
-                    transfer = chosen
+                DispatchQueue.main.async {
+                    if let chosen = pendingTransfer {
+                        pendingTransfer = nil
+                        transfer = chosen
+                    }
+                    presentPendingReviewIfReady()
                 }
-                presentPendingReviewIfReady()
             }) { sheet in
                 switch sheet {
                 case .transfer:
@@ -627,7 +654,9 @@ struct FaultAuditScreen: View {
         .background {
             Color.clear.fullScreenCover(isPresented: $showCamera, onDismiss: {
                 photoSheetDismissed = true
-                presentPendingReviewIfReady()
+                DispatchQueue.main.async {
+                    presentPendingReviewIfReady()
+                }
             }) {
                 SingleCameraDraftPicker(
                     quality: 0.75,
@@ -695,19 +724,28 @@ struct FaultAuditScreen: View {
                       secondaryButton: .cancel())
             }
         }
+        .background {
+            Color.clear.alert("放弃未提交的工单内容？", isPresented: $confirmDiscard) {
+                Button("继续编辑", role: .cancel) {}
+                Button("放弃", role: .destructive) { dismiss() }
+            } message: {
+                Text("当前已填写的处理意见、照片或附件尚未提交，返回将丢失这些内容。")
+            }
+        }
     }
 
     private var workflowSubmitBar: some View {
         let barTitle = uploadProgressText
             ?? (importingPhotoCount > 0 ? "正在导入照片…" : (canClaim ? "领取工单" : submitTitle))
         let isDisabled = busy || importingPhotoCount > 0 || (!canClaim && (!isMine || readingRoutes || destination == nil || (requiresHandler && handler == nil)))
+        let effectiveNotice = actionError ?? workflowSubmitHint
         return WorkOrderSubmitBar(
             title: barTitle,
             busy: busy || importingPhotoCount > 0,
             busyTitle: uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : (canClaim ? "领取中…" : "提交中…")),
             disabled: isDisabled,
-            notice: actionError,
-            noticeIsError: true
+            notice: effectiveNotice,
+            noticeIsError: actionError != nil
         ) {
             Task {
                 if canClaim { await act(receiver: nil) }
@@ -900,6 +938,7 @@ struct FaultAuditScreen: View {
                     Text(route.name).tag(route.id)
                 }
             }
+            .pickerStyle(.menu)
             if requiresHandler {
                 Button { activeSheet = .handler } label: {
                     HStack(spacing: 6) {
@@ -1038,6 +1077,8 @@ struct FaultAuditScreen: View {
             if !cached.flow.isEmpty { flow = cached.flow }
             loading = false
             loadError = nil
+            // 60 秒内重进同一工单详情直接秒出，避免重复打 showAuditDetail / showHandleDetail
+            if cached.isFresh { return }
             effectiveQuiet = true
         }
         if !effectiveQuiet {
@@ -1074,6 +1115,7 @@ struct FaultAuditScreen: View {
                     return nil
                 }
             } : nil
+            defer { prefetchedRoutesTask?.cancel() }
             let raw = try await detailTask
             let root = Net.dict(raw)
             let result = Net.dict(root["result"])
@@ -1091,6 +1133,8 @@ struct FaultAuditScreen: View {
             FaultAuditDetailCache.shared.set(detail: loaded, flow: flow, orderID: order.id, audit: audit)
             userDirectory.learn(from: [loaded, Net.dict(loaded["maintenanceDetail"]), order.raw] + Net.array(loaded, key: "businessUnitRecords"))
             flowError = nil
+            // 详情主数据到位后立即隐藏骨架转圈，不因等待下一节点路线接口而整页卡死
+            loading = false
             if let prefetchedRoutesTask {
                 if let prefetched = await prefetchedRoutesTask.value, !prefetched.isEmpty {
                     cachedRoutesByDecision[initialPassDecision] = prefetched
@@ -1423,6 +1467,7 @@ struct WorkOrderAttachments: View {
     let abnormal: Bool
     var mayDelete = false
     var title: String = "附件"
+    @EnvironmentObject private var mediaPresenter: WorkOrderMediaPresenter
     @State private var files: [Attachment] = []
     @State private var cachedImageAttachments: [Attachment] = []
     @State private var cachedImageItems: [RemoteAttachmentItem] = []
@@ -1434,15 +1479,7 @@ struct WorkOrderAttachments: View {
     @State private var loadError: String?
     @State private var downloadError: String?
     @State private var opening: String?
-    @State private var previewDoc: PreviewDoc?
-    @State private var gallerySession: AttachmentGallerySession?
-    @State private var pendingDeletion: Attachment?
     @State private var deleting = false
-
-    private struct PreviewDoc: Identifiable {
-        let id = UUID()
-        let url: URL
-    }
 
     private struct Attachment: Identifiable {
         let file: FlowFileItem
@@ -1470,7 +1507,18 @@ struct WorkOrderAttachments: View {
                 .map { remoteItem(for: $0.file).cacheKey }
         )
         if !cachedImageItems.isEmpty {
-            AttachmentMediaCache.shared.prefetchImages(cachedImageItems, limit: 9)
+            // 仅温和预热前 3 张首屏缩略图，避免 9 张同时抢占窄带通道导致首图拖慢
+            AttachmentMediaCache.shared.prefetchImages(cachedImageItems, limit: 3)
+        }
+    }
+
+    private func requestDelete(_ attachment: Attachment) {
+        guard !deleting, opening == nil else { return }
+        mediaPresenter.pendingDeletion = WorkOrderPendingDeletion(
+            title: "删除已上传附件？",
+            message: attachment.file.filename
+        ) {
+            Task { await remove(attachment) }
         }
     }
 
@@ -1482,88 +1530,101 @@ struct WorkOrderAttachments: View {
         let sectionTitle = files.isEmpty ? title : "\(title)（\(files.count)）"
 
         Section(sectionTitle) {
-            if loading {
-                ProgressView("正在读取附件")
-            } else if let loadError {
-                Text(loadError).font(.footnote).foregroundStyle(.secondary)
-                Button("重新读取") { Task { await load(forceRefresh: true) } }
-            } else if files.isEmpty {
-                Text("暂无附件").foregroundStyle(.secondary)
-            }
-            if !imageItems.isEmpty {
-                AttachmentThumbnailGrid(
-                    items: imageItems,
-                    onTap: { tapped in
-                        gallerySession = AttachmentGallerySession.make(items: imageItems, tapped: tapped)
-                            ?? AttachmentGallerySession(items: imageItems, initialIndex: 0)
-                    },
-                    onDelete: canDeleteAny ? { target in
-                        if let idx = imageItems.firstIndex(where: { $0.cacheKey == target.cacheKey }),
-                           idx < imageAttachments.count,
-                           imageAttachments[idx].serverKey != nil {
-                            pendingDeletion = imageAttachments[idx]
-                        }
-                    } : nil,
-                    canDelete: { cachedDeletableKeys.contains($0.cacheKey) },
-                    deleteDisabled: opening != nil || deleting
-                )
-                .padding(.vertical, 4)
-            }
-            ForEach(docAttachments) { attachment in
-                let file = attachment.file
-                Button { Task { await open(file) } } label: {
-                    HStack {
-                        Label(file.filename, systemImage: "paperclip")
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        if opening == file.id {
-                            ProgressView()
-                        } else {
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                    .contentShape(Rectangle())
+            VStack(alignment: .leading, spacing: 8) {
+                if loading {
+                    ProgressView("正在读取附件")
+                } else if let loadError {
+                    Text(loadError).font(.footnote).foregroundStyle(.secondary)
+                    Button("重新读取") { Task { await load(forceRefresh: true) } }
+                        .buttonStyle(.borderless)
+                        .frame(minHeight: 40, alignment: .leading)
+                } else if files.isEmpty {
+                    Text("暂无附件").foregroundStyle(.secondary)
                 }
-                .swipeActions(allowsFullSwipe: false) {
-                    if abnormal && mayDelete && attachment.serverKey != nil {
-                        Button(role: .destructive) { pendingDeletion = attachment } label: {
-                            Label("删除", systemImage: "trash")
+                if deleting {
+                    HStack(spacing: 8) {
+                        ProgressView().scaleEffect(0.85)
+                        Text("正在删除附件…")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if !imageItems.isEmpty {
+                    AttachmentThumbnailGrid(
+                        items: imageItems,
+                        onTap: { tapped in
+                            guard !deleting else { return }
+                            AttachmentMediaCache.shared.prewarmFullImage(for: tapped)
+                            mediaPresenter.gallerySession = AttachmentGallerySession.make(items: imageItems, tapped: tapped)
+                                ?? AttachmentGallerySession(items: [tapped], initialIndex: 0)
+                        },
+                        onDelete: canDeleteAny ? { target in
+                            guard !deleting, opening == nil else { return }
+                            if let idx = imageItems.firstIndex(where: { $0.cacheKey == target.cacheKey }),
+                               idx < imageAttachments.count,
+                               imageAttachments[idx].serverKey != nil {
+                                requestDelete(imageAttachments[idx])
+                            }
+                        } : nil,
+                        canDelete: { cachedDeletableKeys.contains($0.cacheKey) },
+                        deleteDisabled: opening != nil || deleting
+                    )
+                    .padding(.vertical, 4)
+                }
+                ForEach(Array(docAttachments.enumerated()), id: \.element.id) { idx, attachment in
+                    if idx > 0 || !imageItems.isEmpty {
+                        Divider()
+                    }
+                    let file = attachment.file
+                    HStack(spacing: 8) {
+                        Button { Task { await open(file) } } label: {
+                            HStack {
+                                Label(file.filename, systemImage: "paperclip")
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                Spacer()
+                                if opening == file.id {
+                                    ProgressView()
+                                } else {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.borderless)
                         .disabled(opening != nil || deleting)
+
+                        if abnormal && mayDelete && attachment.serverKey != nil {
+                            Button(role: .destructive) {
+                                requestDelete(attachment)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.subheadline)
+                                    .foregroundStyle(C.dangerRed)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(opening != nil || deleting)
+                            .accessibilityLabel("删除附件 \(file.filename)")
+                        }
                     }
                 }
+                if let downloadError { Text(downloadError).font(.footnote).foregroundColor(C.dangerRed) }
             }
-            if let downloadError { Text(downloadError).font(.footnote).foregroundColor(C.dangerRed) }
-        }
-        .listRowBackground(C.surface)
-        .task(id: masterID) {
-            if hasLoaded && loadedMasterID == masterID && loadError == nil { return }
-            await load()
-        }
-        .onChange(of: mayDelete) { _ in rebuildCachedItems() }
-        .onDisappear {
-            if !cachedImageItems.isEmpty {
-                AttachmentMediaCache.shared.cancelGalleryPrefetches(for: cachedImageItems)
+            .listRowBackground(C.surface)
+            .task(id: masterID) {
+                if hasLoaded && loadedMasterID == masterID && loadError == nil { return }
+                await load()
             }
-        }
-        .background {
-            Color.clear.sheet(item: $previewDoc) { doc in
-                DarkAdaptedQuickLookSheet(url: doc.url)
-                    .ignoresSafeArea()
-            }
-        }
-        .background {
-            Color.clear.transparentFullScreenCover(item: $gallerySession) { session in
-                AttachmentGalleryViewer(items: session.items, initialIndex: session.initialIndex)
-            }
-        }
-        .background {
-            Color.clear.alert(item: $pendingDeletion) { attachment in
-                Alert(title: Text("删除已上传附件？"), message: Text(attachment.file.filename),
-                      primaryButton: .destructive(Text("删除")) { Task { await remove(attachment) } },
-                      secondaryButton: .cancel())
+            .onChange(of: mayDelete) { _ in rebuildCachedItems() }
+            .onDisappear {
+                if !mediaPresenter.isPresentingMedia && !cachedImageItems.isEmpty {
+                    AttachmentMediaCache.shared.cancelGalleryPrefetches(for: cachedImageItems)
+                }
             }
         }
     }
@@ -1623,10 +1684,12 @@ struct WorkOrderAttachments: View {
     }
 
     private func open(_ file: FlowFileItem) async {
+        guard !deleting else { return }
         let item = remoteItem(for: file)
         if item.isImage {
+            AttachmentMediaCache.shared.prewarmFullImage(for: item)
             let allImages = files.map { remoteItem(for: $0.file) }.filter(\.isImage)
-            gallerySession = AttachmentGallerySession.make(items: allImages, tapped: item)
+            mediaPresenter.gallerySession = AttachmentGallerySession.make(items: allImages, tapped: item)
                 ?? AttachmentGallerySession(items: [item], initialIndex: 0)
             return
         }
@@ -1635,7 +1698,7 @@ struct WorkOrderAttachments: View {
                 downloadError = "当前设备暂不支持直接预览该格式附件"
                 return
             }
-            previewDoc = PreviewDoc(url: cached)
+            mediaPresenter.previewDoc = WorkOrderPreviewDoc(url: cached)
             return
         }
         guard opening == nil, !deleting else { return }
@@ -1648,7 +1711,7 @@ struct WorkOrderAttachments: View {
                 downloadError = "当前设备暂不支持直接预览该格式附件"
                 return
             }
-            previewDoc = PreviewDoc(url: url)
+            mediaPresenter.previewDoc = WorkOrderPreviewDoc(url: url)
         } catch {
             if !Task.isCancelled && !(error is CancellationError) {
                 downloadError = error.localizedDescription
@@ -2129,7 +2192,8 @@ struct MaintainDetailScreen: View {
                             }
                             infoRow("下发人", m.issuer.isEmpty ? "系统下发" : m.issuer)
                             infoRow("下发时间", m.issuedAt.isEmpty ? "—" : m.issuedAt)
-                            if m.statusCode != "3" {
+                            let isEffectivelyDone = m.statusCode == "3" || (!entries.isEmpty && pendingCount == 0)
+                            if !isEffectivelyDone {
                                 let elapsed = WorkOrderIssuerInfo.elapsedDurationText(from: m.issuedAt)
                                 if !elapsed.isEmpty {
                                     infoRow("待办时长", elapsed)
@@ -2197,7 +2261,7 @@ struct MaintainDetailScreen: View {
                                         Button { searchText = "" } label: {
                                             Image(systemName: "xmark.circle.fill")
                                                 .foregroundColor(C.sub)
-                                                .frame(width: 32, height: 32)
+                                                .frame(minWidth: 44, minHeight: 44)
                                                 .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
@@ -2205,8 +2269,8 @@ struct MaintainDetailScreen: View {
                                     }
                                 }
                                 .padding(.leading, 12)
-                                .padding(.trailing, searchText.isEmpty ? 12 : 4)
-                                .frame(minHeight: 38)
+                                .padding(.trailing, searchText.isEmpty ? 12 : 0)
+                                .frame(minHeight: 44)
                                 .adaptiveSearchField()
                             }
                         }
@@ -2537,7 +2601,12 @@ private struct MaintainResultScreen: View {
     @State private var result = ""
     @State private var completed = Date()
     @State private var busy = false
+    @State private var confirmDiscard = false
     @State private var error: String?
+
+    private var hasDraftInput: Bool {
+        !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private let quickTemplates: [(label: String, text: String)] = [
         ("标准保养正常", "已按保养标准完成全部检查与维护，设备运行正常。"),
@@ -2547,7 +2616,10 @@ private struct MaintainResultScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "填写保养结果", back: { if !busy { dismiss() } })
+            BlueHeader(title: "填写保养结果", back: {
+                guard !busy else { return }
+                if hasDraftInput { confirmDiscard = true } else { dismiss() }
+            })
             Form {
                 if !equipmentName.isEmpty || !checklist.isEmpty {
                     Section("保养设备与标准") {
@@ -2586,6 +2658,8 @@ private struct MaintainResultScreen: View {
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 7)
                                         .background(C.barAccent.opacity(0.14), in: Capsule())
+                                        .frame(minHeight: 44)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.borderless)
                             }
@@ -2634,7 +2708,13 @@ private struct MaintainResultScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
-        .navigationPopGuard(disableEdgePop: busy || !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .navigationPopGuard(disableEdgePop: busy || hasDraftInput)
+        .alert("放弃未提交的保养结果？", isPresented: $confirmDiscard) {
+            Button("继续编辑", role: .cancel) {}
+            Button("放弃", role: .destructive) { dismiss() }
+        } message: {
+            Text("当前填写的保养结果尚未提交，返回将丢失这些内容。")
+        }
     }
 
     private func submit() async {
@@ -2684,7 +2764,14 @@ struct MaintainFillScreen: View {
     @State private var chooseEquipment = false
     @State private var chooseStaff = false
     @State private var busy = false
+    @State private var confirmDiscard = false
     @State private var error: String?
+
+    private var hasDraftInput: Bool {
+        equipment != nil
+            || !instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !cost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private var staff: [FormOption] {
         selectedStaff ?? app.currentUserOption.map { [$0] } ?? []
@@ -2696,7 +2783,10 @@ struct MaintainFillScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "保养填报", back: { if !busy { dismiss() } })
+            BlueHeader(title: "保养填报", back: {
+                guard !busy else { return }
+                if hasDraftInput { confirmDiscard = true } else { dismiss() }
+            })
             Form {
                 Section("保养安排") {
                     LabeledContentRow("开始时间") {
@@ -2775,13 +2865,14 @@ struct MaintainFillScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
-        .navigationPopGuard(
-            disableEdgePop: busy
-                || equipment != nil
-                || !instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || !cost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        )
+        .navigationPopGuard(disableEdgePop: busy || hasDraftInput)
         .onChange(of: start) { value in if end < value { end = value } }
+        .alert("放弃未提交的保养填报？", isPresented: $confirmDiscard) {
+            Button("继续编辑", role: .cancel) {}
+            Button("放弃", role: .destructive) { dismiss() }
+        } message: {
+            Text("当前已填写的保养明细尚未提交，返回将丢失这些内容。")
+        }
         .push(isPresented: $chooseEquipment) {
             EquipmentSearchScreen(onSelect: { row in
                 let id = Net.str(row, "id")

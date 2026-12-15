@@ -18,6 +18,7 @@ final class MaintainStore: ObservableObject {
 
     private struct CacheEntry {
         let rows: [GenericRow]
+        let hasMore: Bool
         let updatedAt: Date
     }
 
@@ -48,7 +49,7 @@ final class MaintainStore: ObservableObject {
     func prepareFilter(unit: String, start: Date, end: Date, status: String) {
         let format = Self.dateFormatter
         let filterKey = "\(unit)|\(format.string(from: start))|\(format.string(from: end))|\(status)"
-        guard filterKey != lastFilter || (rows.isEmpty && updatedAt == nil) else { return }
+        guard filterKey != lastFilter || (rows.isEmpty && updatedAt == nil && error == nil && !loading) else { return }
         requestNumber += 1
         loadingMore = false
         lastFilter = filterKey
@@ -59,6 +60,7 @@ final class MaintainStore: ObservableObject {
         if let cached = Self.sharedCache[Self.cacheKey(for: filterKey)] {
             rows = cached.rows
             updatedAt = cached.updatedAt
+            hasMore = cached.hasMore
             page = cached.rows.isEmpty ? 0 : 1
             loading = false
         } else {
@@ -66,6 +68,13 @@ final class MaintainStore: ObservableObject {
             updatedAt = nil
             loading = true
         }
+    }
+
+    func isCacheFresh(unit: String, start: Date, end: Date, status: String, maxAge: TimeInterval = 45) -> Bool {
+        let format = Self.dateFormatter
+        let filterKey = "\(unit)|\(format.string(from: start))|\(format.string(from: end))|\(status)"
+        guard let cached = Self.sharedCache[Self.cacheKey(for: filterKey)] else { return false }
+        return Date().timeIntervalSince(cached.updatedAt) <= maxAge
     }
 
     func load(unit: String, start: Date, end: Date, status: String, nextPage: Bool = false) async {
@@ -113,6 +122,8 @@ final class MaintainStore: ObservableObject {
             }
             let baseOffset = (requestedPage - 1) * pageSize
             let incoming = rawRows.enumerated().map { GenericRow.from($0.element, index: baseOffset + $0.offset) }
+            let total = max(Net.int(root, "total"), Net.int(result, "total"))
+            let nextHasMore = !incoming.isEmpty && (total > 0 ? requestedPage * pageSize < total : incoming.count == pageSize)
             if nextPage {
                 var seen = Set(rows.map(\.id))
                 rows.append(contentsOf: incoming.filter { seen.insert($0.id).inserted })
@@ -127,11 +138,10 @@ final class MaintainStore: ObservableObject {
                         Self.sharedCache.removeValue(forKey: oldest)
                     }
                 }
-                Self.sharedCache[Self.cacheKey(for: filterKey)] = CacheEntry(rows: unique, updatedAt: now)
+                Self.sharedCache[Self.cacheKey(for: filterKey)] = CacheEntry(rows: unique, hasMore: nextHasMore, updatedAt: now)
             }
             page = requestedPage
-            let total = max(Net.int(root, "total"), Net.int(result, "total"))
-            hasMore = !incoming.isEmpty && (total > 0 ? page * pageSize < total : incoming.count == pageSize)
+            hasMore = nextHasMore
         } catch {
             if requestNumber == request && !Task.isCancelled && !(error is CancellationError) {
                 self.error = error.localizedDescription
@@ -150,6 +160,7 @@ struct MaintainScreen: View {
     @State private var start = DateRangeBar.calendar.dateInterval(of: .month, for: Date())?.start ?? Date()
     @State private var end = Date()
     @State private var lastLoadedTaskKey = ""
+    @State private var lastRevisionKey = ""
     @State private var selectedOrder: GenericRow?
 
     private func reload(nextPage: Bool = false) async {
@@ -220,15 +231,22 @@ struct MaintainScreen: View {
 
             if let error = store.error, !store.rows.isEmpty, !store.lastFailedWasNextPage {
                 HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundColor(C.dangerRed)
                     Text(error).font(.footnote).foregroundColor(C.dangerRed)
-                    Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     Button("重试") { Task { await reload(nextPage: false) } }
-                        .font(.footnote.weight(.medium))
+                        .font(.footnote.weight(.semibold))
                         .foregroundColor(C.barAccent)
-                        .frame(minHeight: 44)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .background(C.dangerRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
             }
 
             let showInitialLoading = store.loading && store.updatedAt == nil && store.rows.isEmpty
@@ -283,11 +301,24 @@ struct MaintainScreen: View {
         }
         .task(id: "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)|\(app.maintainRevision)") {
             Task { await userDirectory.ensureLoaded() }
-            let key = "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)|\(app.maintainRevision)"
+            let revKey = "\(app.foregroundRefresh)|\(app.maintainRevision)"
+            let key = "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(revKey)"
             if store.updatedAt != nil && store.error == nil && lastLoadedTaskKey == key { return }
+            let revisionChanged = !lastRevisionKey.isEmpty && lastRevisionKey != revKey
+            if revisionChanged {
+                MaintainStore.invalidateUnitCache(app.unit)
+            }
+            store.prepareFilter(unit: app.unit, start: start, end: end, status: status)
+            // 仅在非前台/修订强制刷新且命中 45s 热缓存时直接秒出，避免反复切换状态标签重复打接口
+            if !revisionChanged && store.isCacheFresh(unit: app.unit, start: start, end: end, status: status, maxAge: 45) {
+                lastLoadedTaskKey = key
+                lastRevisionKey = revKey
+                return
+            }
             await reload()
             if !Task.isCancelled && store.error == nil {
                 lastLoadedTaskKey = key
+                lastRevisionKey = revKey
             }
         }
     }
@@ -327,10 +358,16 @@ struct MaintainScreen: View {
                     Spacer(minLength: 0)
                 }
             }
-            if showPlantSubtitle || !waitDuration.isEmpty {
+            if showPlantSubtitle || !meta.assignee.isEmpty || !waitDuration.isEmpty {
                 HStack(spacing: 8) {
                     if showPlantSubtitle {
                         Text(meta.plantName)
+                            .font(.caption)
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
+                    if !meta.assignee.isEmpty {
+                        Text("负责：\(meta.assignee)")
                             .font(.caption)
                             .foregroundStyle(C.sub)
                             .lineLimit(1)
@@ -344,17 +381,11 @@ struct MaintainScreen: View {
                     Spacer(minLength: 0)
                 }
             }
-            if !meta.planWindow.isEmpty || !meta.assignee.isEmpty || !meta.orderNo.isEmpty {
+            if !meta.planWindow.isEmpty || !meta.orderNo.isEmpty {
                 HStack(spacing: 8) {
                     if !meta.planWindow.isEmpty {
                         Text(meta.planWindow)
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(C.sub)
-                            .lineLimit(1)
-                    }
-                    if !meta.assignee.isEmpty {
-                        Text("负责：\(meta.assignee)")
-                            .font(.caption2)
                             .foregroundStyle(C.sub)
                             .lineLimit(1)
                     }

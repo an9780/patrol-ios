@@ -348,14 +348,19 @@ final class PatrolStore: ObservableObject {
                 key: Self.diskCacheKey(unit: unit, date: date),
                 freshTTL: 15,
                 maxStaleTTL: 24 * 3600
-            ), loadRequestID == reqID {
+            ) {
+                guard !Task.isCancelled, loadRequestID == reqID else { return }
                 shifts = disk.value
                 updatedAt = disk.savedAt
                 Self.sharedShiftsCache[ckey] = (shifts: disk.value, savedAt: disk.savedAt)
-            } else if loadedUnit != unit || loadedDate != date {
-                shifts = []
-                updatedAt = nil
+            } else {
+                guard !Task.isCancelled, loadRequestID == reqID else { return }
+                if loadedUnit != unit || loadedDate != date {
+                    shifts = []
+                    updatedAt = nil
+                }
             }
+            guard !Task.isCancelled, loadRequestID == reqID else { return }
             loadedUnit = unit
             loadedDate = date
         }
@@ -758,11 +763,19 @@ struct PatrolScreen: View {
                                            .padding(.horizontal, 9)
                                            .padding(.vertical, 6)
                                        }
-                                       .frame(maxWidth: 100, minHeight: 44)
+                                       .frame(maxWidth: 124, minHeight: 44)
                                    }
                                }
-                               HeaderGlassCircleButton(systemName: "arrow.clockwise", accessibilityLabel: "刷新任务", fontSize: 14, hitWidth: 44) {
-                                   Task { await refreshTasks() }
+                               if store.loading {
+                                   ProgressView()
+                                       .tint(.white)
+                                       .scaleEffect(0.85)
+                                       .frame(width: 44, height: 44)
+                                       .accessibilityLabel("正在刷新任务")
+                               } else {
+                                   HeaderGlassCircleButton(systemName: "arrow.clockwise", accessibilityLabel: "刷新任务", fontSize: 14, hitWidth: 44) {
+                                       Task { await refreshTasks() }
+                                   }
                                }
                            }
                        ),
@@ -895,12 +908,12 @@ struct PatrolScreen: View {
                 Group {
                     if #available(iOS 26.0, *) {
                         Color.clear
-                            .frame(width: halfWidth, height: 32)
+                            .frame(width: halfWidth, height: 38)
                             .liquidGlassChrome(in: Capsule(), tint: C.bar.opacity(0.68), interactive: false)
                     } else {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(isDark ? Color(hex: 0x36363A) : C.surface)
-                            .frame(width: halfWidth, height: 32)
+                            .frame(width: halfWidth, height: 38)
                     }
                 }
                 .padding(.leading, inset)
@@ -913,11 +926,11 @@ struct PatrolScreen: View {
                 }
                 .padding(inset)
             }
-            .simultaneousGesture(dragSwitch)
+            .highPriorityGesture(dragSwitch)
             .animation(reduceMotion ? nil : .interactiveSpring(response: 0.24, dampingFraction: 0.86), value: tabIndex)
             .animation(reduceMotion ? nil : .interactiveSpring(response: 0.24, dampingFraction: 0.86), value: tabDragOffset == 0)
         }
-        .frame(height: 38)
+        .frame(height: 44)
     }
 
     private func patrolTabButton(title: String, index: Int, visualActive: Bool, id: String) -> some View {
@@ -1226,9 +1239,19 @@ struct PatrolDetailScreen: View {
             }
     }
 
+    private func effectiveDisplayedRemarks(for s: Shift?) -> String {
+        if s?.isSubmitted == true, let server = s?.workResult, !server.isEmpty {
+            return server
+        }
+        if !draftRemarksPreview.isEmpty {
+            return draftRemarksPreview
+        }
+        return s?.workResult ?? ""
+    }
+
     private var patrolDetailScaffold: some View {
         let s = shift
-        let displayedRemarks = (s?.workResult.isEmpty == false ? s?.workResult : nil) ?? draftRemarksPreview
+        let displayedRemarks = effectiveDisplayedRemarks(for: s)
         let isLandscapeCompact = verticalSizeClass == .compact
         return VStack(spacing: 0) {
             // 蓝色渐变头部（横屏时将任务详情摘要移入滚动区，保证点位网格拥有充足可视高度）
@@ -1313,9 +1336,9 @@ struct PatrolDetailScreen: View {
                                         .fixedSize(horizontal: true, vertical: false)
                                         .foregroundStyle(showUncheckedOnly ? .white : C.barAccent)
                                         .padding(.horizontal, 10)
-                                        .frame(minHeight: 30)
+                                        .frame(minHeight: 32)
                                         .liquidGlassChip(selected: showUncheckedOnly)
-                                        .frame(minHeight: 36)
+                                        .frame(minHeight: 44)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
@@ -1397,33 +1420,33 @@ struct PatrolDetailScreen: View {
 
     @ViewBuilder
     private func shiftHeaderMetadata(shift s: Shift?, displayedRemarks: String) -> some View {
-        Text(s?.name ?? "")
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundColor(.white)
-            .lineLimit(2)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 20)
-            .frame(minHeight: 26, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-        Text("任务时间：" + (s?.rangeText ?? ""))
-            .font(.system(size: 13).monospacedDigit())
-            .foregroundColor(.white.opacity(0.84))
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 20)
-            .frame(minHeight: 20, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 3)
-
-        Text("内容：" + (s?.content.isEmpty == false ? (s?.content ?? "") : "生产巡检"))
-            .font(.system(size: 14))
-            .foregroundColor(.white.opacity(0.95))
-            .padding(.horizontal, 20)
-            .padding(.top, 2)
-            .padding(.bottom, s == nil ? 20 : 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
         if let s {
+            Text(s.name)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundColor(.white)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 20)
+                .frame(minHeight: 26, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Text("任务时间：" + s.rangeText)
+                .font(.system(size: 13).monospacedDigit())
+                .foregroundColor(.white.opacity(0.84))
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 20)
+                .frame(minHeight: 20, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 3)
+
+            Text("内容：" + (s.content.isEmpty ? "生产巡检" : s.content))
+                .font(.system(size: 14))
+                .foregroundColor(.white.opacity(0.95))
+                .padding(.horizontal, 20)
+                .padding(.top, 2)
+                .padding(.bottom, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
             HStack(spacing: 10) {
                 TimelineView(.everyMinute) { clock in
                     Text(s.phase(at: clock.date).rawValue)
@@ -1452,6 +1475,13 @@ struct PatrolDetailScreen: View {
                     .padding(.horizontal, 20)
             }
             Spacer(minLength: 0).frame(height: 22)
+        } else {
+            Text("正在同步任务信息…")
+                .font(.subheadline)
+                .foregroundColor(.white.opacity(0.85))
+                .padding(.horizontal, 20)
+                .padding(.bottom, 22)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -1484,7 +1514,11 @@ struct PatrolDetailScreen: View {
             submissionMessage = restriction
             return
         }
-        guard !loadingDetails, detailsError == nil, !shift.points.isEmpty else {
+        guard !uploadingPhotos, importingPhotoCount == 0 else {
+            submissionMessage = "现场照片正在处理中，请等待上传完成后再提交"
+            return
+        }
+        guard !loadingDetails, !shift.points.isEmpty else {
             submissionMessage = "点位未加载完成，请稍后重试"
             return
         }
@@ -1506,8 +1540,9 @@ struct PatrolDetailScreen: View {
     }
 
     private func submitWhenComplete() async {
-        guard scenePhase == .active, !store.demonstration, !loadingDetails, detailsError == nil,
+        guard scenePhase == .active, !store.demonstration, !loadingDetails, !uploadingPhotos, importingPhotoCount == 0,
               store.checkingInRecords.isEmpty, store.submittingShiftID == nil, !confirmSubmission,
+              shift?.points.isEmpty == false,
               shift?.canAutomaticallySubmit(at: Date()) == true else { return }
         await submit(remarks: currentRemarks, automatic: true)
     }
@@ -1783,7 +1818,40 @@ struct PatrolDetailScreen: View {
     }
 
     @ViewBuilder
+    private func submissionMessageContent(_ message: String, shift s: Shift?) -> some View {
+        let needsLocationSettings = (s?.isSubmitted != true) && (message.contains("定位") || message.contains("权限"))
+        HStack(spacing: 8) {
+            Text(message)
+                .font(.footnote)
+                .foregroundColor(s?.isSubmitted == true ? C.text : C.errorText)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if needsLocationSettings, let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                Button("去设置") {
+                    UIApplication.shared.open(settingsURL)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundColor(C.barAccent)
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
+            }
+            Button {
+                submissionMessage = nil
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 36, minHeight: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭提示")
+        }
+    }
+
+    @ViewBuilder
     private func patrolBottomBar(shift s: Shift?) -> some View {
+        let submitDisabled = submittingShift || uploadingPhotos || importingPhotoCount > 0 || s?.isSubmitted == true
         if #available(iOS 26.0, *) {
             // iOS 26 / 27: 分体式悬浮双胶囊液态玻璃工具栏（统一容器合并玻璃采样）
             VStack(spacing: 6) {
@@ -1791,12 +1859,9 @@ struct PatrolDetailScreen: View {
                 AdaptiveGlassContainer(spacing: 10) {
                     VStack(spacing: 6) {
                         if let submissionMessage {
-                            Text(submissionMessage)
-                                .font(.footnote)
-                                .foregroundColor(s?.isSubmitted == true ? C.text : C.errorText)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            submissionMessageContent(submissionMessage, shift: s)
                                 .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
+                                .padding(.vertical, 6)
                                 .liquidGlassChrome(in: RoundedRectangle(cornerRadius: 14, style: .continuous), interactive: false, shadowOpacity: 0.06)
                         }
                         HStack(spacing: 10) {
@@ -1811,7 +1876,7 @@ struct PatrolDetailScreen: View {
                                 title: s?.isSubmitted == true ? "已提交" : "完成",
                                 busy: submittingShift,
                                 busyTitle: store.locatingForSubmission ? "定位中…" : "提交中…",
-                                disabled: submittingShift || s?.isSubmitted == true,
+                                disabled: submitDisabled,
                                 height: 46,
                                 font: .system(size: 14.5, weight: .semibold),
                                 fullWidth: false,
@@ -1835,12 +1900,9 @@ struct PatrolDetailScreen: View {
                 photoUploadStatusBanner
                 VStack(spacing: 0) {
                     if let submissionMessage {
-                        Text(submissionMessage)
-                            .font(.footnote)
-                            .foregroundColor(s?.isSubmitted == true ? C.text : C.errorText)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        submissionMessageContent(submissionMessage, shift: s)
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
+                            .padding(.vertical, 6)
                             .background(C.surface)
                     }
                     Rectangle()
@@ -1856,7 +1918,7 @@ struct PatrolDetailScreen: View {
                             title: s?.isSubmitted == true ? "已提交" : "完成",
                             busy: submittingShift,
                             busyTitle: store.locatingForSubmission ? "定位中…" : "提交中…",
-                            disabled: submittingShift || s?.isSubmitted == true,
+                            disabled: submitDisabled,
                             height: 44,
                             legacyHeight: 42,
                             font: .system(size: 15, weight: .semibold),
@@ -1942,7 +2004,7 @@ struct PatrolDetailScreen: View {
         }
         .disabled(photoToolDisabled)
         .opacity(store.demonstration ? 0.38 : 1)
-        let remarksSaved = !((shift?.workResult.isEmpty == false ? shift?.workResult : nil) ?? draftRemarksPreview)
+        let remarksSaved = !effectiveDisplayedRemarks(for: shift)
             .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let shiftSubmitted = shift?.isSubmitted == true
         let remarksDisabled = store.demonstration || shiftSubmitted

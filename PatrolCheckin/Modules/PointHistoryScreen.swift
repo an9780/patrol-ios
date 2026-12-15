@@ -432,12 +432,14 @@ struct SCADAComplianceMetrics: Equatable {
     }
 
     var formattedRate: String {
-        if complianceRate >= 99.95 { return "100%" }
-        return String(format: "%.1f%%", locale: Locale(identifier: "en_US_POSIX"), complianceRate)
+        if exceededCount == 0 { return "100%" }
+        let clamped = max(0.0, min(99.9, complianceRate.isFinite ? complianceRate : 0.0))
+        return String(format: "%.1f%%", locale: Locale(identifier: "en_US_POSIX"), clamped)
     }
 
     var formattedDuration: String {
-        let totalMinutes = Int((exceededDuration / 60.0).rounded())
+        let rawMins = (exceededDuration.isFinite && exceededDuration > 0) ? (exceededDuration / 60.0).rounded() : 0.0
+        let totalMinutes = Int(max(0.0, min(Double(Int.max / 2), rawMins)))
         if totalMinutes <= 0 {
             return exceededCount > 0 ? "<1分" : "0分"
         }
@@ -745,6 +747,10 @@ enum SCADALimitPresets {
     }
 
     static func presets(for pointName: String) -> [SCADALimitRange] {
+        // 进水数据没有排放超标标准（进水仅关注同值无变化），绝不套用出水一级A预设
+        if DataAnomalyDetector.isInflowPoint(pointName) {
+            return []
+        }
         let lower = pointName.lowercased()
         if lower.contains("cod") || pointName.contains("化学需氧量") {
             return [
@@ -769,11 +775,6 @@ enum SCADALimitPresets {
         if isPHName(pointName) {
             return [
                 SCADALimitRange(lower: 6.0, upper: 9.0, label: "国标 pH")
-            ]
-        }
-        if !lower.contains("mlss") && (pointName.contains("悬浮物") || containsASCIIWord("ss", in: lower)) {
-            return [
-                SCADALimitRange(lower: nil, upper: 10, label: "一级A")
             ]
         }
         if pointName.contains("溶解氧") || pointName.contains("溶氧") || (!pointName.contains("通道") && containsASCIIWord("do", in: lower)) {
@@ -974,6 +975,17 @@ struct PointHistoryScreen: View {
         interval.end >= Date().addingTimeInterval(-60)
     }
 
+    private static var chartCurveSymbol: String {
+        if #available(iOS 16.0, *) { return "chart.xyaxis.line" }
+        return "chart.line.uptrend.xyaxis"
+    }
+
+    private func openCustomLimitEditor() {
+        customLowerText = activeLimit?.lower.map { PlantReadingValue.displayValue(String($0)) } ?? ""
+        customUpperText = activeLimit?.upper.map { PlantReadingValue.displayValue(String($0)) } ?? ""
+        activeSheet = .customLimit
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(
@@ -985,7 +997,7 @@ struct PointHistoryScreen: View {
                     } label: {
                         HeaderGlassPill {
                             HStack(spacing: 4) {
-                                Image(systemName: "chart.xyaxis.line")
+                                Image(systemName: Self.chartCurveSymbol)
                                     .font(.caption.weight(.semibold))
                                 Text(compareTargets.isEmpty ? "叠加对比" : "对比(\(compareTargets.count))")
                                     .font(.caption.weight(.semibold))
@@ -1005,10 +1017,13 @@ struct PointHistoryScreen: View {
             )
 
             GeometryReader { geo in
-                let scrollable = geo.size.height < 640 || verticalSizeClass == .compact || dynamicTypeSize >= .xxLarge
+                let minFixedHeight: CGFloat = (filtersExpanded ? 740 : 640)
+                    + (compareTargets.isEmpty ? 0 : 38)
+                    + (latestViolation != nil ? 48 : 0)
+                let scrollable = geo.size.height < minFixedHeight || verticalSizeClass == .compact || dynamicTypeSize >= .xxLarge
                 if scrollable {
                     ScrollView {
-                        historyContent(chartMinHeight: verticalSizeClass == .compact ? 220 : 270)
+                        historyContent(chartMinHeight: verticalSizeClass == .compact ? 220 : 280)
                             .padding(.top, 8)
                     }
                     .softScrollEdges(.bottom)
@@ -1039,9 +1054,6 @@ struct PointHistoryScreen: View {
             if activeLimit != stored {
                 activeLimit = stored
             }
-            if !samples.isEmpty {
-                recomputeCurveAnomalies()
-            }
         }
         .onChange(of: verticalSizeClass) { nextClass in
             if nextClass == .compact {
@@ -1053,13 +1065,9 @@ struct PointHistoryScreen: View {
             if activeLimit != stored {
                 activeLimit = stored
             }
-            recomputeCurveAnomalies()
         }
-        .onChange(of: samples) { _ in
-            recomputeCurveAnomalies()
-        }
-        .onChange(of: activeLimit) { _ in
-            recomputeCurveAnomalies()
+        .task(id: "\(samples.count)|\(samples.first?.time.timeIntervalSince1970 ?? 0)|\(samples.last?.time.timeIntervalSince1970 ?? 0)|\(activeLimit?.badgeText ?? "")") {
+            await recomputeCurveAnomaliesAsync()
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -1217,7 +1225,7 @@ struct PointHistoryScreen: View {
                     unit: unit,
                     activeLimit: activeLimit,
                     metrics: complianceMetrics,
-                    onConfigureLimit: { activeSheet = .customLimit }
+                    onConfigureLimit: { openCustomLimitEditor() }
                 )
                 .padding(.horizontal, 12)
 
@@ -1238,7 +1246,7 @@ struct PointHistoryScreen: View {
                         action: { runQuery() }
                     )
                 } else if samples.isEmpty {
-                    EmptyHint(text: "该时段暂无历史数据", systemImage: "chart.xyaxis.line")
+                    EmptyHint(text: "该时段暂无历史数据", systemImage: Self.chartCurveSymbol)
                 } else {
                     HistoryChart(
                         seriesList: chartSeries,
@@ -1287,9 +1295,7 @@ struct PointHistoryScreen: View {
             }
             Divider()
             Button {
-                customLowerText = activeLimit?.lower.map { PlantReadingValue.displayValue(String($0)) } ?? ""
-                customUpperText = activeLimit?.upper.map { PlantReadingValue.displayValue(String($0)) } ?? ""
-                activeSheet = .customLimit
+                openCustomLimitEditor()
             } label: {
                 Label("自定义上下限…", systemImage: "slider.horizontal.3")
             }
@@ -1321,7 +1327,7 @@ struct PointHistoryScreen: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 6)
             .background(
-                (activeLimit != nil ? C.dangerRed : C.barAccent).opacity(0.13),
+                (activeLimit != nil ? C.dangerRed : C.barAccent).opacity(colorScheme == .dark ? 0.20 : 0.13),
                 in: Capsule()
             )
             .frame(minHeight: 44)
@@ -1455,7 +1461,7 @@ struct PointHistoryScreen: View {
                         if failed {
                             Button {
                                 Haptics.selection()
-                                Task { await loadCompareSeries(window: query) }
+                                Task { await loadCompareSeries(window: query, forceRefresh: true) }
                             } label: {
                                 HStack(spacing: 4) {
                                     legendMarker(seriesIndex: idx + 1, color: C.dangerRed)
@@ -1464,6 +1470,8 @@ struct PointHistoryScreen: View {
                                         .foregroundColor(C.dangerRed)
                                         .lineLimit(1)
                                 }
+                                .frame(minHeight: 36)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         } else {
@@ -1489,12 +1497,12 @@ struct PointHistoryScreen: View {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.caption2)
                                 .foregroundColor(C.sub)
-                                .frame(width: 28, height: 28)
+                                .frame(minWidth: 40, minHeight: 40)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .padding(.vertical, -7)
-                        .padding(.trailing, -6)
+                        .padding(.vertical, -11)
+                        .padding(.trailing, -10)
                         .accessibilityLabel("移除对比测点 \(target.name)")
                     }
                     .padding(.horizontal, 9)
@@ -1514,9 +1522,11 @@ struct PointHistoryScreen: View {
                             .font(.caption2.weight(.semibold))
                     }
                     .foregroundColor(C.barAccent)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(C.barAccent.opacity(0.13), in: Capsule())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(C.barAccent.opacity(colorScheme == .dark ? 0.20 : 0.13), in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -1544,8 +1554,10 @@ struct PointHistoryScreen: View {
                 .foregroundStyle(isSelected ? Color.white : C.barAccent)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
-                .frame(minHeight: 34)
+                .frame(minHeight: 36)
                 .liquidGlassChip(selected: isSelected, unselectedFill: C.cardBg)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
@@ -1560,7 +1572,7 @@ struct PointHistoryScreen: View {
                 .font(.system(size: 12)).monospacedDigit()
                 .lineLimit(1).minimumScaleFactor(0.72)
                 .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, minHeight: 38)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .padding(.horizontal, 6)
                 .background(C.cardBg, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(C.cardHairline, lineWidth: 0.6))
@@ -1588,11 +1600,12 @@ struct PointHistoryScreen: View {
             Text(title)
                 .font(.system(size: 14, weight: primary ? .semibold : .medium))
                 .foregroundColor(primary ? .white : (disabled ? C.sub.opacity(0.48) : C.barAccent))
-                .frame(maxWidth: .infinity, minHeight: 38)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .background(
-                    primary ? C.bar : (disabled ? C.cardBg : C.barAccent.opacity(0.12)),
+                    primary ? C.bar : (disabled ? C.cardBg : C.barAccent.opacity(colorScheme == .dark ? 0.20 : 0.12)),
                     in: RoundedRectangle(cornerRadius: 8)
                 )
+                .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -1737,7 +1750,7 @@ struct PointHistoryScreen: View {
         }
     }
 
-    private func loadCompareSeries(window: DateInterval) async {
+    private func loadCompareSeries(window: DateInterval, forceRefresh: Bool = false) async {
         let reqID = UUID()
         compareRequestID = reqID
         let targets = compareTargets
@@ -1761,11 +1774,11 @@ struct PointHistoryScreen: View {
         let ttl: TimeInterval = window.end < Date().addingTimeInterval(-300) ? 600 : 45
         var toFetch: [ComparePointOption] = []
         for target in targets {
-            if sameWindow && compareSamples[target.id] != nil && compareErrors[target.id] == nil {
+            if !forceRefresh && sameWindow && compareSamples[target.id] != nil && compareErrors[target.id] == nil {
                 continue
             }
             let cKey = Self.seriesCacheKey(pointID: target.id, bizIDs: bizIDs, window: window)
-            if let hit = HistorySeriesMemoryCache.shared.get(key: cKey, ttl: ttl) {
+            if !forceRefresh, let hit = HistorySeriesMemoryCache.shared.get(key: cKey, ttl: ttl) {
                 compareSamples[target.id] = hit
                 compareErrors.removeValue(forKey: target.id)
                 compareLoading.remove(target.id)
@@ -1811,8 +1824,10 @@ struct PointHistoryScreen: View {
     }
 
     nonisolated private static func seriesCacheKey(pointID: String, bizIDs: [String], window: DateInterval) -> String {
-        let sBucket = Int(window.start.timeIntervalSince1970 / 60)
-        let eBucket = Int(window.end.timeIntervalSince1970 / 60)
+        let sRaw = window.start.timeIntervalSince1970 / 60.0
+        let eRaw = window.end.timeIntervalSince1970 / 60.0
+        let sBucket = sRaw.isFinite ? Int(max(-1e12, min(1e12, sRaw))) : 0
+        let eBucket = eRaw.isFinite ? Int(max(-1e12, min(1e12, eRaw))) : 0
         return "\(bizIDs.first ?? "")|\(pointID)|\(sBucket)|\(eBucket)"
     }
 
@@ -1826,25 +1841,37 @@ struct PointHistoryScreen: View {
         return (fallbackID, rawName == "正在加载…" ? "" : rawName)
     }
 
-    private func recomputeCurveAnomalies() {
-        guard !samples.isEmpty else {
+    private func recomputeCurveAnomaliesAsync() async {
+        let currentSamples = samples
+        guard !currentSamples.isEmpty else {
             if !detectedCurveAnomalies.isEmpty { detectedCurveAnomalies = [] }
             return
         }
         let minHours = Double(max(1, DataAnomalyStore.shared.config.flatlineHours))
         let plant = resolvedCurvePlant
-        detectedCurveAnomalies = DataAnomalyDetector.analyzeSeries(
-            samples: samples,
-            pointID: pointId,
-            pointName: pointName,
-            unitText: unit,
-            plantID: plant.id,
-            plantName: plant.name,
-            customLimit: activeLimit,
-            flatlineHours: minHours,
-            source: .curveImport,
-            operatorName: app.currentUserName
-        )
+        let flowUpper = DataAnomalyStore.shared.config.effectiveOutflowFlowUpperLimit(forPlantID: plant.id)
+        let pid = pointId
+        let pname = pointName
+        let unitText = unit
+        let lim = activeLimit
+        let op = app.currentUserName
+        let computed = await Task.detached(priority: .userInitiated) {
+            DataAnomalyDetector.analyzeSeries(
+                samples: currentSamples,
+                pointID: pid,
+                pointName: pname,
+                unitText: unitText,
+                plantID: plant.id,
+                plantName: plant.name,
+                customLimit: lim,
+                flatlineHours: minHours,
+                source: .curveImport,
+                operatorName: op,
+                outflowFlowUpperLimit: flowUpper
+            )
+        }.value
+        guard !Task.isCancelled else { return }
+        detectedCurveAnomalies = computed
     }
 
     private var curveAnomalyImportStrip: some View {
@@ -1910,12 +1937,12 @@ struct PointHistoryScreen: View {
                             Text(count == 1 ? first.timelineText : "识别到 \(count) 段异常 · \(first.timelineText)")
                                 .font(.caption.weight(.medium).monospacedDigit())
                                 .foregroundStyle(C.text)
-                                .lineLimit(1)
+                                .lineLimit(2)
                         } else {
                             Text("后台漏记？可从本曲线导入异常与恢复数据")
                                 .font(.caption)
                                 .foregroundStyle(C.sub)
-                                .lineLimit(1)
+                                .lineLimit(2)
                         }
                         Spacer(minLength: 4)
                         ctaBadge
@@ -1924,7 +1951,7 @@ struct PointHistoryScreen: View {
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 8)
-            .frame(minHeight: 38)
+            .frame(minHeight: 44)
             .background(
                 hasAnomaly ? accent.opacity(colorScheme == .dark ? 0.14 : 0.09) : C.surface,
                 in: RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -1960,21 +1987,52 @@ struct PointHistoryScreen: View {
         .environmentObject(app)
     }
 
+    /// 记忆每个测点实际命中的 bizID，避免每次拖拽/缩放/对比都浪费 1 次无效回退 RTT
+    private final class ResolvedBizIDStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var map: [String: String] = [:]
+
+        func preferredBizID(for pointID: String) -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return map[pointID]
+        }
+
+        func record(bizID: String, for pointID: String) {
+            guard !pointID.isEmpty, !bizID.isEmpty else { return }
+            lock.lock()
+            defer { lock.unlock() }
+            if map.count > 400 { map.removeAll(keepingCapacity: true) }
+            map[pointID] = bizID
+        }
+    }
+
+    nonisolated private static let resolvedBizIDStore = ResolvedBizIDStore()
+
     nonisolated static func fetchSeries(
         pointID: String,
         bizIDs: [String],
         window: DateInterval,
         background: Bool = false
     ) async throws -> [HistorySample] {
+        var orderedBizIDs = bizIDs
+        if orderedBizIDs.count > 1,
+           let preferred = resolvedBizIDStore.preferredBizID(for: pointID),
+           let idx = orderedBizIDs.firstIndex(of: preferred),
+           idx > 0 {
+            orderedBizIDs.remove(at: idx)
+            orderedBizIDs.insert(preferred, at: 0)
+        }
         var records: [[String: Any]] = []
         var hadSuccessfulResponse = false
         var lastError: Error?
-        for candidate in bizIDs {
+        for candidate in orderedBizIDs {
             do {
                 let fetched = try await fetchRecords(bizID: candidate, pointID: pointID, window: window, background: background)
                 hadSuccessfulResponse = true
                 if !fetched.isEmpty {
                     records = fetched
+                    resolvedBizIDStore.record(bizID: candidate, for: pointID)
                     break
                 }
             } catch {
@@ -1989,23 +2047,20 @@ struct PointHistoryScreen: View {
             throw lastError
         }
         try Task.checkCancellation()
-        let decoded = await Task.detached(priority: background ? .utility : .userInitiated) { () -> [HistorySample] in
-            var out: [HistorySample] = []
-            out.reserveCapacity(records.count)
-            // 接口按 order=desc 返回：同时间戳去重优先保留首条（服务器最新记录）
-            var seenTimestamps = Set<TimeInterval>()
-            seenTimestamps.reserveCapacity(records.count)
-            for record in records {
-                guard let date = parseDate(record),
-                      let value = parseFastSampleValue(record["parmvalue"]),
-                      value.isFinite else { continue }
-                let ts = date.timeIntervalSince1970
-                guard seenTimestamps.insert(ts).inserted else { continue }
-                out.append(HistorySample(time: date, value: value))
-            }
-            out.sort { $0.time < $1.time }
-            return out
-        }.value
+        var decoded: [HistorySample] = []
+        decoded.reserveCapacity(records.count)
+        // 接口按 order=desc 返回：同时间戳去重优先保留首条（服务器最新记录）
+        var seenTimestamps = Set<TimeInterval>()
+        seenTimestamps.reserveCapacity(records.count)
+        for record in records {
+            guard let date = parseDate(record),
+                  let value = parseFastSampleValue(record["parmvalue"]),
+                  value.isFinite else { continue }
+            let ts = date.timeIntervalSince1970
+            guard seenTimestamps.insert(ts).inserted else { continue }
+            decoded.append(HistorySample(time: date, value: value))
+        }
+        decoded.sort { $0.time < $1.time }
         try Task.checkCancellation()
         if !records.isEmpty && decoded.isEmpty {
             throw APIError.message("历史数据格式异常，请稍后重试")
@@ -2105,7 +2160,7 @@ struct PointHistoryScreen: View {
         }
         if let numeric = Double(raw), numeric.isFinite, numeric > 1_000_000_000 {
             let seconds = numeric > 10_000_000_000 ? numeric / 1000.0 : numeric
-            guard seconds >= minValidEpoch else { return nil }
+            guard seconds >= minValidEpoch && seconds <= 4_102_444_800 else { return nil }
             return Date(timeIntervalSince1970: seconds)
         }
         if raw.contains("T") && (raw.hasSuffix("Z") || raw.range(of: #"[+-]\d{2}:?\d{2}$"#, options: .regularExpression) != nil) {
@@ -2278,9 +2333,13 @@ private struct ComparePointPickerSheet: View {
                         .listRowBackground(C.bg)
                         .listRowSeparator(.hidden)
                     } else if filteredOptions.isEmpty {
+                        let emptyChartSymbol: String = {
+                            if #available(iOS 16.0, *) { return "chart.xyaxis.line" }
+                            return "chart.line.uptrend.xyaxis"
+                        }()
                         EmptyHint(
                             text: query.isEmpty ? "暂无可叠加的模拟量测点" : "未找到匹配「\(query)」的测点",
-                            systemImage: query.isEmpty ? "chart.xyaxis.line" : "magnifyingglass",
+                            systemImage: query.isEmpty ? emptyChartSymbol : "magnifyingglass",
                             actionTitle: query.isEmpty ? nil : "清除筛选",
                             action: query.isEmpty ? nil : { query = "" }
                         )
@@ -2634,6 +2693,7 @@ private struct HistorySummaryBar: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
+                    .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -2785,7 +2845,7 @@ enum HistoryChartMath {
         let rawTop = ceil(high / step) * step
         let top = max(rawTop, bottom + step)
         let stepsFloat = (top - bottom) / step
-        let computedSteps = stepsFloat.isFinite ? max(2, min(8, Int(stepsFloat.rounded()))) : 5
+        let computedSteps = stepsFloat.isFinite ? Int(max(2.0, min(8.0, stepsFloat.rounded()))) : 5
         return AxisRange(bottom: bottom, top: top, steps: computedSteps)
     }
 
@@ -2850,7 +2910,9 @@ enum HistoryChartMath {
         func decimals(for scaledStep: Double?, defaultDecimals: Int, maxDecimals: Int) -> Int {
             guard let s = scaledStep, s.isFinite, s > 0 else { return defaultDecimals }
             if s >= 1.0 { return 0 }
-            let needed = Int(ceil(-log10(s)))
+            let rawNeeded = ceil(-log10(s))
+            guard rawNeeded.isFinite else { return maxDecimals }
+            let needed = Int(max(0.0, min(Double(maxDecimals), rawNeeded)))
             return min(maxDecimals, max(defaultDecimals, needed))
         }
         if absVal >= 100_000_000, (step ?? 100_000_000) >= 10_000 {
@@ -2930,7 +2992,8 @@ enum HistoryChartMath {
             var bucketMin = Array(repeating: -1, count: safeCols)
             var bucketMax = Array(repeating: -1, count: safeCols)
             for i in innerStart...innerEnd {
-                let frac = list[i].time.timeIntervalSince(first) / duration
+                let rawFrac = list[i].time.timeIntervalSince(first) / duration
+                let frac = rawFrac.isFinite ? max(0.0, min(0.999999, rawFrac)) : 0.0
                 let rawCol = Int(floor(frac * Double(safeCols)))
                 let col = min(safeCols - 1, max(0, rawCol))
                 if bucketFirst[col] == -1 {
@@ -3140,7 +3203,7 @@ private struct StaticHistoryChartCanvas: View, Equatable {
             }
             context.stroke(axes, with: .color(axisColor), lineWidth: 0.6)
 
-            // Time X-axis labels (1-point centered; adaptive Asia/Shanghai format)
+            // Time X-axis labels (1-point centered; measured spacing guarantees zero overlap between edge & interior ticks)
             if duration == 0 {
                 context.draw(
                     Text(HistoryChartMath.axisDateTime.string(from: first)).font(.system(size: 9.5).monospacedDigit()).foregroundColor(C.sub),
@@ -3149,20 +3212,40 @@ private struct StaticHistoryChartCanvas: View, Equatable {
                 )
             } else {
                 let sampleTick = HistoryChartMath.formatTimeTick(first, duration: duration)
-                let minSpacing: CGFloat = sampleTick.count > 6 ? 114 : 68
-                let labelCount = max(1, min(4, Int(plot.width / minSpacing)))
+                let sampleResolved = context.resolve(
+                    Text(sampleTick).font(.system(size: 9.5).monospacedDigit()).foregroundColor(C.sub)
+                )
+                let measuredWidth = sampleResolved.measure(in: CGSize(width: 240, height: 24)).width
+                // Tick 0 (.topLeading) extends +w inward while tick 1 (.top) extends -w/2, requiring >= 1.5*w + gap.
+                let minSpacing = max(sampleTick.count > 6 ? 114 : 68, measuredWidth * 1.55 + 12)
+                let rawCount = floor(plot.width / max(1, minSpacing))
+                let labelCount = rawCount.isFinite ? Int(max(1.0, min(4.0, rawCount))) : 1
+                var lastRightX = -CGFloat.greatestFiniteMagnitude
                 for index in 0...labelCount {
                     let fraction = Double(index) / Double(labelCount)
                     let time = first.addingTimeInterval(duration * fraction)
                     let x = plot.minX + plot.width * fraction
                     let anchor: UnitPoint = index == 0 ? .topLeading : index == labelCount ? .topTrailing : .top
-                    context.draw(
+                    let tickResolved = context.resolve(
                         Text(HistoryChartMath.formatTimeTick(time, duration: duration))
                             .font(.system(size: 9.5).monospacedDigit())
-                            .foregroundColor(C.sub),
+                            .foregroundColor(C.sub)
+                    )
+                    let tickW = tickResolved.measure(in: CGSize(width: 240, height: 24)).width
+                    let leftX: CGFloat = index == 0 ? x : (index == labelCount ? x - tickW : x - tickW * 0.5)
+                    let rightX = leftX + tickW
+                    if index > 0 && index < labelCount && leftX < lastRightX + 8 {
+                        continue
+                    }
+                    if index == labelCount && leftX < lastRightX + 6 {
+                        continue
+                    }
+                    context.draw(
+                        tickResolved,
                         at: CGPoint(x: x, y: plot.maxY + 4),
                         anchor: anchor
                     )
+                    lastRightX = rightX
                 }
             }
 

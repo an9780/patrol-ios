@@ -206,14 +206,20 @@ final class HomeStore: ObservableObject {
             let instVal = SCADALimitStore.parseNumericValue(Net.str(result, "instantaneousFlow"))
             let yestVal = SCADALimitStore.parseNumericValue(Net.str(result, "yesterdayFlow"))
             let monVal = SCADALimitStore.parseNumericValue(Net.str(result, "monFlow"))
-            let instStr = instVal.map { "\(Int($0.rounded())) m³/h" } ?? "—"
+            func safeIntText(_ v: Double) -> String? {
+                guard v.isFinite else { return nil }
+                let r = v.rounded()
+                guard r >= Double(Int.min / 2), r <= Double(Int.max / 2) else { return nil }
+                return "\(Int(r))"
+            }
+            let instStr = instVal.flatMap { safeIntText($0).map { "\($0) m³/h" } } ?? "—"
             let yestStr: String = {
-                guard let v = yestVal else { return "—" }
-                return v >= 10_000 ? String(format: "%.2f 万吨", v / 10_000.0) : "\(Int(v.rounded())) m³"
+                guard let v = yestVal, v.isFinite else { return "—" }
+                return v >= 10_000 ? String(format: "%.2f 万吨", v / 10_000.0) : (safeIntText(v).map { "\($0) m³" } ?? "—")
             }()
             let monStr: String = {
-                guard let v = monVal else { return "—" }
-                return v >= 10_000 ? String(format: "%.2f 万吨", v / 10_000.0) : "\(Int(v.rounded())) m³"
+                guard let v = monVal, v.isFinite else { return "—" }
+                return v >= 10_000 ? String(format: "%.2f 万吨", v / 10_000.0) : (safeIntText(v).map { "\($0) m³" } ?? "—")
             }()
             return (instStr, yestStr, monStr)
         } catch {
@@ -380,17 +386,6 @@ struct HomeScreen: View {
                     VStack(spacing: 0) {
                         if app.isAggregateUnit {
                             aggregateHeaderAndModules
-                            HomeAggregateOverview(
-                                unit: app.unit,
-                                showsRunOverview: app.showsRunOverview,
-                                foregroundRefresh: app.foregroundRefresh,
-                                refreshTrigger: pullRefreshTick,
-                                isTabActive: isTabActive,
-                                selectablePlantIDs: Set(app.orgUnits.map(\.id))
-                            ) { plantID in
-                                Haptics.selection()
-                                app.unit = plantID
-                            }
                         } else {
                             let unsubmittedIcon: String = {
                                 if #available(iOS 16.0, *) { return "clock.badge.exclamationmark" }
@@ -424,8 +419,7 @@ struct HomeScreen: View {
                                             app.pushRoot(.pointHistory(id: alert.pointID, name: alert.name, unit: unitText))
                                         }
                                     }
-                                    .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.06), radius: 6, y: 2)
+                                    .elevatedCard(cornerRadius: 14, shadowOpacity: 0.06, shadowRadius: 6, shadowY: 2)
                                     .padding(.horizontal, 12)
                                     .padding(.top, -10)
                                     .padding(.bottom, 8)
@@ -556,6 +550,18 @@ struct HomeScreen: View {
                 .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)
+
+                HomeAggregateOverview(
+                    unit: app.unit,
+                    showsRunOverview: app.showsRunOverview,
+                    foregroundRefresh: app.foregroundRefresh,
+                    refreshTrigger: pullRefreshTick,
+                    isTabActive: isTabActive,
+                    selectablePlantIDs: Set(app.orgUnits.map(\.id))
+                ) { plantID in
+                    Haptics.selection()
+                    app.unit = plantID
+                }
             }
             .background(isDark ? Color.clear : C.bg)
         }
@@ -577,19 +583,26 @@ struct HomeScreen: View {
         }
     }
 
-    private func plantPillLabel(interactive: Bool) -> some View {
+    private func plantPillLabel(interactive: Bool, needsRetry: Bool = false) -> some View {
         let canSwitchPlant = app.orgUnits.count > 1 || app.plants.count > 1
+        let isLoadingInitial = app.loadingPlants && app.orgUnits.isEmpty && app.plants.isEmpty
         return HeaderGlassPill(interactive: interactive, subtlePillOnLegacy: true) {
             HStack(spacing: 6) {
-                Image(systemName: app.isAggregateUnit ? "building.2.fill" : "building.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .accessibilityHidden(true)
+                if isLoadingInitial {
+                    ProgressView()
+                        .tint(.white)
+                        .scaleEffect(0.72)
+                } else {
+                    Image(systemName: app.isAggregateUnit ? "building.2.fill" : "building.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.88))
+                        .accessibilityHidden(true)
+                }
                 Text(app.unitName)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.84)
+                    .minimumScaleFactor(0.75)
                 if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
                     Text(badge)
                         .font(.caption2.weight(.semibold))
@@ -604,12 +617,17 @@ struct HomeScreen: View {
                     Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.90))
                         .accessibilityHidden(true)
+                } else if needsRetry {
+                    Image(systemName: "arrow.clockwise").font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.90))
+                        .accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, 12)
             .frame(minHeight: 36)
         }
         .frame(minHeight: 44)
+        .contentShape(Rectangle())
     }
 
     private var plantHeader: some View {
@@ -657,7 +675,7 @@ struct HomeScreen: View {
                         Haptics.selection()
                         Task { await app.loadPlants() }
                     } label: {
-                        plantPillLabel(interactive: true)
+                        plantPillLabel(interactive: true, needsRetry: true)
                     }
                     .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
                     .accessibilityLabel("重新读取厂区")
@@ -712,7 +730,11 @@ struct HomeScreen: View {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
                         if store.duration.isEmpty && store.currentTask.isEmpty {
-                            Text(store.hasLoaded || store.loadError != nil ? "当前暂无进行中的巡检任务" : "正在同步今日巡检任务…")
+                            Text(
+                                (store.loadError != nil && !store.hasLoaded)
+                                    ? "今日巡检任务读取失败"
+                                    : (store.hasLoaded ? "当前暂无进行中的巡检任务" : "正在同步今日巡检任务…")
+                            )
                                 .font(.system(size: 15, weight: .medium))
                                 .foregroundColor(C.text)
                             Text("点击进入今日巡检任务列表")
@@ -865,6 +887,7 @@ private struct HomeAggregateOverview: View {
     }
 
     @State private var runOverview: RunOverview?
+    @State private var runOverviewError = false
     @State private var plants: [PlantSummary] = []
     @State private var sortOrder: SortOrder = .original
     @State private var plantQuery = ""
@@ -985,7 +1008,7 @@ private struct HomeAggregateOverview: View {
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 32, height: 36)
+                                    .frame(width: 40, height: 44)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -1062,9 +1085,16 @@ private struct HomeAggregateOverview: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(C.text)
                 Spacer()
-                Text("实时汇总")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(C.sub)
+                if runOverviewError && runOverview == nil {
+                    Button("汇总重试") { Task { await load() } }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(C.barAccent)
+                        .buttonStyle(.plain)
+                } else {
+                    Text("实时汇总")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(C.sub)
+                }
             }
 
             LazyVGrid(
@@ -1204,7 +1234,11 @@ private struct HomeAggregateOverview: View {
                         }
                         .foregroundStyle(item.loadRateText == "—" ? C.sub : rateColor)
                     }
-                    let frac = CGFloat(min(max(item.loadRate, 0), 100) / 100.0)
+                    let safeLoadPct: Int = {
+                        guard item.loadRate.isFinite else { return 0 }
+                        return Int(min(9999, max(0, item.loadRate.rounded())))
+                    }()
+                    let frac = CGFloat(min(max(item.loadRate.isFinite ? item.loadRate : 0, 0), 100) / 100.0)
                     GeometryReader { g in
                         ZStack(alignment: .leading) {
                             Capsule().fill(C.trackBg)
@@ -1218,7 +1252,7 @@ private struct HomeAggregateOverview: View {
                     .frame(height: 6)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("运行负荷")
-                    .accessibilityValue("\(Int(item.loadRate.rounded()))%")
+                    .accessibilityValue("\(safeLoadPct)%")
                 }
 
                 Group {
@@ -1311,6 +1345,7 @@ private struct HomeAggregateOverview: View {
         }
         loading = plants.isEmpty
         error = nil
+        runOverviewError = false
         defer { if loadID == reqID { loading = false } }
 
         // Stream plants & runOverview independently so slow runInfo4Visual.do NEVER blocks plant list rendering!
@@ -1325,9 +1360,14 @@ private struct HomeAggregateOverview: View {
             guard loadID == reqID, displayedUnit == requestedUnit else { return }
             plants = list
             loading = false
-            if let runTask, let overview = await runTask.value {
-                guard !Task.isCancelled, loadID == reqID, displayedUnit == requestedUnit else { return }
-                runOverview = overview
+            if let runTask {
+                if let overview = await runTask.value {
+                    guard !Task.isCancelled, loadID == reqID, displayedUnit == requestedUnit else { return }
+                    runOverview = overview
+                    runOverviewError = false
+                } else if !Task.isCancelled && loadID == reqID && displayedUnit == requestedUnit {
+                    runOverviewError = true
+                }
             }
             let payload = CachePayload(runOverview: runOverview, plants: list)
             let key = Self.cacheKey(unit: requestedUnit)

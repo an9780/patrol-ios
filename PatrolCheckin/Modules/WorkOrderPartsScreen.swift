@@ -98,8 +98,14 @@ struct WorkOrderPartsScreen: View {
     @State private var hasLoaded = false
     @State private var saving = false
     @State private var loadedEquipmentID = ""
+    private enum PartsAlert: Identifiable {
+        case confirmSave
+        case discardDraft
+        var id: Self { self }
+    }
+
     @State private var error: String?
-    @State private var confirmSave = false
+    @State private var activeAlert: PartsAlert?
     private enum Field: Hashable { case name, code, specification }
     @FocusState private var focusedField: Field?
 
@@ -121,10 +127,33 @@ struct WorkOrderPartsScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "设备备件", back: { if !saving { dismiss() } })
+            BlueHeader(title: "设备备件", back: {
+                guard !saving else { return }
+                if hasDraftInput {
+                    activeAlert = .discardDraft
+                } else {
+                    dismiss()
+                }
+            })
             Form {
                 Section("设备") {
-                    Button(equipment?.name ?? "选择设备") { choosingEquipment = true }.disabled(saving)
+                    Button {
+                        choosingEquipment = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(equipment?.name ?? "选择设备")
+                                .foregroundStyle(equipment == nil ? C.barAccent : C.text)
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(saving)
                 }
                 .listRowBackground(C.surface)
                 if equipment != nil {
@@ -132,7 +161,7 @@ struct WorkOrderPartsScreen: View {
                         if loading && !hasLoaded && parts.isEmpty { ProgressView("正在读取备件") }
                         if parts.isEmpty && !loading && error == nil { Text("暂无备件").foregroundStyle(.secondary) }
                         ForEach(parts) { row in
-                            workOrderValue(row.partsName, row.detailText)
+                            workOrderValue(row.partsName, row.detailText.isEmpty ? "已登记" : row.detailText)
                         }
                     }
                     .listRowBackground(C.surface)
@@ -172,7 +201,8 @@ struct WorkOrderPartsScreen: View {
                         noticeAction: (!hasLoaded && error != nil && !loading) ? { Task { await load(equipment.id, forceRefresh: true) } } : nil
                     ) {
                         focusedField = nil
-                        confirmSave = true
+                        UIApplication.shared.endEditing()
+                        activeAlert = .confirmSave
                     }
                 }
             }
@@ -181,13 +211,27 @@ struct WorkOrderPartsScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .navigationPopGuard(disableEdgePop: saving || hasDraftInput)
-        .alert("登记备件", isPresented: $confirmSave) {
-            Button("取消", role: .cancel) {}
-            Button("确认保存") {
-                if let equipment { Task { await save(for: equipment) } }
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .confirmSave:
+                return Alert(
+                    title: Text("登记备件"),
+                    message: Text("确认将备件登记到「\(equipment?.name ?? "")」？"),
+                    primaryButton: .default(Text("确认保存")) {
+                        if let equipment { Task { await save(for: equipment) } }
+                    },
+                    secondaryButton: .cancel(Text("取消"))
+                )
+            case .discardDraft:
+                return Alert(
+                    title: Text("放弃未保存的备件信息？"),
+                    message: Text("已填写的备件内容尚未保存，返回后将丢失。"),
+                    primaryButton: .destructive(Text("放弃并返回")) {
+                        dismiss()
+                    },
+                    secondaryButton: .cancel(Text("继续编辑"))
+                )
             }
-        } message: {
-            Text("确认将备件登记到「\(equipment?.name ?? "")」？")
         }
         .push(isPresented: $choosingEquipment) {
             EquipmentSearchScreen(unitOverride: targetUnit, onSelect: { row in

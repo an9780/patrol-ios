@@ -93,7 +93,7 @@ final class PatrolAlarmLiveActivityManager {
                     plantName: rec.plantName.isEmpty ? "运营管理" : rec.plantName,
                     pointName: rec.pointName,
                     compactTag: "已恢复",
-                    detailText: "\(rec.pointName) 已恢复正常",
+                    detailText: rec.recoveredValue.isEmpty ? "已恢复正常" : "恢复正常 · \(rec.recoveredValue)",
                     recoveredValue: rec.recoveredValue,
                     startedAt: min(rec.startedAt, now),
                     ongoingCount: 0,
@@ -102,21 +102,19 @@ final class PatrolAlarmLiveActivityManager {
                 let dismissAt = now.addingTimeInterval(18)
                 recoveringUntil = dismissAt
 
-                // 申请短时后台保活，确保切回桌面/锁屏后 18 秒绿色「已恢复」倒计时可准时收起
+                // 申请短时后台保活，到期回调须同步 endBackgroundTask 避免触发 iOS 0x8badf00d 强杀
                 recoveryBgTaskID = UIApplication.shared.beginBackgroundTask(withName: "PatrolAlarmLiveActivityRecovery") { [weak self] in
+                    self?.endRecoveryBackgroundTask()
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        if self.syncGeneration == gen {
-                            self.recoveryDismissTask?.cancel()
-                            self.recoveryDismissTask = nil
-                            let content = ActivityContent(state: state, staleDate: dismissAt)
-                            let acts = Activity<PatrolAlarmActivityAttributes>.activities.filter { $0.activityState != .dismissed }
-                            for act in acts {
-                                await act.end(content, dismissalPolicy: .after(dismissAt))
-                            }
-                            self.recoveringUntil = nil
+                        guard let self, self.syncGeneration == gen else { return }
+                        self.recoveryDismissTask?.cancel()
+                        self.recoveryDismissTask = nil
+                        let content = ActivityContent(state: state, staleDate: dismissAt)
+                        let acts = Activity<PatrolAlarmActivityAttributes>.activities.filter { $0.activityState != .dismissed }
+                        for act in acts {
+                            await act.end(content, dismissalPolicy: .after(dismissAt))
                         }
-                        self.endRecoveryBackgroundTask()
+                        self.recoveringUntil = nil
                     }
                 }
 
@@ -266,24 +264,22 @@ final class PatrolAlarmLiveActivityManager {
             plantName: cleanPlant,
             pointName: "出水总氮（演示）",
             compactTag: "已恢复",
-            detailText: "出水总氮 已恢复正常",
+            detailText: "恢复正常 · 13.8 mg/L",
             recoveredValue: "13.8 mg/L",
             startedAt: alarmState.startedAt,
             ongoingCount: 0,
             isRecovered: true
         )
 
-        // 申请后台任务保活，确保用户切回桌面或锁屏观察灵动岛时 10s/16s 演示流程不被系统挂起冻结
+        // 申请后台任务保活，到期回调须同步 endBackgroundTask 避免触发 iOS 0x8badf00d 强杀
         demoBgTaskID = UIApplication.shared.beginBackgroundTask(withName: "PatrolAlarmLiveActivityDemo") { [weak self] in
+            self?.endDemoBackgroundTask()
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.syncGeneration == gen && self.isDemoRunning {
-                    self.demoDismissTask?.cancel()
-                    self.demoDismissTask = nil
-                    self.isDemoRunning = false
-                    await self.finishDemoAndRestoreRealAlarmsIfNeeded(fallbackState: recState)
-                }
-                self.endDemoBackgroundTask()
+                guard let self, self.syncGeneration == gen, self.isDemoRunning else { return }
+                self.demoDismissTask?.cancel()
+                self.demoDismissTask = nil
+                self.isDemoRunning = false
+                await self.finishDemoAndRestoreRealAlarmsIfNeeded(fallbackState: recState)
             }
         }
 
@@ -444,8 +440,6 @@ final class PatrolAlarmLiveActivityManager {
             shortMetric = "氨氮"
         } else if name.contains("总磷") || SCADALimitPresets.containsASCIIWord("tp", in: lower) {
             shortMetric = "总磷"
-        } else if !lower.contains("mlss") && (name.contains("悬浮物") || SCADALimitPresets.containsASCIIWord("ss", in: lower)) {
-            shortMetric = "SS"
         } else if SCADALimitPresets.isPHName(name) {
             shortMetric = "pH"
         } else if name.contains("流量") || name.contains("水量") {

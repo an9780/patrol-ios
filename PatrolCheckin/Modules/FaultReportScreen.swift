@@ -6,30 +6,39 @@ import UIKit
 @MainActor
 final class FaultReportSectionCache {
     static let shared = FaultReportSectionCache()
-    private var sectionsByKey: [String: [FormOption]] = [:]
+    private struct Entry {
+        let sections: [FormOption]
+        let savedAt: Date
+    }
+    private var sectionsByKey: [String: Entry] = [:]
 
     private func cacheKey(for unit: String) -> String {
         "\(Net.server)|\(Net.shared.userid)|\(unit)"
     }
 
-    func sections(for unit: String) -> [FormOption]? {
+    func sectionsEntry(for unit: String) -> (items: [FormOption], isFresh: Bool)? {
         guard !unit.isEmpty else { return nil }
-        if let local = sectionsByKey[cacheKey(for: unit)], !local.isEmpty {
-            return local
+        if let local = sectionsByKey[cacheKey(for: unit)], !local.sections.isEmpty {
+            let fresh = Date().timeIntervalSince(local.savedAt) <= 300
+            return (local.sections, fresh)
         }
-        if let shared = ProcessSectionStore.shared.peekCached(unitId: unit)?.value {
-            let mapped = shared.compactMap { item -> FormOption? in
+        if let shared = ProcessSectionStore.shared.peekCached(unitId: unit) {
+            let mapped = shared.value.compactMap { item -> FormOption? in
                 guard !item.id.isEmpty, !item.name.isEmpty, FormOption.showsProcessItem(item.name) else { return nil }
                 return item.optionByID
             }
-            if !mapped.isEmpty { return mapped }
+            if !mapped.isEmpty { return (mapped, shared.isFresh) }
         }
         return nil
     }
 
+    func sections(for unit: String) -> [FormOption]? {
+        sectionsEntry(for: unit)?.items
+    }
+
     func store(_ sections: [FormOption], for unit: String) {
         guard !unit.isEmpty, !sections.isEmpty else { return }
-        sectionsByKey[cacheKey(for: unit)] = sections
+        sectionsByKey[cacheKey(for: unit)] = Entry(sections: sections, savedAt: Date())
     }
 
     func clear() {
@@ -42,10 +51,10 @@ struct FaultReportScreen: View {
     let unitOverride: String
     let unitNameOverride: String
     let initialSectionName: String
-    private let initialRawPhotos: [UIImage]
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
 
+    @State private var pendingInitialPhotos: [UIImage]
     @State private var sections: [FormOption] = []
     @State private var sectionId: String
     @State private var equipmentId: String
@@ -74,6 +83,13 @@ struct FaultReportScreen: View {
     @State private var didImportInitialPhotos = false
     @State private var uploadedPhotoIDs: Set<UUID> = []
     @State private var uploadProgressText: String?
+    private enum ReportAlert: Identifiable {
+        case pendingPhotos
+        case discardDraft
+        var id: Self { self }
+    }
+
+    @State private var sectionLoadToken = UUID()
     @State private var sectionsError: String?
     @State private var loadingSections = false
     @State private var loadedSectionsUnit = ""
@@ -83,7 +99,8 @@ struct FaultReportScreen: View {
     @State private var message: String?
     @State private var showSectionPicker = false
     @State private var showEquPicker = false
-    @State private var confirmLeaveWithPendingPhotos = false
+    @State private var activeAlert: ReportAlert?
+    @State private var hasBumpedListRevision = false
 
     init(
         patrolRecordID: String = "",
@@ -101,7 +118,7 @@ struct FaultReportScreen: View {
         self.unitOverride = unitOverride
         self.unitNameOverride = unitNameOverride
         self.initialSectionName = initialSectionName
-        self.initialRawPhotos = initialPhotos
+        _pendingInitialPhotos = State(initialValue: initialPhotos)
         _sectionId = State(initialValue: initialSectionId)
         _equipmentId = State(initialValue: initialEquipmentId)
         _equipmentName = State(initialValue: initialEquipmentName)
@@ -130,8 +147,11 @@ struct FaultReportScreen: View {
             BlueHeader(title: "异常上报", back: {
                 guard !busy else { return }
                 if hasPendingUploadsAfterSave {
-                    confirmLeaveWithPendingPhotos = true
+                    activeAlert = .pendingPhotos
+                } else if !saved && hasDraftInput {
+                    activeAlert = .discardDraft
                 } else {
+                    bumpFaultListIfSaved()
                     dismiss()
                 }
             })
@@ -144,11 +164,31 @@ struct FaultReportScreen: View {
         .dismissKeyboardOnDrag()
         .interactiveDismissDisabled(busy || hasPendingUploadsAfterSave)
         .navigationPopGuard(disableEdgePop: busy || hasDraftInput || hasPendingUploadsAfterSave)
-        .alert("尚有附件未上传", isPresented: $confirmLeaveWithPendingPhotos) {
-            Button("留在此页继续上传", role: .cancel) {}
-            Button("直接离开", role: .destructive) { dismiss() }
-        } message: {
-            Text("异常工单已保存，但仍有未上传成功的附件。离开后将无法在本页续传这些照片。")
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .pendingPhotos:
+                return Alert(
+                    title: Text("尚有附件未上传"),
+                    message: Text("异常工单已保存，但仍有未上传成功的附件。离开后将无法在本页续传这些照片。"),
+                    primaryButton: .destructive(Text("直接离开")) {
+                        bumpFaultListIfSaved()
+                        dismiss()
+                    },
+                    secondaryButton: .cancel(Text("留在此页继续上传"))
+                )
+            case .discardDraft:
+                return Alert(
+                    title: Text("放弃当前编辑？"),
+                    message: Text("已填写的异常描述或照片尚未提交，返回后将不会保留。"),
+                    primaryButton: .destructive(Text("放弃并返回")) {
+                        dismiss()
+                    },
+                    secondaryButton: .cancel(Text("继续编辑"))
+                )
+            }
+        }
+        .onDisappear {
+            bumpFaultListIfSaved()
         }
         .push(isPresented: $showSectionPicker) {
             OptionPicker(title: "选择工艺段", options: sections, selectedID: sectionId) { o in
@@ -183,7 +223,7 @@ struct FaultReportScreen: View {
             Color.clear
                 .fullScreenCover(isPresented: $showCamera, onDismiss: {
                     photoPickerDismissed = true
-                    presentPendingReviewIfReady()
+                    DispatchQueue.main.async { presentPendingReviewIfReady() }
                 }) {
                     SingleCameraDraftPicker(
                         quality: 0.72,
@@ -200,10 +240,10 @@ struct FaultReportScreen: View {
             Color.clear
                 .sheet(isPresented: $showLibrary, onDismiss: {
                     photoPickerDismissed = true
-                    presentPendingReviewIfReady()
+                    DispatchQueue.main.async { presentPendingReviewIfReady() }
                 }) {
                     OrderedPhotoLibraryPicker(
-                        selectionLimit: 18,
+                        selectionLimit: max(1, 18 - photos.count),
                         quality: 0.72,
                         onStartImport: { count in importingPhotoCount = count },
                         onComplete: { imported in
@@ -233,7 +273,8 @@ struct FaultReportScreen: View {
                                 if deduped.skipped > 0 {
                                     app.show("已自动跳过 \(deduped.skipped) 张重复照片")
                                 }
-                                photos.append(contentsOf: deduped.accepted)
+                                let remaining = max(0, 18 - photos.count)
+                                photos.append(contentsOf: deduped.accepted.prefix(remaining))
                             } else {
                                 photos = finalDrafts
                             }
@@ -246,37 +287,47 @@ struct FaultReportScreen: View {
                 }
         }
         .onAppear {
-            if sections.isEmpty, let cached = FaultReportSectionCache.shared.sections(for: targetUnit), !cached.isEmpty {
-                sections = cached
-                loadedSectionsUnit = targetUnit
+            if sections.isEmpty, let cached = FaultReportSectionCache.shared.sectionsEntry(for: targetUnit), !cached.items.isEmpty {
+                sections = cached.items
                 loadingSections = false
                 reconcileSelectedSection()
+                if cached.isFresh {
+                    loadedSectionsUnit = targetUnit
+                }
             }
         }
         .task {
-            guard !didImportInitialPhotos, !initialRawPhotos.isEmpty else { return }
+            guard !didImportInitialPhotos, !pendingInitialPhotos.isEmpty else { return }
             didImportInitialPhotos = true
-            let rawList = initialRawPhotos
+            let rawList = Array(pendingInitialPhotos.prefix(18))
+            pendingInitialPhotos = []
             importingPhotoCount = rawList.count
             defer { importingPhotoCount = 0 }
             let normalized = await Task.detached(priority: .userInitiated) {
-                rawList.map { UploadPhotoDraft(image: $0.normalizedUpForEditing(maxSide: 1600)) }
+                rawList.map { img in
+                    autoreleasepool {
+                        UploadPhotoDraft(image: img.normalizedUpForEditing(maxSide: 1600))
+                    }
+                }
             }.value
             guard !Task.isCancelled else { return }
             if photos.isEmpty {
                 photos = normalized
             } else {
                 let deduped = UploadPhotoDraft.deduplicate(incoming: normalized, existing: photos)
-                photos.insert(contentsOf: deduped.accepted, at: 0)
+                let remaining = max(0, 18 - photos.count)
+                photos.insert(contentsOf: deduped.accepted.prefix(remaining), at: 0)
             }
         }
         .task(id: targetUnit) {
             if loadedSectionsUnit == targetUnit && !sections.isEmpty { return }
-            if let cached = FaultReportSectionCache.shared.sections(for: targetUnit), !cached.isEmpty {
-                sections = cached
+            if let cached = FaultReportSectionCache.shared.sectionsEntry(for: targetUnit), !cached.items.isEmpty {
+                sections = cached.items
                 loadedSectionsUnit = targetUnit
                 loadingSections = false
                 reconcileSelectedSection()
+                if cached.isFresh { return }
+                await loadSections(quiet: true)
                 return
             }
             if let disk = await ProcessSectionStore.shared.loadCached(unitId: targetUnit) {
@@ -440,11 +491,11 @@ struct FaultReportScreen: View {
                                                 .frame(width: 20, height: 20)
                                                 .background(Color.black.opacity(0.76), in: Circle())
                                                 .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.8))
-                                                .frame(width: 28, height: 28, alignment: .topTrailing)
+                                                .frame(width: 44, height: 44, alignment: .topTrailing)
                                                 .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.borderless)
-                                        .offset(x: 4, y: -4)
+                                        .offset(x: 6, y: -6)
                                         .accessibilityLabel("删除附件 \(index + 1)")
                                     }
                                 }
@@ -469,10 +520,10 @@ struct FaultReportScreen: View {
                         } label: { Label("拍照", systemImage: "camera") }
                     }
                 } label: {
-                    Label("添加附件", systemImage: "plus.circle")
-                        .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                    Label(photos.count >= 18 ? "已达附件上限（18 张）" : "添加附件", systemImage: "plus.circle")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 }
-                .disabled(busy || importingPhotoCount > 0)
+                .disabled(busy || importingPhotoCount > 0 || photos.count >= 18)
             }
             .listRowBackground(C.surface)
         }
@@ -482,15 +533,33 @@ struct FaultReportScreen: View {
         .disabled(busy)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             let trimmedDesc = description.trimmingCharacters(in: .whitespacesAndNewlines)
+            let validationHint: String? = {
+                guard !saved else { return nil }
+                if sectionId.isEmpty { return "请先选择工艺段" }
+                if trimmedDesc.isEmpty { return "请填写异常描述" }
+                return nil
+            }()
+            let buttonTitle: String = {
+                if let uploadProgressText { return uploadProgressText }
+                if importingPhotoCount > 0 { return "正在导入照片…" }
+                if saved { return hasPendingUploadsAfterSave ? "重试上传附件" : "完成并返回" }
+                return "提交上报"
+            }()
             WorkOrderSubmitBar(
-                title: uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : (saved ? "重试上传附件" : "提交上报")),
+                title: buttonTitle,
                 busy: busy || importingPhotoCount > 0,
                 busyTitle: uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : "提交中…"),
                 disabled: busy || importingPhotoCount > 0 || (!saved && (trimmedDesc.isEmpty || sectionId.isEmpty)),
-                notice: message,
-                noticeIsError: true
+                notice: message ?? validationHint,
+                noticeIsError: message != nil
             ) {
-                Task { await submit() }
+                UIApplication.shared.endEditing()
+                if saved && !hasPendingUploadsAfterSave {
+                    bumpFaultListIfSaved()
+                    dismiss()
+                } else {
+                    Task { await submit() }
+                }
             }
         }
     }
@@ -516,26 +585,34 @@ struct FaultReportScreen: View {
     }
 
     private func loadSections(quiet: Bool = false) async {
+        let token = UUID()
+        let requestedUnit = targetUnit
+        sectionLoadToken = token
         if !quiet {
             loadingSections = true
             sectionsError = nil
         }
-        defer { loadingSections = false }
+        defer {
+            if sectionLoadToken == token {
+                loadingSections = false
+            }
+        }
         do {
-            let items = try await ProcessSectionStore.shared.fetch(unitId: targetUnit, forceRefresh: !quiet && !sections.isEmpty)
+            let items = try await ProcessSectionStore.shared.fetch(unitId: requestedUnit, forceRefresh: !quiet && !sections.isEmpty)
             try Task.checkCancellation()
+            guard sectionLoadToken == token, targetUnit == requestedUnit else { return }
             let mapped = items.compactMap { item -> FormOption? in
                 guard !item.id.isEmpty, !item.name.isEmpty, FormOption.showsProcessItem(item.name) else { return nil }
                 return item.optionByID
             }
             sections = mapped
             if !sections.isEmpty {
-                FaultReportSectionCache.shared.store(sections, for: targetUnit)
+                FaultReportSectionCache.shared.store(sections, for: requestedUnit)
             }
             reconcileSelectedSection()
             if sections.isEmpty && !quiet { sectionsError = "当前厂区暂无可选工艺段" }
         } catch {
-            if !Task.isCancelled && !(error is CancellationError) && (!quiet || sections.isEmpty) {
+            if sectionLoadToken == token && !Task.isCancelled && !(error is CancellationError) && (!quiet || sections.isEmpty) {
                 sectionsError = error.localizedDescription
             }
         }
@@ -560,6 +637,12 @@ struct FaultReportScreen: View {
         equipmentCode = ""
     }
 
+    private func bumpFaultListIfSaved() {
+        guard saved, !hasBumpedListRevision else { return }
+        hasBumpedListRevision = true
+        app.faultListRevision += 1
+    }
+
     private func submit() async {
         guard !busy, importingPhotoCount == 0 else { return }
         busy = true
@@ -570,7 +653,6 @@ struct FaultReportScreen: View {
             uploadProgressText = nil
         }
         do {
-            var bumpedRevision = false
             if !saved {
                 let raw = try await Net.shared.post(
                     "SIPAIIS_DataCenter/maintenance/abnormity/dosave.do",
@@ -586,8 +668,6 @@ struct FaultReportScreen: View {
                 let returnedId = Net.str(response, "id")
                 if !returnedId.isEmpty { reportId = returnedId }
                 saved = true
-                app.faultListRevision += 1
-                bumpedRevision = true
             }
             let pending = photos.filter { !uploadedPhotoIDs.contains($0.id) }
             let total = photos.count
@@ -657,15 +737,18 @@ struct FaultReportScreen: View {
                 }
             }
             uploadProgressText = nil
-            if !bumpedRevision {
-                app.faultListRevision += 1
-            }
+            // 照片全部上传完成后再触发工单列表刷新，避免上传期间后台重刷列表抢占上行/下行带宽
+            bumpFaultListIfSaved()
             Haptics.success()
             app.show("异常已上报", style: .success)
             dismiss()
         } catch {
             Haptics.error()
-            message = saved ? "工单已保存，附件上传失败。\(error.localizedDescription)" : error.localizedDescription
+            if !saved && Net.isUnconfirmedNetworkError(error) {
+                message = "上报结果未确认，请返回异常列表刷新查看，避免重复上报"
+            } else {
+                message = saved ? "工单已保存，附件上传失败。\(error.localizedDescription)" : error.localizedDescription
+            }
         }
     }
 }
@@ -680,32 +763,36 @@ private struct OptionPicker: View {
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(title: title, back: { dismiss() })
-            List {
-                ForEach(options) { option in
-                    Button {
-                        Haptics.selection()
-                        onPick(option)
-                        dismiss()
-                    } label: {
-                        HStack {
-                            Text(option.name).foregroundColor(C.text)
-                            Spacer()
-                            if option.id == selectedID {
-                                Image(systemName: "checkmark").foregroundColor(C.barAccent)
+            if options.isEmpty {
+                EmptyHint(text: "暂无可选工艺段")
+            } else {
+                List {
+                    ForEach(options) { option in
+                        Button {
+                            Haptics.selection()
+                            onPick(option)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                Text(option.name).foregroundColor(C.text)
+                                Spacer()
+                                if option.id == selectedID {
+                                    Image(systemName: "checkmark").foregroundColor(C.barAccent)
+                                }
                             }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
-                        .frame(minHeight: 38)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .listRowBackground(C.surface)
+                        .accessibilityAddTraits(option.id == selectedID ? .isSelected : [])
                     }
-                    .buttonStyle(.plain)
-                    .listRowBackground(C.surface)
-                    .accessibilityAddTraits(option.id == selectedID ? .isSelected : [])
                 }
+                .listStyle(.plain)
+                .hideScrollBackground()
+                .background(C.bg)
+                .softScrollEdges(.vertical)
             }
-            .listStyle(.plain)
-            .hideScrollBackground()
-            .background(C.bg)
-            .softScrollEdges(.vertical)
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
