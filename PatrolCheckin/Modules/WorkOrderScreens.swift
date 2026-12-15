@@ -1344,7 +1344,6 @@ struct WorkOrderAttachments: View {
         let imageItems = cachedImageItems
         let docAttachments = cachedDocAttachments
         let canDeleteAny = abnormal && mayDelete && !cachedDeletableKeys.isEmpty
-        let prefetchKey = imageItems.map(\.cacheKey).joined(separator: ",")
         let sectionTitle = files.isEmpty ? title : "\(title)（\(files.count)）"
 
         Section(sectionTitle) {

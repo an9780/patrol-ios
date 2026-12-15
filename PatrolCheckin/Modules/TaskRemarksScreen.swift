@@ -82,7 +82,7 @@ struct TaskRemarksDialog: View {
                             .padding(.horizontal, 24)
                             .padding(.vertical, 16)
                     }
-                    .frame(width: geo.size.width, minHeight: geo.size.height)
+                    .frame(minWidth: geo.size.width, maxWidth: geo.size.width, minHeight: geo.size.height)
                 }
             }
         }

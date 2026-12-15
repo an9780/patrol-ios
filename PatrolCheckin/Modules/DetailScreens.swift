@@ -665,7 +665,6 @@ struct WorkOrderFlowSection: View {
 
     var body: some View {
         let allImages = allFlowImages
-        let prefetchKey = allImages.map(\.cacheKey).joined(separator: ",")
         Section {
             if flow.isEmpty {
                 Text("暂无流程记录").foregroundStyle(.secondary)

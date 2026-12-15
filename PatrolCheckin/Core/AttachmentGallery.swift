@@ -180,6 +180,41 @@ private final class DownloadWaiterReleaseFlag: @unchecked Sendable {
     }
 }
 
+private final class URLTaskRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tasks: [String: (token: UUID, task: URLSessionDownloadTask)] = [:]
+
+    func set(_ task: URLSessionDownloadTask, forKey key: String, token: UUID) {
+        lock.lock()
+        tasks[key] = (token: token, task: task)
+        lock.unlock()
+    }
+
+    func get(forKey key: String) -> URLSessionDownloadTask? {
+        lock.lock()
+        let task = tasks[key]?.task
+        lock.unlock()
+        return task
+    }
+
+    func remove(forKey key: String, token: UUID? = nil) -> URLSessionDownloadTask? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = tasks[key] else { return nil }
+        if let token, entry.token != token { return nil }
+        tasks.removeValue(forKey: key)
+        return entry.task
+    }
+
+    func removeAll() -> [URLSessionDownloadTask] {
+        lock.lock()
+        let all = tasks.values.map(\.task)
+        tasks.removeAll()
+        lock.unlock()
+        return all
+    }
+}
+
 @MainActor
 final class AttachmentMediaCache: ObservableObject {
     static let shared = AttachmentMediaCache()
@@ -207,8 +242,7 @@ final class AttachmentMediaCache: ObservableObject {
     private var cachedFileSizes: [String: Int64] = [:]
 
     /// 跨线程同步保护的 URLSessionDownloadTask 映射（零 @MainActor 竞态）
-    private let urlTaskLock = NSLock()
-    private var activeURLTasksByKey: [String: (token: UUID, task: URLSessionDownloadTask)] = [:]
+    nonisolated private let urlTasks = URLTaskRegistry()
 
     /// 并发解码去重（避免缩略图宫格与预加载对同一张图重复 ImageIO 解码）
     private var inFlightThumbDecodes: [String: Task<UIImage?, Never>] = [:]
@@ -283,26 +317,12 @@ final class AttachmentMediaCache: ObservableObject {
         return cachedFileSizes[item.cacheKey]
     }
 
-    private func setURLTask(_ task: URLSessionDownloadTask, forKey key: String, token: UUID) {
-        urlTaskLock.lock()
-        activeURLTasksByKey[key] = (token: token, task: task)
-        urlTaskLock.unlock()
-    }
-
     private func getURLTask(forKey key: String) -> URLSessionDownloadTask? {
-        urlTaskLock.lock()
-        let task = activeURLTasksByKey[key]?.task
-        urlTaskLock.unlock()
-        return task
+        urlTasks.get(forKey: key)
     }
 
     private func removeURLTask(forKey key: String, token: UUID? = nil) -> URLSessionDownloadTask? {
-        urlTaskLock.lock()
-        defer { urlTaskLock.unlock() }
-        guard let entry = activeURLTasksByKey[key] else { return nil }
-        if let token, entry.token != token { return nil }
-        activeURLTasksByKey.removeValue(forKey: key)
-        return entry.task
+        urlTasks.remove(forKey: key, token: token)
     }
 
     private func acquireBackgroundDownloadSlot(priority: Float) async throws {
@@ -530,14 +550,14 @@ final class AttachmentMediaCache: ObservableObject {
                     return cachedNow
                 }
                 let effectivePriority = self.desiredPriorityByKey[key] ?? priority
+                let registry = self.urlTasks
                 do {
                     let url = try await Net.shared.downloadAttachmentToFile(
                         source: item.source,
                         destinationURL: destination,
                         priority: effectivePriority,
-                        onTaskCreated: { [weak self] downloadTask in
-                            guard let self else { return }
-                            self.setURLTask(downloadTask, forKey: key, token: token)
+                        onTaskCreated: { downloadTask in
+                            registry.set(downloadTask, forKey: key, token: token)
                         },
                         onProgress: { [weak self] ratio in
                             Task { @MainActor [weak self] in
@@ -820,11 +840,8 @@ final class AttachmentMediaCache: ObservableObject {
         inFlightTokens.removeAll()
         activeDownloadRefCounts.removeAll()
         desiredPriorityByKey.removeAll()
-        urlTaskLock.lock()
-        let urlTasks = activeURLTasksByKey.values.map(\.task)
-        activeURLTasksByKey.removeAll()
-        urlTaskLock.unlock()
-        for urlTask in urlTasks {
+        let activeTasks = urlTasks.removeAll()
+        for urlTask in activeTasks {
             urlTask.cancel()
         }
         for waiter in backgroundDownloadWaiters {
