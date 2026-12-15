@@ -179,102 +179,110 @@ struct ScheduleListScreen: View {
         let contents: String
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            BlueHeader(title: "调度单", trailing: AnyView(
-                HStack(spacing: 6) {
-                    if app.orgUnits.count > 1 {
-                        Menu {
-                            ForEach(app.orgUnits) { node in
-                                Button {
-                                    if app.unit != node.id {
-                                        Haptics.selection()
-                                        app.unit = node.id
-                                    }
-                                } label: {
-                                    let indent = String(repeating: "　", count: min(node.depth, 3))
-                                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                                    let label = "\(indent)\(prefix)\(node.name)"
-                                    if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                                    else { Text(label) }
-                                }
+    @ViewBuilder
+    private var headerTrailing: some View {
+        HStack(spacing: 6) {
+            if app.orgUnits.count > 1 {
+                Menu {
+                    ForEach(app.orgUnits) { node in
+                        Button {
+                            if app.unit != node.id {
+                                Haptics.selection()
+                                app.unit = node.id
                             }
                         } label: {
-                            HeaderGlassPill(subtlePillOnLegacy: true) {
-                                HStack(spacing: 3) {
-                                    Text(app.unitName)
-                                        .font(.caption.weight(.medium))
-                                        .lineLimit(1)
-                                    Image(systemName: "chevron.down")
-                                        .font(.system(size: 9, weight: .semibold))
-                                }
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
-                            }
-                            .frame(maxWidth: 86, minHeight: 44)
+                            let indent = String(repeating: "　", count: min(node.depth, 3))
+                            let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                            let label = "\(indent)\(prefix)\(node.name)"
+                            if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                            else { Text(label) }
                         }
                     }
-                    Button {
-                        Haptics.selection()
-                        creating = true
-                    } label: {
-                        HeaderGlassPill {
-                            Text("新增")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
+                } label: {
+                    HeaderGlassPill(subtlePillOnLegacy: true) {
+                        HStack(spacing: 3) {
+                            Text(app.unitName)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
                         }
-                        .frame(minHeight: 44)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
                     }
-                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                    .frame(maxWidth: 86, minHeight: 44)
                 }
-            ), back: { dismiss() })
+            }
+            Button {
+                Haptics.selection()
+                creating = true
+            } label: {
+                HeaderGlassPill {
+                    Text("新增")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                }
+                .frame(minHeight: 44)
+            }
+            .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+        }
+    }
 
-            // 液态玻璃搜索胶囊
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                TextField("搜索调度单", text: $keyword)
-                    .font(.system(size: 14))
-                    .submitLabel(.search)
-                    .onSubmit {
-                        triggerSearch(keyword)
-                    }
-                    .onChange(of: keyword) { newValue in
-                        if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !appliedKeyword.isEmpty {
-                            triggerSearch("")
-                        }
-                    }
-                if !keyword.isEmpty {
-                    Button {
-                        keyword = ""
-                        triggerSearch("")
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清除搜索")
-                }
-                Button("搜索") {
-                    UIApplication.shared.endEditing()
+    @ViewBuilder
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            TextField("搜索调度单", text: $keyword)
+                .font(.system(size: 14))
+                .submitLabel(.search)
+                .onSubmit {
                     triggerSearch(keyword)
                 }
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(C.barAccent)
-                    .frame(minHeight: 44)
-                    .disabled(store.loading)
+                .onChange(of: keyword) { newValue in
+                    if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !appliedKeyword.isEmpty {
+                        triggerSearch("")
+                    }
+                }
+            if !keyword.isEmpty {
+                Button {
+                    keyword = ""
+                    triggerSearch("")
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
             }
-            .padding(.horizontal, 14)
+            Button("搜索") {
+                UIApplication.shared.endEditing()
+                triggerSearch(keyword)
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(C.barAccent)
             .frame(minHeight: 44)
-            .adaptiveSearchField()
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .disabled(store.loading)
+        }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 44)
+        .adaptiveSearchField()
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            BlueHeader(title: "调度单", trailing: AnyView(headerTrailing), back: { dismiss() })
+
+            // 液态玻璃搜索胶囊
+            searchBar
 
             let showInitialLoading = store.loading && store.updatedAt == nil && store.rows.isEmpty
             PullRefreshScrollView(updatedAt: store.updatedAt,

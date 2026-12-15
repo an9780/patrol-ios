@@ -1873,3 +1873,10 @@ extension View {
         modifier(LegacyFrostedChromeSurfaceModifier(shape: shape, tintOpacity: tintOpacity))
     }
 }
+
+extension UIApplication {
+    @MainActor
+    func endEditing() {
+        sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+}

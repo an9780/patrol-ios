@@ -576,7 +576,12 @@ struct ProductionMonitoringScreen: View {
                     groupsAreFresh = diskHit.isFresh
                 }
             }
-            let resolvedSectionHit = ProcessSectionStore.shared.peekCached(unitId: unitKey) ?? (await diskSectionHit)
+            let resolvedSectionHit: DiskSWRCache.EntryResult<[ProcessSectionItem]>?
+            if let memSection = ProcessSectionStore.shared.peekCached(unitId: unitKey) {
+                resolvedSectionHit = memSection
+            } else {
+                resolvedSectionHit = await diskSectionHit
+            }
             guard app.unit == unitKey else { return }
 
             if !hydratedGroups.isEmpty {

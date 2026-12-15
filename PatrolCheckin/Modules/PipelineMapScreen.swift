@@ -2753,6 +2753,18 @@ private struct PipelineMapData {
     private static let bgRefreshLock = NSLock()
     private static var inFlightBgRefreshKeys = Set<String>()
 
+    private static func beginBgRefresh(_ token: String) -> Bool {
+        bgRefreshLock.lock()
+        defer { bgRefreshLock.unlock() }
+        return inFlightBgRefreshKeys.insert(token).inserted
+    }
+
+    private static func finishBgRefresh(_ token: String) {
+        bgRefreshLock.lock()
+        defer { bgRefreshLock.unlock() }
+        inFlightBgRefreshKeys.remove(token)
+    }
+
     static func features(
         _ layer: URL?,
         kind: PipelineEditableAsset.Kind,
@@ -2778,20 +2790,13 @@ private struct PipelineMapData {
             data = hit.value
             if !hit.isFresh {
                 let refreshToken = "\(namespace)|\(diskKey)"
-                let shouldLaunch: Bool = {
-                    bgRefreshLock.lock()
-                    defer { bgRefreshLock.unlock() }
-                    return inFlightBgRefreshKeys.insert(refreshToken).inserted
-                }()
-                if shouldLaunch {
+                if Self.beginBgRefresh(refreshToken) {
                     let bgURL = requestURL
                     let bgNS = namespace
                     let bgKey = diskKey
                     Task.detached(priority: .utility) {
                         defer {
-                            bgRefreshLock.lock()
-                            inFlightBgRefreshKeys.remove(refreshToken)
-                            bgRefreshLock.unlock()
+                            Self.finishBgRefresh(refreshToken)
                         }
                         var req = URLRequest(url: bgURL)
                         req.cachePolicy = .reloadIgnoringLocalCacheData

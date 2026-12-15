@@ -137,6 +137,12 @@ final class DiskSWRCache: @unchecked Sendable {
         return EntryResult(value: typed, savedAt: box.savedAt, isFresh: age <= freshTTL)
     }
 
+    private func currentMutationEpoch() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return mutationEpoch
+    }
+
     /// L1 优先、未命中则后台线程读取 L2 磁盘文件并回填 L1
     func load<T: Codable>(
         _ type: T.Type,
@@ -150,9 +156,7 @@ final class DiskSWRCache: @unchecked Sendable {
         }
         let url = fileURL(namespace: namespace, key: key, ext: "json")
         let ck = compositeMemoryKey(namespace: namespace, key: key)
-        lock.lock()
-        let loadEpoch = mutationEpoch
-        lock.unlock()
+        let loadEpoch = currentMutationEpoch()
         return await withCheckedContinuation { continuation in
             ioQueue.async { [weak self] in
                 guard let self else {

@@ -2192,9 +2192,11 @@ final class DataAnomalyStore: ObservableObject {
                         maxAge: 180,
                         background: silentBackground
                     )
-                    let candidates = onlyInOut
-                        ? (grouped[.quality] ?? []) + (grouped[.flow] ?? []) + (grouped[.instrument] ?? [])
-                        : (grouped[.quality] ?? []) + (grouped[.flow] ?? [])
+                    var candidates: [HomePlantReadings.Reading] = grouped[.quality] ?? []
+                    candidates.append(contentsOf: grouped[.flow] ?? [])
+                    if onlyInOut {
+                        candidates.append(contentsOf: grouped[.instrument] ?? [])
+                    }
                     var seenIDs = Set<String>()
                     for row in candidates where !row.digital && !row.pointId.isEmpty {
                         guard seenIDs.insert(row.pointId).inserted else { continue }
