@@ -811,13 +811,20 @@ final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
 
     private static func refreshSupportedOrientations() {
         if #available(iOS 16.0, *) {
+            func notifyTree(_ vc: UIViewController) {
+                vc.setNeedsUpdateOfSupportedInterfaceOrientations()
+                for child in vc.children {
+                    notifyTree(child)
+                }
+                if let presented = vc.presentedViewController {
+                    notifyTree(presented)
+                }
+            }
             for scene in UIApplication.shared.connectedScenes {
                 if let windowScene = scene as? UIWindowScene {
                     for window in windowScene.windows {
-                        var vc = window.rootViewController
-                        while let current = vc {
-                            current.setNeedsUpdateOfSupportedInterfaceOrientations()
-                            vc = current.presentedViewController
+                        if let root = window.rootViewController {
+                            notifyTree(root)
                         }
                     }
                 }

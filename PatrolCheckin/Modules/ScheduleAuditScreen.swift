@@ -194,8 +194,8 @@ struct ScheduleAuditScreen: View {
                     }
                     .listRowBackground(C.surface)
                 } else {
-                    approval.disabled(busy || deleting || previewOnly)
-                    attachments.disabled(busy || deleting || previewOnly)
+                    approval.disabled(busy || deleting)
+                    attachments.disabled(busy || deleting)
                 }
             }
             .hideScrollBackground()
@@ -662,7 +662,7 @@ struct ScheduleAuditScreen: View {
                 Label(photos.count >= 18 ? "已达附件上限（18 张）" : (allPhotosUploaded ? "继续添加附件" : "添加附件"), systemImage: "plus.circle")
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             }
-            .disabled(busy || deleting || previewOnly || importingPhotoCount > 0 || photos.count >= 18)
+            .disabled(busy || deleting || importingPhotoCount > 0 || photos.count >= 18)
         }
         .listRowSeparatorTint(Color(uiColor: .separator))
         .listRowBackground(C.surface)

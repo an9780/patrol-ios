@@ -1874,6 +1874,10 @@ private final class CameraPlaybackController: ObservableObject {
         coordinator?.setZoomScale(scale, animated: animated)
     }
 
+    func toggleDoubleTapZoom(at location: CGPoint?) {
+        coordinator?.toggleDoubleTapZoom(at: location)
+    }
+
     func togglePause() {
         let next = !isPaused
         isPaused = next
@@ -3450,6 +3454,7 @@ struct CameraDetail: View {
             Color.black
 
             // Native UIKit UIScrollView zoom/pan & gestures inside CameraStreamPlayer: 120Hz hardware-accelerated, zero SwiftUI re-renders.
+            // Single/double tap handled in SwiftUI strictly below HUD overlays so UIScrollView recognizers never steal taps from iOS 26 glass buttons!
             CameraStreamPlayer(
                 session: session,
                 controller: controller,
@@ -3461,31 +3466,6 @@ struct CameraDetail: View {
                 canZoom: playing,
                 canSwipeCamera: canSwitchCameras && !Self.isCameraUITest,
                 canBoostReplay: mode == .replay && playing && !controller.isPaused && !Self.isCameraUITest,
-                onSingleTap: {
-                    if isFullscreen && isFullscreenLocked {
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
-                            showLockHint.toggle()
-                        }
-                        if showLockHint { scheduleLockHintHide() } else { lockHintTask?.cancel() }
-                    } else if playing || isSeekingReplay {
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
-                            showHUD.toggle()
-                        }
-                        if showHUD {
-                            scheduleHUDHide()
-                        } else {
-                            hudHideTask?.cancel()
-                        }
-                    }
-                },
-                onDoubleTap: {
-                    if (playing || isSeekingReplay) && !(isFullscreen && isFullscreenLocked) {
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
-                            showHUD = true
-                        }
-                        scheduleHUDHide()
-                    }
-                },
                 onSwipeCamera: { delta in
                     stepCamera(by: delta)
                 },
@@ -3612,6 +3592,35 @@ struct CameraDetail: View {
                     }
                 }
             }
+            .modifier(VideoStageTapModifier(
+                canZoom: playing && !((isFullscreen && isFullscreenLocked) || showCameraDrawer),
+                onSingleTap: {
+                    if isFullscreen && isFullscreenLocked {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                            showLockHint.toggle()
+                        }
+                        if showLockHint { scheduleLockHintHide() } else { lockHintTask?.cancel() }
+                    } else if playing || isSeekingReplay {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                            showHUD.toggle()
+                        }
+                        if showHUD {
+                            scheduleHUDHide()
+                        } else {
+                            hudHideTask?.cancel()
+                        }
+                    }
+                },
+                onDoubleTapAt: { location in
+                    controller.toggleDoubleTapZoom(at: location)
+                    if (playing || isSeekingReplay) && !(isFullscreen && isFullscreenLocked) {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                            showHUD = true
+                        }
+                        scheduleHUDHide()
+                    }
+                }
+            ))
 
             if !playing && error == nil && request != nil && !Self.isCameraUITest, let poster = transitionPoster {
                 Color.black
@@ -3988,6 +3997,8 @@ struct CameraDetail: View {
                                 interactive: true,
                                 fallbackFill: Color.black.opacity(0.62)
                             )
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(AdaptivePressButtonStyle())
                     .accessibilityLabel("全屏播放")
@@ -4032,6 +4043,7 @@ struct CameraDetail: View {
                                     interactive: true,
                                     fallbackFill: Color.black.opacity(0.48)
                                 )
+                                .contentShape(Capsule())
                             }
                             .buttonStyle(AdaptivePressButtonStyle())
                             .accessibilityLabel("退出全屏")
@@ -4176,6 +4188,7 @@ struct CameraDetail: View {
                             interactive: true,
                             fallbackFill: Color.black.opacity(0.46)
                         )
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(AdaptivePressButtonStyle())
                     .accessibilityLabel("退出全屏")
@@ -6017,7 +6030,7 @@ struct CameraDetail: View {
         // drive the fullscreen stage so the video NEVER blows up into a 393×852 vertical portrait stretch!
         isRotatingStage = true
         AppOrientationDelegate.enterLandscape()
-        scheduleRotationHUDReveal(delayMs: 420)
+        scheduleRotationHUDReveal(delayMs: 1200)
     }
 
     private func exitFullscreen() {
@@ -6035,7 +6048,7 @@ struct CameraDetail: View {
         // Hide HUD cleanly BEFORE returning to portrait so portrait controls NEVER flash sideways on landscape!
         isRotatingStage = true
         AppOrientationDelegate.returnToPortrait()
-        scheduleRotationHUDReveal(delayMs: 420)
+        scheduleRotationHUDReveal(delayMs: 1200)
     }
 
     private func exitFullscreenIfNeeded(forDismiss: Bool = false) {
@@ -6659,6 +6672,50 @@ struct CameraPlaybackPreview: View {
 }
 #endif
 
+private struct VideoStageTapModifier: ViewModifier {
+    let canZoom: Bool
+    let onSingleTap: () -> Void
+    let onDoubleTapAt: (CGPoint?) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 16.0, *) {
+            content.gesture(
+                SpatialTapGesture(count: 2)
+                    .exclusively(before: TapGesture(count: 1))
+                    .onEnded { result in
+                        switch result {
+                        case .first(let value):
+                            if canZoom {
+                                onDoubleTapAt(value.location)
+                            } else {
+                                onSingleTap()
+                            }
+                        case .second:
+                            onSingleTap()
+                        }
+                    }
+            )
+        } else {
+            content.gesture(
+                TapGesture(count: 2)
+                    .exclusively(before: TapGesture(count: 1))
+                    .onEnded { result in
+                        switch result {
+                        case .first:
+                            if canZoom {
+                                onDoubleTapAt(nil)
+                            } else {
+                                onSingleTap()
+                            }
+                        case .second:
+                            onSingleTap()
+                        }
+                    }
+            )
+        }
+    }
+}
+
 private struct CameraStreamPlayer: UIViewRepresentable {
     let session: StreamSession?
     let controller: CameraPlaybackController
@@ -6670,8 +6727,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
     let canZoom: Bool
     let canSwipeCamera: Bool
     let canBoostReplay: Bool
-    let onSingleTap: () -> Void
-    let onDoubleTap: () -> Void
     let onSwipeCamera: (Int) -> Void
     let onBrightnessChange: (CGFloat, Bool) -> Void
     let onReplayBoostChange: (Bool) -> Void
@@ -6697,8 +6752,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         surface.onReady = { [weak coordinator = context.coordinator] view in
             coordinator?.attachSurface(view)
         }
-        surface.onSingleTap = onSingleTap
-        surface.onDoubleTap = onDoubleTap
         surface.onSwipeCamera = onSwipeCamera
         surface.onBrightnessChange = onBrightnessChange
         surface.onReplayBoostChange = onReplayBoostChange
@@ -6720,8 +6773,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         context.coordinator.onLiveStall = onLiveStall
         context.coordinator.onReplayStall = onReplayStall
         context.coordinator.onPlayback = onPlayback
-        uiView.onSingleTap = onSingleTap
-        uiView.onDoubleTap = onDoubleTap
         uiView.onSwipeCamera = onSwipeCamera
         uiView.onBrightnessChange = onBrightnessChange
         uiView.onReplayBoostChange = onReplayBoostChange
@@ -6737,8 +6788,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: PlaybackSurface, coordinator: Coordinator) {
         uiView.onReady = nil
-        uiView.onSingleTap = nil
-        uiView.onDoubleTap = nil
         uiView.onSwipeCamera = nil
         uiView.onBrightnessChange = nil
         uiView.onReplayBoostChange = nil
@@ -6748,8 +6797,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
 
     final class PlaybackSurface: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
         var onReady: ((PlaybackSurface) -> Void)?
-        var onSingleTap: (() -> Void)?
-        var onDoubleTap: (() -> Void)?
         var onSwipeCamera: ((Int) -> Void)?
         var onBrightnessChange: ((CGFloat, Bool) -> Void)?
         var onReplayBoostChange: ((Bool) -> Void)?
@@ -6759,8 +6806,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         let zoomContainer = UIView()
         private var lastBoundsSize: CGSize = .zero
         private enum FullscreenPanAxis { case none, brightness, swipeCamera }
-        private var singleTapRecognizer: UITapGestureRecognizer?
-        private var doubleTapRecognizer: UITapGestureRecognizer?
         private var fullscreenPanRecognizer: UIPanGestureRecognizer?
         private var activePanAxis: FullscreenPanAxis = .none
         private var replayLongPressRecognizer: UILongPressGestureRecognizer?
@@ -6811,21 +6856,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             zoomContainer.isUserInteractionEnabled = false
             scrollView.addSubview(zoomContainer)
 
-            let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
-            doubleTap.numberOfTapsRequired = 2
-            doubleTap.cancelsTouchesInView = false
-            doubleTap.delegate = self
-            scrollView.addGestureRecognizer(doubleTap)
-            doubleTapRecognizer = doubleTap
-
-            let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap))
-            singleTap.numberOfTapsRequired = 1
-            singleTap.cancelsTouchesInView = false
-            singleTap.require(toFail: doubleTap)
-            singleTap.delegate = self
-            scrollView.addGestureRecognizer(singleTap)
-            singleTapRecognizer = singleTap
-
             let fullscreenPan = UIPanGestureRecognizer(target: self, action: #selector(handleFullscreenPan(_:)))
             fullscreenPan.maximumNumberOfTouches = 1
             fullscreenPan.cancelsTouchesInView = false
@@ -6850,7 +6880,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             self.canBoostReplay = canBoostReplay
             self.isLocked = isLocked
 
-            doubleTapRecognizer?.isEnabled = !isLocked && canZoom
             fullscreenPanRecognizer?.isEnabled = isFullscreen && !isLocked
             replayLongPressRecognizer?.isEnabled = canBoostReplay && !isLocked
             scrollView.pinchGestureRecognizer?.isEnabled = !isLocked && canZoom
@@ -7092,16 +7121,17 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             onZoomScaleChanged?(clamped)
         }
 
-        @objc private func handleSingleTap() {
-            onSingleTap?()
-        }
-
-        @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+        func toggleDoubleTapZoom(at locationInSurface: CGPoint?) {
             if scrollView.zoomScale > 1.05 {
                 setZoom(1.0, animated: true)
             } else {
                 let targetScale: CGFloat = 2.5
-                let point = recognizer.location(in: zoomContainer)
+                let point: CGPoint
+                if let loc = locationInSurface {
+                    point = convert(loc, to: zoomContainer)
+                } else {
+                    point = CGPoint(x: zoomContainer.bounds.midX, y: zoomContainer.bounds.midY)
+                }
                 let size = CGSize(
                     width: scrollView.bounds.width / targetScale,
                     height: scrollView.bounds.height / targetScale
@@ -7112,7 +7142,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 scrollView.isScrollEnabled = !isLocked && canZoom
                 onZoomScaleChanged?(targetScale)
             }
-            onDoubleTap?()
         }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -7252,6 +7281,10 @@ private struct CameraStreamPlayer: UIViewRepresentable {
 
         func setZoomScale(_ scale: CGFloat, animated: Bool) {
             containerSurface?.setZoom(scale, animated: animated)
+        }
+
+        func toggleDoubleTapZoom(at location: CGPoint?) {
+            containerSurface?.toggleDoubleTapZoom(at: location)
         }
 
         func setPaused(_ paused: Bool) {
@@ -9408,6 +9441,22 @@ private struct QuadSlotTileView: View {
                     onSingleTap: onSingleTap,
                     onDoubleTap: onDoubleTap
                 )
+                .gesture(
+                    TapGesture(count: 2)
+                        .exclusively(before: TapGesture(count: 1))
+                        .onEnded { result in
+                            switch result {
+                            case .first:
+                                if model.zoomScale > 1.05 {
+                                    model.resetZoomHandler?()
+                                } else {
+                                    onDoubleTap()
+                                }
+                            case .second:
+                                onSingleTap()
+                            }
+                        }
+                )
             } else {
                 Button {
                     onPickCamera()
@@ -9910,29 +9959,6 @@ private struct QuadSlotVLCView: UIViewRepresentable {
             zoomContainer.clipsToBounds = true
             zoomContainer.isUserInteractionEnabled = false
             scrollView.addSubview(zoomContainer)
-
-            let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap))
-            doubleTap.numberOfTapsRequired = 2
-            doubleTap.cancelsTouchesInView = false
-            scrollView.addGestureRecognizer(doubleTap)
-
-            let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap))
-            singleTap.numberOfTapsRequired = 1
-            singleTap.cancelsTouchesInView = false
-            singleTap.require(toFail: doubleTap)
-            scrollView.addGestureRecognizer(singleTap)
-        }
-
-        @objc private func handleSingleTap() {
-            onSingleTap?()
-        }
-
-        @objc private func handleDoubleTap() {
-            if scrollView.zoomScale > 1.05 {
-                resetZoom(animated: true)
-            } else {
-                onDoubleTap?()
-            }
         }
 
         func resetZoom(animated: Bool) {
