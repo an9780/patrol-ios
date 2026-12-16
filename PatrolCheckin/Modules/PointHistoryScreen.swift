@@ -1959,7 +1959,8 @@ struct PointHistoryScreen: View {
                 flatlineHours: minHours,
                 source: .curveImport,
                 operatorName: op,
-                outflowFlowUpperLimit: flowUpper
+                outflowFlowUpperLimit: flowUpper,
+                includeCompliantPH: true
             )
         }.value
         guard !Task.isCancelled else { return }
@@ -1985,11 +1986,13 @@ struct PointHistoryScreen: View {
             return C.bar
         }()
         let ctaBadge = HStack(spacing: 2) {
-            Text(hasAnomaly ? "一键导入" : (hasOnlyExemptPH ? "核验均值" : "导入异常/恢复"))
+            Text(hasAnomaly ? "一键导入" : (hasOnlyExemptPH ? "均值达标" : "导入异常/恢复"))
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
-            Image(systemName: "chevron.right")
-                .font(.system(size: 9.5, weight: .semibold))
+            if !hasOnlyExemptPH {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+            }
         }
         .fixedSize(horizontal: true, vertical: false)
         .foregroundStyle(hasAnomaly || hasOnlyExemptPH ? .white : C.barAccent)
@@ -2003,7 +2006,7 @@ struct PointHistoryScreen: View {
                 return count == 1 ? "\(first.timelineText)\(extraPH)" : "识别到 \(count) 段异常 · \(first.timelineText)\(extraPH)"
             }
             if let firstExempt {
-                return "出水 pH 瞬时波动 · \(firstExempt.hourlyAverageDetail.isEmpty ? "小时均值达标免报" : firstExempt.hourlyAverageDetail)"
+                return "出水 pH 瞬时波动 · \(firstExempt.hourlyAverageDetail.isEmpty ? "小时均值 6~9 正常" : firstExempt.hourlyAverageDetail)（不计异常）"
             }
             return "后台漏记？可从本曲线导入异常与恢复数据"
         }()

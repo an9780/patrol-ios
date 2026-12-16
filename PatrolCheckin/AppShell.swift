@@ -1846,7 +1846,7 @@ struct LoginView: View {
             _ = store.upsert(rec, persistImmediately: false)
         }
 
-        // 当月数据（含超标、>=6h 同值、出水 pH 小时均值超标 + 出水 pH 瞬时回零小时均值达标免报）
+        // 当月数据（含超标、>=6h 同值、出水 pH 小时均值 <6 真超标；瞬时跌落但小时均值在 6~9 内的 pH 不建档）
         addSample(id: "demo-1", plantID: "p-xd", plantName: "霞洞镇", pointName: "出水 TN", kind: .exceedance,
                   month: curMonth, day: 15, hour: 16, durMin: 120, obs: "峰值 18.42 mg/L", threshold: "一级A ≤15", recVal: "11.2 mg/L")
         addSample(id: "demo-2", plantID: "p-xd", plantName: "霞洞镇", pointName: "出水 TP", kind: .exceedance,
@@ -1856,9 +1856,6 @@ struct LoginView: View {
         addSample(id: "demo-4", plantID: "p-xd", plantName: "霞洞镇", pointName: "出水 PH", kind: .exceedance,
                   month: curMonth, day: 6, hour: 15, durMin: 22, obs: "谷值 0", threshold: "国标 pH 6~9", recVal: "6.95",
                   hourlyAvg: 5.44, hourlyCompliant: false, hourlyDetail: "15时均值 5.44(超标) · 16时均值 6.18(正常)")
-        addSample(id: "demo-5", plantID: "p-xd", plantName: "霞洞镇", pointName: "出水 PH", kind: .exceedance,
-                  month: curMonth, day: 8, hour: 10, durMin: 5, obs: "谷值 0", threshold: "国标 pH 6~9", recVal: "6.92",
-                  hourlyAvg: 6.68, hourlyCompliant: true, hourlyDetail: "10时均值 6.68（正常，免报）")
         addSample(id: "demo-6", plantID: "p-nh", plantName: "那霍镇", pointName: "出水 TP", kind: .exceedance,
                   month: curMonth, day: 14, hour: 14, durMin: 75, obs: "峰值 0.58 mg/L", threshold: "一级A ≤0.5", recVal: "0.28 mg/L")
         addSample(id: "demo-7", plantID: "p-al", plantName: "安乐厂", pointName: "进水氨氮", kind: .flatline,

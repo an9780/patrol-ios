@@ -224,6 +224,12 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
         return max(startedAt, endedAt)
     }
 
+    /// 同值持续时长（分钟）：取记录时长与起止跨度中的较大值，用于严格核验是否达到设定的小时门槛
+    var effectiveFlatlineMinutes: Int {
+        let spanMin = Self.safeMinutes(from: startedAt, to: recoveredAt ?? endedAt)
+        return max(durationMinutes, spanMin)
+    }
+
     nonisolated static func monthKey(for date: Date) -> String {
         monthFormatter.string(from: date)
     }
@@ -467,10 +473,14 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
 }
 
 struct DataAnomalyConfig: Codable, Equatable, Sendable {
+    static let currentConfigVersion = 2
+
     var autoScanEnabled: Bool = true
     var alarmAlertEnabled: Bool = true
     var liveActivityEnabled: Bool = true
     var flatlineHours: Int = 6
+    /// 配置架构版本号：用于将旧版（< v1.46）自动落盘的默认 3 小时平滑升级为 6 小时，之后保留用户手动选择
+    var configVersion: Int = DataAnomalyConfig.currentConfigVersion
     /// 已停用（保留字段仅用于兼容旧版 config_v1.json 解码，不再抓取平台报警日志）
     var syncServerAlarms: Bool = false
     var inflowOutflowOnly: Bool = true
@@ -486,6 +496,7 @@ struct DataAnomalyConfig: Codable, Equatable, Sendable {
         alarmAlertEnabled: Bool = true,
         liveActivityEnabled: Bool = true,
         flatlineHours: Int = 6,
+        configVersion: Int = DataAnomalyConfig.currentConfigVersion,
         syncServerAlarms: Bool = false,
         inflowOutflowOnly: Bool = true,
         ignoreZeroFlowFlatline: Bool = true,
@@ -497,6 +508,7 @@ struct DataAnomalyConfig: Codable, Equatable, Sendable {
         self.alarmAlertEnabled = alarmAlertEnabled
         self.liveActivityEnabled = liveActivityEnabled
         self.flatlineHours = flatlineHours
+        self.configVersion = configVersion
         self.syncServerAlarms = syncServerAlarms
         self.inflowOutflowOnly = inflowOutflowOnly
         self.ignoreZeroFlowFlatline = ignoreZeroFlowFlatline
@@ -506,7 +518,7 @@ struct DataAnomalyConfig: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case autoScanEnabled, alarmAlertEnabled, liveActivityEnabled, flatlineHours, syncServerAlarms, inflowOutflowOnly, ignoreZeroFlowFlatline, outflowFlowUpperLimit, outflowFlowUpperLimitByPlant, lastAutoScanByPlant
+        case autoScanEnabled, alarmAlertEnabled, liveActivityEnabled, flatlineHours, configVersion, syncServerAlarms, inflowOutflowOnly, ignoreZeroFlowFlatline, outflowFlowUpperLimit, outflowFlowUpperLimitByPlant, lastAutoScanByPlant
     }
 
     init(from decoder: Decoder) throws {
@@ -514,7 +526,14 @@ struct DataAnomalyConfig: Codable, Equatable, Sendable {
         autoScanEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoScanEnabled) ?? true
         alarmAlertEnabled = try c.decodeIfPresent(Bool.self, forKey: .alarmAlertEnabled) ?? true
         liveActivityEnabled = try c.decodeIfPresent(Bool.self, forKey: .liveActivityEnabled) ?? true
-        flatlineHours = try c.decodeIfPresent(Int.self, forKey: .flatlineHours) ?? 6
+        let decodedVersion = try c.decodeIfPresent(Int.self, forKey: .configVersion) ?? 1
+        let rawFlatline = try c.decodeIfPresent(Int.self, forKey: .flatlineHours) ?? 6
+        if decodedVersion < Self.currentConfigVersion && rawFlatline == 3 {
+            flatlineHours = 6
+        } else {
+            flatlineHours = max(1, min(168, rawFlatline))
+        }
+        configVersion = Self.currentConfigVersion
         syncServerAlarms = false
         inflowOutflowOnly = try c.decodeIfPresent(Bool.self, forKey: .inflowOutflowOnly) ?? true
         ignoreZeroFlowFlatline = try c.decodeIfPresent(Bool.self, forKey: .ignoreZeroFlowFlatline) ?? true
@@ -1038,6 +1057,7 @@ enum DataAnomalyDetector {
     }
 
     /// 统一分析单条测点历史曲线，按时间顺序输出带精确发生时间、峰值与恢复时间的异常报告记录
+    /// - Parameter includeCompliantPH: 默认 `false`（出水 pH 仅在自然小时均值 < 6 或 > 9 时记录异常）；仅历史曲线页查看时传 `true` 用于绿标提示均值正常。
     nonisolated static func analyzeSeries(
         samples: [HistorySample],
         pointID: String,
@@ -1051,7 +1071,8 @@ enum DataAnomalyDetector {
         operatorName: String,
         now: Date = Date(),
         ignoreZeroFlowFlatline: Bool = true,
-        outflowFlowUpperLimit: Double? = nil
+        outflowFlowUpperLimit: Double? = nil,
+        includeCompliantPH: Bool = false
     ) -> [DataAnomalyRecord] {
         guard !samples.isEmpty else { return [] }
         // 累计/累积流量表（或纯体积 m³/吨 单位的流量表）绝不生成超标/同值异常
@@ -1128,6 +1149,10 @@ enum DataAnomalyDetector {
                         now: now
                     )
                     : nil
+                // 出水 pH 严格以自然小时均值 < 6 或 > 9 为超标门槛；小时均值仍在 6~9 内时不记录为异常
+                if isPHPoint && !includeCompliantPH && phEval?.isCompliant != false {
+                    continue
+                }
                 out.append(DataAnomalyRecord(
                     id: UUID().uuidString,
                     dedupKey: dedup,
@@ -1389,10 +1414,16 @@ final class DataAnomalyStore: ObservableObject {
     }
 
     @Published private(set) var records: [DataAnomalyRecord] = []
+    private(set) var lastAutoPurgedShortFlatlineCount: Int = 0
     @Published var config: DataAnomalyConfig {
         didSet {
             if config != oldValue {
                 persistConfig()
+                if !suppressConfigPersist && config.flatlineHours > oldValue.flatlineHours {
+                    lastAutoPurgedShortFlatlineCount = purgeFlatlineShorterThan(hours: config.flatlineHours, plantIDs: nil)
+                } else {
+                    lastAutoPurgedShortFlatlineCount = 0
+                }
                 if config.alarmAlertEnabled != oldValue.alarmAlertEnabled
                     || config.liveActivityEnabled != oldValue.liveActivityEnabled {
                     if !config.alarmAlertEnabled || !config.liveActivityEnabled {
@@ -1508,16 +1539,35 @@ final class DataAnomalyStore: ObservableObject {
     nonisolated private static func isValidStoredRecord(
         _ rec: DataAnomalyRecord,
         inflowOutflowOnly: Bool,
-        hasCustomLimit: Bool = false
+        hasCustomLimit: Bool = false,
+        minFlatlineMinutes: Int? = nil
     ) -> Bool {
-        exclusionReason(
+        guard exclusionReason(
             kind: rec.kind,
             source: rec.source,
             pointName: rec.pointName,
             unitText: rec.unitText,
             inflowOutflowOnly: inflowOutflowOnly,
             hasCustomLimit: hasCustomLimit
-        ) == nil
+        ) == nil else {
+            return false
+        }
+        // 严格执行「连续同值时长」门槛：低于设定小时数（默认 6 小时 = 360 分钟）的非手工同值记录一律不保留、不记录
+        if let minMin = minFlatlineMinutes,
+           minMin > 0,
+           rec.kind == .flatline,
+           rec.source != .manual,
+           rec.effectiveFlatlineMinutes < minMin {
+            return false
+        }
+        // 出水 pH 仅当自然小时均值 < 6 或 > 9（hourlyAverageCompliant == false）时才记录异常，小时均值正常/未超标一律剔除
+        if rec.kind == .exceedance,
+           rec.source != .manual,
+           SCADALimitPresets.isPHName(rec.pointName),
+           rec.hourlyAverageCompliant != false {
+            return false
+        }
+        return true
     }
 
     func isRecordAccepted(_ rec: DataAnomalyRecord) -> Bool {
@@ -1526,7 +1576,13 @@ final class DataAnomalyStore: ObservableObject {
             guard !pid.isEmpty, allowed.contains(pid) else { return false }
         }
         let hasCustom = limitStore.limit(forPointID: rec.pointID, name: rec.pointName) != nil
-        return Self.isValidStoredRecord(rec, inflowOutflowOnly: config.inflowOutflowOnly, hasCustomLimit: hasCustom)
+        let minFlatlineMin = max(1, config.flatlineHours) * 60
+        return Self.isValidStoredRecord(
+            rec,
+            inflowOutflowOnly: config.inflowOutflowOnly,
+            hasCustomLimit: hasCustom,
+            minFlatlineMinutes: minFlatlineMin
+        )
     }
 
     private func customLimitMatcherSnapshot() -> @Sendable (DataAnomalyRecord) -> Bool {
@@ -1578,12 +1634,18 @@ final class DataAnomalyStore: ObservableObject {
                 self.config = DataAnomalyConfig()
             }
             let initOnlyInOut = self.config.inflowOutflowOnly
+            let initMinFlatlineMin = max(1, self.config.flatlineHours) * 60
             let hasCustomLimitSnapshot = self.customLimitMatcherSnapshot()
             if let data = try? Data(contentsOf: legacyRecordsFileURL),
                let decoded = try? decoder.decode([DataAnomalyRecord].self, from: data) {
-                // 自动清除旧版抓取的「平台报警」及误判的进水/累计流量记录，保留所有合法出水、自定义警戒线及全厂监测记录
+                // 自动清除旧版抓取的「平台报警」、低于当前同值时长门槛的短同值、小时均值正常的 pH 波动及误判的进水/累计流量记录
                 let cleaned = decoded.filter {
-                    Self.isValidStoredRecord($0, inflowOutflowOnly: initOnlyInOut, hasCustomLimit: hasCustomLimitSnapshot($0))
+                    Self.isValidStoredRecord(
+                        $0,
+                        inflowOutflowOnly: initOnlyInOut,
+                        hasCustomLimit: hasCustomLimitSnapshot($0),
+                        minFlatlineMinutes: initMinFlatlineMin
+                    )
                 }
                 self.records = cleaned.sorted { $0.startedAt > $1.startedAt }
                 self.isRecordsLoaded = true
@@ -1659,6 +1721,7 @@ final class DataAnomalyStore: ObservableObject {
             decoder.dateDecodingStrategy = .iso8601
             let loadedCfg: DataAnomalyConfig
             let loadedScans: [String: Date]
+            var needsPersistMigratedConfig = false
             if let data = try? Data(contentsOf: acctConfigURL),
                let decoded = try? decoder.decode(DataAnomalyConfig.self, from: data) {
                 // 保留完整厂区扫描时间戳，避免登录初期 orgUnits 未到达前裁掉领导名下其余厂区的扫描记录
@@ -1666,6 +1729,9 @@ final class DataAnomalyStore: ObservableObject {
                 var clean = decoded
                 clean.lastAutoScanByPlant = [:]
                 loadedCfg = clean
+                if !String(decoding: data, as: UTF8.self).contains("\"configVersion\"") {
+                    needsPersistMigratedConfig = true
+                }
             } else if let legacyData = try? Data(contentsOf: legacyConfigFileURL),
                       let decoded = try? decoder.decode(DataAnomalyConfig.self, from: legacyData) {
                 loadedFromLegacyConfigInSession = true
@@ -1686,6 +1752,9 @@ final class DataAnomalyStore: ObservableObject {
             suppressConfigPersist = false
             self.lastAutoScanByPlant = loadedScans
             self.scanState.lastScanAt = loadedScans.filter { cleanedPlants.contains($0.key) }.values.max()
+            if needsPersistMigratedConfig {
+                self.persistConfig()
+            }
 
             loadAccountPlantFiles(
                 accountKey: nextAccountKey,
@@ -1820,6 +1889,7 @@ final class DataAnomalyStore: ObservableObject {
         let root = rootDirectory
         let legacyURL = legacyRecordsFileURL
         let onlyInOut = config.inflowOutflowOnly
+        let minFlatlineMin = max(1, config.flatlineHours) * 60
         let hasCustomLimitSnapshot = customLimitMatcherSnapshot()
 
         let readWork: @Sendable () -> PlantFileLoadResult = {
@@ -1854,7 +1924,12 @@ final class DataAnomalyStore: ObservableObject {
                 existingFiles.insert(fileName)
                 let cleaned = decoded.filter {
                     $0.plantID == pid
-                        && Self.isValidStoredRecord($0, inflowOutflowOnly: onlyInOut, hasCustomLimit: hasCustomLimitSnapshot($0))
+                        && Self.isValidStoredRecord(
+                            $0,
+                            inflowOutflowOnly: onlyInOut,
+                            hasCustomLimit: hasCustomLimitSnapshot($0),
+                            minFlatlineMinutes: minFlatlineMin
+                        )
                 }
                 if cleaned.count != decoded.count {
                     cleanedAny = true
@@ -1871,7 +1946,12 @@ final class DataAnomalyStore: ObservableObject {
                     for pid in unmigrated {
                         let matching = legacyDecoded.filter {
                             $0.plantID == pid
-                                && Self.isValidStoredRecord($0, inflowOutflowOnly: onlyInOut, hasCustomLimit: hasCustomLimitSnapshot($0))
+                                && Self.isValidStoredRecord(
+                                    $0,
+                                    inflowOutflowOnly: onlyInOut,
+                                    hasCustomLimit: hasCustomLimitSnapshot($0),
+                                    minFlatlineMinutes: minFlatlineMin
+                                )
                         }
                         guard !matching.isEmpty else { continue }
                         var merged = perPlant[pid] ?? []
@@ -2760,7 +2840,7 @@ final class DataAnomalyStore: ObservableObject {
         return records.reduce(into: 0) { acc, r in
             guard r.kind == .flatline, r.source != .manual,
                   matchesPlantScope(r, plantIDs: plantIDs),
-                  r.durationMinutes < minMinutes else { return }
+                  r.effectiveFlatlineMinutes < minMinutes else { return }
             acc += 1
         }
     }
@@ -2773,7 +2853,7 @@ final class DataAnomalyStore: ObservableObject {
             let shouldDrop = r.kind == .flatline
                 && r.source != .manual
                 && matchesPlantScope(r, plantIDs: plantIDs)
-                && r.durationMinutes < minMinutes
+                && r.effectiveFlatlineMinutes < minMinutes
             if shouldDrop { removedIDs.append(r.id) }
             return shouldDrop
         }
@@ -8466,6 +8546,20 @@ struct CurveAnomalyImportSheet: View {
             app.show(excludedReason, style: .warning)
             return
         }
+        if effectiveManualKind == .flatline {
+            let minHours = max(1, DataAnomalyStore.shared.config.flatlineHours)
+            if rec.effectiveFlatlineMinutes < minHours * 60 {
+                Haptics.warning()
+                app.show("同值持续不足 \(minHours) 小时，按当前规则不记录异常", style: .warning)
+                return
+            }
+        }
+        if isPHManual && phManualEval?.isCompliant != false {
+            Haptics.warning()
+            let detail = phManualEval?.detailText.isEmpty == false ? "（\(phManualEval!.detailText)）" : ""
+            app.show("该时段出水 pH 小时均值在 6~9 正常范围内\(detail)，不记录异常", style: .warning)
+            return
+        }
         guard DataAnomalyStore.shared.isRecordAccepted(rec) else {
             Haptics.warning()
             app.show("未选择有效授权厂区，未能保存", style: .warning)
@@ -8933,7 +9027,7 @@ private struct DataAnomalySettingsSheet: View {
 
                 Section(
                     header: Text("数据同值（恒值）报警时长"),
-                    footer: Text("默认连续 6 小时数值无变化自动记为「数据同值」异常并报警（出水 pH 按规则不统计同值），待数值恢复变化后自动记录恢复时刻与读数。")
+                    footer: Text("仅连续达到或超过设定时长（默认 6 小时）才记录「数据同值」异常并报警，低于设定时长一律不记录；调高时长时自动清除历史短同值记录（出水 pH 不统计同值）。")
                 ) {
                     Picker("连续同值时长", selection: $store.config.flatlineHours) {
                         ForEach(hourChoices, id: \.self) { h in
@@ -8941,12 +9035,20 @@ private struct DataAnomalySettingsSheet: View {
                         }
                     }
                     .pickerStyle(.menu)
+                    .onChange(of: store.config.flatlineHours) { newHours in
+                        let purged = store.lastAutoPurgedShortFlatlineCount
+                        if purged > 0 {
+                            app.show("已设为 ≥\(newHours) 小时才记录同值，并自动清除 \(purged) 条旧短同值", style: .success)
+                        } else {
+                            app.show("已设为连续 ≥\(newHours) 小时同值才记录异常")
+                        }
+                    }
                 }
                 .listRowBackground(C.surface)
 
                 Section(
                     header: Text("自动检测范围"),
-                    footer: Text("完整覆盖出入水数据：出水 COD/氨氮/TP/TN/瞬时流量同步查超标与同值；出水 pH 不查同值，瞬时跌落/飙高会自动抓取并核算自然小时均值（均值在 6~9 内自动免报并展示均值，超限则计入汇报）；进水仅统计 COD 与氨氮同值。")
+                    footer: Text("出水 COD/氨氮/TP/TN/瞬时流量同步查超标与同值；出水 pH 不查同值，仅在自然小时均值 <6 或 >9 时记录超标异常（瞬时跌落但小时均值在 6~9 内不记异常）；进水仅统计 COD 与氨氮同值。")
                 ) {
                     Toggle("仅检测进出水核心测点", isOn: $store.config.inflowOutflowOnly)
                         .tint(C.bar)
