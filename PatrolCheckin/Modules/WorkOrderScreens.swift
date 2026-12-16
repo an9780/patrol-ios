@@ -1485,7 +1485,7 @@ struct FaultAuditScreen: View {
             }
             FaultAuditDetailCache.shared.invalidate(orderID: order.id)
             Haptics.success()
-            FaultStore.invalidateDiskCache(tabs: [.abnormity, .repairTask, .maintainTask, .dispose], unit: company)
+            FaultStore.invalidateDiskCache(tabs: [.abnormity, .repairTask, .maintainTask, .dispose], unit: app.unit)
             app.faultListRevision += 1
             app.show(evaluating ? "维修评价已提交" : (audit ? "工单审核已提交" : "工单处理结果已提交"))
             onChanged()

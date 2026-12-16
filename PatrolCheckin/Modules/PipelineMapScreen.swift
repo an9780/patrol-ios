@@ -2081,10 +2081,10 @@ struct PipelineMapScreen: View {
         let bizDiskKey = "pipe_biz_v1|\(requestedUnit)"
         loading = (map == nil)
         defer { if mapRequestID == reqID { loading = false } }
+        var publishedSeed = false
         do {
             var config: [String: Any]?
             var bizNeedsBackgroundRefresh = false
-            var publishedSeed = false
             if !forceRefresh,
                let cachedBiz = await DiskSWRCache.shared.loadRawData(
                     namespace: ns,

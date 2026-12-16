@@ -357,7 +357,9 @@ final class AppState: ObservableObject {
                 let leaf = cachedUnits.filter(\.isPlant).map { FormOption(id: $0.id, name: $0.name) }
                 plants = leaf.isEmpty ? cachedUnits.map { FormOption(id: $0.id, name: $0.name) } : leaf
                 if unit.isEmpty || !cachedUnits.contains(where: { $0.id == unit }) {
-                    unit = OrgUnit.defaultUnit(in: cachedUnits, bizid: saved.bizid)
+                    if let fallback = OrgUnit.defaultUnit(in: cachedUnits, bizid: saved.bizid)?.id, !fallback.isEmpty {
+                        unit = fallback
+                    }
                 }
                 hasFreshPlantsInSession = Self.isCachedOrgUnitsFresh(userid: saved.userid)
             }
