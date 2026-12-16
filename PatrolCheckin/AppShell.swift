@@ -1585,82 +1585,11 @@ struct LoginView: View {
     var body: some View {
         let isCompactHeight = verticalSizeClass == .compact
         GeometryReader { geometry in
-            let viewportWidth = max(1, geometry.size.width)
-            let formWidth = min(360, max(240, viewportWidth - 48))
-            ScrollViewReader { proxy in
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: isCompactHeight ? 14 : 22) {
-                        if !isCompactHeight { Spacer(minLength: 14) }
-                        VStack(spacing: isCompactHeight ? 8 : 12) {
-                            Image("moudle_ipatrol_logo")
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: isCompactHeight ? 48 : 64, height: isCompactHeight ? 48 : 64)
-                                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
-                                )
-                                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
-                                .accessibilityHidden(true)
-                            Text("运营管理")
-                                .font(.title2.weight(.semibold))
-                                .foregroundColor(.white)
-                                .accessibilityAddTraits(.isHeader)
-                        }
-
-                        if let expired = app.sessionExpiredMessage, !expired.isEmpty {
-                            HStack(spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(Color(hex: 0xFFD166))
-                                Text(expired)
-                                    .font(.footnote.weight(.medium))
-                                    .foregroundStyle(.white)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(Color.black.opacity(0.26), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(Color(hex: 0xFFD166).opacity(0.45), lineWidth: 0.7)
-                            )
-                        }
-
-                        loginForm
-                            .id("login-form-anchor")
-
-                        if !isCompactHeight { Spacer(minLength: 14) }
-
-                        Text("本平台为互联网非涉密平台，严禁处理、传输国家秘密")
-                            .font(.footnote)
-                            .foregroundColor(Color(hex: 0xFFE5D5))
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity)
-                    }
-                    .frame(width: formWidth)
-                    .padding(.vertical, isCompactHeight ? 10 : 16)
-                    // 显式锁死内容宽度等于视口宽度，根治 iOS 15 键盘弹出 + ScrollViewReader.scrollTo 将整张表单向左拉偏裁切的问题
-                    .frame(width: viewportWidth, minHeight: max(1, geometry.size.height), alignment: .center)
-                }
-                .dismissKeyboardOnDrag()
-                .onChange(of: focusedField) { field in
-                    guard let field else { return }
-                    let targetID = (field == .password || field == .passwordPlain) ? "login-submit-anchor" : "login-form-anchor"
-                    let anchor: UnitPoint = .bottom
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                        if reduceMotion {
-                            proxy.scrollTo(targetID, anchor: anchor)
-                        } else {
-                            withAnimation(.easeOut(duration: 0.22)) {
-                                proxy.scrollTo(targetID, anchor: anchor)
-                            }
-                        }
-                    }
-                }
-            }
+            loginScrollContent(
+                viewportWidth: max(1, geometry.size.width),
+                viewportHeight: max(1, geometry.size.height),
+                isCompactHeight: isCompactHeight
+            )
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             HStack {
@@ -1938,6 +1867,93 @@ struct LoginView: View {
         }
     }
     #endif
+
+    @ViewBuilder
+    private func loginScrollContent(
+        viewportWidth: CGFloat,
+        viewportHeight: CGFloat,
+        isCompactHeight: Bool
+    ) -> some View {
+        let formWidth = min(360, max(240, viewportWidth - 48))
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: isCompactHeight ? 14 : 22) {
+                    if !isCompactHeight { Spacer(minLength: 14) }
+                    loginLogoHeader(isCompactHeight: isCompactHeight)
+                    if let expired = app.sessionExpiredMessage, !expired.isEmpty {
+                        sessionExpiredBanner(expired)
+                    }
+                    loginForm
+                        .id("login-form-anchor")
+                    if !isCompactHeight { Spacer(minLength: 14) }
+                    Text("本平台为互联网非涉密平台，严禁处理、传输国家秘密")
+                        .font(.footnote)
+                        .foregroundColor(Color(hex: 0xFFE5D5))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                }
+                .frame(width: formWidth)
+                .padding(.vertical, isCompactHeight ? 10 : 16)
+                // 显式锁死内容宽度等于视口宽度，根治 iOS 15 键盘弹出 + ScrollViewReader.scrollTo 将整张表单向左拉偏裁切的问题
+                .frame(width: viewportWidth, minHeight: viewportHeight, alignment: .center)
+            }
+            .dismissKeyboardOnDrag()
+            .onChange(of: focusedField) { field in
+                guard let field else { return }
+                let targetID = (field == .password || field == .passwordPlain) ? "login-submit-anchor" : "login-form-anchor"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    if reduceMotion {
+                        proxy.scrollTo(targetID, anchor: .bottom)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo(targetID, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func loginLogoHeader(isCompactHeight: Bool) -> some View {
+        let logoSide: CGFloat = isCompactHeight ? 48 : 64
+        return VStack(spacing: isCompactHeight ? 8 : 12) {
+            Image("moudle_ipatrol_logo")
+                .resizable()
+                .scaledToFit()
+                .frame(width: logoSide, height: logoSide)
+                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+                )
+                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                .accessibilityHidden(true)
+            Text("运营管理")
+                .font(.title2.weight(.semibold))
+                .foregroundColor(.white)
+                .accessibilityAddTraits(.isHeader)
+        }
+    }
+
+    private func sessionExpiredBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.footnote.weight(.semibold))
+                .foregroundColor(Color(hex: 0xFFD166))
+            Text(message)
+                .font(.footnote.weight(.medium))
+                .foregroundColor(.white)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.black.opacity(0.26), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color(hex: 0xFFD166).opacity(0.45), lineWidth: 0.7)
+        )
+    }
 
     private var loginForm: some View {
         let canLogin = !app.busy && !app.user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty

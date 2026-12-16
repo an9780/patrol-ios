@@ -1407,7 +1407,7 @@ final class CameraMP4Recorder: @unchecked Sendable {
 struct CameraClipPlayerSheet: UIViewControllerRepresentable {
     let url: URL
 
-    final class Coordinator {
+    final class Coordinator: @unchecked Sendable {
         var loadedURL: URL?
         let audioToken = UUID()
         var muteObservation: NSKeyValueObservation?
@@ -1422,7 +1422,7 @@ struct CameraClipPlayerSheet: UIViewControllerRepresentable {
         ) -> NSKeyValueObservation {
             player.observe(\.isMuted, options: [.new]) { [weak coordinator] observed, _ in
                 let wantsAudio = !observed.isMuted
-                Task { @MainActor in
+                Task { @MainActor [weak coordinator] in
                     guard let coordinator, !coordinator.isDismantled else { return }
                     CameraAudioSessionCoordinator.shared.register(token: token, wantsAudio: wantsAudio)
                 }
