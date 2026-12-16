@@ -35,8 +35,14 @@ final class HistoryStore: ObservableObject {
     private var requestNumber = 0
     private let pageSize = 20
     private var filter: Filter?
-    private var cache: [Filter: [[String: Any]]] = [:]
-    private var cacheDates: [Filter: Date] = [:]
+    private struct CacheEntry {
+        let rows: [[String: Any]]
+        let page: Int
+        let hasMore: Bool
+        let updatedAt: Date
+    }
+
+    private var cache: [Filter: CacheEntry] = [:]
 
     private struct Filter: Equatable, Hashable {
         let unit: String
@@ -45,31 +51,61 @@ final class HistoryStore: ObservableObject {
         let query: String
     }
 
+    private static func diskKey(for filter: Filter) -> String? {
+        guard filter.query.isEmpty else { return nil }
+        return "history_list_v1|\(filter.abnormal ? "abn" : "def")|\(filter.unit)|\(filter.status)"
+    }
+
     func matches(unit: String, abnormal: Bool, status: String, query: String) -> Bool {
         filter == Filter(unit: unit, abnormal: abnormal, status: status, query: query)
     }
 
-    func load(unit: String, abnormal: Bool, status: String, query: String = "", nextPage: Bool = false) async {
+    func prepareFilter(unit: String, abnormal: Bool, status: String, query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextFilter = Filter(unit: unit, abnormal: abnormal, status: status, query: trimmed)
+        guard filter != nextFilter else { return }
+        requestNumber += 1
+        loadingMore = false
+        filter = nextFilter
+        error = nil
+        lastFailedWasNextPage = false
+        if let cached = cache[nextFilter] {
+            rows = cached.rows
+            page = cached.page
+            hasMore = cached.hasMore
+            updatedAt = cached.updatedAt
+            hasLoadedCurrent = true
+            loading = false
+        } else {
+            rows = []
+            page = 0
+            hasMore = false
+            updatedAt = nil
+            hasLoadedCurrent = false
+            loading = true
+        }
+    }
+
+    func load(unit: String, abnormal: Bool, status: String, query: String = "", nextPage: Bool = false, force: Bool = false) async {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let nextFilter = Filter(unit: unit, abnormal: abnormal, status: status, query: trimmedQuery)
         let effectiveNextPage = nextPage && filter == nextFilter
         guard !effectiveNextPage || !loading else { return }
+        if filter != nextFilter {
+            prepareFilter(unit: unit, abnormal: abnormal, status: status, query: trimmedQuery)
+        }
+        if !effectiveNextPage && !force && error == nil, let cached = cache[nextFilter],
+           Date().timeIntervalSince(cached.updatedAt) <= 45 {
+            rows = cached.rows
+            page = cached.page
+            hasMore = cached.hasMore
+            updatedAt = cached.updatedAt
+            hasLoadedCurrent = true
+            loading = false
+            return
+        }
         requestNumber += 1
         let request = requestNumber
-        if filter != nextFilter {
-            filter = nextFilter
-            if let cached = cache[nextFilter] {
-                rows = cached
-                hasLoadedCurrent = true
-                updatedAt = cacheDates[nextFilter]
-            } else {
-                rows = []
-                hasLoadedCurrent = false
-                updatedAt = nil
-            }
-            page = rows.isEmpty ? 0 : 1
-            hasMore = false
-        }
         loading = true
         loadingMore = effectiveNextPage
         error = nil
@@ -78,6 +114,39 @@ final class HistoryStore: ObservableObject {
             if request == requestNumber {
                 loading = false
                 loadingMore = false
+            }
+        }
+        let ns = DiskSWRCache.currentNamespace()
+        let dKey = Self.diskKey(for: nextFilter)
+        if !effectiveNextPage && rows.isEmpty, let dKey {
+            if let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: dKey, freshTTL: 45, maxStaleTTL: 24 * 3600) {
+                let pageSize = self.pageSize
+                let rawData = hit.value
+                let parsed: (rows: [[String: Any]], hasMore: Bool)? = await Task.detached(priority: .userInitiated) {
+                    guard let obj = try? JSONSerialization.jsonObject(with: rawData) else { return nil }
+                    let root = Net.dict(obj)
+                    let nested = Net.dict(root["result"])
+                    guard let received = Net.objectRows(root["rows"]) ?? Net.objectRows(nested["rows"]) ?? Net.objectRows(obj) else { return nil }
+                    var seen = Set<String>()
+                    let deduped = received.filter {
+                        let id = Net.str($0, "id")
+                        return id.isEmpty || seen.insert(id).inserted
+                    }
+                    let total = max(Net.int(root, "total"), Net.int(nested, "total"))
+                    let more = !received.isEmpty && (total > 0 ? pageSize < total : received.count == pageSize)
+                    return (deduped, more)
+                }.value
+                if request == requestNumber, rows.isEmpty, let parsed {
+                    rows = parsed.rows
+                    page = parsed.rows.isEmpty ? 0 : 1
+                    hasMore = parsed.hasMore
+                    updatedAt = hit.savedAt
+                    hasLoadedCurrent = true
+                    cache[nextFilter] = CacheEntry(rows: parsed.rows, page: page, hasMore: parsed.hasMore, updatedAt: hit.savedAt)
+                    if !force && hit.isFresh {
+                        return
+                    }
+                }
             }
         }
         let requestedPage = effectiveNextPage ? page + 1 : 1
@@ -98,7 +167,7 @@ final class HistoryStore: ObservableObject {
             path = "SIPAIIS_Equipment/maintenance/getMDetailList.do"
             parameters["type"] = "3"
             parameters["search_code"] = unit
-            parameters["status"] = status.isEmpty ? "1" : status
+            parameters["status"] = status
         }
         do {
             let raw = try await Net.shared.query(path, parameters)
@@ -122,15 +191,27 @@ final class HistoryStore: ObservableObject {
                     return id.isEmpty || seen.insert(id).inserted
                 }
                 rows = deduped
-                cache[nextFilter] = deduped
                 let now = Date()
-                cacheDates[nextFilter] = now
                 updatedAt = now
                 hasLoadedCurrent = true
+                if let dKey {
+                    Task.detached(priority: .utility) {
+                        if JSONSerialization.isValidJSONObject(raw),
+                           let data = try? JSONSerialization.data(withJSONObject: raw) {
+                            DiskSWRCache.shared.saveRawData(data, namespace: ns, key: dKey)
+                        }
+                    }
+                }
             }
             page = requestedPage
             let total = max(Net.int(root, "total"), Net.int(nested, "total"))
             hasMore = !received.isEmpty && (total > 0 ? page * pageSize < total : received.count == pageSize)
+            cache[nextFilter] = CacheEntry(rows: rows, page: page, hasMore: hasMore, updatedAt: updatedAt ?? Date())
+            if cache.count > 16,
+               let oldest = cache.min(by: { $0.value.updatedAt < $1.value.updatedAt })?.key,
+               oldest != nextFilter {
+                cache.removeValue(forKey: oldest)
+            }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && request == requestNumber {
                 self.error = error.localizedDescription
@@ -150,6 +231,8 @@ struct HistoryListScreen: View {
     @State private var draftQuery: String
     @State private var appliedQuery: String
     @State private var lastLoadedKey = ""
+    @State private var lastForegroundRefresh = -1
+    @State private var isVisible = false
     @State private var selectedRecord: IdentifiableHistoryRow?
 
     init(abnormal: Bool, initialQuery: String = "") {
@@ -169,7 +252,7 @@ struct HistoryListScreen: View {
                 onSubmit: {
                     let trimmed = draftQuery.trimmingCharacters(in: .whitespacesAndNewlines)
                     if appliedQuery == trimmed {
-                        Task { await reload() }
+                        Task { await reload(force: true) }
                     } else {
                         appliedQuery = trimmed
                     }
@@ -193,7 +276,7 @@ struct HistoryListScreen: View {
                             HStack(spacing: 4) {
                                 Text(option.title)
                                     .font(.caption.weight(selected ? .semibold : .medium))
-                                if let cnt, cnt > 0, (option == .all || status == .all || selected) {
+                                if let cnt, cnt > 0, (status == .all || selected) {
                                     Text("\(cnt)")
                                         .font(.caption2.weight(.bold).monospacedDigit())
                                         .foregroundStyle(selected ? .white.opacity(0.92) : C.barAccent)
@@ -224,11 +307,19 @@ struct HistoryListScreen: View {
             HistoryDetailScreen(record: item.data, abnormal: abnormal)
                 .environmentObject(app)
         }
-        .task(id: "\(app.unit)|\(status.rawValue)|\(appliedQuery)|\(app.foregroundRefresh)") {
+        .onAppear {
+            isVisible = true
+            store.prepareFilter(unit: app.unit, abnormal: abnormal, status: status.rawValue, query: appliedQuery)
+        }
+        .onDisappear { isVisible = false }
+        .task(id: "\(app.unit)|\(status.rawValue)|\(appliedQuery)|\(app.foregroundRefresh)|\(isVisible)") {
+            guard isVisible else { return }
             Task { await userDirectory.ensureLoaded() }
+            let fgChanged = lastForegroundRefresh >= 0 && lastForegroundRefresh != app.foregroundRefresh
+            lastForegroundRefresh = app.foregroundRefresh
             let key = "\(app.unit)|\(status.rawValue)|\(appliedQuery)|\(app.foregroundRefresh)"
             if store.hasLoadedCurrent && store.error == nil && store.matches(unit: app.unit, abnormal: abnormal, status: status.rawValue, query: appliedQuery) && lastLoadedKey == key { return }
-            await reload()
+            await reload(force: fgChanged)
             if !Task.isCancelled && store.error == nil && store.matches(unit: app.unit, abnormal: abnormal, status: status.rawValue, query: appliedQuery) {
                 lastLoadedKey = key
             }
@@ -260,10 +351,10 @@ struct HistoryListScreen: View {
     }
 
     private var records: some View {
-        let showInitialLoading = store.loading && !store.hasLoadedCurrent && store.rows.isEmpty
+        let showInitialLoading = (store.loading || !store.hasLoadedCurrent) && store.rows.isEmpty && store.error == nil
         return PullRefreshScrollView(updatedAt: store.updatedAt,
                                      centerShortContent: !showInitialLoading && store.rows.isEmpty,
-                                     refresh: { await reload() }) {
+                                     refresh: { await reload(force: true) }) {
             if showInitialLoading {
                 WorkOrderSkeletonList(topPadding: 10)
             } else if store.rows.isEmpty {
@@ -271,7 +362,7 @@ struct HistoryListScreen: View {
                     text: store.error ?? "暂无历史记录",
                     isError: store.error != nil,
                     actionTitle: store.error != nil ? "重新加载" : nil,
-                    action: store.error != nil ? { Task { await reload() } } : nil
+                    action: store.error != nil ? { Task { await reload(force: true) } } : nil
                 )
             } else {
                 let items = indexedRows
@@ -286,7 +377,7 @@ struct HistoryListScreen: View {
                                 .foregroundColor(C.dangerRed)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Button("重试") {
-                                Task { await reload() }
+                                Task { await reload(force: true) }
                             }
                             .font(.footnote.weight(.semibold))
                             .foregroundColor(C.barAccent)
@@ -323,7 +414,10 @@ struct HistoryListScreen: View {
                         hasMore: store.hasMore,
                         error: store.error,
                         count: items.count,
-                        onLoadMore: { Task { await reload(nextPage: store.error == nil ? true : store.lastFailedWasNextPage) } }
+                        onLoadMore: {
+                            let retryNextPage = store.error == nil ? true : store.lastFailedWasNextPage
+                            Task { await reload(nextPage: retryNextPage, force: !retryNextPage) }
+                        }
                     )
                 }
                 .padding(.vertical, 4)
@@ -332,8 +426,8 @@ struct HistoryListScreen: View {
         .background(C.bg)
     }
 
-    private func reload(nextPage: Bool = false) async {
-        await store.load(unit: app.unit, abnormal: abnormal, status: status.rawValue, query: appliedQuery, nextPage: nextPage)
+    private func reload(nextPage: Bool = false, force: Bool = false) async {
+        await store.load(unit: app.unit, abnormal: abnormal, status: status.rawValue, query: appliedQuery, nextPage: nextPage, force: force)
         userDirectory.learn(from: store.rows)
     }
 
@@ -389,15 +483,11 @@ struct HistoryListScreen: View {
         let finish = WorkOrderIssuerInfo.cleanTimestamp(finishRaw)
         let duration = finish.isEmpty ? "" : WorkOrderIssuerInfo.elapsedDurationText(from: issuer.time, to: finish)
         let plannedDue = WorkOrderIssuerInfo.cleanTimestamp(Net.str(row, "plannedenddt"))
-        let isCompletedOrClosed = rawStatus == "1" || rawStatus == "3" || rawStatus.isEmpty
         let scheduleTag: (text: String, color: Color)? = {
-            guard !plannedDue.isEmpty else { return nil }
-            if isCompletedOrClosed && finish.isEmpty { return nil }
+            guard !plannedDue.isEmpty, !finish.isEmpty else { return nil }
             let ref = WorkOrderIssuerInfo.parseFlexibleDate(finish) ?? Date()
-            guard let diff = WorkOrderIssuerInfo.overdueDays(deadlineRaw: plannedDue, comparedTo: ref) else { return nil }
-            if diff > 0 { return ("逾期 \(diff) 天", C.dangerRed) }
-            if !finish.isEmpty { return ("按期", C.okGreen) }
-            return nil
+            guard let diff = WorkOrderIssuerInfo.overdueDays(deadlineRaw: plannedDue, comparedTo: ref), diff <= 0 else { return nil }
+            return ("按期", C.okGreen)
         }()
         let wayRaw = PlantReadingValue.clean(Net.str(row, "maintenanceWay"))
         let wayName = ["0": "内部处理", "1": "外包处理", "2": "联合处理"][wayRaw] ?? ""

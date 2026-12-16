@@ -1,4 +1,5 @@
 import AudioToolbox
+import CryptoKit
 import Foundation
 import SwiftUI
 import UIKit
@@ -549,8 +550,15 @@ enum DataAnomalyDetector {
         let violatedUpper: Bool
     }
 
+    nonisolated private static let cumulativeFlowTokens = [
+        "累计", "累积", "总累", "总量", "总流量", "总水量",
+        "累计量", "累积量", "日累", "月累", "年累", "上月", "本年", "total"
+    ]
+
     nonisolated private static let excludeTokens = [
-        "累计", "总累", "今日", "昨日", "当日", "本月", "日水量", "月水量", "年水量",
+        "累计", "累积", "总累", "总量", "总流量", "总水量",
+        "累计量", "累积量", "日累", "月累", "年累", "上月", "本年", "total",
+        "今日", "昨日", "当日", "本月", "日水量", "月水量", "年水量",
         "电流", "电压", "频率", "功率", "液位", "开度",
         "温度", "运行", "故障", "状态", "信号", "通讯", "通道", "试剂",
         "余量", "加药", "压力", "压差", "电量", "电度", "能耗"
@@ -561,6 +569,29 @@ enum DataAnomalyDetector {
         "沉淀", "污泥", "回流", "混合液", "mbr", "膜池", "生物池", "反应池",
         "浓缩", "脱水", "配水", "均质"
     ]
+
+    /// 识别累计/累积总量表（如「出水流量累积」「累计出水流量」「日水量」等），绝不纳入瞬时流量超标与同值报警
+    nonisolated static func isCumulativeFlowName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        if cumulativeFlowTokens.contains(where: { lower.contains($0) }) { return true }
+        let periodVolumeTokens = ["日水量", "月水量", "年水量", "今日", "昨日", "当日", "本月"]
+        return periodVolumeTokens.contains(where: { lower.contains($0) })
+    }
+
+    /// 识别纯体积总量单位（如 `m³`、`m3`、`立方米`、`吨`、`t`，不含 `/h`、`/s`、`/min`、`/d` 等瞬时速率分母）
+    nonisolated static func isCumulativeVolumeUnit(_ unitText: String) -> Bool {
+        let cleaned = unitText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "每", with: "/")
+        guard !cleaned.isEmpty else { return false }
+        if cleaned.contains("/") { return false }
+        let pureVolumeUnits: Set<String> = [
+            "m³", "m3", "m^3", "立方", "立方米", "方", "吨", "t", "kt", "万吨", "万m³", "万m3", "l", "升"
+        ]
+        return pureVolumeUnits.contains(cleaned)
+    }
 
     /// 规范化测点名称用于跨页面去重与恢复匹配（去空白、统一「入水→进水」、小写）
     nonisolated static func normalizedPointName(_ name: String) -> String {
@@ -585,8 +616,9 @@ enum DataAnomalyDetector {
         return outflowTokens.contains { lower.contains($0) }
     }
 
-    /// 识别流量/水量测点（乡镇水厂夜间间歇停泵时 0.0 m³/h 属正常工况，默认忽略零流量同值误报）
+    /// 识别瞬时流量测点（严格排除累计/累积流量表；乡镇水厂夜间间歇停泵时 0.0 m³/h 属正常工况，默认忽略零流量同值误报）
     nonisolated static func isFlowPoint(_ name: String) -> Bool {
+        guard !isCumulativeFlowName(name) else { return false }
         let lower = name.lowercased()
         return lower.contains("流量") || lower.contains("水量")
     }
@@ -595,12 +627,13 @@ enum DataAnomalyDetector {
         "总排", "排口", "排放", "尾水", "外排", "总出水", "厂区出水", "净水出水"
     ]
 
-    /// 识别是否属于进出水核心水质/水量在线仪表测点（严格词边界，彻底去除 SS）：
-    /// - 出水：覆盖 COD、氨氮、总磷(TP)、总氮(TN)、pH、出水流量（超标 + 同值全覆盖）
+    /// 识别是否属于进出水核心水质/水量在线仪表测点（严格词边界，彻底去除 SS 与累计流量）：
+    /// - 出水：覆盖 COD、氨氮、总磷(TP)、总氮(TN)、pH、出水瞬时流量（超标 + 同值全覆盖，严格排除累计/累积流量）
     /// - 进水：仅覆盖进水 COD、进水氨氮（只查同值、绝不判超标；进水 pH、进水流量、进水总磷/总氮均不统计）
-    nonisolated static func isInflowOutflowMonitoredPoint(_ name: String) -> Bool {
+    nonisolated static func isInflowOutflowMonitoredPoint(_ name: String, unitText: String = "") -> Bool {
         let norm = name.replacingOccurrences(of: "入水", with: "进水")
         let lower = norm.lowercased()
+        if isCumulativeFlowName(norm) { return false }
         if excludeTokens.contains(where: { lower.contains($0) }) { return false }
         let isExplicitInflow = ["进水", "原水", "进厂", "粗格栅", "细格栅"].contains { lower.contains($0) }
         let isIn = isInflowPoint(norm)
@@ -615,31 +648,40 @@ enum DataAnomalyDetector {
             return false
         }
 
-        // 出水/总排口核心指标（彻底去除 SS / 悬浮物 与中段溶氧）
+        // 出水/总排口核心指标（彻底去除 SS / 悬浮物、累计水量与中段溶氧）
         if lower.contains("cod") || norm.contains("化学需氧量") { return true }
         if norm.contains("氨氮") || lower.contains("nh3") || lower.contains("nh4") { return true }
         if norm.contains("总磷") || SCADALimitPresets.containsASCIIWord("tp", in: lower) { return true }
         if norm.contains("总氮") || SCADALimitPresets.containsASCIIWord("tn", in: lower) { return true }
         if SCADALimitPresets.isPHName(norm) { return true }
-        if isFlowPoint(norm) { return true }
+        if isFlowPoint(norm) {
+            if isCumulativeVolumeUnit(unitText) { return false }
+            return true
+        }
         return false
     }
 
     /// 获取测点应执行的超标判定标准：
+    /// - 累计/累积流量表（名称含累计/累积，或单位为纯体积 m³/吨）绝不判超标；
     /// - 进水数据绝不判超标（进水只记录连续同值，不存在排放超标）；
     /// - 彻底去除 SS / 悬浮物超标判定；
-    /// - 出水流量完全由用户自定义上限控制（未设上限时不报超标）；
+    /// - 出水瞬时流量（m³/h）完全由用户自定义上限控制（未设上限时不报超标）；
     /// - 其余出水测点优先用户自定义警戒线，否则按一级A（COD≤40、氨氮≤5、总磷≤0.5、总氮≤15、pH 6~9）判定。
     nonisolated static func effectiveStandardLimit(
         for pointName: String,
         customLimit: SCADALimitRange?,
-        outflowFlowUpperLimit: Double? = nil
+        outflowFlowUpperLimit: Double? = nil,
+        unitText: String = ""
     ) -> SCADALimitRange? {
         let norm = pointName.replacingOccurrences(of: "入水", with: "进水")
         let lower = norm.lowercased()
+        if isCumulativeFlowName(norm) { return nil }
         if excludeTokens.contains(where: { lower.contains($0) }) { return nil }
         if isInflowPoint(norm) { return nil }
         if !lower.contains("mlss") && (norm.contains("悬浮物") || SCADALimitPresets.containsASCIIWord("ss", in: lower)) {
+            return nil
+        }
+        if isFlowPoint(norm) && isCumulativeVolumeUnit(unitText) {
             return nil
         }
         if let customLimit { return customLimit }
@@ -830,10 +872,14 @@ enum DataAnomalyDetector {
         outflowFlowUpperLimit: Double? = nil
     ) -> [DataAnomalyRecord] {
         guard !samples.isEmpty else { return [] }
+        // 累计/累积流量表（或纯体积 m³/吨 单位的流量表）绝不生成超标/同值异常
+        if isCumulativeFlowName(pointName) || (isFlowPoint(pointName) && isCumulativeVolumeUnit(unitText)) {
+            return []
+        }
         let ptKey = pointID.isEmpty ? normalizedPointName(pointName) : pointID
         var out: [DataAnomalyRecord] = []
 
-        // 1. 同值卡死检测（流量测点夜间停泵 0.0 默认跳过，水质分析仪 0.0 仍判定为断流/4mA 故障）
+        // 1. 同值卡死检测（瞬时流量测点夜间停泵 0.0 默认跳过，水质分析仪 0.0 仍判定为断流/4mA 故障）
         let flatlines = detectFlatlineEpisodes(
             samples: samples,
             minDurationHours: flatlineHours,
@@ -871,8 +917,13 @@ enum DataAnomalyDetector {
             ))
         }
 
-        // 2. 一级A / 自定义警戒线 / 出水流量自定义上限超标检测
-        if let limit = effectiveStandardLimit(for: pointName, customLimit: customLimit, outflowFlowUpperLimit: outflowFlowUpperLimit) {
+        // 2. 一级A / 自定义警戒线 / 出水瞬时流量自定义上限超标检测
+        if let limit = effectiveStandardLimit(
+            for: pointName,
+            customLimit: customLimit,
+            outflowFlowUpperLimit: outflowFlowUpperLimit,
+            unitText: unitText
+        ) {
             let exceeds = detectExceedanceEpisodes(samples: samples, limit: limit)
             for ep in exceeds {
                 let slot = minuteBucket(ep.startedAt)
@@ -1037,8 +1088,12 @@ final class DataAnomalyStore: ObservableObject {
             }
         }
     }
-    /// 当前登录账号可见的厂区范围（nil 表示未限定，例如单元测试实例；切换账号时按新账号厂区隔离显示，但永久磁盘档案绝不删除）
+    /// 当前登录账号可见的厂区范围（生产单例初始化为空集拒绝全部访问，直至账号会话绑定；单元测试隔离实例默认为 nil）
     @Published private(set) var authorizedPlantIDs: Set<String>? = nil
+    /// 当前登录账号是否具备多厂区领导查看权限
+    @Published private(set) var isMultiPlantLeader: Bool = false
+    /// 当前绑定的账号隔离命名空间（`server|userid`），空字符串表示未登录或单元测试 legacy 单文件模式
+    @Published private(set) var activeAccountKey: String = ""
 
     let scanState = DataAnomalyScanState()
     let alertChannel = DataAnomalyAlertChannel()
@@ -1049,11 +1104,19 @@ final class DataAnomalyStore: ObservableObject {
     var lastScanAt: Date? { scanState.lastScanAt }
     var latestAlertEvent: AlertEvent? { alertChannel.latestAlertEvent }
 
-    private let recordsFileURL: URL
-    private let configFileURL: URL
+    private let rootDirectory: URL
+    private let legacyRecordsFileURL: URL
+    private let legacyConfigFileURL: URL
+    private let isIsolatedTestInstance: Bool
     private let limitStore: SCADALimitStore
     private let ioQueue = DispatchQueue(label: "com.patrol.checkin.dataAnomalyArchive", qos: .utility)
     private var isRecordsLoaded = false
+    private var pendingPlantLoads = 0
+    private var loadedFromLegacyConfigInSession = false
+    private var sessionEpoch: UInt64 = 0
+    private var loadedPlantIDsInSession: Set<String> = []
+    private var activePlantFileNamesOnDisk: Set<String> = []
+    private var suppressConfigPersist = false
     private var lastAutoScanByPlant: [String: Date] = [:]
     private var scanInFlight = false
     private var activeScanToken = UUID()
@@ -1067,23 +1130,100 @@ final class DataAnomalyStore: ObservableObject {
     private var hasDeferredPersist = false
     private static let autoScanCooldownSeconds: TimeInterval = 15 * 60
 
-    nonisolated private static func isValidStoredRecord(_ rec: DataAnomalyRecord) -> Bool {
-        if rec.source == .serverAlarm { return false }
-        let lower = rec.pointName.lowercased()
-        if rec.source != .manual
-            && !lower.contains("mlss")
-            && (rec.pointName.contains("悬浮物") || SCADALimitPresets.containsASCIIWord("ss", in: lower)) {
+    nonisolated static func sha256Prefix(_ raw: String, length: Int = 24) -> String {
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return String(digest.map { String(format: "%02x", $0) }.joined().prefix(length))
+    }
+
+    nonisolated static func accountDirectoryURL(root: URL, accountKey: String) -> URL {
+        root.appendingPathComponent("accounts", isDirectory: true)
+            .appendingPathComponent(sha256Prefix(accountKey, length: 24), isDirectory: true)
+    }
+
+    nonisolated static func plantFileName(for plantID: String) -> String {
+        "\(sha256Prefix(plantID, length: 24)).json"
+    }
+
+    /// 返回该测点按规则被排除的原因（返回 nil 表示允许建档）
+    nonisolated static func exclusionReason(
+        kind: DataAnomalyRecord.Kind,
+        source: DataAnomalyRecord.Source,
+        pointName: String,
+        unitText: String,
+        inflowOutflowOnly: Bool = true,
+        hasCustomLimit: Bool = false
+    ) -> String? {
+        if source == .serverAlarm { return "平台普通内部报警不计入超标/同值档案" }
+        let lower = pointName.lowercased()
+        if source != .manual {
+            if DataAnomalyDetector.isCumulativeFlowName(pointName) {
+                return "累计/累积流量表不参与超标统计（仅监测瞬时流量）"
+            }
+            if DataAnomalyDetector.isFlowPoint(pointName) && DataAnomalyDetector.isCumulativeVolumeUnit(unitText) {
+                return "累计水量（\(unitText)）不参与超标统计（仅监测瞬时流量）"
+            }
+            if kind == .exceedance && DataAnomalyDetector.isCumulativeVolumeUnit(unitText) {
+                return "累计体积读数（\(unitText)）不参与超标统计"
+            }
+            if !lower.contains("mlss")
+                && (pointName.contains("悬浮物") || SCADALimitPresets.containsASCIIWord("ss", in: lower)) {
+                return "悬浮物 (SS) 已按规则排除统计"
+            }
+            if kind == .exceedance && DataAnomalyDetector.isInflowPoint(pointName) {
+                return "进水测点不判超标，仅统计进水 COD 与氨氮同值"
+            }
+            if DataAnomalyDetector.isInflowPoint(pointName)
+                && !DataAnomalyDetector.isInflowOutflowMonitoredPoint(pointName, unitText: unitText) {
+                return "进水仅统计进水 COD 与进水氨氮，不包含进水 pH/流量/总磷/总氮"
+            }
+        }
+        if (source == .autoScan || source == .passiveLive)
+            && inflowOutflowOnly
+            && !hasCustomLimit
+            && !DataAnomalyDetector.isInflowOutflowMonitoredPoint(pointName, unitText: unitText) {
+            return "当前已开启「仅检测进出水核心测点」"
+        }
+        return nil
+    }
+
+    nonisolated private static func isValidStoredRecord(
+        _ rec: DataAnomalyRecord,
+        inflowOutflowOnly: Bool,
+        hasCustomLimit: Bool = false
+    ) -> Bool {
+        exclusionReason(
+            kind: rec.kind,
+            source: rec.source,
+            pointName: rec.pointName,
+            unitText: rec.unitText,
+            inflowOutflowOnly: inflowOutflowOnly,
+            hasCustomLimit: hasCustomLimit
+        ) == nil
+    }
+
+    func isRecordAccepted(_ rec: DataAnomalyRecord) -> Bool {
+        if let allowed = authorizedPlantIDs {
+            let pid = rec.plantID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !pid.isEmpty, allowed.contains(pid) else { return false }
+        }
+        let hasCustom = limitStore.limit(forPointID: rec.pointID, name: rec.pointName) != nil
+        return Self.isValidStoredRecord(rec, inflowOutflowOnly: config.inflowOutflowOnly, hasCustomLimit: hasCustom)
+    }
+
+    private func customLimitMatcherSnapshot() -> @Sendable (DataAnomalyRecord) -> Bool {
+        let entries = limitStore.currentNamespaceEntries
+        let pointIDs = Set(entries.compactMap(\.pointID).filter { !$0.isEmpty })
+        let normNames = Set(entries.map { DataAnomalyDetector.normalizedPointName($0.displayName) }.filter { !$0.isEmpty })
+        return { rec in
+            if !rec.pointID.isEmpty, pointIDs.contains(rec.pointID) {
+                return true
+            }
+            let norm = DataAnomalyDetector.normalizedPointName(rec.pointName)
+            if !norm.isEmpty && normNames.contains(norm) {
+                return true
+            }
             return false
         }
-        if rec.kind == .exceedance && rec.source != .manual && DataAnomalyDetector.isInflowPoint(rec.pointName) {
-            return false
-        }
-        // 自动巡检/实时监测不再统计进水 pH、进水流量、进水总磷/总氮或非监测点（进水仅统计 COD 与氨氮）
-        if (rec.source == .autoScan || rec.source == .passiveLive)
-            && !DataAnomalyDetector.isInflowOutflowMonitoredPoint(rec.pointName) {
-            return false
-        }
-        return true
     }
 
     init(directory: URL? = nil, limitStore: SCADALimitStore? = nil) {
@@ -1100,28 +1240,32 @@ final class DataAnomalyStore: ObservableObject {
             dir = appSupport.appendingPathComponent("PatrolDataAnomalyArchive", isDirectory: true)
             loadSync = false
         }
-        self.recordsFileURL = dir.appendingPathComponent("records_v1.json")
-        self.configFileURL = dir.appendingPathComponent("config_v1.json")
-
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-
-        if let cfgData = try? Data(contentsOf: configFileURL),
-           let decodedCfg = try? decoder.decode(DataAnomalyConfig.self, from: cfgData) {
-            self.lastAutoScanByPlant = decodedCfg.lastAutoScanByPlant
-            var cleanCfg = decodedCfg
-            cleanCfg.lastAutoScanByPlant = [:]
-            self.config = cleanCfg
-            self.scanState.lastScanAt = decodedCfg.lastAutoScanByPlant.values.max()
-        } else {
-            self.config = DataAnomalyConfig()
-        }
+        self.rootDirectory = dir
+        self.legacyRecordsFileURL = dir.appendingPathComponent("records_v1.json")
+        self.legacyConfigFileURL = dir.appendingPathComponent("config_v1.json")
+        self.isIsolatedTestInstance = loadSync
 
         if loadSync {
-            if let data = try? Data(contentsOf: recordsFileURL),
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            if let cfgData = try? Data(contentsOf: legacyConfigFileURL),
+               let decodedCfg = try? decoder.decode(DataAnomalyConfig.self, from: cfgData) {
+                self.lastAutoScanByPlant = decodedCfg.lastAutoScanByPlant
+                var cleanCfg = decodedCfg
+                cleanCfg.lastAutoScanByPlant = [:]
+                self.config = cleanCfg
+                self.scanState.lastScanAt = decodedCfg.lastAutoScanByPlant.values.max()
+            } else {
+                self.config = DataAnomalyConfig()
+            }
+            let initOnlyInOut = self.config.inflowOutflowOnly
+            let hasCustomLimitSnapshot = self.customLimitMatcherSnapshot()
+            if let data = try? Data(contentsOf: legacyRecordsFileURL),
                let decoded = try? decoder.decode([DataAnomalyRecord].self, from: data) {
-                // 自动清除旧版抓取的「平台报警」及误判的进水超标记录，仅保留真实出水超标/进出水同值/手工报告
-                let cleaned = decoded.filter(Self.isValidStoredRecord)
+                // 自动清除旧版抓取的「平台报警」及误判的进水/累计流量记录，保留所有合法出水、自定义警戒线及全厂监测记录
+                let cleaned = decoded.filter {
+                    Self.isValidStoredRecord($0, inflowOutflowOnly: initOnlyInOut, hasCustomLimit: hasCustomLimitSnapshot($0))
+                }
                 self.records = cleaned.sorted { $0.startedAt > $1.startedAt }
                 self.isRecordsLoaded = true
                 if cleaned.count != decoded.count {
@@ -1132,35 +1276,11 @@ final class DataAnomalyStore: ObservableObject {
                 self.isRecordsLoaded = true
             }
         } else {
-            // 生产环境冷启动异步读盘，零主线程阻塞；读盘完成前写入暂存内存，读完自动合并落盘并自动清理历史「平台报警」
-            let url = self.recordsFileURL
-            ioQueue.async { [weak self] in
-                let bgDecoder = JSONDecoder()
-                bgDecoder.dateDecodingStrategy = .iso8601
-                let loadResult: (records: [DataAnomalyRecord], purgedLegacyServerAlarms: Bool) = {
-                    guard let data = try? Data(contentsOf: url),
-                          let decoded = try? bgDecoder.decode([DataAnomalyRecord].self, from: data) else {
-                        return ([], false)
-                    }
-                    let cleaned = decoded.filter(Self.isValidStoredRecord)
-                    return (cleaned.sorted { $0.startedAt > $1.startedAt }, cleaned.count != decoded.count)
-                }()
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let early = self.records.filter(Self.isValidStoredRecord)
-                    self.records = loadResult.records
-                    self.isRecordsLoaded = true
-                    if !early.isEmpty {
-                        for rec in early.sorted(by: { $0.startedAt < $1.startedAt }) {
-                            _ = self.upsertReturningRecord(rec, persistImmediately: false)
-                        }
-                        self.persistRecords()
-                    } else if loadResult.purgedLegacyServerAlarms || self.hasDeferredPersist {
-                        self.persistRecords()
-                    }
-                    self.syncLiveActivity()
-                }
-            }
+            // 生产环境严格按「账号 + 厂区」分目录、分文件独立隔离：未绑定账号会话前内存保持空集，绝不读取任何其他账号或厂区的历史档案
+            self.config = DataAnomalyConfig()
+            self.authorizedPlantIDs = []
+            self.records = []
+            self.isRecordsLoaded = false
         }
     }
 
@@ -1169,12 +1289,328 @@ final class DataAnomalyStore: ObservableObject {
         return lastAutoScanByPlant[plantID]
     }
 
-    /// 绑定当前登录账号授权可见厂区集合（隔离不同厂区账号的界面与灵动岛显示，磁盘档案始终永久保留）
+    /// 绑定当前登录账号的独立档案空间与授权厂区集合：
+    /// - 每个账号拥有独立目录 `accounts/<hash(server|userid)>/` 与独立配置；
+    /// - 每个厂区单独保存于 `plants/<hash(plantID)>.json`，普通厂区账号仅加载本厂文件，绝不可见他厂档案；
+    /// - 高权限领导账号自动加载所辖全部厂区文件，可汇总查看全部厂区或按单厂筛选。
+    func bindAccountSession(
+        server: String,
+        userID: String,
+        authorizedPlantIDs plantIDs: Set<String>,
+        isMultiPlantLeader: Bool,
+        loadSynchronously: Bool = false
+    ) {
+        let uid = userID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let srv = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedPlants = Set(plantIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        guard !uid.isEmpty, !cleanedPlants.isEmpty else { return }
+        let nextAccountKey = "\(srv)|\(uid)"
+
+        if activeAccountKey != nextAccountKey {
+            if !activeAccountKey.isEmpty && hasDeferredPersist {
+                persistRecords()
+            }
+            cancelScan()
+            scheduledAutoScanTask?.cancel()
+            scheduledAutoScanTask = nil
+            scheduledAutoScanPlantID = nil
+            liveFlatlineAnchors.removeAll()
+            alertedRecordIDs.removeAll()
+            alertChannel.latestAlertEvent = nil
+            lastAutoScanByPlant.removeAll()
+            scanState.lastScanAt = nil
+
+            sessionEpoch &+= 1
+            let epoch = sessionEpoch
+            activeAccountKey = nextAccountKey
+            authorizedPlantIDs = cleanedPlants
+            self.isMultiPlantLeader = isMultiPlantLeader
+            records = []
+            loadedPlantIDsInSession = []
+            activePlantFileNamesOnDisk = []
+            pendingPlantLoads = 0
+            loadedFromLegacyConfigInSession = false
+            isRecordsLoaded = false
+            hasDeferredPersist = false
+
+            // 读取当前账号独立配置（首次升级时仅从旧配置继承通用规则及属于本账号权限内的流量上限，绝不串入他厂配置）
+            let acctDir = Self.accountDirectoryURL(root: rootDirectory, accountKey: nextAccountKey)
+            let acctConfigURL = acctDir.appendingPathComponent("config_v1.json")
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let loadedCfg: DataAnomalyConfig
+            let loadedScans: [String: Date]
+            if let data = try? Data(contentsOf: acctConfigURL),
+               let decoded = try? decoder.decode(DataAnomalyConfig.self, from: data) {
+                // 保留完整厂区扫描时间戳，避免登录初期 orgUnits 未到达前裁掉领导名下其余厂区的扫描记录
+                loadedScans = decoded.lastAutoScanByPlant
+                var clean = decoded
+                clean.lastAutoScanByPlant = [:]
+                loadedCfg = clean
+            } else if let legacyData = try? Data(contentsOf: legacyConfigFileURL),
+                      let decoded = try? decoder.decode(DataAnomalyConfig.self, from: legacyData) {
+                loadedFromLegacyConfigInSession = true
+                loadedScans = decoded.lastAutoScanByPlant.filter { cleanedPlants.contains($0.key) }
+                var clean = decoded
+                clean.lastAutoScanByPlant = [:]
+                clean.outflowFlowUpperLimitByPlant = decoded.outflowFlowUpperLimitByPlant.filter { cleanedPlants.contains($0.key) }
+                if !isMultiPlantLeader {
+                    clean.outflowFlowUpperLimit = nil
+                }
+                loadedCfg = clean
+            } else {
+                loadedScans = [:]
+                loadedCfg = DataAnomalyConfig()
+            }
+            suppressConfigPersist = true
+            self.config = loadedCfg
+            suppressConfigPersist = false
+            self.lastAutoScanByPlant = loadedScans
+            self.scanState.lastScanAt = loadedScans.filter { cleanedPlants.contains($0.key) }.values.max()
+
+            loadAccountPlantFiles(
+                accountKey: nextAccountKey,
+                plantIDsToLoad: cleanedPlants,
+                epoch: epoch,
+                synchronous: loadSynchronously || isIsolatedTestInstance
+            )
+            return
+        }
+
+        // 同一账号权限树更新（例如登录后 200ms 组织树到达，补全领导下辖全部厂区）
+        let prevAllowed = authorizedPlantIDs ?? []
+        let prevLeader = self.isMultiPlantLeader
+        self.isMultiPlantLeader = isMultiPlantLeader
+        if prevAllowed != cleanedPlants || prevLeader != isMultiPlantLeader {
+            let expandedPlants = cleanedPlants.subtracting(prevAllowed)
+            if loadedFromLegacyConfigInSession && (!expandedPlants.isEmpty || (!prevLeader && isMultiPlantLeader)) {
+                let acctConfigURL = Self.accountDirectoryURL(root: rootDirectory, accountKey: nextAccountKey)
+                    .appendingPathComponent("config_v1.json")
+                if !FileManager.default.fileExists(atPath: acctConfigURL.path),
+                   let legacyData = try? Data(contentsOf: legacyConfigFileURL) {
+                    let decoder = JSONDecoder()
+                    decoder.dateDecodingStrategy = .iso8601
+                    if let decoded = try? decoder.decode(DataAnomalyConfig.self, from: legacyData) {
+                        var mergedCfg = self.config
+                        var cfgChanged = false
+                        for pid in expandedPlants {
+                            if mergedCfg.outflowFlowUpperLimitByPlant[pid] == nil,
+                               let legacyLimit = decoded.outflowFlowUpperLimitByPlant[pid] {
+                                mergedCfg.outflowFlowUpperLimitByPlant[pid] = legacyLimit
+                                cfgChanged = true
+                            }
+                            if self.lastAutoScanByPlant[pid] == nil,
+                               let legacyScan = decoded.lastAutoScanByPlant[pid] {
+                                self.lastAutoScanByPlant[pid] = legacyScan
+                            }
+                        }
+                        if isMultiPlantLeader && mergedCfg.outflowFlowUpperLimit == nil,
+                           let legacyGlobal = decoded.outflowFlowUpperLimit {
+                            mergedCfg.outflowFlowUpperLimit = legacyGlobal
+                            cfgChanged = true
+                        }
+                        if cfgChanged {
+                            suppressConfigPersist = true
+                            self.config = mergedCfg
+                            suppressConfigPersist = false
+                        }
+                    }
+                }
+            }
+            self.scanState.lastScanAt = self.lastAutoScanByPlant.filter { cleanedPlants.contains($0.key) }.values.max()
+        }
+        if prevAllowed != cleanedPlants {
+            authorizedPlantIDs = cleanedPlants
+            let removed = prevAllowed.subtracting(cleanedPlants)
+            if !removed.isEmpty {
+                loadedPlantIDsInSession.subtract(removed)
+                activePlantFileNamesOnDisk.subtract(removed.map(Self.plantFileName(for:)))
+            }
+            let filtered = records.filter { cleanedPlants.contains($0.plantID) }
+            if filtered.count != records.count {
+                records = filtered
+            }
+            let newlyAdded = cleanedPlants.subtracting(loadedPlantIDsInSession)
+            if !newlyAdded.isEmpty {
+                loadAccountPlantFiles(
+                    accountKey: nextAccountKey,
+                    plantIDsToLoad: newlyAdded,
+                    epoch: sessionEpoch,
+                    synchronous: loadSynchronously || isIsolatedTestInstance
+                )
+            } else {
+                syncLiveActivity()
+            }
+        } else if prevLeader != isMultiPlantLeader {
+            syncLiveActivity()
+        }
+    }
+
+    private struct PlantFileLoadResult: Sendable {
+        let records: [DataAnomalyRecord]
+        let existingFiles: Set<String>
+        let cleanedAny: Bool
+    }
+
+    private func applyLoadedPlantFiles(
+        _ result: PlantFileLoadResult,
+        accountKey: String,
+        plantIDsLoaded: Set<String>,
+        epoch: UInt64
+    ) {
+        guard self.sessionEpoch == epoch, self.activeAccountKey == accountKey else { return }
+        self.pendingPlantLoads = max(0, self.pendingPlantLoads - 1)
+        let allowed = self.authorizedPlantIDs ?? []
+        let validLoadedPlants = plantIDsLoaded.intersection(allowed)
+        self.loadedPlantIDsInSession.formUnion(validLoadedPlants)
+        let allowedFileNames = Set(allowed.map(Self.plantFileName(for:)))
+        self.activePlantFileNamesOnDisk.formUnion(result.existingFiles.intersection(allowedFileNames))
+
+        // 保留其他已加载厂区记录 + 合并当前批次磁盘历史与读盘前到达的实时记录（走 upsert 模糊去重避免同一事件重复）
+        let otherPlantRecords = self.records.filter { allowed.contains($0.plantID) && !validLoadedPlants.contains($0.plantID) }
+        let earlyForLoaded = self.records.filter { validLoadedPlants.contains($0.plantID) && self.isRecordAccepted($0) }
+        var base = otherPlantRecords + result.records.filter { validLoadedPlants.contains($0.plantID) }
+        base.sort { $0.startedAt > $1.startedAt }
+        self.records = base
+
+        var mergedEarly = false
+        for rec in earlyForLoaded.sorted(by: { $0.startedAt < $1.startedAt }) {
+            let outcome = self.upsertReturningRecord(rec, persistImmediately: false).outcome
+            if outcome != .unchanged {
+                mergedEarly = true
+            }
+        }
+        if result.cleanedAny || mergedEarly {
+            self.hasDeferredPersist = true
+        }
+        self.isRecordsLoaded = (self.pendingPlantLoads == 0)
+        if self.isRecordsLoaded && self.hasDeferredPersist {
+            self.persistRecords()
+        }
+        self.syncLiveActivity()
+    }
+
+    private func loadAccountPlantFiles(
+        accountKey: String,
+        plantIDsToLoad: Set<String>,
+        epoch: UInt64,
+        synchronous: Bool
+    ) {
+        pendingPlantLoads += 1
+        isRecordsLoaded = false
+        let root = rootDirectory
+        let legacyURL = legacyRecordsFileURL
+        let onlyInOut = config.inflowOutflowOnly
+        let hasCustomLimitSnapshot = customLimitMatcherSnapshot()
+
+        let readWork: @Sendable () -> PlantFileLoadResult = {
+            let fm = FileManager.default
+            let acctDir = Self.accountDirectoryURL(root: root, accountKey: accountKey)
+            let plantsDir = acctDir.appendingPathComponent("plants", isDirectory: true)
+            let migratedURL = acctDir.appendingPathComponent("migrated_plants_v2.json")
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+
+            var migratedPlants: Set<String> = {
+                guard let data = try? Data(contentsOf: migratedURL),
+                      let set = try? JSONDecoder().decode(Set<String>.self, from: data) else {
+                    return []
+                }
+                return set
+            }()
+
+            var perPlant: [String: [DataAnomalyRecord]] = [:]
+            var existingFiles = Set<String>()
+            var cleanedAny = false
+
+            for pid in plantIDsToLoad {
+                let fileName = Self.plantFileName(for: pid)
+                let fileURL = plantsDir.appendingPathComponent(fileName)
+                guard let data = try? Data(contentsOf: fileURL),
+                      let decoded = try? decoder.decode([DataAnomalyRecord].self, from: data) else {
+                    continue
+                }
+                existingFiles.insert(fileName)
+                let cleaned = decoded.filter {
+                    $0.plantID == pid
+                        && Self.isValidStoredRecord($0, inflowOutflowOnly: onlyInOut, hasCustomLimit: hasCustomLimitSnapshot($0))
+                }
+                if cleaned.count != decoded.count {
+                    cleanedAny = true
+                }
+                perPlant[pid] = cleaned
+            }
+
+            // 一次性安全迁移旧版单文件 records_v1.json：严格仅提取属于当前授权厂区的记录写入各自独立厂区文件，绝不串厂
+            let unmigrated = plantIDsToLoad.subtracting(migratedPlants)
+            if !unmigrated.isEmpty {
+                if let legacyData = try? Data(contentsOf: legacyURL),
+                   let legacyDecoded = try? decoder.decode([DataAnomalyRecord].self, from: legacyData) {
+                    var migratedChanged = false
+                    for pid in unmigrated {
+                        let matching = legacyDecoded.filter {
+                            $0.plantID == pid
+                                && Self.isValidStoredRecord($0, inflowOutflowOnly: onlyInOut, hasCustomLimit: hasCustomLimitSnapshot($0))
+                        }
+                        guard !matching.isEmpty else { continue }
+                        var merged = perPlant[pid] ?? []
+                        var seenIDs = Set(merged.map(\.id))
+                        var seenDedup = Set(merged.map(\.dedupKey))
+                        for rec in matching {
+                            if seenIDs.insert(rec.id).inserted && seenDedup.insert(rec.dedupKey).inserted {
+                                merged.append(rec)
+                            }
+                        }
+                        merged.sort { $0.startedAt > $1.startedAt }
+                        perPlant[pid] = Array(merged.prefix(2000))
+                        let fileName = Self.plantFileName(for: pid)
+                        let fileURL = plantsDir.appendingPathComponent(fileName)
+                        if let encoded = try? encoder.encode(perPlant[pid]) {
+                            try? fm.createDirectory(at: plantsDir, withIntermediateDirectories: true)
+                            try? encoded.write(to: fileURL, options: .atomic)
+                            existingFiles.insert(fileName)
+                            migratedChanged = true
+                        }
+                    }
+                    if migratedChanged { cleanedAny = true }
+                }
+                migratedPlants.formUnion(unmigrated)
+                if let mData = try? JSONEncoder().encode(migratedPlants) {
+                    try? fm.createDirectory(at: acctDir, withIntermediateDirectories: true)
+                    try? mData.write(to: migratedURL, options: .atomic)
+                }
+            }
+
+            var allLoaded: [DataAnomalyRecord] = []
+            for list in perPlant.values {
+                allLoaded.append(contentsOf: list)
+            }
+            allLoaded.sort { $0.startedAt > $1.startedAt }
+            return PlantFileLoadResult(records: allLoaded, existingFiles: existingFiles, cleanedAny: cleanedAny)
+        }
+
+        if synchronous {
+            let result = readWork()
+            applyLoadedPlantFiles(result, accountKey: accountKey, plantIDsLoaded: plantIDsToLoad, epoch: epoch)
+        } else {
+            ioQueue.async { [weak self] in
+                let result = readWork()
+                Task { @MainActor [weak self] in
+                    self?.applyLoadedPlantFiles(result, accountKey: accountKey, plantIDsLoaded: plantIDsToLoad, epoch: epoch)
+                }
+            }
+        }
+    }
+
+    /// 绑定当前登录账号授权可见厂区集合（兼容单元测试直接调用；生产代码优先使用 `bindAccountSession`）
     func updateAuthorizedPlants(_ plantIDs: Set<String>) {
         let cleaned = Set(plantIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         guard !cleaned.isEmpty else { return }
         if authorizedPlantIDs != cleaned {
             authorizedPlantIDs = cleaned
+            isMultiPlantLeader = cleaned.count > 1
             syncLiveActivity()
         }
     }
@@ -1388,8 +1824,8 @@ final class DataAnomalyStore: ObservableObject {
         _ incoming: DataAnomalyRecord,
         persistImmediately: Bool = true
     ) -> (outcome: UpsertOutcome, record: DataAnomalyRecord, reordered: Bool) {
-        // 严禁写入「平台报警」日志或进水超标记录，仅保存真实出水超标与进出水同值报告
-        guard Self.isValidStoredRecord(incoming) else { return (.unchanged, incoming, false) }
+        // 严禁写入「平台报警」日志或进水超标/累计流量记录；当关闭「仅检测进出水核心测点」或配置了自定义警戒线时允许保留非核心测点
+        guard isRecordAccepted(incoming) else { return (.unchanged, incoming, false) }
         if let idx = findMatchingRecordIndex(for: incoming) {
             var existing = records[idx]
             let prev = existing
@@ -1499,8 +1935,13 @@ final class DataAnomalyStore: ObservableObject {
 
         records.insert(incoming, at: 0)
         records.sort { $0.startedAt > $1.startedAt }
-        if records.count > 2000 {
-            records = Array(records.prefix(2000))
+        // 按单厂上限 2000 条独立裁剪，避免领导账号多厂汇总时误截断其他厂区历史档案
+        let targetPlantID = incoming.plantID
+        var plantCount = 0
+        records.removeAll { rec in
+            guard rec.plantID == targetPlantID else { return false }
+            plantCount += 1
+            return plantCount > 2000
         }
         if persistImmediately { persistRecords() }
         return (.inserted, incoming, true)
@@ -1542,9 +1983,13 @@ final class DataAnomalyStore: ObservableObject {
         if let wrappedRecovery = recoveredAt {
             records[idx].recoveredAt = wrappedRecovery.map { max(records[idx].startedAt, $0) }
             if let recAt = records[idx].recoveredAt {
-                records[idx].endedAt = max(records[idx].endedAt, recAt)
+                records[idx].endedAt = recAt
                 let dur = max(0, Int((recAt.timeIntervalSince(records[idx].startedAt) / 60.0).rounded()))
                 records[idx].durationMinutes = dur
+            } else if !wasUnrecovered {
+                records[idx].endedAt = records[idx].startedAt
+                records[idx].durationMinutes = 0
+                records[idx].recoveredValue = ""
             }
         }
         if let recoveredValue {
@@ -1568,8 +2013,11 @@ final class DataAnomalyStore: ObservableObject {
         }
     }
 
-    /// 退出账号或会话切换时仅取消在途巡检、清空内存临时锚点并收紧账号视图隔离，永久异常档案文件绝对保留
+    /// 退出账号或会话切换时：先将当前账号延迟修改安全刷盘，再彻底卸载内存档案并清空权限，确保切换至其他厂区账号时零泄漏、各自档案永久保留
     func resetSessionTransientState() {
+        if hasDeferredPersist {
+            persistRecords()
+        }
         cancelScan()
         scheduledAutoScanTask?.cancel()
         scheduledAutoScanTask = nil
@@ -1577,12 +2025,26 @@ final class DataAnomalyStore: ObservableObject {
         liveFlatlineAnchors.removeAll()
         alertedRecordIDs.removeAll()
         alertChannel.latestAlertEvent = nil
-        if self === Self.shared {
+        if self === Self.shared || !activeAccountKey.isEmpty {
+            sessionEpoch &+= 1
+            records = []
+            loadedPlantIDsInSession = []
+            activePlantFileNamesOnDisk = []
+            pendingPlantLoads = 0
+            loadedFromLegacyConfigInSession = false
+            activeAccountKey = ""
             authorizedPlantIDs = []
-            PatrolAlarmLiveActivityManager.shared.sync(ongoingAlarms: [], latestRecovered: nil, enabled: false)
+            isMultiPlantLeader = false
+            isRecordsLoaded = false
+            hasDeferredPersist = false
+            lastAutoScanByPlant.removeAll()
+            scanState.lastScanAt = nil
+            suppressConfigPersist = true
+            config = DataAnomalyConfig()
+            suppressConfigPersist = false
         }
-        if hasDeferredPersist {
-            persistRecords()
+        if self === Self.shared {
+            PatrolAlarmLiveActivityManager.shared.endAllImmediately()
         }
     }
 
@@ -1696,6 +2158,7 @@ final class DataAnomalyStore: ObservableObject {
         playFeedback: Bool = true
     ) {
         guard !plantID.isEmpty, !readings.isEmpty else { return }
+        if let allowed = authorizedPlantIDs, !allowed.contains(plantID) { return }
         let minFlatlineSeconds = Double(max(1, config.flatlineHours)) * 3600.0
         let onlyInOut = config.inflowOutflowOnly
         let skipZeroFlow = config.ignoreZeroFlowFlatline
@@ -1708,13 +2171,12 @@ final class DataAnomalyStore: ObservableObject {
         var latestRecoveredRecord: DataAnomalyRecord? = nil
         var seenPointKeys = Set<String>()
 
-        // 预筛当前厂区未恢复记录索引（O(R) 一次，避免 30s 轮询内 O(R×N) 全表扫描）
+        // 预筛当前厂区所有未恢复记录索引（不限 72h 上限，确保跨多天持续异常也能实时更新峰值并自动盖戳恢复）
         var openExceedIndices: [Int] = []
         var openFlatlineIndices: [Int] = []
         for idx in records.indices {
             let r = records[idx]
-            guard r.source != .manual, r.recoveredAt == nil, r.plantID == plantID,
-                  now.timeIntervalSince(r.startedAt) <= 72 * 3600 else { continue }
+            guard r.source != .manual, r.recoveredAt == nil, r.plantID == plantID else { continue }
             if r.kind == .exceedance {
                 openExceedIndices.append(idx)
             } else if r.kind == .flatline {
@@ -1744,20 +2206,30 @@ final class DataAnomalyStore: ObservableObject {
                 return f
             }
 
+            // 跳过累计/累积水量表（如「出水流量累积」）及纯体积单位（m³/吨）的流量点
+            if DataAnomalyDetector.isCumulativeFlowName(item.name) { continue }
+            let unitForFlowCheck = DataAnomalyDetector.isFlowPoint(item.name) ? resolveUnit() : ""
+            if DataAnomalyDetector.isFlowPoint(item.name) && DataAnomalyDetector.isCumulativeVolumeUnit(unitForFlowCheck) {
+                continue
+            }
+
             // A. 超标实时建档 / 峰值更新 / 恢复盖戳
             let custom = limitStore.limit(forPointID: item.pointID, name: item.name)
             var standard = DataAnomalyDetector.effectiveStandardLimit(
                 for: item.name,
                 customLimit: custom,
-                outflowFlowUpperLimit: flowUpperLimit
+                outflowFlowUpperLimit: flowUpperLimit,
+                unitText: unitForFlowCheck
             )
             if standard == nil && !item.pointID.isEmpty {
                 // 跨页测点名称缺方向前缀（如生产监视裸名「COD」对应首页「出水COD」同 pointID）时仍沿用未恢复记录的判定标准做恢复盖戳
                 if let matchedOpenIdx = openExceedIndices.first(where: { records[$0].pointID == item.pointID }) {
+                    let matchedRecord = records[matchedOpenIdx]
                     standard = DataAnomalyDetector.effectiveStandardLimit(
-                        for: records[matchedOpenIdx].pointName,
+                        for: matchedRecord.pointName,
                         customLimit: custom,
-                        outflowFlowUpperLimit: flowUpperLimit
+                        outflowFlowUpperLimit: flowUpperLimit,
+                        unitText: matchedRecord.unitText.isEmpty ? unitForFlowCheck : matchedRecord.unitText
                     )
                 }
             }
@@ -1770,7 +2242,6 @@ final class DataAnomalyStore: ObservableObject {
                             && samePoint(pointID: item.pointID, pointName: item.name, record: r)
                             && (r.peakNumeric == nil || r.violatedUpper == isUpper)
                             && now.timeIntervalSince(r.startedAt) >= -300
-                            && now.timeIntervalSince(r.startedAt) <= 48 * 3600
                     }) {
                         var existing = records[openIdx]
                         let prev = existing
@@ -1840,12 +2311,12 @@ final class DataAnomalyStore: ObservableObject {
                                 openExceedIndices = records.indices.filter {
                                     let r = records[$0]
                                     return r.kind == .exceedance && r.source != .manual && r.recoveredAt == nil
-                                        && r.plantID == plantID && now.timeIntervalSince(r.startedAt) <= 72 * 3600
+                                        && r.plantID == plantID
                                 }
                                 openFlatlineIndices = records.indices.filter {
                                     let r = records[$0]
                                     return r.kind == .flatline && r.source != .manual && r.recoveredAt == nil
-                                        && r.plantID == plantID && now.timeIntervalSince(r.startedAt) <= 72 * 3600
+                                        && r.plantID == plantID
                                 }
                             }
                         }
@@ -1915,8 +2386,8 @@ final class DataAnomalyStore: ObservableObject {
             }
 
             // B2. 连续监测同值锚点（35 分钟内连续读到同一数值且持续达到 flatlineHours -> 立即记录并报警；进水仅统计 COD 与氨氮）
-            let isExcludedInflow = DataAnomalyDetector.isInflowPoint(item.name) && !DataAnomalyDetector.isInflowOutflowMonitoredPoint(item.name)
-            if !isExcludedInflow && (!onlyInOut || DataAnomalyDetector.isInflowOutflowMonitoredPoint(item.name)) {
+            let isExcludedInflow = DataAnomalyDetector.isInflowPoint(item.name) && !DataAnomalyDetector.isInflowOutflowMonitoredPoint(item.name, unitText: unitForFlowCheck)
+            if !isExcludedInflow && (!onlyInOut || DataAnomalyDetector.isInflowOutflowMonitoredPoint(item.name, unitText: unitForFlowCheck)) {
                 let anchorKey = "\(plantID)|\(ptKey)"
                 let ignoreZero = skipZeroFlow && DataAnomalyDetector.isFlowPoint(item.name) && abs(numeric) <= 1e-4
                 if ignoreZero {
@@ -1966,12 +2437,12 @@ final class DataAnomalyStore: ObservableObject {
                                 openExceedIndices = records.indices.filter {
                                     let r = records[$0]
                                     return r.kind == .exceedance && r.source != .manual && r.recoveredAt == nil
-                                        && r.plantID == plantID && now.timeIntervalSince(r.startedAt) <= 72 * 3600
+                                        && r.plantID == plantID
                                 }
                                 openFlatlineIndices = records.indices.filter {
                                     let r = records[$0]
                                     return r.kind == .flatline && r.source != .manual && r.recoveredAt == nil
-                                        && r.plantID == plantID && now.timeIntervalSince(r.startedAt) <= 72 * 3600
+                                        && r.plantID == plantID
                                 }
                             }
                         }
@@ -2006,7 +2477,7 @@ final class DataAnomalyStore: ObservableObject {
                 hasDeferredPersist = true
             }
             if urgentPersist || latestRecoveredRecord != nil {
-                syncLiveActivity(latestRecovered: latestRecoveredRecord, activePlantID: plantID)
+                syncLiveActivity(latestRecovered: latestRecoveredRecord, activePlantID: nil)
             }
         }
         if !newlyTriggeredOngoing.isEmpty {
@@ -2113,7 +2584,8 @@ final class DataAnomalyStore: ObservableObject {
         if scanState.scanProgressFraction != 0 { scanState.scanProgressFraction = 0 }
     }
 
-    /// 扫描指定厂区进出水历史数据（同值卡死 + 一级A/警戒线超标 + 精确恢复时刻）并可选合并后台近 7 天异常报警
+    /// 扫描指定厂区进出水历史数据（同值卡死 + 一级A/警戒线/瞬时流量上限超标 + 精确恢复时刻）
+    /// 支持通过 `customWindow` 扫描任意区间（如本月异常/整月历史月报）。
     func scanPlant(
         plantID: String,
         plantName: String,
@@ -2121,10 +2593,16 @@ final class DataAnomalyStore: ObservableObject {
         orgUnits: [OrgUnit],
         isAggregate: Bool,
         lookbackHours: Double = 24,
+        customWindow: DateInterval? = nil,
         silentBackground: Bool = false
     ) async -> ScanOutcome {
         if scanInFlight {
-            return ScanOutcome(scannedPoints: 0, insertedCount: 0, updatedCount: 0, alarmImportedCount: 0, errorMessage: nil)
+            if !silentBackground && !scanState.isScanning {
+                // 用户手动发起巡检（如本月巡检）优先抢占正在后台低优执行的静默巡检，避免返回空结果误弹绿条
+                cancelScan()
+            } else {
+                return ScanOutcome(scannedPoints: 0, insertedCount: 0, updatedCount: 0, alarmImportedCount: 0, errorMessage: nil, isCancelled: true)
+            }
         }
         guard !plantID.isEmpty else {
             return ScanOutcome(scannedPoints: 0, insertedCount: 0, updatedCount: 0, alarmImportedCount: 0, errorMessage: "请先选择具体厂区")
@@ -2142,6 +2620,7 @@ final class DataAnomalyStore: ObservableObject {
 
         let safePlantName = plantName == "正在加载…" ? "" : plantName
 
+        let scanEpoch = sessionEpoch
         let task = Task<ScanOutcome, Never> { @MainActor in
             defer {
                 if activeScanToken == token {
@@ -2154,8 +2633,14 @@ final class DataAnomalyStore: ObservableObject {
             }
 
             let now = Date()
-            let clampedHours = min(168, max(6, lookbackHours))
-            let window = DateInterval(start: now.addingTimeInterval(-clampedHours * 3600), end: now)
+            let window: DateInterval = {
+                if let customWindow, customWindow.duration > 0 {
+                    return customWindow
+                }
+                let clampedHours = min(168, max(6, lookbackHours))
+                return DateInterval(start: now.addingTimeInterval(-clampedHours * 3600), end: now)
+            }()
+            let isLongRangeScan = window.duration > 7 * 86_400 + 3600
             let flatlineHours = Double(max(1, config.flatlineHours))
             let onlyInOut = config.inflowOutflowOnly
             let skipZeroFlow = config.ignoreZeroFlowFlatline
@@ -2166,16 +2651,36 @@ final class DataAnomalyStore: ObservableObject {
             var abortedForCamera = false
             var newlyDetectedOngoing: [DataAnomalyRecord] = []
 
-            // 1. 拉取厂区实际进出水实时测点清单（严格基于真实曲线数值判定一级A超标与连续同值，绝不抓取平台报警日志）
+            // 1. 拉取厂区实际进出水实时测点清单（严格按当前账号授权厂区过滤，绝不越权扫描他厂）
+            let allowedPlants = authorizedPlantIDs
             let plantsToScan: [(id: String, name: String)] = {
                 if !isAggregate {
+                    if let allowedPlants, !allowedPlants.contains(plantID) { return [] }
                     return [(plantID, safePlantName)]
                 }
-                // 静默后台巡检不在汇总层级全厂并发拉曲线，仅在用户手动点击「立即巡检」时逐厂巡检
+                // 静默后台巡检不在汇总层级全厂并发拉曲线，仅在用户手动点击「开始巡检」时逐厂巡检
                 if silentBackground { return [] }
-                return orgUnits.filter(\.isPlant).map { ($0.id, $0.name) }
+                let leaf = orgUnits.filter(\.isPlant).map { ($0.id, $0.name) }
+                let filtered = leaf.filter { allowedPlants == nil || allowedPlants?.contains($0.0) == true }
+                if !filtered.isEmpty { return filtered }
+                if !plantID.isEmpty, allowedPlants == nil || allowedPlants?.contains(plantID) == true {
+                    return [(plantID, safePlantName)]
+                }
+                return []
             }()
 
+            if plantsToScan.isEmpty {
+                return ScanOutcome(
+                    scannedPoints: 0,
+                    insertedCount: 0,
+                    updatedCount: 0,
+                    alarmImportedCount: 0,
+                    errorMessage: silentBackground ? nil : "未找到可巡检的授权厂区",
+                    isCancelled: silentBackground
+                )
+            }
+
+            var failedPlantIDs = Set<String>()
             var targetPoints: [(plantID: String, plantName: String, id: String, name: String, unit: String, customLimit: SCADALimitRange?)] = []
             for plant in plantsToScan {
                 if Task.isCancelled || activeScanToken != token { break }
@@ -2194,22 +2699,25 @@ final class DataAnomalyStore: ObservableObject {
                     )
                     var candidates: [HomePlantReadings.Reading] = grouped[.quality] ?? []
                     candidates.append(contentsOf: grouped[.flow] ?? [])
-                    if onlyInOut {
-                        candidates.append(contentsOf: grouped[.instrument] ?? [])
-                    }
+                    candidates.append(contentsOf: grouped[.instrument] ?? [])
                     var seenIDs = Set<String>()
                     for row in candidates where !row.digital && !row.pointId.isEmpty {
                         guard seenIDs.insert(row.pointId).inserted else { continue }
-                        if onlyInOut && !DataAnomalyDetector.isInflowOutflowMonitoredPoint(row.name) { continue }
-                        // 即使关闭「仅检测进出水核心测点」，进水也仅统计 COD 与氨氮（跳过进水 pH、进水流量、进水 TN/TP）
-                        if DataAnomalyDetector.isInflowPoint(row.name) && !DataAnomalyDetector.isInflowOutflowMonitoredPoint(row.name) {
+                        if DataAnomalyDetector.isCumulativeFlowName(row.name) { continue }
+                        let unitStr = PlantReadingValue.splitNumberAndUnit(PlantReadingValue.displayValue(row.value)).unit
+                        if DataAnomalyDetector.isFlowPoint(row.name) && DataAnomalyDetector.isCumulativeVolumeUnit(unitStr) {
                             continue
                         }
-                        let unitStr = PlantReadingValue.splitNumberAndUnit(PlantReadingValue.displayValue(row.value)).unit
+                        if onlyInOut && !DataAnomalyDetector.isInflowOutflowMonitoredPoint(row.name, unitText: unitStr) { continue }
+                        // 即使关闭「仅检测进出水核心测点」，进水也仅统计 COD 与氨氮（跳过进水 pH、进水流量、进水 TN/TP）
+                        if DataAnomalyDetector.isInflowPoint(row.name) && !DataAnomalyDetector.isInflowOutflowMonitoredPoint(row.name, unitText: unitStr) {
+                            continue
+                        }
                         let custom = limitStore.limit(forPointID: row.pointId, name: row.name)
                         targetPoints.append((plant.id, plant.name, row.pointId, row.name, unitStr, custom))
                     }
                 } catch {
+                    failedPlantIDs.insert(plant.id)
                     if !(error is CancellationError) && firstError == nil {
                         firstError = error.localizedDescription
                     }
@@ -2223,13 +2731,13 @@ final class DataAnomalyStore: ObservableObject {
                 return ScanOutcome(scannedPoints: 0, insertedCount: 0, updatedCount: 0, alarmImportedCount: 0, errorMessage: nil, isCancelled: true)
             }
 
-            // 2. 并发拉取各测点历史曲线并在子任务后台线程完成实际数值超标与同值识别（静默后台限单路轻节奏，零前台抢占）
+            // 2. 并发拉取各测点历史曲线并在子任务后台线程完成实际数值超标与同值识别（整月分段巡检自动限并发保护慢接口）
             let defaultBizID = Net.shared.bizid
             let totalWork = max(1, targetPoints.count)
             var completedWork = 0
 
             if !targetPoints.isEmpty {
-                let concurrency = min(silentBackground ? 1 : 4, targetPoints.count)
+                let concurrency = min(silentBackground ? 1 : (isLongRangeScan ? 2 : 4), targetPoints.count)
                 var nextIdx = 0
 
                 await withTaskGroup(of: (Int, String, Result<[DataAnomalyRecord], Error>).self) { group in
@@ -2304,18 +2812,21 @@ final class DataAnomalyStore: ObservableObject {
                         switch res {
                         case .success(let detected):
                             scannedCount += 1
-                            // 按时间正序写入，确保早晚独立事件不互相错配
+                            // 按时间正序写入，确保早晚独立事件不互相错配；仅近期（24h 内）未恢复事件触发即时报警
                             for rec in detected.reversed() {
                                 let res = upsertReturningRecord(rec, persistImmediately: false)
+                                let isRecentOngoing = res.record.isEffectiveReport
+                                    && !res.record.isRecovered
+                                    && now.timeIntervalSince(res.record.endedAt) <= 24 * 3600
                                 switch res.outcome {
                                 case .inserted:
                                     inserted += 1
-                                    if res.record.isEffectiveReport && !res.record.isRecovered {
+                                    if isRecentOngoing {
                                         newlyDetectedOngoing.append(res.record)
                                     }
                                 case .updated:
                                     updated += 1
-                                    if res.record.isEffectiveReport && !res.record.isRecovered {
+                                    if isRecentOngoing {
                                         newlyDetectedOngoing.append(res.record)
                                     }
                                 case .unchanged: break
@@ -2331,18 +2842,23 @@ final class DataAnomalyStore: ObservableObject {
                 }
             }
 
-            if inserted > 0 || updated > 0 {
+            if (inserted > 0 || updated > 0) && sessionEpoch == scanEpoch {
                 persistRecords()
             }
-            if !newlyDetectedOngoing.isEmpty && !Task.isCancelled && activeScanToken == token {
+            if !newlyDetectedOngoing.isEmpty && !Task.isCancelled && activeScanToken == token && sessionEpoch == scanEpoch {
                 triggerOngoingAlarmIfNeeded(newlyDetectedOngoing, now: Date())
             }
-            if !abortedForCamera && !Task.isCancelled && activeScanToken == token {
-                syncLiveActivity(activePlantID: isAggregate ? nil : plantID)
+            if !abortedForCamera && !Task.isCancelled && activeScanToken == token && sessionEpoch == scanEpoch {
+                syncLiveActivity(activePlantID: nil)
                 if scannedCount > 0 || firstError == nil {
                     let finishedAt = Date()
                     scanState.lastScanAt = finishedAt
-                    lastAutoScanByPlant[plantID] = finishedAt
+                    for plant in plantsToScan where !failedPlantIDs.contains(plant.id) {
+                        lastAutoScanByPlant[plant.id] = finishedAt
+                    }
+                    if !isAggregate && !failedPlantIDs.contains(plantID) {
+                        lastAutoScanByPlant[plantID] = finishedAt
+                    }
                     // 清理 30 天以上的旧厂区扫描时间戳
                     if lastAutoScanByPlant.count > 30 {
                         lastAutoScanByPlant = lastAutoScanByPlant.filter {
@@ -2429,7 +2945,53 @@ final class DataAnomalyStore: ObservableObject {
             }
             return r
         }
-        let url = recordsFileURL
+
+        if !activeAccountKey.isEmpty {
+            let acctKey = activeAccountKey
+            let root = rootDirectory
+            var grouped: [String: [DataAnomalyRecord]] = [:]
+            for rec in snapshot {
+                let pid = rec.plantID.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !pid.isEmpty else { continue }
+                if let allowed = authorizedPlantIDs, !allowed.contains(pid) { continue }
+                let fileName = Self.plantFileName(for: pid)
+                grouped[fileName, default: []].append(rec)
+            }
+            for (fileName, list) in grouped where list.count > 2000 {
+                grouped[fileName] = Array(list.prefix(2000))
+            }
+            let currentFiles = Set(grouped.keys)
+            let deletableFiles: Set<String> = {
+                guard let allowed = authorizedPlantIDs else { return activePlantFileNamesOnDisk }
+                return Set(allowed.intersection(loadedPlantIDsInSession).map(Self.plantFileName(for:)))
+            }()
+            let removedFiles = activePlantFileNamesOnDisk.intersection(deletableFiles).subtracting(currentFiles)
+            activePlantFileNamesOnDisk.subtract(removedFiles)
+            activePlantFileNamesOnDisk.formUnion(currentFiles)
+            let groupedCopy = grouped
+            ioQueue.async {
+                let fm = FileManager.default
+                let plantsDir = Self.accountDirectoryURL(root: root, accountKey: acctKey)
+                    .appendingPathComponent("plants", isDirectory: true)
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                if !groupedCopy.isEmpty {
+                    try? fm.createDirectory(at: plantsDir, withIntermediateDirectories: true)
+                }
+                for (fileName, list) in groupedCopy {
+                    guard let data = try? encoder.encode(list) else { continue }
+                    let fileURL = plantsDir.appendingPathComponent(fileName)
+                    try? data.write(to: fileURL, options: .atomic)
+                }
+                for doomed in removedFiles {
+                    try? fm.removeItem(at: plantsDir.appendingPathComponent(doomed))
+                }
+            }
+            return
+        }
+
+        guard isIsolatedTestInstance else { return }
+        let url = legacyRecordsFileURL
         ioQueue.async {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
@@ -2448,9 +3010,18 @@ final class DataAnomalyStore: ObservableObject {
     }
 
     private func persistConfig() {
+        guard !suppressConfigPersist else { return }
         var snapshot = config
         snapshot.lastAutoScanByPlant = lastAutoScanByPlant
-        let url = configFileURL
+        let url: URL
+        if !activeAccountKey.isEmpty {
+            url = Self.accountDirectoryURL(root: rootDirectory, accountKey: activeAccountKey)
+                .appendingPathComponent("config_v1.json")
+        } else if isIsolatedTestInstance {
+            url = legacyConfigFileURL
+        } else {
+            return
+        }
         ioQueue.async {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
@@ -2462,6 +3033,92 @@ final class DataAnomalyStore: ObservableObject {
     }
 }
 
+// MARK: - 数据异常巡检时段（支持近24小时 / 近72小时 / 近7天 / 本月整月）
+
+enum DataAnomalyScanRange: String, CaseIterable, Identifiable {
+    case hours24 = "24h"
+    case hours72 = "72h"
+    case days7 = "7d"
+    case selectedMonth = "month"
+
+    var id: String { rawValue }
+
+    func chipTitle(selectedMonthKey: String, currentMonthKey: String) -> String {
+        switch self {
+        case .hours24: return "近24小时"
+        case .hours72: return "近72小时"
+        case .days7: return "近7天"
+        case .selectedMonth:
+            if selectedMonthKey == currentMonthKey { return "本月异常" }
+            let parts = selectedMonthKey.split(separator: "-")
+            if parts.count == 2, let m = Int(parts[1]) { return "\(m)月整月" }
+            return "本月异常"
+        }
+    }
+
+    func actionButtonTitle(selectedMonthKey: String, currentMonthKey: String) -> String {
+        switch self {
+        case .selectedMonth:
+            if selectedMonthKey == currentMonthKey { return "巡检本月" }
+            let parts = selectedMonthKey.split(separator: "-")
+            if parts.count == 2, let m = Int(parts[1]) { return "巡检\(m)月" }
+            return "巡检本月"
+        case .hours24, .hours72, .days7:
+            return "开始巡检"
+        }
+    }
+
+    func resultLabel(selectedMonthKey: String, currentMonthKey: String) -> String {
+        switch self {
+        case .hours24: return "近 24 小时"
+        case .hours72: return "近 72 小时"
+        case .days7: return "近 7 天"
+        case .selectedMonth:
+            return selectedMonthKey == currentMonthKey
+                ? "本月"
+                : DataAnomalyRecord.monthTitle(for: selectedMonthKey)
+        }
+    }
+
+    func makeWindow(selectedMonthKey: String, now: Date = Date()) -> DateInterval {
+        switch self {
+        case .hours24:
+            return DateInterval(start: now.addingTimeInterval(-24 * 3600), end: now)
+        case .hours72:
+            return DateInterval(start: now.addingTimeInterval(-72 * 3600), end: now)
+        case .days7:
+            return DateInterval(start: now.addingTimeInterval(-168 * 3600), end: now)
+        case .selectedMonth:
+            return Self.monthWindow(forMonthKey: selectedMonthKey, now: now)
+        }
+    }
+
+    static func monthWindow(forMonthKey monthKey: String, now: Date = Date()) -> DateInterval {
+        let cal = DateRangeBar.calendar
+        let parts = monthKey.split(separator: "-")
+        if parts.count == 2, let y = Int(parts[0]), let m = Int(parts[1]) {
+            var comps = DateComponents()
+            comps.year = y
+            comps.month = m
+            comps.day = 1
+            comps.hour = 0
+            comps.minute = 0
+            comps.second = 0
+            if let startOfMonth = cal.date(from: comps),
+               let nextMonth = cal.date(byAdding: .month, value: 1, to: startOfMonth) {
+                let monthEnd = nextMonth.addingTimeInterval(-1)
+                let clampedEnd = min(now, monthEnd)
+                if clampedEnd > startOfMonth {
+                    return DateInterval(start: startOfMonth, end: clampedEnd)
+                }
+                return DateInterval(start: startOfMonth, end: startOfMonth.addingTimeInterval(3600))
+            }
+        }
+        let startOfCurrent = cal.date(from: cal.dateComponents([.year, .month], from: now)) ?? now.addingTimeInterval(-24 * 3600)
+        return DateInterval(start: startOfCurrent, end: max(startOfCurrent.addingTimeInterval(3600), now))
+    }
+}
+
 // MARK: - 数据异常检测与月度报告主界面
 
 struct DataAnomalyScreen: View {
@@ -2469,12 +3126,16 @@ struct DataAnomalyScreen: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var store = DataAnomalyStore.shared
 
+    @Namespace private var sheetTransitionNS
     @State private var selectedMonthKey: String = DataAnomalyRecord.monthKey(for: Date())
     @State private var plantFilterID: String = "" // "" = 全部厂区
     @State private var filterTag: FilterTag = .all
+    @State private var selectedScanRange: DataAnomalyScanRange = .hours72
     @State private var activeSheet: ActiveSheet?
+    @State private var pendingEditAction: (() -> Void)?
     @State private var pendingDelete: DataAnomalyRecord?
     @State private var selectedPointHistory: HistoryTarget?
 
@@ -2518,16 +3179,44 @@ struct DataAnomalyScreen: View {
         let interval: DateInterval
     }
 
+    private var canViewMultiplePlants: Bool {
+        app.isMultiPlantLeader || store.isMultiPlantLeader || plantFilterOptions.count > 1
+    }
+
+    private var singleAuthorizedPlantID: String? {
+        if let firstPlant = app.plants.first(where: { !$0.id.isEmpty })?.id {
+            return firstPlant
+        }
+        if !app.isAggregateUnit && !app.unit.isEmpty {
+            return app.unit
+        }
+        if let onlyAuthorized = store.authorizedPlantIDs?.first, !onlyAuthorized.isEmpty {
+            return onlyAuthorized
+        }
+        return app.unit.isEmpty ? nil : app.unit
+    }
+
     private var effectivePlantFilter: String? {
-        plantFilterID.isEmpty ? nil : plantFilterID
+        if !canViewMultiplePlants {
+            return singleAuthorizedPlantID
+        }
+        if plantFilterID.isEmpty { return nil }
+        if plantFilterOptions.contains(where: { $0.id == plantFilterID }) {
+            return plantFilterID
+        }
+        return nil
     }
 
     private var activePlantFilterLabel: String {
-        if plantFilterID.isEmpty { return "全部厂区" }
-        if let org = app.orgUnits.first(where: { $0.id == plantFilterID }) { return org.name }
-        if let saved = store.availablePlants.first(where: { $0.id == plantFilterID }) { return saved.name }
-        if app.unit == plantFilterID && app.unitName != "正在加载…" { return app.unitName }
-        return "当前厂区"
+        if canViewMultiplePlants && effectivePlantFilter == nil { return "全部厂区" }
+        let targetID = effectivePlantFilter ?? singleAuthorizedPlantID ?? ""
+        if !targetID.isEmpty {
+            if let org = app.orgUnits.first(where: { $0.id == targetID }), !org.name.isEmpty { return org.name }
+            if let p = app.plants.first(where: { $0.id == targetID }), !p.name.isEmpty { return p.name }
+            if let saved = store.availablePlants.first(where: { $0.id == targetID }), !saved.name.isEmpty { return saved.name }
+            if app.unit == targetID && app.unitName != "正在加载…" && !app.unitName.isEmpty { return app.unitName }
+        }
+        return "本厂"
     }
 
     private var monthRecords: [DataAnomalyRecord] {
@@ -2578,10 +3267,13 @@ struct DataAnomalyScreen: View {
                             Haptics.selection()
                             activeSheet = .addManual
                         }
+                        .adaptiveZoomTransitionSource(id: "anomaly-add", in: sheetTransitionNS)
+
                         HeaderGlassCircleButton(systemName: "slider.horizontal.3", accessibilityLabel: "检测规则设置", fontSize: 14, hitWidth: 40) {
                             Haptics.selection()
                             activeSheet = .settings
                         }
+                        .adaptiveZoomTransitionSource(id: "anomaly-settings", in: sheetTransitionNS)
                     }
                 ),
                 back: {
@@ -2600,15 +3292,21 @@ struct DataAnomalyScreen: View {
                     // 2. 月度异常报告统计总卡
                     monthlySummaryCard(summary: summary)
 
-                    // 3. 自动记录状态与一键巡检条（独立观察 scanState，避免巡检进度更新触发整表重绘）
+                    // 3. 自动记录状态与多时段一键巡检条（独立观察 scanState，支持 24h / 72h / 7天 / 本月整月巡检）
                     DataAnomalyScanControlCard(
                         store: store,
                         scanTargetID: effectivePlantFilter ?? app.unit,
                         scanTargetName: {
-                            let rawName = effectivePlantFilter != nil ? activePlantFilterLabel : app.unitName
-                            return (rawName.isEmpty || rawName == "正在加载…") ? "当前厂区" : rawName
+                            if canViewMultiplePlants && effectivePlantFilter == nil {
+                                return plantFilterOptions.count > 1 ? "全部厂区（\(plantFilterOptions.count) 厂）" : "全部厂区"
+                            }
+                            let rawName = activePlantFilterLabel
+                            return (rawName.isEmpty || rawName == "正在加载…") ? "本厂" : rawName
                         }(),
-                        onRunScan: { Task { await runScan() } }
+                        selectedMonthKey: selectedMonthKey,
+                        currentMonthKey: store.currentMonthKey,
+                        selectedRange: $selectedScanRange,
+                        onRunScan: { Task { await runScan(range: selectedScanRange) } }
                     )
 
                     // 4. 类型/恢复状态快筛胶囊
@@ -2619,10 +3317,10 @@ struct DataAnomalyScreen: View {
                         EmptyHint(
                             text: emptyHintText,
                             systemImage: filterTag == .excluded || filterTag == .ongoing ? "checkmark.circle" : "waveform.path.ecg",
-                            actionTitle: filterTag == .all && !app.unit.isEmpty ? "立即巡检一次" : nil,
+                            actionTitle: filterTag == .all && !app.unit.isEmpty ? "巡检\(selectedScanRange.chipTitle(selectedMonthKey: selectedMonthKey, currentMonthKey: store.currentMonthKey))" : nil,
                             action: filterTag == .all && !app.unit.isEmpty ? {
                                 guard !store.scanState.isScanning else { return }
-                                Task { await runScan() }
+                                Task { await runScan(range: selectedScanRange) }
                             } : nil
                         )
                         .frame(maxWidth: .infinity)
@@ -2632,15 +3330,24 @@ struct DataAnomalyScreen: View {
                         LazyVStack(spacing: 10) {
                             ForEach(displayed) { record in
                                 recordCard(record)
+                                    .adaptiveZoomTransitionSource(id: "anomaly-edit-\(record.id)", in: sheetTransitionNS)
+                                    .transition(.asymmetric(
+                                        insertion: .opacity.combined(with: .scale(scale: 0.97, anchor: .top)),
+                                        removal: .opacity
+                                    ))
                             }
                         }
+                        .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: filterTag)
+                        .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: selectedMonthKey)
                     }
 
                     // 永久存档说明脚注
                     HStack(spacing: 5) {
                         Image(systemName: "lock.fill")
                             .font(.caption2)
-                        Text("异常与恢复时间由后台自动记录并永久保存，退出/切换账号或清理缓存均不丢失；漏记也可在历史曲线一键导入。")
+                        Text(canViewMultiplePlants
+                             ? "各账号与厂区独立分档永久保存（高权限账号可汇总查看所辖全部厂区）；退出/切换账号或清理缓存均不丢失。"
+                             : "按当前账号与本厂独立永久保存（他厂账号完全隔离不可见）；退出/切换账号或清理缓存均不丢失。")
                             .font(.caption2)
                     }
                     .foregroundStyle(C.sub)
@@ -2655,6 +3362,10 @@ struct DataAnomalyScreen: View {
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .onAppear {
+            app.syncAuthorizedAnomalyPlants()
+            if app.orgUnits.isEmpty && app.plants.isEmpty {
+                Task { await app.loadPlants() }
+            }
             if !app.unit.isEmpty && (!app.orgUnits.isEmpty || !app.plants.isEmpty) {
                 store.scheduleAutoScanIfNeeded(
                     plantID: app.unit,
@@ -2676,22 +3387,41 @@ struct DataAnomalyScreen: View {
             )
             .environmentObject(app)
         }
-        .sheet(item: $activeSheet) { sheet in
+        .sheet(item: $activeSheet, onDismiss: {
+            if let deferred = pendingEditAction {
+                pendingEditAction = nil
+                deferred()
+            }
+        }) { sheet in
             switch sheet {
             case .addManual:
                 AddManualAnomalySheet(
-                    defaultPlantID: app.isAggregateUnit ? (app.plants.first?.id ?? "") : app.unit,
-                    defaultPlantName: app.isAggregateUnit ? (app.plants.first?.name ?? "") : (app.unitName == "正在加载…" ? "" : app.unitName),
+                    defaultPlantID: effectivePlantFilter ?? singleAuthorizedPlantID ?? (app.isAggregateUnit ? (app.plants.first?.id ?? "") : app.unit),
+                    defaultPlantName: {
+                        if let pid = effectivePlantFilter ?? singleAuthorizedPlantID,
+                           let hit = plantFilterOptions.first(where: { $0.id == pid })?.name, !hit.isEmpty {
+                            return hit
+                        }
+                        return app.isAggregateUnit ? (app.plants.first?.name ?? "") : (app.unitName == "正在加载…" ? "" : app.unitName)
+                    }(),
                     plantOptions: plantFilterOptions,
                     operatorName: app.currentUserName
                 )
                 .environmentObject(app)
+                .adaptiveZoomSheetTransition(sourceID: "anomaly-add", in: sheetTransitionNS)
             case .settings:
-                let settingsPlantID = effectivePlantFilter ?? (app.isAggregateUnit ? "" : app.unit)
+                let settingsPlantID: String = {
+                    if !canViewMultiplePlants {
+                        return effectivePlantFilter ?? singleAuthorizedPlantID ?? app.unit
+                    }
+                    return effectivePlantFilter ?? ""
+                }()
                 let settingsPlantName: String = {
+                    if !canViewMultiplePlants {
+                        return activePlantFilterLabel
+                    }
                     if effectivePlantFilter != nil { return activePlantFilterLabel }
-                    if app.isAggregateUnit { return "全部厂区" }
-                    return (app.unitName.isEmpty || app.unitName == "正在加载…") ? "当前厂区" : app.unitName
+                    return "全部厂区"
                 }()
                 DataAnomalySettingsSheet(
                     store: store,
@@ -2699,22 +3429,28 @@ struct DataAnomalyScreen: View {
                     plantName: settingsPlantName
                 )
                 .environmentObject(app)
+                .adaptiveZoomSheetTransition(sourceID: "anomaly-settings", in: sheetTransitionNS)
             case .edit(let record):
                 EditDataAnomalySheet(record: record) { status, reason, recoveredAt, recoveredValue in
-                    store.updateRecord(
-                        id: record.id,
-                        status: status,
-                        reason: reason,
-                        recoveredAt: .some(recoveredAt),
-                        recoveredValue: recoveredValue
-                    )
-                    Haptics.success()
-                    app.show("异常报告已更新")
+                    pendingEditAction = {
+                        store.updateRecord(
+                            id: record.id,
+                            status: status,
+                            reason: reason,
+                            recoveredAt: .some(recoveredAt),
+                            recoveredValue: recoveredValue
+                        )
+                        Haptics.success()
+                        app.show("异常报告已更新")
+                    }
                 } onDelete: {
-                    store.deleteRecord(id: record.id)
-                    Haptics.light()
-                    app.show("已删除该份异常报告")
+                    pendingEditAction = {
+                        store.deleteRecord(id: record.id)
+                        Haptics.light()
+                        app.show("已删除该份异常报告")
+                    }
                 }
+                .adaptiveZoomSheetTransition(sourceID: "anomaly-edit-\(record.id)", in: sheetTransitionNS)
             case .share(let text):
                 AnomalyShareSheet(items: [text])
             }
@@ -2771,7 +3507,13 @@ struct DataAnomalyScreen: View {
                 ForEach(store.availableMonthKeys, id: \.self) { mk in
                     Button {
                         Haptics.selection()
-                        selectedMonthKey = mk
+                        if reduceMotion {
+                            selectedMonthKey = mk
+                        } else {
+                            withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                selectedMonthKey = mk
+                            }
+                        }
                     } label: {
                         let c = store.effectiveCount(forMonth: mk, plantID: effectivePlantFilter)
                         let text = "\(DataAnomalyRecord.monthTitle(for: mk))（\(c) 份）"
@@ -2808,51 +3550,82 @@ struct DataAnomalyScreen: View {
         .padding(.horizontal, 2)
         .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
 
-        let plantMenu = Menu {
-            Button {
-                Haptics.selection()
-                plantFilterID = ""
-            } label: {
-                if plantFilterID.isEmpty { Label("全部厂区", systemImage: "checkmark") }
-                else { Text("全部厂区") }
-            }
-            ForEach(plantFilterOptions, id: \.id) { opt in
-                Button {
-                    Haptics.selection()
-                    plantFilterID = opt.id
+        let plantControl = Group {
+            if canViewMultiplePlants {
+                Menu {
+                    Button {
+                        Haptics.selection()
+                        if reduceMotion {
+                            plantFilterID = ""
+                        } else {
+                            withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                plantFilterID = ""
+                            }
+                        }
+                    } label: {
+                        let allTitle = plantFilterOptions.count > 1 ? "全部厂区（\(plantFilterOptions.count) 厂）" : "全部厂区"
+                        if effectivePlantFilter == nil { Label(allTitle, systemImage: "checkmark") }
+                        else { Text(allTitle) }
+                    }
+                    ForEach(plantFilterOptions, id: \.id) { opt in
+                        Button {
+                            Haptics.selection()
+                            if reduceMotion {
+                                plantFilterID = opt.id
+                            } else {
+                                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                    plantFilterID = opt.id
+                                }
+                            }
+                        } label: {
+                            if effectivePlantFilter == opt.id { Label(opt.name, systemImage: "checkmark") }
+                            else { Text(opt.name) }
+                        }
+                    }
                 } label: {
-                    if plantFilterID == opt.id { Label(opt.name, systemImage: "checkmark") }
-                    else { Text(opt.name) }
+                    HStack(spacing: 4) {
+                        Image(systemName: "building.2")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(activePlantFilterLabel)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(C.barAccent)
+                    .padding(.horizontal, 11)
+                    .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : 138, minHeight: 44)
+                    .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+                    .contentShape(Capsule())
                 }
+            } else {
+                // 普通单厂账号仅展示本厂标识，不提供「全部厂区」切换项，明确本厂独立存档边界
+                HStack(spacing: 4) {
+                    Image(systemName: "building")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(activePlantFilterLabel)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(C.sub)
+                .padding(.horizontal, 11)
+                .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : 138, minHeight: 44)
+                .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+                .accessibilityLabel("当前厂区：\(activePlantFilterLabel)")
             }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "building.2")
-                    .font(.system(size: 11, weight: .semibold))
-                Text(activePlantFilterLabel)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-            }
-            .foregroundStyle(C.barAccent)
-            .padding(.horizontal, 11)
-            .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : 132, minHeight: 44)
-            .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
-            .contentShape(Capsule())
         }
 
         return Group {
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: 8) {
                     monthStepper
-                    plantMenu
+                    plantControl
                 }
             } else {
                 HStack(spacing: 8) {
                     monthStepper
                     Spacer(minLength: 4)
-                    plantMenu
+                    plantControl
                 }
             }
         }
@@ -2869,19 +3642,33 @@ struct DataAnomalyScreen: View {
               let next = DateRangeBar.calendar.date(byAdding: .month, value: delta, to: base) else { return }
         let nextKey = DataAnomalyRecord.monthKey(for: next)
         if nextKey <= store.currentMonthKey {
-            selectedMonthKey = nextKey
+            if reduceMotion {
+                selectedMonthKey = nextKey
+            } else {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                    selectedMonthKey = nextKey
+                }
+            }
         }
     }
 
-    // MARK: - 2. 月度统计总卡（375pt 窄屏防换行溢出版式）
+    // MARK: - 2. 月度统计总卡（清爽视觉层次 + 异常占比条 + 375pt 窄屏防溢出版式）
 
     private func monthlySummaryCard(summary: DataAnomalyStore.MonthlySummary) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 8) {
-                Text("\(DataAnomalyRecord.monthTitle(for: selectedMonthKey)) 异常报告统计")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(C.sub)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(DataAnomalyRecord.monthTitle(for: selectedMonthKey)) 异常月报")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(C.text)
+                        .lineLimit(1)
+                    if effectivePlantFilter != nil {
+                        Text(activePlantFilterLabel)
+                            .font(.caption2)
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
+                }
                 Spacer(minLength: 4)
                 HStack(spacing: 6) {
                     Menu {
@@ -2961,8 +3748,10 @@ struct DataAnomalyScreen: View {
 
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("\(summary.effectiveTotal)")
-                    .font(.system(size: 30, weight: .bold, design: .rounded).monospacedDigit())
+                    .font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit())
                     .foregroundStyle(summary.effectiveTotal > 0 ? C.text : C.sub)
+                    .adaptiveNumericTransition()
+                    .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.84), value: summary.effectiveTotal)
                 Text("份有效报告")
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(C.sub)
@@ -2974,27 +3763,43 @@ struct DataAnomalyScreen: View {
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
                         .background(C.dangerRedSolid, in: Capsule())
+                } else if summary.effectiveTotal > 0 {
+                    Text("全部已恢复")
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(C.okGreen)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(C.okGreen.opacity(colorScheme == .dark ? 0.20 : 0.12), in: Capsule())
                 }
                 Spacer(minLength: 0)
+            }
+
+            if summary.effectiveTotal > 0 {
+                summaryCompositionBar(summary: summary)
             }
 
             let tiles = Group {
                 summaryMetricTile(
                     title: "数据超标",
                     value: "\(summary.exceedanceCount) 份",
+                    dotColor: C.dangerRed,
                     accent: summary.exceedanceCount > 0 ? C.dangerRed : C.sub
                 )
                 summaryMetricTile(
                     title: "数据同值",
                     value: "\(summary.flatlineCount) 份",
+                    dotColor: C.warnOrange,
                     accent: summary.flatlineCount > 0 ? C.warnOrange : C.sub
                 )
                 summaryMetricTile(
                     title: "已确认 / 待核实",
                     value: "\(summary.confirmedCount) / \(summary.pendingCount)",
+                    dotColor: C.barAccent,
                     accent: C.barAccent
                 )
             }
@@ -3004,21 +3809,55 @@ struct DataAnomalyScreen: View {
                 HStack(spacing: 8) { tiles }
             }
 
+            if canViewMultiplePlants && effectivePlantFilter == nil && summary.plantBreakdown.count > 1 {
+                Divider()
+                HStack(alignment: .center, spacing: 6) {
+                    Text("各厂分布")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(C.sub)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(summary.plantBreakdown, id: \.plantName) { entry in
+                                Button {
+                                    if let match = plantFilterOptions.first(where: { $0.name == entry.plantName }) {
+                                        Haptics.selection()
+                                        if reduceMotion {
+                                            plantFilterID = match.id
+                                        } else {
+                                            withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
+                                                plantFilterID = match.id
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    Text("\(entry.plantName) · \(entry.count)份")
+                                        .font(.caption2.weight(.medium).monospacedDigit())
+                                        .foregroundStyle(C.barAccent)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3.5)
+                                        .background(C.barAccent.opacity(colorScheme == .dark ? 0.18 : 0.10), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+
             if !summary.topPoints.isEmpty {
                 Divider()
-                HStack(alignment: .top, spacing: 6) {
+                HStack(alignment: .center, spacing: 6) {
                     Text("高频测点")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(C.sub)
-                        .padding(.top, 2)
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(summary.topPoints, id: \.name) { pt in
-                                Text("\(pt.name) \(pt.count)次")
+                                Text("\(pt.name) · \(pt.count)次")
                                     .font(.caption2.weight(.medium).monospacedDigit())
                                     .foregroundStyle(C.bodyText)
                                     .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
+                                    .padding(.vertical, 3.5)
                                     .background(C.cardBg, in: Capsule())
                             }
                         }
@@ -3027,42 +3866,83 @@ struct DataAnomalyScreen: View {
             }
         }
         .padding(14)
-        .elevatedCard(cornerRadius: 14, shadowRadius: 5)
+        .elevatedCard(cornerRadius: 16, shadowRadius: 5)
     }
 
-    private func summaryMetricTile(title: String, value: String, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(C.sub)
-                .lineLimit(1)
+    private func summaryCompositionBar(summary: DataAnomalyStore.MonthlySummary) -> some View {
+        let segments: [(count: Int, color: Color)] = [
+            (summary.exceedanceCount, C.dangerRed),
+            (summary.flatlineCount, C.warnOrange),
+            (summary.manualCount, C.barAccent)
+        ].filter { $0.count > 0 }
+        let total = max(1, segments.reduce(0) { $0 + $1.count })
+        return GeometryReader { geo in
+            let spacing: CGFloat = 2
+            let avail = max(0, geo.size.width - CGFloat(max(0, segments.count - 1)) * spacing)
+            let minSeg: CGFloat = segments.count > 1 ? min(6, avail / CGFloat(segments.count)) : avail
+            let rawWidths = segments.map { max(minSeg, avail * CGFloat($0.count) / CGFloat(total)) }
+            let rawSum = rawWidths.reduce(0, +)
+            let scale = rawSum > avail && rawSum > 0 ? (avail / rawSum) : 1.0
+            HStack(spacing: spacing) {
+                ForEach(Array(segments.enumerated()), id: \.offset) { idx, seg in
+                    Capsule()
+                        .fill(seg.color)
+                        .frame(width: max(0, rawWidths[idx] * scale))
+                }
+            }
+            .frame(width: geo.size.width, alignment: .leading)
+            .clipShape(Capsule())
+        }
+        .frame(height: 5)
+    }
+
+    private func summaryMetricTile(title: String, value: String, dotColor: Color, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(C.sub)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
             Text(value)
-                .font(.system(size: 15, weight: .bold).monospacedDigit())
+                .font(.system(size: 16, weight: .bold).monospacedDigit())
                 .foregroundStyle(accent)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
+                .adaptiveNumericTransition()
+                .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.85), value: value)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 9)
+        .background(C.cardBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
     }
 
-    private func runScan(lookbackHours: Double = 72) async {
-        let targetID = effectivePlantFilter ?? app.unit
-        let rawName = effectivePlantFilter != nil ? activePlantFilterLabel : app.unitName
+    private func runScan(range: DataAnomalyScanRange) async {
+        let scanAllAuthorized = canViewMultiplePlants && effectivePlantFilter == nil
+        let targetID = effectivePlantFilter ?? singleAuthorizedPlantID ?? app.unit
+        let rawName = scanAllAuthorized ? "全部厂区" : activePlantFilterLabel
         let targetName = rawName == "正在加载…" ? "" : rawName
-        let isAgg = (targetID == app.unit && app.isAggregateUnit)
+        let isAgg = scanAllAuthorized || (targetID == app.unit && app.isAggregateUnit)
+        let window = range.makeWindow(selectedMonthKey: selectedMonthKey)
+        let scanOrgUnits: [OrgUnit] = {
+            if !app.orgUnits.filter(\.isPlant).isEmpty { return app.orgUnits }
+            return app.plants.map { OrgUnit(id: $0.id, name: $0.name, type: "W", depth: 1, hasChildren: false) }
+        }()
         let outcome = await store.scanPlant(
             plantID: targetID,
             plantName: targetName,
             operatorName: app.currentUserName,
-            orgUnits: app.orgUnits,
+            orgUnits: scanOrgUnits,
             isAggregate: isAgg,
-            lookbackHours: lookbackHours,
+            customWindow: window,
             silentBackground: false
         )
-        let windowLabel = lookbackHours >= 168 ? "近 7 天" : "近 \(DataAnomalyRecord.safeClampedInt(lookbackHours, min: 1, max: 168)) 小时"
+        let windowLabel = range.resultLabel(selectedMonthKey: selectedMonthKey, currentMonthKey: store.currentMonthKey)
         if outcome.isCancelled {
             app.show("已停止巡检")
         } else if let err = outcome.errorMessage {
@@ -3070,12 +3950,14 @@ struct DataAnomalyScreen: View {
             app.show("巡检未完成：\(err)", style: .error)
         } else if outcome.insertedCount > 0 {
             Haptics.success()
-            selectedMonthKey = store.currentMonthKey
+            if range != .selectedMonth {
+                selectedMonthKey = store.currentMonthKey
+            }
             let updPart = outcome.updatedCount > 0 ? "，更新恢复 \(outcome.updatedCount) 份" : ""
-            app.show("巡检完成：新增 \(outcome.insertedCount) 份真实数据异常\(updPart)", style: .success)
+            app.show("\(windowLabel)巡检完成：新增 \(outcome.insertedCount) 份异常\(updPart)", style: .success)
         } else if outcome.updatedCount > 0 {
             Haptics.light()
-            app.show("已更新 \(outcome.updatedCount) 份异常的峰值/恢复时间")
+            app.show("\(windowLabel)巡检完成：更新 \(outcome.updatedCount) 份峰值/恢复时间")
         } else {
             Haptics.success()
             let suffix = outcome.scannedPoints > 0 ? "（已巡检 \(outcome.scannedPoints) 个进出水测点）" : ""
@@ -3102,7 +3984,13 @@ struct DataAnomalyScreen: View {
                     let count = counts[tag] ?? 0
                     Button {
                         Haptics.selection()
-                        filterTag = tag
+                        if reduceMotion {
+                            filterTag = tag
+                        } else {
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                                filterTag = tag
+                            }
+                        }
                     } label: {
                         HStack(spacing: 4) {
                             Text(tag.rawValue)
@@ -3135,7 +4023,18 @@ struct DataAnomalyScreen: View {
         }
     }
 
-    // MARK: - 5. 异常与恢复报告卡片
+    // MARK: - 5. 异常与恢复报告卡片（左侧语义色条 + 清爽排版，释放横向空间）
+
+    private func cleanNumericThreshold(_ raw: String) -> String {
+        let cleaned = raw
+            .replacingOccurrences(of: "一级A", with: "")
+            .replacingOccurrences(of: "一级B", with: "")
+            .replacingOccurrences(of: "国标 pH", with: "")
+            .replacingOccurrences(of: "国标", with: "")
+            .replacingOccurrences(of: "自定义", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned
+    }
 
     private func recordCard(_ record: DataAnomalyRecord) -> some View {
         let accent: Color = {
@@ -3172,139 +4071,142 @@ struct DataAnomalyScreen: View {
             }
             return parts
         }()
+        let limitBadge = record.kind == .exceedance ? cleanNumericThreshold(record.thresholdText) : ""
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 10) {
-                AdaptiveIconBadge(
-                    content: .symbol(record.kind.symbol),
-                    accent: accent,
-                    size: 36
-                )
-                VStack(alignment: .leading, spacing: 5) {
-                    if dynamicTypeSize >= .xLarge {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(record.pointName)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(C.text)
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
-                            HStack(spacing: 6) {
-                                StatusPill(text: record.kind.title, color: accent)
-                                StatusPill(text: recoveryBadgeTitle, color: recoveryBadgeColor)
-                            }
-                        }
-                    } else {
-                        HStack(alignment: .top, spacing: 6) {
-                            Text(record.pointName)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(C.text)
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
+        return VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 6) {
+                if dynamicTypeSize >= .xLarge {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(record.pointName)
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(C.text)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 6) {
                             StatusPill(text: record.kind.title, color: accent)
-                            Spacer(minLength: 4)
                             StatusPill(text: recoveryBadgeTitle, color: recoveryBadgeColor)
                         }
                     }
+                } else {
+                    HStack(alignment: .center, spacing: 6) {
+                        Text(record.pointName)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(C.text)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        StatusPill(text: record.kind.title, color: accent)
+                        Spacer(minLength: 4)
+                        StatusPill(text: recoveryBadgeTitle, color: recoveryBadgeColor)
+                    }
+                }
 
-                    if record.kind == .exceedance && !record.observedValue.isEmpty {
+                if record.kind == .exceedance && !record.observedValue.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(record.observedValue)
-                            .font(.system(size: 16.5, weight: .bold).monospacedDigit())
+                            .font(.system(size: 18, weight: .bold).monospacedDigit())
                             .foregroundStyle(C.dangerRed)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
-                    } else if record.kind == .flatline && !record.observedValue.isEmpty {
-                        if dynamicTypeSize >= .xLarge {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("恒定 \(record.observedValue)")
-                                    .font(.system(size: 15.5, weight: .bold).monospacedDigit())
-                                    .foregroundStyle(C.warnOrange)
-                                    .lineLimit(2)
-                                Text("连续 \(DataAnomalyRecord.formatDuration(minutes: record.durationMinutes)) 无变化")
-                                    .font(.caption2.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(C.sub)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(C.cardBg, in: Capsule())
-                            }
-                        } else {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text("恒定 \(record.observedValue)")
-                                    .font(.system(size: 15.5, weight: .bold).monospacedDigit())
-                                    .foregroundStyle(C.warnOrange)
-                                    .lineLimit(1)
-                                Text("连续 \(DataAnomalyRecord.formatDuration(minutes: record.durationMinutes)) 无变化")
-                                    .font(.caption2.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(C.sub)
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(C.cardBg, in: Capsule())
-                            }
+                        if !limitBadge.isEmpty {
+                            Text("限值 \(limitBadge)")
+                                .font(.caption2.weight(.medium).monospacedDigit())
+                                .foregroundStyle(C.sub)
+                                .lineLimit(1)
+                        }
+                    }
+                } else if record.kind == .flatline && !record.observedValue.isEmpty {
+                    if dynamicTypeSize >= .xLarge {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("恒定 \(record.observedValue)")
+                                .font(.system(size: 17, weight: .bold).monospacedDigit())
+                                .foregroundStyle(C.warnOrange)
+                                .lineLimit(2)
+                            Text("连续 \(DataAnomalyRecord.formatDuration(minutes: record.durationMinutes)) 无变化")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(C.sub)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(C.cardBg, in: Capsule())
                         }
                     } else {
-                        Text(record.summaryHeadline)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(record.kind == .exceedance ? C.dangerRed : C.bodyText)
+                        HStack(alignment: .firstTextBaseline, spacing: 7) {
+                            Text("恒定 \(record.observedValue)")
+                                .font(.system(size: 17, weight: .bold).monospacedDigit())
+                                .foregroundStyle(C.warnOrange)
+                                .lineLimit(1)
+                            Text("连续 \(DataAnomalyRecord.formatDuration(minutes: record.durationMinutes)) 无变化")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(C.sub)
+                                .lineLimit(1)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(C.cardBg, in: Capsule())
+                        }
+                    }
+                } else {
+                    Text(record.summaryHeadline)
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(record.kind == .exceedance ? C.dangerRed : C.bodyText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                // 一句话汇报预览（直接呈现「12月12日19时出水总磷超标，21时恢复正常」+ 持续时长/恢复读数）
+                VStack(alignment: .leading, spacing: 3.5) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: record.isRecovered ? "checkmark.circle.fill" : "clock.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(record.isRecovered ? C.okGreen : accent)
+                            .padding(.top, 2)
+                        Text(record.leaderBriefText)
+                            .font(.footnote.weight(.medium).monospacedDigit())
+                            .foregroundStyle(C.text)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-
-                    // 一句话汇报预览（直接呈现「12月12日19时出水总磷超标，21时恢复正常」+ 持续时长/恢复读数）
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(alignment: .top, spacing: 5) {
-                            Image(systemName: record.isRecovered ? "checkmark.circle.fill" : "clock.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(record.isRecovered ? C.okGreen : (record.kind == .exceedance ? C.dangerRed : C.warnOrange))
-                                .padding(.top, 2)
-                            Text(record.leaderBriefText)
-                                .font(.caption.weight(.medium).monospacedDigit())
-                                .foregroundStyle(C.text)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        if !detailMeta.isEmpty {
-                            Text(detailMeta.joined(separator: " · "))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(record.isRecovered ? C.okGreen : C.sub)
-                                .padding(.leading, 16)
-                        }
+                    if !detailMeta.isEmpty {
+                        Text(detailMeta.joined(separator: " · "))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(record.isRecovered ? C.okGreen : C.sub)
+                            .padding(.leading, 18)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(C.cardBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                    HStack(spacing: 8) {
-                        if !record.plantName.isEmpty {
-                            Label(record.plantName, systemImage: "building.2.fill")
-                                .font(.caption2)
-                                .foregroundStyle(C.barAccent)
-                                .lineLimit(1)
-                        }
-                        Text(record.source.title)
-                            .font(.caption2)
+                HStack(spacing: 8) {
+                    if !record.plantName.isEmpty {
+                        Label(record.plantName, systemImage: "building.2.fill")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(C.barAccent)
+                            .lineLimit(1)
+                    }
+                    Text(record.source.title)
+                        .font(.caption2)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(C.sub)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(C.cardBg, in: Capsule())
+                    if record.status != .falsePositive {
+                        Text(record.status.title)
+                            .font(.caption2.weight(.medium))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(C.sub)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(C.cardBg, in: Capsule())
-                        if record.status != .falsePositive {
-                            Text(record.status.title)
-                                .font(.caption2.weight(.medium))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .foregroundStyle(record.status == .confirmed ? C.okGreen : C.sub)
-                        }
+                            .foregroundStyle(record.status == .confirmed ? C.okGreen : C.sub)
                     }
+                    Spacer(minLength: 0)
+                }
 
-                    if !record.reason.isEmpty {
-                        Text("原因/备注：\(record.reason)")
-                            .font(.caption)
-                            .foregroundStyle(C.sub)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(C.cardBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
+                if !record.reason.isEmpty {
+                    Text("原因/备注：\(record.reason)")
+                        .font(.caption)
+                        .foregroundStyle(C.sub)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(C.cardBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
             }
 
@@ -3312,9 +4214,19 @@ struct DataAnomalyScreen: View {
 
             recordCardActionBar(record)
         }
-        .padding(12)
+        .padding(.top, 13)
+        .padding(.bottom, 10)
+        .padding(.trailing, 13)
+        .padding(.leading, 16)
+        .overlay(alignment: .leading) {
+            Capsule()
+                .fill(accent.opacity(record.status == .falsePositive ? 0.35 : 0.90))
+                .frame(width: 3.5)
+                .padding(.vertical, 12)
+                .padding(.leading, 5)
+        }
         .elevatedCard(
-            cornerRadius: 14,
+            cornerRadius: 16,
             borderColor: !record.isRecovered && record.isEffectiveReport && record.kind == .exceedance ? C.dangerRed.opacity(0.36) : C.cardHairline,
             borderWidth: 0.75
         )
@@ -3434,7 +4346,7 @@ struct DataAnomalyScreen: View {
         .padding(.trailing, -5)
         .accessibilityLabel("删除该份异常报告")
 
-        if dynamicTypeSize.isAccessibilitySize {
+        if dynamicTypeSize >= .xLarge {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     copyButton
@@ -3462,8 +4374,13 @@ private struct DataAnomalyScanControlCard: View {
     @ObservedObject var store: DataAnomalyStore
     @ObservedObject private var scanState = DataAnomalyStore.shared.scanState
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var rangePillNS
     let scanTargetID: String
     let scanTargetName: String
+    let selectedMonthKey: String
+    let currentMonthKey: String
+    @Binding var selectedRange: DataAnomalyScanRange
     let onRunScan: () -> Void
 
     var body: some View {
@@ -3489,7 +4406,7 @@ private struct DataAnomalyScanControlCard: View {
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(C.dangerRed)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 14)
                         .frame(minHeight: 36)
                         .background(C.dangerRed.opacity(0.14), in: Capsule())
                         .frame(minHeight: 44)
@@ -3504,13 +4421,13 @@ private struct DataAnomalyScanControlCard: View {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.clockwise")
                             .font(.caption2.weight(.semibold))
-                        Text("立即巡检")
+                        Text(selectedRange.actionButtonTitle(selectedMonthKey: selectedMonthKey, currentMonthKey: currentMonthKey))
                             .font(.caption.weight(.semibold))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 13)
                     .frame(minHeight: 36)
                     .background(C.bar, in: Capsule())
                     .frame(minHeight: 44)
@@ -3521,65 +4438,134 @@ private struct DataAnomalyScanControlCard: View {
             }
         }
 
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 10) {
-                        AdaptiveIconBadge(
-                            content: .symbol("waveform.path.ecg"),
-                            accent: store.config.autoScanEnabled ? C.barAccent : C.sub,
-                            size: 34,
-                            cornerRatio: 0.28
-                        )
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("自动监测 · \(scanTargetName)")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(C.text)
-                                .lineLimit(2)
-                            Text(statusLine)
-                                .font(.caption2)
-                                .foregroundStyle(C.sub)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
+                    headerInfo(statusLine: statusLine)
                     actionButton
                 }
             } else {
                 HStack(spacing: 10) {
-                    AdaptiveIconBadge(
-                        content: .symbol("waveform.path.ecg"),
-                        accent: store.config.autoScanEnabled ? C.barAccent : C.sub,
-                        size: 34,
-                        cornerRatio: 0.28
-                    )
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("自动监测 · \(scanTargetName)")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(C.text)
-                            .lineLimit(1)
-                        Text(statusLine)
-                            .font(.caption2)
-                            .foregroundStyle(C.sub)
-                            .lineLimit(1)
-                    }
+                    headerInfo(statusLine: statusLine)
                     Spacer(minLength: 4)
                     actionButton
                 }
+            }
+
+            Divider()
+
+            rangePickerBar
+
+            if selectedRange == .selectedMonth && !scanState.isScanning {
+                HStack(spacing: 5) {
+                    Image(systemName: "calendar")
+                        .font(.caption2)
+                        .foregroundStyle(C.barAccent)
+                    Text("将分段回溯 \(DataAnomalyRecord.monthTitle(for: selectedMonthKey)) 整月曲线，自动补齐月报中的超标与同值记录")
+                        .font(.caption2)
+                        .foregroundStyle(C.sub)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
             if scanState.isScanning {
                 VStack(alignment: .leading, spacing: 4) {
                     ProgressView(value: max(0.05, scanState.scanProgressFraction))
                         .tint(C.barAccent)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: scanState.scanProgressFraction)
                     Text(scanState.scanProgressText)
                         .font(.caption2)
                         .foregroundStyle(C.sub)
                         .lineLimit(1)
                 }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .padding(12)
-        .elevatedCard(cornerRadius: 14, shadowRadius: 4)
+        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.85), value: selectedRange)
+        .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.86), value: scanState.isScanning)
+        .padding(13)
+        .elevatedCard(cornerRadius: 16, shadowRadius: 4)
+    }
+
+    private func headerInfo(statusLine: String) -> some View {
+        HStack(spacing: 9) {
+            Circle()
+                .fill(store.config.autoScanEnabled ? C.okGreen : C.sub.opacity(0.45))
+                .frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("异常巡检 · \(scanTargetName)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(C.text)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                Text(statusLine)
+                    .font(.caption2)
+                    .foregroundStyle(C.sub)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var rangePickerBar: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(DataAnomalyScanRange.allCases) { item in
+                        rangeButton(item, fillWidth: false)
+                    }
+                }
+            }
+        } else {
+            HStack(spacing: 6) {
+                ForEach(DataAnomalyScanRange.allCases) { item in
+                    rangeButton(item, fillWidth: true)
+                }
+            }
+        }
+    }
+
+    private func rangeButton(_ item: DataAnomalyScanRange, fillWidth: Bool) -> some View {
+        let isSelected = (selectedRange == item)
+        let title = item.chipTitle(selectedMonthKey: selectedMonthKey, currentMonthKey: currentMonthKey)
+        return Button {
+            guard !scanState.isScanning else { return }
+            Haptics.selection()
+            if reduceMotion {
+                selectedRange = item
+            } else {
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+                    selectedRange = item
+                }
+            }
+        } label: {
+            Text(title)
+                .font(.caption.weight(isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? Color.white : C.bodyText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
+                .padding(.horizontal, fillWidth ? 6 : 11)
+                .frame(maxWidth: fillWidth ? .infinity : nil, minHeight: 34)
+                .background {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(C.bar)
+                            .matchedGeometryEffect(id: "scanRangePill", in: rangePillNS)
+                    } else {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(C.cardBg)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(C.cardHairline, lineWidth: 0.6)
+                            )
+                    }
+                }
+                .frame(minHeight: 40)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+        .disabled(scanState.isScanning)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 }
 
@@ -3625,12 +4611,14 @@ private struct EditDataAnomalySheet: View {
                     if !record.observedValue.isEmpty {
                         workOrderValue(record.kind == .flatline ? "恒定读数" : "超标读数", record.observedValue)
                     }
+                    let previewRecAt = hasRecovered ? max(record.startedAt, recoveredAt) : nil
+                    let previewDuration = previewRecAt.map { DataAnomalyRecord.safeMinutes(from: record.startedAt, to: $0) } ?? record.durationMinutes
                     let liveBrief = DataAnomalyRecord.makeLeaderBriefText(
                         kind: record.kind,
                         pointName: record.pointName,
                         startedAt: record.startedAt,
-                        recoveredAt: hasRecovered ? max(record.startedAt, recoveredAt) : nil,
-                        durationMinutes: record.durationMinutes
+                        recoveredAt: previewRecAt,
+                        durationMinutes: previewDuration
                     )
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -3663,7 +4651,7 @@ private struct EditDataAnomalySheet: View {
                 .listRowBackground(C.surface)
 
                 Section(header: Text("恢复情况"), footer: Text("若后台已自动监测到恢复会自动填好；也可在此手动补录或修正恢复时刻与读数。")) {
-                    Toggle("已恢复正常", isOn: $hasRecovered)
+                    Toggle("已恢复正常", isOn: $hasRecovered.animation(.spring(response: 0.30, dampingFraction: 0.85)))
                         .tint(C.bar)
                     if hasRecovered {
                         DatePicker("恢复时间", selection: $recoveredAt, in: record.startedAt..., displayedComponents: [.date, .hourAndMinute])
@@ -3815,7 +4803,8 @@ struct CurveAnomalyImportSheet: View {
         let effLimitForPick = DataAnomalyDetector.effectiveStandardLimit(
             for: pointName,
             customLimit: activeLimit,
-            outflowFlowUpperLimit: flowUpperForPick
+            outflowFlowUpperLimit: flowUpperForPick,
+            unitText: unitText
         )
         let pickable = Self.buildPickableSamples(from: sorted, limit: effLimitForPick, maxCount: 120)
         self.pickableSamples = pickable
@@ -4012,12 +5001,19 @@ struct CurveAnomalyImportSheet: View {
 
                 if mode == .auto {
                     if detectedRecords.isEmpty {
+                        let excludedReason = DataAnomalyStore.exclusionReason(
+                            kind: DataAnomalyDetector.isInflowPoint(pointName) ? .flatline : .exceedance,
+                            source: .curveImport,
+                            pointName: pointName,
+                            unitText: unitText,
+                            inflowOutflowOnly: false
+                        )
                         Section {
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("当前时段曲线未自动检出超标或连续同值")
+                                Text(excludedReason != nil ? "该测点已按规则排除自动异常统计" : "当前时段曲线未自动检出超标或连续同值")
                                     .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(C.text)
-                                Text("可切换到上方「曲线选点导入」，直接从当前曲线的采样时刻中指定异常发生点与恢复正常点导入报告。")
+                                    .foregroundStyle(excludedReason != nil ? C.warnOrange : C.text)
+                                Text(excludedReason ?? "可切换到上方「曲线选点导入」，直接从当前曲线的采样时刻中指定异常发生点与恢复正常点导入报告。")
                                     .font(.caption)
                                     .foregroundStyle(C.sub)
                             }
@@ -4181,7 +5177,23 @@ struct CurveAnomalyImportSheet: View {
                     return patched
                 }
             guard !chosen.isEmpty else { return }
-            let res = DataAnomalyStore.shared.importCurveRecords(chosen)
+            let accepted = chosen.filter { DataAnomalyStore.shared.isRecordAccepted($0) }
+            guard !accepted.isEmpty else {
+                Haptics.warning()
+                let reason = chosen.first.flatMap {
+                    DataAnomalyStore.exclusionReason(
+                        kind: $0.kind,
+                        source: $0.source,
+                        pointName: $0.pointName,
+                        unitText: $0.unitText,
+                        inflowOutflowOnly: false
+                    )
+                } ?? "该测点已按规则排除，未计入异常档案"
+                app.show(reason, style: .warning)
+                dismiss()
+                return
+            }
+            let res = DataAnomalyStore.shared.importCurveRecords(accepted)
             Haptics.success()
             if res.inserted > 0 && res.updated > 0 {
                 app.show("已导入 \(res.inserted) 份异常报告，并补齐 \(res.updated) 份恢复记录", style: .success)
@@ -4216,7 +5228,8 @@ struct CurveAnomalyImportSheet: View {
         let effLimit = DataAnomalyDetector.effectiveStandardLimit(
             for: pointName,
             customLimit: activeLimit,
-            outflowFlowUpperLimit: flowUpper
+            outflowFlowUpperLimit: flowUpper,
+            unitText: unitText
         )
 
         let isUpper: Bool = {
@@ -4272,6 +5285,22 @@ struct CurveAnomalyImportSheet: View {
             reason: manualReason.trimmingCharacters(in: .whitespacesAndNewlines),
             operatorName: operatorName
         )
+        if let excludedReason = DataAnomalyStore.exclusionReason(
+            kind: rec.kind,
+            source: rec.source,
+            pointName: rec.pointName,
+            unitText: rec.unitText,
+            inflowOutflowOnly: false
+        ) {
+            Haptics.warning()
+            app.show(excludedReason, style: .warning)
+            return
+        }
+        guard DataAnomalyStore.shared.isRecordAccepted(rec) else {
+            Haptics.warning()
+            app.show("未选择有效授权厂区，未能保存", style: .warning)
+            return
+        }
         let res = DataAnomalyStore.shared.importCurveRecords([rec])
         Haptics.success()
         if res.inserted > 0 {
@@ -4438,7 +5467,7 @@ struct AddManualAnomalySheet: View {
                         .onChange(of: startDate) { next in
                             if endDate < next { endDate = next }
                         }
-                    Toggle("已恢复正常", isOn: $hasRecovered)
+                    Toggle("已恢复正常", isOn: $hasRecovered.animation(.spring(response: 0.30, dampingFraction: 0.85)))
                         .tint(C.bar)
                     if hasRecovered {
                         DatePicker("恢复时间", selection: $endDate, in: startDate..., displayedComponents: [.date, .hourAndMinute])
@@ -4517,9 +5546,21 @@ struct AddManualAnomalySheet: View {
             reason: reason.trimmingCharacters(in: .whitespacesAndNewlines),
             operatorName: operatorName
         )
-        DataAnomalyStore.shared.upsert(rec)
+        guard DataAnomalyStore.shared.isRecordAccepted(rec) else {
+            Haptics.warning()
+            app.show("未选择有效授权厂区，未能保存", style: .warning)
+            return
+        }
+        let outcome = DataAnomalyStore.shared.upsert(rec)
         Haptics.success()
-        app.show("已记入数据异常月报", style: .success)
+        switch outcome {
+        case .inserted:
+            app.show("已记入数据异常月报", style: .success)
+        case .updated:
+            app.show("已合并更新对应异常报告", style: .success)
+        case .unchanged:
+            app.show("该异常报告已在档案中")
+        }
         dismiss()
     }
 }
@@ -4556,30 +5597,40 @@ private struct DataAnomalySettingsSheet: View {
 
     private var flowSectionFooter: String {
         if plantID.isEmpty {
-            return "输入数值后，各厂区出水流量超过该值即自动记录超标、触发报警并追踪恢复时间；各厂区也可切到单厂后单独设置。留空则仅查同值、不报流量超标。"
+            return "仅针对出水瞬时流量（m³/h），自动排除累计/累积水量表。输入数值后，各厂区瞬时流量超过该值即自动记录超标、触发报警并追踪恢复时间；各厂区也可切到单厂后单独设置。留空则仅查同值、不报流量超标。"
         }
         if let global = store.config.outflowFlowUpperLimit, global.isFinite, global > 0 {
-            return "专用于「\(plantName)」的出水流量超标上限：超过该值即自动记入超标报告并报警，回落至上限以内自动记录恢复时间；留空则沿用全局默认上限（\(SCADALimitRange.fmt(global)) m³/h）。"
+            return "专用于「\(plantName)」的出水瞬时流量（m³/h）超标上限（自动排除累计/累积流量）：超过该值即自动记入超标报告并报警，回落至上限以内自动记录恢复时间；留空则沿用全局默认上限（\(SCADALimitRange.fmt(global)) m³/h）。"
         }
-        return "专用于「\(plantName)」的出水流量超标上限：超过该值即自动记入超标报告并报警，回落至上限以内自动记录恢复时间；留空则不报流量超标。"
+        return "专用于「\(plantName)」的出水瞬时流量（m³/h）超标上限（自动排除累计/累积流量）：超过该值即自动记入超标报告并报警，回落至上限以内自动记录恢复时间；留空则不报流量超标。"
     }
 
-    private func applyFlowLimitInput(_ raw: String) {
-        let normalized = raw
-            .replacingOccurrences(of: "。", with: ".")
-            .replacingOccurrences(of: "，", with: ".")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+    private func parseFlowLimitInput(_ raw: String) -> (valid: Bool, value: Double?) {
+        let normalized = NumericInputParser.normalize(raw)
         if normalized.isEmpty {
-            flowValidationError = nil
-            store.config.setOutflowFlowUpperLimit(nil, forPlantID: plantID)
-            return
+            return (true, nil)
         }
-        if let val = Double(normalized), val.isFinite, val > 0 {
-            flowValidationError = nil
-            store.config.setOutflowFlowUpperLimit(val, forPlantID: plantID)
-        } else {
+        if let val = NumericInputParser.parseSignedBound(normalized), val > 0 {
+            return (true, val)
+        }
+        return (false, nil)
+    }
+
+    private func validateFlowLimitInput(_ raw: String) {
+        let parsed = parseFlowLimitInput(raw)
+        flowValidationError = parsed.valid ? nil : "请输入大于 0 的数字（例如 120）"
+    }
+
+    @discardableResult
+    private func commitFlowLimitIfValid() -> Bool {
+        let parsed = parseFlowLimitInput(flowLimitText)
+        guard parsed.valid else {
             flowValidationError = "请输入大于 0 的数字（例如 120）"
+            return false
         }
+        flowValidationError = nil
+        store.config.setOutflowFlowUpperLimit(parsed.value, forPlantID: plantID)
+        return true
     }
 
     var body: some View {
@@ -4655,7 +5706,7 @@ private struct DataAnomalySettingsSheet: View {
                 .listRowBackground(C.surface)
 
                 Section(
-                    header: Text("出水流量超标上限（自定义）"),
+                    header: Text("出水瞬时流量超标上限（自定义）"),
                     footer: Text(flowSectionFooter)
                 ) {
                     HStack(spacing: 8) {
@@ -4667,7 +5718,7 @@ private struct DataAnomalySettingsSheet: View {
                             .keyboardType(.decimalPad)
                             .multilineTextAlignment(.trailing)
                             .frame(maxWidth: 120)
-                            .onChange(of: flowLimitText) { applyFlowLimitInput($0) }
+                            .onChange(of: flowLimitText) { validateFlowLimitInput($0) }
                         Text("m³/h")
                             .font(.subheadline)
                             .foregroundStyle(C.sub)
@@ -4676,7 +5727,6 @@ private struct DataAnomalySettingsSheet: View {
                                 Haptics.selection()
                                 flowLimitText = ""
                                 flowValidationError = nil
-                                store.config.setOutflowFlowUpperLimit(nil, forPlantID: plantID)
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
@@ -4702,9 +5752,16 @@ private struct DataAnomalySettingsSheet: View {
                     workOrderValue("出水总磷（TP）", "≤ 0.5 mg/L · 查同值")
                     workOrderValue("出水总氮（TN）", "≤ 15 mg/L · 查同值")
                     workOrderValue("出水酸碱度（pH）", "6.0 ~ 9.0 · 查同值")
-                    let activeFlowUpper = store.config.effectiveOutflowFlowUpperLimit(forPlantID: plantID)
+                    let parsedPreview = parseFlowLimitInput(flowLimitText)
+                    let activeFlowUpper: Double? = {
+                        if parsedPreview.valid {
+                            if let localVal = parsedPreview.value { return localVal }
+                            return plantID.isEmpty ? nil : store.config.outflowFlowUpperLimit
+                        }
+                        return store.config.effectiveOutflowFlowUpperLimit(forPlantID: plantID)
+                    }()
                     workOrderValue(
-                        "出水流量",
+                        "出水瞬时流量（排除累计）",
                         activeFlowUpper.map { "> \(SCADALimitRange.fmt($0)) m³/h 超标 · 查同值" } ?? "未设上限 · 仅查同值"
                     )
                 }
@@ -4717,7 +5774,7 @@ private struct DataAnomalySettingsSheet: View {
                 .listRowBackground(C.surface)
 
                 Section("数据持久保存") {
-                    Text("所有异常报告与月度统计独立保存在本机 Application Support 档案目录，退出登录、切换账号或清理缓存均不会清除。")
+                    Text("各账号与厂区的异常报告及规则设置独立保存在本机 Application Support 隔离档案目录：普通厂区账号仅保存和查看本厂数据、他厂账号互不可见；高权限领导账号可查看所辖全部厂区；退出/切换账号或清理缓存均不丢失。")
                         .font(.footnote)
                         .foregroundStyle(C.sub)
                 }
@@ -4731,9 +5788,19 @@ private struct DataAnomalySettingsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                        .font(.body.weight(.semibold))
+                    Button("完成") {
+                        guard commitFlowLimitIfValid() else {
+                            Haptics.warning()
+                            return
+                        }
+                        dismiss()
+                    }
+                    .font(.body.weight(.semibold))
                 }
+            }
+            .interactiveDismissDisabled(flowValidationError != nil)
+            .onDisappear {
+                _ = commitFlowLimitIfValid()
             }
         }
     }
@@ -4833,6 +5900,8 @@ struct DataAnomalyOngoingBanner: View {
                 }
 
                 ScrollView(.horizontal, showsIndicators: false) {
+                    let distinctAlarmPlants = Set(alarms.map(\.plantID).filter { !$0.isEmpty })
+                    let showPlantTag = (plantID == nil && distinctAlarmPlants.count > 1)
                     HStack(spacing: 7) {
                         ForEach(alarms) { item in
                             let isFlat = item.kind == .flatline
@@ -4850,6 +5919,12 @@ struct DataAnomalyOngoingBanner: View {
                                 onTapRecord(item)
                             } label: {
                                 HStack(spacing: 5) {
+                                    if showPlantTag && !item.plantName.isEmpty {
+                                        Text(item.plantName)
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(C.barAccent)
+                                            .lineLimit(1)
+                                    }
                                     Text(item.pointName)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(C.text)

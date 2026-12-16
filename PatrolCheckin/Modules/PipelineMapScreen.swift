@@ -313,6 +313,7 @@ struct PipelineMapScreen: View {
     @State private var submittingShift = false
     @State private var confirmShiftSubmit = false
     @State private var loading = true
+    @State private var inFlightRecordPlanID = ""
     @State private var loadingPlans = false
     @State private var loadingRecords = false
     @State private var editingNetwork = false
@@ -482,7 +483,7 @@ struct PipelineMapScreen: View {
                             data: map,
                             completed: completedFeatureIDs,
                             selectedFeatureID: selectedFeature?.id,
-                            mapType: mapStyle.mkMapType,
+                            mapStyle: mapStyle,
                             scaleTopInset: locationOnly ? 10 : (legendHeight + 18),
                             bottomMargin: estimatedBottomInset,
                             showsUserLocation: scenePhase == .active && isScreenVisible,
@@ -741,9 +742,6 @@ struct PipelineMapScreen: View {
             let key = "\(activeUnit)|\(activeDateString)"
             if !plans.isEmpty && lastLoadedPlanKey == key { return }
             showRemarks = false
-            plans = []
-            planID = ""
-            records = []
             recordFilter = 0
             uploadedPhotoCount = 0
             uploadedAssetIDs = []
@@ -751,14 +749,19 @@ struct PipelineMapScreen: View {
             failedUploadPhotos = []
             taskError = nil
             pointError = nil
-            lastLoadedRecordPlanID = ""
+            if lastLoadedPlanKey != key {
+                plans = []
+                planID = ""
+                records = []
+                lastLoadedRecordPlanID = ""
+            }
             await loadPlans()
         }
         .task(id: planID) {
             showRemarks = false
             refreshHasRemarks()
             guard !planID.isEmpty else { return }
-            if lastLoadedRecordPlanID == planID && !records.isEmpty { return }
+            if (lastLoadedRecordPlanID == planID && !records.isEmpty) || inFlightRecordPlanID == planID { return }
             recordFilter = 0
             uploadedPhotoCount = 0
             uploadedAssetIDs = []
@@ -915,10 +918,7 @@ struct PipelineMapScreen: View {
         let darkGlassFallback = Self.imageryGlassFallback
         let lightGlassTint = colorScheme == .dark ? Color.black.opacity(0.32) : Color.white.opacity(0.45)
 
-        Button {
-            Haptics.selection()
-            mapStyle = mapStyle.next
-        } label: {
+        let mapStyleButtonLabel: some View = Group {
             let labelView = VStack(spacing: 2) {
                 Image(systemName: mapStyle.icon)
                     .font(.system(size: 14, weight: .semibold))
@@ -933,8 +933,46 @@ struct PipelineMapScreen: View {
                 labelView.liquidGlassChrome(in: RoundedRectangle(cornerRadius: 13, style: .continuous), tint: lightGlassTint, interactive: true, shadowOpacity: 0.14)
             }
         }
-        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
-        .accessibilityLabel("切换地图图层，当前\(mapStyle.title)")
+        let mapStyleMenuItems: some View = ForEach(PipelineMapLayerStyle.allCases, id: \.rawValue) { style in
+            Button {
+                guard mapStyle != style else { return }
+                Haptics.selection()
+                mapStyle = style
+            } label: {
+                let optionTitle: String = {
+                    switch style {
+                    case .standard: return "标准地图"
+                    case .hybrid: return "卫星混合"
+                    case .satellite: return "纯卫星图"
+                    }
+                }()
+                if mapStyle == style {
+                    Label(optionTitle, systemImage: "checkmark")
+                } else {
+                    Label(optionTitle, systemImage: style.icon)
+                }
+            }
+        }
+        if #available(iOS 16.0, *) {
+            Menu {
+                mapStyleMenuItems
+            } label: {
+                mapStyleButtonLabel
+            } primaryAction: {
+                Haptics.selection()
+                mapStyle = mapStyle.next
+            }
+            .accessibilityLabel("切换地图图层，当前\(mapStyle.title)")
+            .accessibilityHint("轻点循环切换，长按直接选择标准、混合或卫星图层")
+        } else {
+            Menu {
+                mapStyleMenuItems
+            } label: {
+                mapStyleButtonLabel
+            }
+            .accessibilityLabel("切换地图图层，当前\(mapStyle.title)")
+            .accessibilityHint("轻点选择标准、混合或卫星图层")
+        }
 
         Button {
             Haptics.selection()
@@ -1811,7 +1849,8 @@ struct PipelineMapScreen: View {
         let matched = feature(for: item.id)
         let displayCoord = matched?.displayCenter
         let distMeters: CLLocationDistance? = locationTracker.currentLocation.flatMap { loc in
-            matched?.minimumDistanceMeters(from: loc.coordinate)
+            guard let d = matched?.minimumDistanceMeters(from: loc.coordinate), d.isFinite, d >= 0 else { return nil }
+            return d
         }
         let inRange = distMeters.map { Int($0.rounded()) <= 80 } ?? false
         let labelText = item.id.replacingOccurrences(of: "HLXPA", with: " → ")
@@ -2045,6 +2084,7 @@ struct PipelineMapScreen: View {
         do {
             var config: [String: Any]?
             var bizNeedsBackgroundRefresh = false
+            var publishedSeed = false
             if !forceRefresh,
                let cachedBiz = await DiskSWRCache.shared.loadRawData(
                     namespace: ns,
@@ -2057,6 +2097,8 @@ struct PipelineMapScreen: View {
                 }.value
                 bizNeedsBackgroundRefresh = !cachedBiz.isFresh
             }
+            try Task.checkCancellation()
+            guard mapRequestID == reqID, requestedUnit == activeUnit else { return }
             if config == nil {
                 let raw = try await Net.shared.query(
                     "SIPAIIS_DataCenter/visual/datacenterVisual4Biz/getBizInfoAll.do",
@@ -2124,6 +2166,18 @@ struct PipelineMapScreen: View {
             guard line != nil || point != nil else {
                 throw APIError.message("该厂区尚未配置管网图层")
             }
+            // P0-28: 厂区中心坐标就绪即先发布轻量底图种子，让 MKMapView 立刻拉瓦片并展示底部面板，不再死等 GeoJSON 下载完成
+            if map == nil, safeRaw != nil || displayCoordinate != nil {
+                map = PipelineMapData(
+                    rawCenter: safeRaw,
+                    displayCenter: displayCoordinate,
+                    wgsCenter: wgsCoordinate,
+                    lines: [],
+                    points: []
+                )
+                publishedSeed = true
+                mapError = nil
+            }
             async let lineResult: Result<[PipelineMapData.Feature], Error> = {
                 do { return .success(try await PipelineMapData.features(line, kind: .line, servicePath: linePath, namespace: ns, forceRefresh: forceRefresh)) }
                 catch { return .failure(error) }
@@ -2176,6 +2230,9 @@ struct PipelineMapScreen: View {
             lastLoadedMapUnit = requestedUnit
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && mapRequestID == reqID && requestedUnit == activeUnit {
+                if publishedSeed {
+                    map = nil
+                }
                 mapError = error.localizedDescription
             }
         }
@@ -2194,7 +2251,28 @@ struct PipelineMapScreen: View {
             taskError = nil
             return
         }
-        loadingPlans = true
+        let ns = DiskSWRCache.currentNamespace()
+        let plansKey = "pipe_plans_v1|\(requestedUnit)|\(requestedDate)"
+        var hydratedFresh = false
+        if plans.isEmpty,
+           let cached = await DiskSWRCache.shared.load([Shift].self, namespace: ns, key: plansKey, freshTTL: 45, maxStaleTTL: 24 * 3600) {
+            guard !Task.isCancelled, planRequestID == reqID, requestedUnit == activeUnit, requestedDate == activeDateString else { return }
+            plans = cached.value
+            let preservedID = (!planID.isEmpty && plans.contains(where: { $0.id == planID })) ? planID : nil
+            let nextPlanID = preservedID ?? plans.first { $0.phase(at: Date()) == .active }?.id ?? plans.first?.id ?? ""
+            lastLoadedPlanKey = "\(requestedUnit)|\(requestedDate)"
+            hydratedFresh = cached.isFresh
+            if !nextPlanID.isEmpty {
+                planID = nextPlanID
+                inFlightRecordPlanID = nextPlanID
+                await loadRecords(for: nextPlanID, quiet: !records.isEmpty)
+            }
+            if hydratedFresh {
+                loadingPlans = false
+                return
+            }
+        }
+        loadingPlans = plans.isEmpty
         taskError = nil
         defer { if planRequestID == reqID { loadingPlans = false } }
         do {
@@ -2206,28 +2284,29 @@ struct PipelineMapScreen: View {
             guard let rows = Net.objectRows(Net.dict(raw)["result"]) else {
                 throw APIError.message(Net.message(raw, fallback: "未获取到管网任务"))
             }
-            plans = rows.compactMap { row in
+            let decodedPlans: [Shift] = rows.compactMap { row in
                 let id = Net.str(row, "id")
                 guard !id.isEmpty else { return nil }
                 return Shift(id: id, name: Net.str(row, "name"),
                              start: Net.str(row, "startTime"), end: Net.str(row, "endTime"),
                              resultId: "", serverStatus: Net.str(row, "status"), patrolType: "G")
             }
+            plans = decodedPlans
+            DiskSWRCache.shared.save(decodedPlans, namespace: ns, key: plansKey)
             let preservedID = (!planID.isEmpty && plans.contains(where: { $0.id == planID })) ? planID : nil
             let nextPlanID = preservedID ?? plans.first { $0.phase(at: Date()) == .active }?.id ?? plans.first?.id ?? ""
             lastLoadedPlanKey = "\(requestedUnit)|\(requestedDate)"
-            if planID == nextPlanID {
-                if !planID.isEmpty {
-                    await loadRecords(for: planID, quiet: !records.isEmpty)
-                } else {
-                    records = []
-                }
+            if !nextPlanID.isEmpty {
+                let changedPlan = planID != nextPlanID
+                if changedPlan { planID = nextPlanID }
+                inFlightRecordPlanID = nextPlanID
+                await loadRecords(for: nextPlanID, quiet: !changedPlan && !records.isEmpty)
             } else {
-                planID = nextPlanID
-                if planID.isEmpty { records = [] }
+                planID = ""
+                records = []
             }
         } catch {
-            if !Task.isCancelled && !(error is CancellationError) && planRequestID == reqID && requestedUnit == activeUnit && requestedDate == activeDateString {
+            if !Task.isCancelled && !(error is CancellationError) && planRequestID == reqID && requestedUnit == activeUnit && requestedDate == activeDateString && plans.isEmpty {
                 taskError = error.localizedDescription
             }
         }
@@ -2236,6 +2315,27 @@ struct PipelineMapScreen: View {
     private func loadRecords(for id: String, quiet: Bool = false) async {
         let reqID = UUID()
         recordRequestID = reqID
+        inFlightRecordPlanID = id
+        defer {
+            if recordRequestID == reqID {
+                loadingRecords = false
+                if inFlightRecordPlanID == id { inFlightRecordPlanID = "" }
+            }
+        }
+        let ns = DiskSWRCache.currentNamespace()
+        let recordsKey = "pipe_records_v1|\(id)"
+        var hydratedFresh = false
+        if !quiet && (lastLoadedRecordPlanID != id || records.isEmpty) {
+            if let cached = await DiskSWRCache.shared.load([PipelineRecord].self, namespace: ns, key: recordsKey, freshTTL: 30, maxStaleTTL: 24 * 3600) {
+                guard !Task.isCancelled, recordRequestID == reqID, planID == id else { return }
+                records = cached.value
+                lastLoadedRecordPlanID = id
+                hydratedFresh = cached.isFresh
+                if hydratedFresh {
+                    return
+                }
+            }
+        }
         let samePlan = (lastLoadedRecordPlanID == id && !records.isEmpty)
         if !quiet && !samePlan {
             loadingRecords = true
@@ -2244,7 +2344,6 @@ struct PipelineMapScreen: View {
             loadingRecords = true
         }
         pointError = nil
-        defer { if recordRequestID == reqID { loadingRecords = false } }
         do {
             let raw = try await Net.shared.postWithQueryItems(
                 "\(patrolRoot)/patrolPoint/getPatrolPointForRecord.do",
@@ -2255,15 +2354,17 @@ struct PipelineMapScreen: View {
             try Task.checkCancellation()
             guard recordRequestID == reqID, planID == id else { return }
             var seen: Set<String> = []
-            records = rows.compactMap { row in
+            let decoded: [PipelineRecord] = rows.compactMap { row in
                 let pid = Net.str(row, "patrolPointId")
                 guard !pid.isEmpty, seen.insert(pid).inserted else { return nil }
                 let st = Net.str(row, "status")
                 return PipelineRecord(id: pid, done: st == "已巡检" || st == "3")
             }
+            records = decoded
             lastLoadedRecordPlanID = id
+            DiskSWRCache.shared.save(decoded, namespace: ns, key: recordsKey)
         } catch {
-            if !Task.isCancelled && !(error is CancellationError) && recordRequestID == reqID && planID == id {
+            if !Task.isCancelled && !(error is CancellationError) && recordRequestID == reqID && planID == id && (!samePlan || !quiet) {
                 pointError = error.localizedDescription
             }
         }
@@ -2321,7 +2422,10 @@ struct PipelineMapScreen: View {
                 throw APIError.message(Net.message(raw, fallback: "管网打卡未完成，请重试"))
             }
             guard planID == plan.id else { return }
-            if let index = records.firstIndex(where: { $0.id == item.id }) { records[index].done = true }
+            if let index = records.firstIndex(where: { $0.id == item.id }) {
+                records[index].done = true
+                DiskSWRCache.shared.save(records, namespace: DiskSWRCache.currentNamespace(), key: "pipe_records_v1|\(plan.id)")
+            }
             Haptics.success()
             app.show("管网点位打卡成功", style: .success)
         } catch {
@@ -2481,6 +2585,7 @@ struct PipelineMapScreen: View {
                 let doneNow = planID == plan.id ? pendingCount == 0 : allDoneAtSubmit
                 plans[idx].serverStatus = doneNow ? "3" : "4"
                 plans[idx].workResult = remarks
+                DiskSWRCache.shared.save(plans, namespace: DiskSWRCache.currentNamespace(), key: "pipe_plans_v1|\(activeUnit)|\(activeDateString)")
             }
             TaskRemarksScreen.clearDraft(userID: workerID, unit: activeUnit, recordID: plan.id)
             hasCurrentPlanRemarks = false
@@ -2497,7 +2602,7 @@ struct PipelineMapScreen: View {
     }
 }
 
-private struct PipelineRecord: Identifiable {
+private struct PipelineRecord: Identifiable, Codable {
     let id: String
     var done: Bool
 }
@@ -2589,7 +2694,7 @@ private struct PipelineMapData {
             list.map { f in
                 guard let ed = f.editable, ed.id == assetID else { return f }
                 let updatedEditable = ed.withUpdatedAttributes(merged)
-                let newName = updatedEditable.name
+                let newName = updatedEditable.name.isEmpty ? f.name : updatedEditable.name
                 return Feature(
                     id: f.id,
                     name: newName,
@@ -2803,10 +2908,12 @@ private struct PipelineMapData {
                         req.timeoutInterval = 30
                         if let (fetched, response) = try? await Net.shared.fetchRawData(req, priority: URLSessionTask.lowPriority),
                            (response as? HTTPURLResponse)?.statusCode == 200,
-                           !fetched.isEmpty {
-                            let validGeoJSON = autoreleasepool {
-                                (try? MKGeoJSONDecoder().decode(fetched).isEmpty == false) ?? false
-                            }
+                           fetched.count > 64 {
+                            // 轻量头部特征校验（0ms / 零全量 MKGeoJSONDecoder 解码开销）
+                            let head = String(data: fetched.prefix(512), encoding: .utf8) ?? ""
+                            let validGeoJSON = head.contains("\"FeatureCollection\"")
+                                && head.contains("\"features\"")
+                                && !head.contains("\"error\"")
                             if validGeoJSON {
                                 DiskSWRCache.shared.saveRawData(fetched, namespace: bgNS, key: bgKey)
                             }
@@ -3008,7 +3115,7 @@ private struct PipelineMap: UIViewRepresentable {
     let data: PipelineMapData
     let completed: Set<String>
     let selectedFeatureID: String?
-    let mapType: MKMapType
+    let mapStyle: PipelineMapLayerStyle
     let scaleTopInset: CGFloat
     let bottomMargin: CGFloat
     let showsUserLocation: Bool
@@ -3017,15 +3124,40 @@ private struct PipelineMap: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(onSelectFeature: onSelectFeature) }
 
+    /// iOS 16+ 必须统一通过 `preferredConfiguration` 切换底图，禁止混用已废弃的 `mapType` / `pointOfInterestFilter`
+    /// （iOS 26 下混用旧属性会导致从卫星/混合切回标准矢量底图时画面卡死在卫星图）。
+    private func applyMapConfiguration(to view: MKMapView, style: PipelineMapLayerStyle) {
+        if #available(iOS 16.0, *) {
+            switch style {
+            case .standard:
+                let config = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .default)
+                config.pointOfInterestFilter = .excludingAll
+                config.showsTraffic = false
+                view.preferredConfiguration = config
+            case .hybrid:
+                let config = MKHybridMapConfiguration(elevationStyle: .flat)
+                config.pointOfInterestFilter = .excludingAll
+                config.showsTraffic = false
+                view.preferredConfiguration = config
+            case .satellite:
+                let config = MKImageryMapConfiguration(elevationStyle: .flat)
+                view.preferredConfiguration = config
+            }
+        } else {
+            view.mapType = style.mkMapType
+            view.pointOfInterestFilter = .excludingAll
+        }
+    }
+
     func makeUIView(context: Context) -> MKMapView {
         let view = MKMapView()
         view.backgroundColor = C.bgUIColor
         view.delegate = context.coordinator
-        view.mapType = mapType
+        applyMapConfiguration(to: view, style: mapStyle)
+        context.coordinator.appliedMapStyle = mapStyle
         view.showsUserLocation = showsUserLocation
         view.showsScale = false
         view.showsCompass = false
-        view.pointOfInterestFilter = .excludingAll
         view.layoutMargins = UIEdgeInsets(top: 12, left: 12, bottom: bottomMargin, right: 12)
 
         let scale = MKScaleView(mapView: view)
@@ -3075,11 +3207,15 @@ private struct PipelineMap: UIViewRepresentable {
     func updateUIView(_ map: MKMapView, context: Context) {
         let coordinator = context.coordinator
         coordinator.onSelectFeature = onSelectFeature
-        let wasImagery = (map.mapType == .satellite || map.mapType == .hybrid)
-        let nowImagery = (mapType == .satellite || mapType == .hybrid)
-        let imageryModeChanged = (wasImagery != nowImagery)
-        if map.mapType != mapType {
-            map.mapType = mapType
+        let previousStyle = coordinator.appliedMapStyle
+        let styleChanged = (previousStyle != mapStyle)
+        let wasImagery = (previousStyle == .satellite || previousStyle == .hybrid)
+        let nowImagery = (mapStyle == .satellite || mapStyle == .hybrid)
+        let imageryModeChanged = (previousStyle != nil && wasImagery != nowImagery)
+        if styleChanged {
+            coordinator.appliedMapStyle = mapStyle
+            applyMapConfiguration(to: map, style: mapStyle)
+            map.setNeedsDisplay()
         }
         if map.showsUserLocation != showsUserLocation {
             map.showsUserLocation = showsUserLocation
@@ -3094,10 +3230,13 @@ private struct PipelineMap: UIViewRepresentable {
 
         let initial = coordinator.lastID != data.id
         if initial {
+            let hasGeometry = !data.lines.isEmpty || !data.points.isEmpty
             let shouldFitCamera = coordinator.fittedUnitID != unitID
             coordinator.lastID = data.id
             coordinator.lastMetadataVersion = data.metadataVersion
-            coordinator.fittedUnitID = unitID
+            if hasGeometry {
+                coordinator.fittedUnitID = unitID
+            }
             coordinator.completed = completed
             coordinator.selectedFeatureID = selectedFeatureID
             coordinator.useLargePinMarkers = data.lines.isEmpty && data.points.count <= 3
@@ -3134,9 +3273,9 @@ private struct PipelineMap: UIViewRepresentable {
                 coordinator.lastMetadataVersion = data.metadataVersion
                 coordinator.refreshFeatureMetadata(from: data)
             }
-            if imageryModeChanged {
-                coordinator.rebuildBatchedOverlays(in: map)
-            } else if coordinator.completed != completed || coordinator.selectedFeatureID != selectedFeatureID {
+            let stateChanged = coordinator.completed != completed || coordinator.selectedFeatureID != selectedFeatureID
+            var didRebuildOverlays = false
+            if stateChanged {
                 let completedDiff = coordinator.completed.symmetricDifference(completed)
                 let oldSel = coordinator.selectedFeatureID
                 var changedIDs = completedDiff
@@ -3148,10 +3287,11 @@ private struct PipelineMap: UIViewRepresentable {
                 coordinator.useLargePinMarkers = data.lines.isEmpty && data.points.count <= 3
                 coordinator.shouldClusterPoints = data.points.count > 40
 
-                // 仅当有管线打卡状态变更时才重建底图合批；单选/取消管线仅替换顶层 .aboveLabels 高亮层，保留 MapKit 底图瓦片缓存
-                let needsBaseRebuild = !completedDiff.isDisjoint(with: coordinator.overlayFeatureIDSet)
+                // 仅当有管线打卡状态变更或影像模式切换时才重建底图合批；单选/取消管线仅替换顶层 .aboveLabels 高亮层，保留 MapKit 底图瓦片缓存
+                let needsBaseRebuild = imageryModeChanged || !completedDiff.isDisjoint(with: coordinator.overlayFeatureIDSet)
                 if needsBaseRebuild {
                     coordinator.rebuildBatchedOverlays(in: map)
+                    didRebuildOverlays = true
                 } else if oldSel != selectedFeatureID {
                     let touchesOverlay = (oldSel.map { coordinator.overlayFeatureIDSet.contains($0) } ?? false)
                         || (selectedFeatureID.map { coordinator.overlayFeatureIDSet.contains($0) } ?? false)
@@ -3174,6 +3314,9 @@ private struct PipelineMap: UIViewRepresentable {
                         }
                     }
                 }
+            }
+            if imageryModeChanged && !didRebuildOverlays {
+                coordinator.rebuildBatchedOverlays(in: map)
             }
         }
 
@@ -3216,6 +3359,7 @@ private struct PipelineMap: UIViewRepresentable {
         var scaleTopConstraint: NSLayoutConstraint?
         var onSelectFeature: (PipelineMapData.Feature?) -> Void
         var lastID: UUID?
+        var appliedMapStyle: PipelineMapLayerStyle?
         var lastMetadataVersion: Int = -1
         var fittedUnitID: String?
         var lastFocusID: UUID?
@@ -3396,7 +3540,7 @@ private struct PipelineMap: UIViewRepresentable {
             let color: UIColor = isSelected ? .systemOrange : (isDone ? .systemGreen : .systemBlue)
             let width: CGFloat = isSelected ? 6 : 4
             let dash: [NSNumber]? = (!isSelected && !isDone) ? [8, 5] : nil
-            let isImagery = (mapView.mapType == .satellite || mapView.mapType == .hybrid)
+            let isImagery = (appliedMapStyle == .satellite || appliedMapStyle == .hybrid)
             let casing = isImagery ? UIColor(white: 0.05, alpha: 0.80) : UIColor.white.withAlphaComponent(0.88)
             if let line = overlay as? MKPolyline {
                 let renderer = CasedPolylineRenderer(polyline: line)

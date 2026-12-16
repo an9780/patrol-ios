@@ -276,15 +276,15 @@ struct FormView: View {
         .navigationPopGuard(disableEdgePop: store.submitting || importingPhotoCount > 0 || hasDraftInput)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             WorkOrderSubmitBar(
-                title: submitTitle,
+                title: importingPhotoCount > 0 ? "照片导入中…" : submitTitle,
                 busy: store.submitting,
-                disabled: store.submitting,
+                disabled: store.submitting || importingPhotoCount > 0,
                 notice: store.error,
                 noticeIsError: true
             ) {
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                 Task {
-                    guard !store.submitting else { return }
+                    guard !store.submitting, importingPhotoCount == 0 else { return }
                     guard store.validate(fields) else {
                         Haptics.warning()
                         return
@@ -306,7 +306,7 @@ struct FormView: View {
             Color.clear
                 .fullScreenCover(isPresented: $showCamera, onDismiss: {
                     photoPickerDismissed = true
-                    presentPendingReviewIfReady()
+                    DispatchQueue.main.async { presentPendingReviewIfReady() }
                 }) {
                     SingleCameraDraftPicker(
                         quality: 0.75,
@@ -323,7 +323,7 @@ struct FormView: View {
             Color.clear
                 .sheet(isPresented: $showLibrary, onDismiss: {
                     photoPickerDismissed = true
-                    presentPendingReviewIfReady()
+                    DispatchQueue.main.async { presentPendingReviewIfReady() }
                 }) {
                     OrderedPhotoLibraryPicker(
                         selectionLimit: 18,
@@ -342,7 +342,9 @@ struct FormView: View {
         }
         .background {
             Color.clear
-                .fullScreenCover(item: $reviewPresentation) { presentation in
+                .fullScreenCover(item: $reviewPresentation, onDismiss: {
+                    DispatchQueue.main.async { presentPendingReviewIfReady() }
+                }) { presentation in
                     WeChatPhotoReviewSheet(
                         mode: presentation.mode,
                         drafts: presentation.drafts,
@@ -371,9 +373,15 @@ struct FormView: View {
     }
 
     private func queueReview(_ batch: [UploadPhotoDraft]) {
-        let deduped = UploadPhotoDraft.deduplicate(incoming: batch, existing: store.photos)
+        let existingAll = store.photos + (pendingBatchReview ?? [])
+        let deduped = UploadPhotoDraft.deduplicate(incoming: batch, existing: existingAll)
         guard !deduped.accepted.isEmpty else { return }
-        pendingBatchReview = deduped.accepted
+        if var queued = pendingBatchReview {
+            queued.append(contentsOf: deduped.accepted)
+            pendingBatchReview = queued
+        } else {
+            pendingBatchReview = deduped.accepted
+        }
         if !showCamera && !showLibrary && photoPickerDismissed {
             presentPendingReviewIfReady()
         }
@@ -549,15 +557,51 @@ struct FormView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("现场照片").font(.caption.weight(.medium)).foregroundColor(C.sub)
             if store.photos.isEmpty {
-                HStack(spacing: 10) {
-                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                if importingPhotoCount > 0 {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .tint(C.barAccent)
+                        Text("正在导入 \(importingPhotoCount) 张照片…")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(C.bodyText)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 16)
+                    .background(C.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(C.controlBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
+                    )
+                } else {
+                    HStack(spacing: 10) {
+                        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                            Button {
+                                photoPickerDismissed = false
+                                showCamera = true
+                            } label: {
+                                VStack(spacing: 4) {
+                                    Image(systemName: "camera.fill").font(.system(size: 20)).foregroundStyle(C.barAccent)
+                                    Text("拍照").font(.caption.weight(.medium)).foregroundStyle(C.bodyText)
+                                }
+                                .frame(maxWidth: .infinity).padding(.vertical, 18)
+                                .background(C.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(C.controlBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
+                                )
+                            }
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+                            .accessibilityLabel("拍摄现场照片")
+                        }
+
                         Button {
                             photoPickerDismissed = false
-                            showCamera = true
+                            showLibrary = true
                         } label: {
                             VStack(spacing: 4) {
-                                Image(systemName: "camera.fill").font(.system(size: 20)).foregroundStyle(C.barAccent)
-                                Text("拍照").font(.caption.weight(.medium)).foregroundStyle(C.bodyText)
+                                Image(systemName: "photo.on.rectangle").font(.system(size: 20)).foregroundStyle(C.barAccent)
+                                Text("相册").font(.caption.weight(.medium)).foregroundStyle(C.bodyText)
                             }
                             .frame(maxWidth: .infinity).padding(.vertical, 18)
                             .background(C.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -567,26 +611,8 @@ struct FormView: View {
                             )
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
-                        .accessibilityLabel("拍摄现场照片")
+                        .accessibilityLabel("从相册选择照片")
                     }
-
-                    Button {
-                        photoPickerDismissed = false
-                        showLibrary = true
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: "photo.on.rectangle").font(.system(size: 20)).foregroundStyle(C.barAccent)
-                            Text("相册").font(.caption.weight(.medium)).foregroundStyle(C.bodyText)
-                        }
-                        .frame(maxWidth: .infinity).padding(.vertical, 18)
-                        .background(C.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(C.controlBorder, style: StrokeStyle(lineWidth: 1, dash: [4]))
-                        )
-                    }
-                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
-                    .accessibilityLabel("从相册选择照片")
                 }
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -623,11 +649,11 @@ struct FormView: View {
                                         .frame(width: 22, height: 22)
                                         .background(Color.black.opacity(0.72), in: Circle())
                                         .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.8))
-                                        .frame(width: 36, height: 36, alignment: .topTrailing)
-                                        .padding(2)
+                                        .frame(width: 28, height: 28)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .offset(x: 6, y: -6)
                                 .accessibilityLabel("删除第 \(idx + 1) 张照片")
                             }
                         }

@@ -222,6 +222,7 @@ struct FaultDetailScreen: View {
                 throw APIError.message(Net.message(raw, fallback: "生成缺陷失败"))
             }
             Haptics.success()
+            FaultStore.invalidateDiskCache(tabs: [.abnormity, .repairTask, .maintainTask, .dispose], unit: company)
             app.faultListRevision += 1
             app.show("缺陷已生成")
             onChanged()
@@ -285,51 +286,125 @@ enum WorkOrderNode: String {
 }
 
 @MainActor
-private final class FaultAuditDetailCache {
+final class FaultAuditDetailCache {
     static let shared = FaultAuditDetailCache()
     private struct Entry {
-        let detail: [String: Any]
-        let flow: [WorkOrderFlowEntry]
-        let fetchedAt: Date
+        var detail: [String: Any]
+        var flow: [WorkOrderFlowEntry]
+        var routesByDecision: [Bool: [[String: Any]]]
+        var fetchedAt: Date
     }
+    private struct RawBox: @unchecked Sendable { let value: Any }
     private var entries: [String: Entry] = [:]
     private let ttl: TimeInterval = 60
+    private let diskTTL: TimeInterval = 24 * 3600
 
     private func key(orderID: String, audit: Bool) -> String {
         "\(Net.server)|\(Net.shared.userid)|\(audit ? "a" : "h")|\(orderID)"
     }
 
-    func get(orderID: String, audit: Bool) -> (detail: [String: Any], flow: [WorkOrderFlowEntry], isFresh: Bool)? {
+    private func diskKey(orderID: String, audit: Bool) -> String {
+        "fault_audit_detail_v1|\(audit ? "a" : "h")|\(orderID)"
+    }
+
+    func get(orderID: String, audit: Bool) -> (detail: [String: Any], flow: [WorkOrderFlowEntry], routesByDecision: [Bool: [[String: Any]]], isFresh: Bool)? {
         guard !orderID.isEmpty, let entry = entries[key(orderID: orderID, audit: audit)] else { return nil }
         let age = Date().timeIntervalSince(entry.fetchedAt)
         guard age < 600 else {
             entries.removeValue(forKey: key(orderID: orderID, audit: audit))
             return nil
         }
-        return (entry.detail, entry.flow, age < ttl)
+        return (entry.detail, entry.flow, entry.routesByDecision, age < ttl)
     }
 
-    func set(detail: [String: Any], flow: [WorkOrderFlowEntry], orderID: String, audit: Bool) {
+    func loadFromDisk(orderID: String, audit: Bool) async -> (detail: [String: Any], flow: [WorkOrderFlowEntry], isFresh: Bool)? {
+        guard !orderID.isEmpty else { return nil }
+        let ns = DiskSWRCache.currentNamespace()
+        guard let hit = await DiskSWRCache.shared.loadRawData(
+            namespace: ns,
+            key: diskKey(orderID: orderID, audit: audit),
+            freshTTL: ttl,
+            maxStaleTTL: diskTTL
+        ) else { return nil }
+        let parsed: RawBox? = await Task.detached(priority: .userInitiated) {
+            guard let obj = try? JSONSerialization.jsonObject(with: hit.value) as? [String: Any],
+                  !Net.dict(obj["maintenanceDetail"]).isEmpty else { return nil }
+            return RawBox(value: obj)
+        }.value
+        guard let dict = parsed?.value as? [String: Any] else { return nil }
+        let flow = WorkOrderFlowEntry.decode(dict)
+        return (dict, flow, hit.isFresh)
+    }
+
+    func set(detail: [String: Any], flow: [WorkOrderFlowEntry], routesByDecision: [Bool: [[String: Any]]] = [:], orderID: String, audit: Bool) {
         guard !orderID.isEmpty, !detail.isEmpty else { return }
+        let k = key(orderID: orderID, audit: audit)
+        let mergedRoutes = entries[k]?.routesByDecision.merging(routesByDecision) { _, new in new } ?? routesByDecision
         if entries.count >= 16, let oldest = entries.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
             entries.removeValue(forKey: oldest)
         }
-        entries[key(orderID: orderID, audit: audit)] = Entry(detail: detail, flow: flow, fetchedAt: Date())
+        entries[k] = Entry(detail: detail, flow: flow, routesByDecision: mergedRoutes, fetchedAt: Date())
+        let ns = DiskSWRCache.currentNamespace()
+        let dk = diskKey(orderID: orderID, audit: audit)
+        let box = RawBox(value: detail)
+        Task.detached(priority: .utility) {
+            guard JSONSerialization.isValidJSONObject(box.value),
+                  let data = try? JSONSerialization.data(withJSONObject: box.value) else { return }
+            DiskSWRCache.shared.saveRawData(data, namespace: ns, key: dk)
+        }
+    }
+
+    func updateFlow(_ flow: [WorkOrderFlowEntry], orderID: String, audit: Bool) {
+        guard !orderID.isEmpty, !flow.isEmpty else { return }
+        let k = key(orderID: orderID, audit: audit)
+        if var existing = entries[k] {
+            existing.flow = flow
+            entries[k] = existing
+        }
+    }
+
+    func updateRoutes(_ routes: [[String: Any]], decision: Bool, orderID: String, audit: Bool) {
+        guard !orderID.isEmpty, !routes.isEmpty else { return }
+        let k = key(orderID: orderID, audit: audit)
+        if var existing = entries[k] {
+            existing.routesByDecision[decision] = routes
+            entries[k] = existing
+        }
     }
 
     func invalidate(orderID: String) {
         guard !orderID.isEmpty else { return }
+        let ns = DiskSWRCache.currentNamespace()
         entries.removeValue(forKey: key(orderID: orderID, audit: true))
         entries.removeValue(forKey: key(orderID: orderID, audit: false))
+        DiskSWRCache.shared.remove(namespace: ns, key: diskKey(orderID: orderID, audit: true))
+        DiskSWRCache.shared.remove(namespace: ns, key: diskKey(orderID: orderID, audit: false))
+    }
+
+    func clear() {
+        entries.removeAll()
     }
 }
 
 @MainActor
-private final class WorkOrderAttachmentListCache {
+final class WorkOrderAttachmentListCache {
     static let shared = WorkOrderAttachmentListCache()
-    struct StoredAttachment {
-        let file: FlowFileItem
+    struct StoredAttachment: Codable {
+        let id: String
+        let filename: String
+        let filepath: String
         let serverKey: String?
+
+        init(file: FlowFileItem, serverKey: String?) {
+            self.id = file.id
+            self.filename = file.filename
+            self.filepath = file.filepath
+            self.serverKey = serverKey
+        }
+
+        var file: FlowFileItem {
+            FlowFileItem(id: id, filename: filename, filepath: filepath)
+        }
     }
     private struct Entry {
         let items: [StoredAttachment]
@@ -337,9 +412,14 @@ private final class WorkOrderAttachmentListCache {
     }
     private var entries: [String: Entry] = [:]
     private let ttl: TimeInterval = 45
+    private let diskTTL: TimeInterval = 24 * 3600
 
     private func key(masterID: String, namespace: String) -> String {
         "\(Net.server)|\(Net.shared.userid)|\(namespace)|\(masterID)"
+    }
+
+    private func diskKey(masterID: String, namespace: String) -> String {
+        "wo_files_v1|\(namespace)|\(masterID)"
     }
 
     func get(masterID: String, namespace: String) -> (items: [StoredAttachment], isFresh: Bool)? {
@@ -352,16 +432,35 @@ private final class WorkOrderAttachmentListCache {
         return (entry.items, age < ttl)
     }
 
+    func loadFromDisk(masterID: String, namespace: String) async -> (items: [StoredAttachment], isFresh: Bool)? {
+        guard !masterID.isEmpty else { return nil }
+        let ns = DiskSWRCache.currentNamespace()
+        guard let hit = await DiskSWRCache.shared.load(
+            [StoredAttachment].self,
+            namespace: ns,
+            key: diskKey(masterID: masterID, namespace: namespace),
+            freshTTL: ttl,
+            maxStaleTTL: diskTTL
+        ) else { return nil }
+        return (hit.value, hit.isFresh)
+    }
+
     func set(_ items: [StoredAttachment], masterID: String, namespace: String) {
         guard !masterID.isEmpty else { return }
         if entries.count >= 32, let oldest = entries.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
             entries.removeValue(forKey: oldest)
         }
         entries[key(masterID: masterID, namespace: namespace)] = Entry(items: items, fetchedAt: Date())
+        DiskSWRCache.shared.save(items, namespace: DiskSWRCache.currentNamespace(), key: diskKey(masterID: masterID, namespace: namespace))
     }
 
     func invalidate(masterID: String, namespace: String) {
         entries.removeValue(forKey: key(masterID: masterID, namespace: namespace))
+        DiskSWRCache.shared.remove(namespace: DiskSWRCache.currentNamespace(), key: diskKey(masterID: masterID, namespace: namespace))
+    }
+
+    func clear() {
+        entries.removeAll()
     }
 }
 
@@ -377,6 +476,8 @@ struct FaultAuditScreen: View {
 
     @State private var detail: [String: Any] = [:]
     @State private var loading = true
+    @State private var loadRequestID = UUID()
+    @State private var inFlightRoutePrefetch: (decision: Bool, task: Task<[[String: Any]]?, Never>)? = nil
     @State private var busy = false
     @State private var confirmDiscard = false
     @State private var claimedBy = ""
@@ -565,7 +666,11 @@ struct FaultAuditScreen: View {
                             if !recordID.isEmpty {
                                 Button { choosingRepairItems = true } label: {
                                     HStack {
-                                        Label("故障部件登记", systemImage: "checklist")
+                                        let repairItemIcon: String = {
+                                        if #available(iOS 16.0, *) { return "checklist" }
+                                        return "list.bullet.rectangle"
+                                    }()
+                                    Label("故障部件登记", systemImage: repairItemIcon)
                                             .foregroundStyle(.primary)
                                         Spacer()
                                         Image(systemName: "chevron.right")
@@ -617,8 +722,11 @@ struct FaultAuditScreen: View {
                 lastLoadedRouteKey = reqKey
             }
         }
-        .task(id: recordID) {
-            if !recordID.isEmpty, flow.isEmpty { await loadFlow() }
+        .task(id: "\(recordID)|\(loading)") {
+            guard !recordID.isEmpty, flow.isEmpty else { return }
+            // 非审核节点先等主详情（已携带 businessUnitRecords）返回后再按需补查，杜绝冗余双发 showMaintenanceDetailView.do
+            if !audit && loading { return }
+            await loadFlow()
         }
         .background {
             Color.clear.sheet(item: $activeSheet, onDismiss: {
@@ -738,14 +846,13 @@ struct FaultAuditScreen: View {
         let barTitle = uploadProgressText
             ?? (importingPhotoCount > 0 ? "正在导入照片…" : (canClaim ? "领取工单" : submitTitle))
         let isDisabled = busy || importingPhotoCount > 0 || (!canClaim && (!isMine || readingRoutes || destination == nil || (requiresHandler && handler == nil)))
-        let effectiveNotice = actionError ?? workflowSubmitHint
         return WorkOrderSubmitBar(
             title: barTitle,
             busy: busy || importingPhotoCount > 0,
             busyTitle: uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : (canClaim ? "领取中…" : "提交中…")),
             disabled: isDisabled,
-            notice: effectiveNotice,
-            noticeIsError: actionError != nil
+            notice: actionError,
+            noticeIsError: true
         ) {
             Task {
                 if canClaim { await act(receiver: nil) }
@@ -758,18 +865,6 @@ struct FaultAuditScreen: View {
     private var submitTitle: String {
         if node == .workEvaluate { return evaluationSaved ? "继续提交流程" : "提交评价" }
         return audit ? "提交审核" : "提交处理结果"
-    }
-
-    private var workflowSubmitHint: String? {
-        if busy { return nil }
-        if canClaim { return "可先填写，领取后即可提交。" }
-        if !isMine {
-            return isUnassigned ? "当前账号暂不可审核此工单。" : "该工单由其他人员办理。"
-        }
-        if readingRoutes { return "正在读取下一节点…" }
-        if destination == nil { return "暂未获取到可提交的下一节点。" }
-        if requiresHandler && handler == nil { return "请先选择接收人。" }
-        return nil
     }
 
     @ViewBuilder
@@ -1045,17 +1140,9 @@ struct FaultAuditScreen: View {
         let plannedDue = WorkOrderIssuerInfo.cleanTimestamp(Net.str(record, "plannedenddt"))
         let taskCreatedAt = PlantReadingValue.clean(Net.str(task, "createTime"))
         let elapsed = WorkOrderIssuerInfo.elapsedDurationText(from: taskCreatedAt.isEmpty ? issuerInfo.time : taskCreatedAt)
-        let overdueDays = WorkOrderIssuerInfo.overdueDays(deadlineRaw: plannedDue)
         return Section("工单详情") {
             workOrderValue("当前节点", Net.str(detail, "taskName").isEmpty ? order.status : Net.str(detail, "taskName"))
             if !elapsed.isEmpty { workOrderValue("已耗时 / 待办", elapsed) }
-            if let overdueDays, overdueDays > 0 {
-                HStack {
-                    Text("时效状态")
-                    Spacer()
-                    StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
-                }
-            }
             workOrderValue("下发 / 发起人", issuerInfo.person)
             workOrderValue("下发 / 发起时间", issuerInfo.time)
             workOrderValue("所属工艺段", Net.str(Net.dict(record["processSection"]), "name"))
@@ -1070,22 +1157,36 @@ struct FaultAuditScreen: View {
     }
 
     private func load(quiet: Bool = false) async {
+        let reqID = UUID()
+        loadRequestID = reqID
         var effectiveQuiet = quiet
-        if !quiet, detail.isEmpty,
-           let cached = FaultAuditDetailCache.shared.get(orderID: order.id, audit: audit) {
-            detail = cached.detail
-            if !cached.flow.isEmpty { flow = cached.flow }
-            loading = false
-            loadError = nil
-            // 60 秒内重进同一工单详情直接秒出，避免重复打 showAuditDetail / showHandleDetail
-            if cached.isFresh { return }
-            effectiveQuiet = true
+        if !quiet, detail.isEmpty {
+            if let cached = FaultAuditDetailCache.shared.get(orderID: order.id, audit: audit) {
+                detail = cached.detail
+                if !cached.flow.isEmpty { flow = cached.flow }
+                if !cached.routesByDecision.isEmpty {
+                    cachedRoutesByDecision.merge(cached.routesByDecision) { _, new in new }
+                }
+                loading = false
+                loadError = nil
+                // 60 秒内重进同一工单详情直接秒出，避免重复打 showAuditDetail / showHandleDetail
+                if cached.isFresh { return }
+                effectiveQuiet = true
+            } else if let diskCached = await FaultAuditDetailCache.shared.loadFromDisk(orderID: order.id, audit: audit) {
+                guard !Task.isCancelled, loadRequestID == reqID else { return }
+                detail = diskCached.detail
+                if !diskCached.flow.isEmpty { flow = diskCached.flow }
+                loading = false
+                loadError = nil
+                if diskCached.isFresh { return }
+                effectiveQuiet = true
+            }
         }
         if !effectiveQuiet {
             loading = true
             loadError = nil
         }
-        defer { if !effectiveQuiet { loading = false } }
+        defer { if !effectiveQuiet && loadRequestID == reqID { loading = false } }
         let params = WorkOrderNode.detailParameters(taskID: order.id, order: order.raw, node: node)
         let shouldPrefetchRoutes = !effectiveQuiet && mayEdit && supportsWorkflow && cachedRoutesByDecision[passed] == nil
         let initialPassDecision = passed
@@ -1106,7 +1207,7 @@ struct FaultAuditScreen: View {
                         let name = title.isEmpty ? Net.str(row, "name") : title
                         guard !name.isEmpty else { return nil }
                         var route = row
-                        if Net.str(row, "routeNum").isEmpty { route["routeNum"] = Net.str(row, "id") }
+                        if Net.str(route, "routeNum").isEmpty { route["routeNum"] = Net.str(row, "id") }
                         guard !Net.str(route, "routeNum").isEmpty else { return nil }
                         route.removeValue(forKey: "passFlag")
                         return route
@@ -1115,33 +1216,45 @@ struct FaultAuditScreen: View {
                     return nil
                 }
             } : nil
-            defer { prefetchedRoutesTask?.cancel() }
+            if let prefetchedRoutesTask {
+                inFlightRoutePrefetch?.task.cancel()
+                inFlightRoutePrefetch = (initialPassDecision, prefetchedRoutesTask)
+            }
             let raw = try await detailTask
             let root = Net.dict(raw)
             let result = Net.dict(root["result"])
             let loaded = result.isEmpty ? root : result
             guard !Net.dict(loaded["maintenanceDetail"]).isEmpty else {
                 prefetchedRoutesTask?.cancel()
+                if inFlightRoutePrefetch?.task == prefetchedRoutesTask { inFlightRoutePrefetch = nil }
                 throw APIError.message(Net.message(raw, fallback: "未获取到工单详情"))
             }
             try Task.checkCancellation()
+            guard loadRequestID == reqID else {
+                prefetchedRoutesTask?.cancel()
+                return
+            }
             detail = loaded
             let decodedFlow = WorkOrderFlowEntry.decode(loaded)
             if !decodedFlow.isEmpty || flow.isEmpty {
                 flow = decodedFlow
             }
-            FaultAuditDetailCache.shared.set(detail: loaded, flow: flow, orderID: order.id, audit: audit)
+            FaultAuditDetailCache.shared.set(detail: loaded, flow: flow, routesByDecision: cachedRoutesByDecision, orderID: order.id, audit: audit)
             userDirectory.learn(from: [loaded, Net.dict(loaded["maintenanceDetail"]), order.raw] + Net.array(loaded, key: "businessUnitRecords"))
             flowError = nil
-            // 详情主数据到位后立即隐藏骨架转圈，不因等待下一节点路线接口而整页卡死
+            // 详情主数据到位后立即隐藏骨架转圈；inFlightRoutePrefetch 已登记，readRoutes() 将直接复用绝不重复发请求！
             loading = false
             if let prefetchedRoutesTask {
                 if let prefetched = await prefetchedRoutesTask.value, !prefetched.isEmpty {
                     cachedRoutesByDecision[initialPassDecision] = prefetched
+                    FaultAuditDetailCache.shared.updateRoutes(prefetched, decision: initialPassDecision, orderID: order.id, audit: audit)
+                }
+                if inFlightRoutePrefetch?.task == prefetchedRoutesTask {
+                    inFlightRoutePrefetch = nil
                 }
             }
         } catch {
-            if !Task.isCancelled && !(error is CancellationError) {
+            if loadRequestID == reqID && !Task.isCancelled && !(error is CancellationError) {
                 if effectiveQuiet {
                     if detail.isEmpty { loadError = error.localizedDescription }
                     else if quiet { actionError = error.localizedDescription }
@@ -1161,7 +1274,9 @@ struct FaultAuditScreen: View {
             try Task.checkCancellation()
             guard recordID == id else { return }
             let resolved = HistoryDetailScreen.detailResponse(raw)
-            flow = WorkOrderFlowEntry.decode(resolved)
+            let decoded = WorkOrderFlowEntry.decode(resolved)
+            flow = decoded
+            FaultAuditDetailCache.shared.updateFlow(decoded, orderID: order.id, audit: audit)
             userDirectory.learn(from: [resolved, Net.dict(resolved["maintenanceDetail"])] + Net.array(resolved, key: "businessUnitRecords"))
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && node == .audit { flowError = error.localizedDescription }
@@ -1188,6 +1303,20 @@ struct FaultAuditScreen: View {
         readingRoutes = availableRoutes.isEmpty
         guard readingRoutes else { return }
         defer { if requestID == routeRequestID { readingRoutes = false } }
+        // 若 load() 并发发起的路线预取正在途且判定一致，直接复用结果避免重复打 getRoutesForSelect2.do
+        if let pending = inFlightRoutePrefetch, pending.decision == decision {
+            if let prefetched = await pending.task.value, !prefetched.isEmpty {
+                guard !Task.isCancelled, requestID == routeRequestID, passed == decision else { return }
+                routeOptions = prefetched
+                cachedRoutesByDecision[decision] = prefetched
+                FaultAuditDetailCache.shared.updateRoutes(prefetched, decision: decision, orderID: order.id, audit: audit)
+                if !availableRoutes.contains(where: { Net.str($0, "routeNum") == selectedRoute }) {
+                    selectedRoute = availableRoutes.first.map { Net.str($0, "routeNum") } ?? ""
+                }
+                return
+            }
+            guard !Task.isCancelled, requestID == routeRequestID, passed == decision else { return }
+        }
         do {
             let response = try await Net.shared.query("SIPAIIS_Base/activiti/workflow/getRoutesForSelect2.do",
                 ["taskId": order.id, "passFlag": audit && !decision ? "false" : "true"])
@@ -1205,6 +1334,7 @@ struct FaultAuditScreen: View {
             }
             routeOptions = mapped
             cachedRoutesByDecision[decision] = mapped
+            FaultAuditDetailCache.shared.updateRoutes(mapped, decision: decision, orderID: order.id, audit: audit)
             if !availableRoutes.contains(where: { Net.str($0, "routeNum") == selectedRoute }) {
                 selectedRoute = availableRoutes.first.map { Net.str($0, "routeNum") } ?? ""
             }
@@ -1355,6 +1485,7 @@ struct FaultAuditScreen: View {
             }
             FaultAuditDetailCache.shared.invalidate(orderID: order.id)
             Haptics.success()
+            FaultStore.invalidateDiskCache(tabs: [.abnormity, .repairTask, .maintainTask, .dispose], unit: company)
             app.faultListRevision += 1
             app.show(evaluating ? "维修评价已提交" : (audit ? "工单审核已提交" : "工单处理结果已提交"))
             onChanged()
@@ -1506,10 +1637,6 @@ struct WorkOrderAttachments: View {
             imgs.filter { abnormal && mayDelete && $0.serverKey != nil }
                 .map { remoteItem(for: $0.file).cacheKey }
         )
-        if !cachedImageItems.isEmpty {
-            // 仅温和预热前 3 张首屏缩略图，避免 9 张同时抢占窄带通道导致首图拖慢
-            AttachmentMediaCache.shared.prefetchImages(cachedImageItems, limit: 3)
-        }
     }
 
     private func requestDelete(_ attachment: Attachment) {
@@ -1621,25 +1748,32 @@ struct WorkOrderAttachments: View {
                 await load()
             }
             .onChange(of: mayDelete) { _ in rebuildCachedItems() }
-            .onDisappear {
-                if !mediaPresenter.isPresentingMedia && !cachedImageItems.isEmpty {
-                    AttachmentMediaCache.shared.cancelGalleryPrefetches(for: cachedImageItems)
-                }
-            }
         }
     }
 
     private func load(forceRefresh: Bool = false) async {
         var quiet = false
-        if !forceRefresh, let cached = WorkOrderAttachmentListCache.shared.get(masterID: masterID, namespace: namespace) {
-            files = cached.items.map { Attachment(file: $0.file, serverKey: $0.serverKey) }
-            rebuildCachedItems()
-            hasLoaded = true
-            loadedMasterID = masterID
-            loading = false
-            loadError = nil
-            if cached.isFresh { return }
-            quiet = true
+        if !forceRefresh {
+            if let cached = WorkOrderAttachmentListCache.shared.get(masterID: masterID, namespace: namespace) {
+                files = cached.items.map { Attachment(file: $0.file, serverKey: $0.serverKey) }
+                rebuildCachedItems()
+                hasLoaded = true
+                loadedMasterID = masterID
+                loading = false
+                loadError = nil
+                if cached.isFresh { return }
+                quiet = true
+            } else if let diskCached = await WorkOrderAttachmentListCache.shared.loadFromDisk(masterID: masterID, namespace: namespace) {
+                guard !Task.isCancelled else { return }
+                files = diskCached.items.map { Attachment(file: $0.file, serverKey: $0.serverKey) }
+                rebuildCachedItems()
+                hasLoaded = true
+                loadedMasterID = masterID
+                loading = false
+                loadError = nil
+                if diskCached.isFresh { return }
+                quiet = true
+            }
         }
         if !quiet {
             loading = true
@@ -1937,8 +2071,14 @@ struct MaintainOrderMeta {
 }
 
 @MainActor
-private final class MaintainDetailCache {
+final class MaintainDetailCache {
     static let shared = MaintainDetailCache()
+    private struct MemoryEntry {
+        let rows: [[String: Any]]
+        let savedAt: Date
+    }
+    private struct RowsBox: @unchecked Sendable { let rows: [[String: Any]] }
+    private var memory: [String: MemoryEntry] = [:]
     private let freshTTL: TimeInterval = 60
     private let maxStaleTTL: TimeInterval = 24 * 3600
 
@@ -1946,7 +2086,22 @@ private final class MaintainDetailCache {
         "maintain_detail_v1|\(orderID)"
     }
 
+    private static func memKey(for orderID: String) -> String {
+        "\(Net.server)|\(Net.shared.userid)|\(orderID)"
+    }
+
+    func peek(orderID: String) -> (rows: [[String: Any]], isFresh: Bool)? {
+        guard !orderID.isEmpty, let entry = memory[Self.memKey(for: orderID)] else { return nil }
+        let age = Date().timeIntervalSince(entry.savedAt)
+        guard age < 600 else {
+            memory.removeValue(forKey: Self.memKey(for: orderID))
+            return nil
+        }
+        return (entry.rows, age < freshTTL)
+    }
+
     func load(orderID: String) async -> (rows: [[String: Any]], isFresh: Bool)? {
+        if let mem = peek(orderID: orderID) { return mem }
         guard !orderID.isEmpty,
               let hit = await DiskSWRCache.shared.loadRawData(
                 namespace: DiskSWRCache.currentNamespace(),
@@ -1959,25 +2114,37 @@ private final class MaintainDetailCache {
             return Net.objectRows(obj)
         }.value
         guard let rows else { return nil }
+        memory[Self.memKey(for: orderID)] = MemoryEntry(rows: rows, savedAt: hit.savedAt)
         return (rows, hit.isFresh)
     }
 
     func save(rows: [[String: Any]], orderID: String) {
-        guard !orderID.isEmpty, JSONSerialization.isValidJSONObject(rows),
-              let data = try? JSONSerialization.data(withJSONObject: rows) else { return }
-        DiskSWRCache.shared.saveRawData(
-            data,
+        guard !orderID.isEmpty else { return }
+        if memory.count >= 16, let oldest = memory.min(by: { $0.value.savedAt < $1.value.savedAt })?.key {
+            memory.removeValue(forKey: oldest)
+        }
+        memory[Self.memKey(for: orderID)] = MemoryEntry(rows: rows, savedAt: Date())
+        let ns = DiskSWRCache.currentNamespace()
+        let key = Self.key(for: orderID)
+        let box = RowsBox(rows: rows)
+        Task.detached(priority: .utility) {
+            guard JSONSerialization.isValidJSONObject(box.rows),
+                  let data = try? JSONSerialization.data(withJSONObject: box.rows) else { return }
+            DiskSWRCache.shared.saveRawData(data, namespace: ns, key: key)
+        }
+    }
+
+    func invalidate(orderID: String) {
+        guard !orderID.isEmpty else { return }
+        memory.removeValue(forKey: Self.memKey(for: orderID))
+        DiskSWRCache.shared.remove(
             namespace: DiskSWRCache.currentNamespace(),
             key: Self.key(for: orderID)
         )
     }
 
-    func invalidate(orderID: String) {
-        guard !orderID.isEmpty else { return }
-        DiskSWRCache.shared.remove(
-            namespace: DiskSWRCache.currentNamespace(),
-            key: Self.key(for: orderID)
-        )
+    func clear() {
+        memory.removeAll()
     }
 }
 
@@ -2198,17 +2365,6 @@ struct MaintainDetailScreen: View {
                                 if !elapsed.isEmpty {
                                     infoRow("待办时长", elapsed)
                                 }
-                                let rawDue = MaintainOrderMeta.firstClean([Net.str(order.raw, "plannedenddt"), Net.str(order.raw, "endDate"), Net.str(order.raw, "endTime")])
-                                if let overdue = WorkOrderIssuerInfo.overdueDays(deadlineRaw: rawDue), overdue > 0 {
-                                    HStack(alignment: .center, spacing: 10) {
-                                        Text("时效状态")
-                                            .font(.system(size: 13.5))
-                                            .foregroundColor(C.sub)
-                                            .frame(width: 68, alignment: .leading)
-                                        StatusPill(text: "已超期 \(overdue) 天", color: C.dangerRed)
-                                        Spacer()
-                                    }
-                                }
                             }
                             if !m.monthText.isEmpty {
                                 infoRow("保养月份", m.monthText)
@@ -2314,6 +2470,16 @@ struct MaintainDetailScreen: View {
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .keyboardDoneToolbar()
+        .onAppear {
+            if entries.isEmpty, let mem = MaintainDetailCache.shared.peek(orderID: order.id) {
+                applyRows(mem.rows)
+                loading = false
+                error = nil
+                if mem.isFresh {
+                    loadedOrderID = order.id
+                }
+            }
+        }
         .task(id: order.id) {
             Task { await userDirectory.ensureLoaded() }
             if hasLoaded && loadedOrderID == order.id && error == nil { return }
@@ -2382,7 +2548,6 @@ struct MaintainDetailScreen: View {
         let worker = snap.worker
         let issued = snap.issued
         let due = snap.due
-        let overdueDays = (isPending && !due.isEmpty) ? WorkOrderIssuerInfo.overdueDays(deadlineRaw: due) : nil
         let finished = snap.finished
         let planMoney = snap.planMoney
         let actualMoney = snap.actualMoney
@@ -2407,10 +2572,6 @@ struct MaintainDetailScreen: View {
                     text: isPending ? "待保养" : "已完成",
                     color: isPending ? C.warnOrange : C.okGreen
                 )
-            }
-
-            if let overdueDays, overdueDays > 0 {
-                StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
             }
 
             if !sectionName.isEmpty || !worker.isEmpty || !issued.isEmpty || !due.isEmpty || hasValidPlanMoney || hasValidActualMoney || !materialOpinion.isEmpty {
@@ -2439,7 +2600,7 @@ struct MaintainDetailScreen: View {
                             if !due.isEmpty {
                                 Label("截止 " + String(due.prefix(10)), systemImage: "calendar")
                                     .monospacedDigit()
-                                    .foregroundColor((overdueDays ?? 0) > 0 ? C.dangerRed : C.sub)
+                                    .foregroundColor(C.sub)
                                     .lineLimit(1)
                             }
                         }
@@ -2557,9 +2718,11 @@ struct MaintainDetailScreen: View {
         loadGeneration += 1
         let gen = loadGeneration
         var quiet = false
-        if !forceRefresh, entries.isEmpty, let cached = await MaintainDetailCache.shared.load(orderID: order.id) {
+        if !forceRefresh, let cached = await MaintainDetailCache.shared.load(orderID: order.id) {
             guard loadGeneration == gen else { return }
-            applyRows(cached.rows)
+            if entries.isEmpty {
+                applyRows(cached.rows)
+            }
             loading = false
             error = nil
             if cached.isFresh { return }

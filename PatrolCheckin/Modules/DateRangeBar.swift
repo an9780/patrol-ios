@@ -30,52 +30,118 @@ struct DateRangeBar: View {
         f.timeZone = zone
         f.dateFormat = "yyyy-MM-dd HH:mm"
     }
+    nonisolated private static let shortDateTime = LockedDateFormatter { f in
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = zone
+        f.dateFormat = "MM-dd HH:mm"
+    }
 
     var body: some View {
         Group {
             if dynamicTypeSize.isAccessibilitySize || (includesTime && dynamicTypeSize >= .xxLarge) {
                 VStack(spacing: 6) {
-                    button(.start, value: start, showPrefix: true)
-                    button(.end, value: end, showPrefix: true)
+                    stackedButton(.start, value: start)
+                    stackedButton(.end, value: end)
                 }
             } else {
-                HStack(spacing: 8) {
-                    button(.start, value: start, showPrefix: false)
-                    Text("至").font(.footnote).foregroundColor(C.sub)
-                    button(.end, value: end, showPrefix: false)
-                }
+                unifiedBar
             }
         }
         .padding(.horizontal, horizontalPadding)
-        .padding(.vertical, 6)
+        .padding(.vertical, 5)
         .frame(maxWidth: .infinity)
         .sheet(item: $editing) { boundary in
             picker(boundary)
         }
     }
 
-    private func button(_ boundary: Boundary, value: Date, showPrefix: Bool) -> some View {
+    private var unifiedBar: some View {
+        let currentYear = Self.calendar.component(.year, from: Date())
+        let sameYear = Self.calendar.component(.year, from: start) == currentYear
+            && Self.calendar.component(.year, from: end) == currentYear
+        let startText = Self.compactDisplay(start, includesTime: includesTime, omitCurrentYear: sameYear)
+        let endText = Self.compactDisplay(end, includesTime: includesTime, omitCurrentYear: sameYear)
+
+        return HStack(spacing: 0) {
+            Image(systemName: "calendar")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(C.barAccent)
+                .padding(.leading, 11)
+                .padding(.trailing, 4)
+                .accessibilityHidden(true)
+
+            Button {
+                Haptics.selection()
+                editing = .start
+            } label: {
+                Text(startText)
+                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+                    .foregroundStyle(C.text)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
+                    .frame(maxWidth: .infinity, minHeight: 38)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+            .accessibilityLabel("开始" + (includesTime ? "时间" : "日期"))
+            .accessibilityValue(Self.display(start, includesTime: includesTime))
+
+            Image(systemName: "arrow.right")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(C.sub.opacity(0.75))
+                .padding(.horizontal, 4)
+                .accessibilityHidden(true)
+
+            Button {
+                Haptics.selection()
+                editing = .end
+            } label: {
+                Text(endText)
+                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+                    .foregroundStyle(C.text)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
+                    .frame(maxWidth: .infinity, minHeight: 38)
+                    .padding(.trailing, 8)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+            .accessibilityLabel("结束" + (includesTime ? "时间" : "日期"))
+            .accessibilityValue(Self.display(end, includesTime: includesTime))
+        }
+        .frame(minHeight: 40)
+        .background(C.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(C.cardHairline, lineWidth: 0.7)
+        )
+    }
+
+    private func stackedButton(_ boundary: Boundary, value: Date) -> some View {
         let text = Self.display(value, includesTime: includesTime)
         return Button {
             Haptics.selection()
             editing = boundary
         } label: {
             HStack(spacing: 6) {
-                if showPrefix {
-                    Text(boundary.rawValue)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(C.sub)
-                }
+                Text(boundary.rawValue)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(C.sub)
                 Text(text)
                     .font(.system(size: 13, weight: .medium))
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: 44)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 42)
             .foregroundColor(C.text)
-            .adaptiveInputControl(in: RoundedRectangle(cornerRadius: 11, style: .continuous), legacyCornerRadius: 10)
+            .background(C.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(C.cardHairline, lineWidth: 0.7)
+            )
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
         .accessibilityLabel(boundary.rawValue + (includesTime ? "时间" : "日期"))
@@ -109,6 +175,13 @@ struct DateRangeBar: View {
 
     nonisolated static func display(_ value: Date, includesTime: Bool) -> String {
         (includesTime ? dateTime : date).string(from: value)
+    }
+
+    nonisolated static func compactDisplay(_ value: Date, includesTime: Bool, omitCurrentYear: Bool) -> String {
+        if includesTime && omitCurrentYear {
+            return shortDateTime.string(from: value)
+        }
+        return display(value, includesTime: includesTime)
     }
 }
 
@@ -169,21 +242,22 @@ struct BusinessDatePickerSheet: View {
     }
 
     private var needsTallSheet: Bool {
-        verticalSizeClass == .compact || dynamicTypeSize.isAccessibilitySize
+        verticalSizeClass == .compact || dynamicTypeSize >= .xxLarge
     }
 
     var body: some View {
+        let compactDetent: CGFloat = 332
         let content = controls
             .background(C.bg.ignoresSafeArea())
             .tint(C.barAccent)
         if #available(iOS 16.4, *) {
             content
-                .presentationDetents(needsTallSheet ? [.large] : [.height(374), .large])
+                .presentationDetents(needsTallSheet ? [.large] : [.height(compactDetent)])
                 .presentationDragIndicator(.visible)
                 .presentationBackground(C.bg)
         } else if #available(iOS 16.0, *) {
             content
-                .presentationDetents(needsTallSheet ? [.large] : [.height(374), .large])
+                .presentationDetents(needsTallSheet ? [.large] : [.height(compactDetent)])
                 .presentationDragIndicator(.visible)
         } else {
             content.frame(maxHeight: .infinity, alignment: .top)
@@ -194,8 +268,8 @@ struct BusinessDatePickerSheet: View {
     private var controls: some View {
         let inner = pickerBody
             .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 6)
         Group {
             if needsTallSheet {
                 ScrollView { inner }
@@ -224,11 +298,11 @@ struct BusinessDatePickerSheet: View {
                     confirmButton(valid: valid)
                 }
             } else {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     cancelButton
                     Spacer(minLength: 4)
                     Text(title)
-                        .font(.headline)
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(C.text)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
@@ -242,22 +316,27 @@ struct BusinessDatePickerSheet: View {
                 .labelsHidden()
                 .datePickerStyle(.wheel)
                 .frame(maxWidth: .infinity)
-                .frame(height: verticalSizeClass == .compact ? 170 : 216)
+                .frame(height: verticalSizeClass == .compact ? 166 : 216)
                 .clipped()
-            Text(invalidMessage)
-                .font(.footnote)
+            Text(valid ? " " : invalidMessage)
+                .font(.caption.weight(.medium))
                 .foregroundColor(C.dangerRed)
-                .frame(minHeight: 18)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .opacity(valid ? 0 : 1)
                 .accessibilityHidden(valid)
+                .padding(.top, 2)
+                .animation(.easeOut(duration: 0.18), value: valid)
         }
     }
 
     private var cancelButton: some View {
         Button("取消") { dismiss() }
+            .font(.subheadline)
+            .foregroundStyle(C.sub)
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
-            .frame(minWidth: 44, minHeight: 44)
+            .frame(minWidth: 44, minHeight: 40)
             .contentShape(Rectangle())
     }
 
@@ -266,11 +345,14 @@ struct BusinessDatePickerSheet: View {
             Haptics.selection()
             draft = quickNowDate?() ?? Date()
         }
-        .font(.subheadline.weight(.medium))
+        .font(.caption.weight(.semibold))
         .foregroundStyle(C.barAccent)
+        .padding(.horizontal, 10)
+        .frame(minHeight: 30)
+        .background(C.barAccent.opacity(0.12), in: Capsule())
         .lineLimit(1)
         .fixedSize(horizontal: true, vertical: false)
-        .frame(minWidth: 44, minHeight: 44)
+        .frame(minWidth: 44, minHeight: 40)
         .contentShape(Rectangle())
     }
 
@@ -283,10 +365,14 @@ struct BusinessDatePickerSheet: View {
             onSelect(value)
             dismiss()
         }
-        .font(.body.weight(.semibold))
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(valid ? .white : C.sub.opacity(0.55))
+        .padding(.horizontal, 13)
+        .frame(minHeight: 32)
+        .background(valid ? C.bar : C.cardBg, in: Capsule())
         .lineLimit(1)
         .fixedSize(horizontal: true, vertical: false)
-        .frame(minWidth: 44, minHeight: 44)
+        .frame(minWidth: 44, minHeight: 40)
         .contentShape(Rectangle())
         .disabled(!valid)
     }

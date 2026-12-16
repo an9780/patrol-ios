@@ -85,7 +85,40 @@ final class FaultStore: ObservableObject {
         }
     }
 
-    func invalidateCache(except active: (tab: FaultTab, unit: String, search: String)? = nil) {
+    private static var writtenDiskKeys: Set<String> = []
+
+    static func invalidateDiskCache(tabs: Set<FaultTab>? = nil, unit: String = "") {
+        let ns = DiskSWRCache.currentNamespace()
+        let targets = tabs ?? Set(FaultTab.allCases.filter { $0 != .dispatch })
+        for t in targets where t != .dispatch {
+            let prefix = "fault_list|\(t.rawValue)|"
+            for key in Array(writtenDiskKeys) where key.hasPrefix(prefix) {
+                if t == .abnormity && !unit.isEmpty && key != "\(prefix)\(unit)" { continue }
+                DiskSWRCache.shared.remove(namespace: ns, key: key)
+                writtenDiskKeys.remove(key)
+            }
+            if t != .abnormity || !unit.isEmpty {
+                let explicitKey = "\(prefix)\(t == .abnormity ? unit : "")"
+                DiskSWRCache.shared.remove(namespace: ns, key: explicitKey)
+                writtenDiskKeys.remove(explicitKey)
+            }
+        }
+    }
+
+    func invalidateCache(only tabs: Set<FaultTab>? = nil, except active: (tab: FaultTab, unit: String, search: String)? = nil) {
+        if let tabs {
+            var affectedUnits = Set<String>()
+            for key in Array(cache.keys) where tabs.contains(key.tab) {
+                if key.tab == .abnormity && !key.unit.isEmpty { affectedUnits.insert(key.unit) }
+                cache.removeValue(forKey: key)
+            }
+            if affectedUnits.isEmpty {
+                Self.invalidateDiskCache(tabs: tabs)
+            } else {
+                for u in affectedUnits { Self.invalidateDiskCache(tabs: tabs, unit: u) }
+            }
+            return
+        }
         if let active {
             let keep = Filter(tab: active.tab, unit: active.unit, search: active.search)
             if let entry = cache[keep] {
@@ -95,12 +128,20 @@ final class FaultStore: ObservableObject {
             }
         } else {
             cache.removeAll()
+            Self.invalidateDiskCache()
         }
     }
 
     func invalidateUnitScopedCache() {
+        var affectedUnits = Set<String>()
         for key in Array(cache.keys) where key.tab == .abnormity {
+            if !key.unit.isEmpty { affectedUnits.insert(key.unit) }
             cache.removeValue(forKey: key)
+        }
+        if affectedUnits.isEmpty {
+            Self.invalidateDiskCache(tabs: [.abnormity])
+        } else {
+            for u in affectedUnits { Self.invalidateDiskCache(tabs: [.abnormity], unit: u) }
         }
     }
 
@@ -109,20 +150,37 @@ final class FaultStore: ObservableObject {
         return "fault_list|\(filter.tab.rawValue)|\(filter.unit)"
     }
 
-    private func hydrateFromDiskIfNeeded(for filter: Filter, expectedRequest: Int) async {
-        guard rows.isEmpty, let dKey = Self.diskKey(for: filter) else { return }
+    private func hydrateFromDiskIfNeeded(for filter: Filter, expectedRequest: Int) async -> Bool {
+        guard rows.isEmpty, let dKey = Self.diskKey(for: filter) else { return false }
         let ns = DiskSWRCache.currentNamespace()
-        guard let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: dKey, maxStaleTTL: 24 * 3600),
-              requestNumber == expectedRequest, self.filter == filter, rows.isEmpty,
-              let json = try? JSONSerialization.jsonObject(with: hit.data),
-              let parsed = FaultStore.decodedRows(from: json, tab: filter.tab),
-              !parsed.rows.isEmpty else { return }
-        rows = parsed.rows
+        guard let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: dKey, freshTTL: 45, maxStaleTTL: 24 * 3600) else {
+            return false
+        }
+        let tab = filter.tab
+        let pageSize = self.pageSize
+        let rawData = hit.value
+        let decodedResult: (rows: [GenericRow], hasMore: Bool)? = await Task.detached(priority: .userInitiated) {
+            guard let json = try? JSONSerialization.jsonObject(with: rawData),
+                  let parsed = FaultStore.decodedRows(from: json, tab: tab),
+                  !parsed.rows.isEmpty else { return nil }
+            let root = Net.dict(json)
+            let result = Net.dict(root["result"])
+            let total = max(Net.int(root, "total"), Net.int(result, "total"))
+            let more = total > 0 ? pageSize < total : parsed.rawCount == pageSize
+            return (parsed.rows, more)
+        }.value
+        guard requestNumber == expectedRequest, self.filter == filter, rows.isEmpty, let decoded = decodedResult else {
+            return false
+        }
+        rows = decoded.rows
         hasLoadedCurrent = true
         updatedAt = hit.savedAt
         page = 1
-        hasMore = parsed.rawCount == pageSize
+        hasMore = decoded.hasMore
         loading = false
+        cache[filter] = (rows: decoded.rows, hasMore: decoded.hasMore, page: 1, date: hit.savedAt)
+        Self.writtenDiskKeys.insert(dKey)
+        return hit.isFresh
     }
 
     func isCacheFresh(tab: FaultTab, unit: String, search: String, maxAge: TimeInterval = 45) -> Bool {
@@ -198,13 +256,22 @@ final class FaultStore: ObservableObject {
             }
         }
         if !nextPage && rows.isEmpty {
-            await hydrateFromDiskIfNeeded(for: next, expectedRequest: request)
+            let diskFresh = await hydrateFromDiskIfNeeded(for: next, expectedRequest: request)
+            if !force && diskFresh {
+                return
+            }
         }
         do {
             let raw = try await Net.shared.query(tab.path, tab.params(unit: unit, search: search, page: requestedPage, pageSize: pageSize))
             try Task.checkCancellation()
             guard requestNumber == request else { return }
-            guard let parsed = FaultStore.decodedRows(from: raw, tab: tab) else {
+            let currentTab = tab
+            let parsed = await Task.detached(priority: .userInitiated) {
+                FaultStore.decodedRows(from: raw, tab: currentTab)
+            }.value
+            try Task.checkCancellation()
+            guard requestNumber == request else { return }
+            guard let parsed else {
                 throw APIError.message(Net.message(raw, fallback: "工单列表刷新失败"))
             }
             let decoded = parsed.rows
@@ -218,10 +285,15 @@ final class FaultStore: ObservableObject {
                 rows = unique
                 updatedAt = now
                 hasLoadedCurrent = true
-                if let dKey = Self.diskKey(for: next),
-                   JSONSerialization.isValidJSONObject(raw),
-                   let data = try? JSONSerialization.data(withJSONObject: raw) {
-                    DiskSWRCache.shared.saveRawData(data, namespace: DiskSWRCache.currentNamespace(), key: dKey)
+                if let dKey = Self.diskKey(for: next) {
+                    Self.writtenDiskKeys.insert(dKey)
+                    let ns = DiskSWRCache.currentNamespace()
+                    Task.detached(priority: .utility) {
+                        if JSONSerialization.isValidJSONObject(raw),
+                           let data = try? JSONSerialization.data(withJSONObject: raw) {
+                            DiskSWRCache.shared.saveRawData(data, namespace: ns, key: dKey)
+                        }
+                    }
                 }
             }
             page = requestedPage
@@ -242,11 +314,11 @@ final class FaultStore: ObservableObject {
         }
     }
 
-    static func rows(from raw: Any, tab: FaultTab) -> [GenericRow]? {
+    nonisolated static func rows(from raw: Any, tab: FaultTab) -> [GenericRow]? {
         decodedRows(from: raw, tab: tab)?.rows
     }
 
-    private static func decodedRows(from raw: Any, tab: FaultTab) -> (rows: [GenericRow], rawCount: Int)? {
+    nonisolated private static func decodedRows(from raw: Any, tab: FaultTab) -> (rows: [GenericRow], rawCount: Int)? {
         let root = Net.dict(raw)
         let records = Net.objectRows(raw) ?? ["content1", "result", "rows", "list", "data"].lazy
             .compactMap { key in Net.objectRows(root[key]) ?? Net.objectRows(Net.dict(root[key])["rows"]) }
@@ -293,7 +365,8 @@ struct FaultScreen: View {
     @State private var search = ""
     @State private var appliedSearch = ""
     @State private var lastLoadedKey = ""
-    @State private var lastGlobalRefreshKey = ""
+    @State private var lastForegroundRefresh = -1
+    @State private var lastFaultRevision = -1
     @State private var lastObservedUnit = ""
     @State private var tabLoadTask: Task<Void, Never>?
 
@@ -513,7 +586,7 @@ struct FaultScreen: View {
                     store.prepareTabSwitch(tab: newTab, unit: app.unit, search: appliedSearch)
                     // 45 秒内的热缓存切换秒出，同步更新 lastLoadedKey 防止切回底部 Tab 时误触发全量重拉
                     if !store.isCacheFresh(tab: newTab, unit: app.unit, search: appliedSearch, maxAge: 45) {
-                        tabLoadTask = Task { await reload(force: true) }
+                        tabLoadTask = Task { await reload(force: false) }
                     } else {
                         let effectiveUnit = newTab == .abnormity ? app.unit : ""
                         let globalKey = "\(app.foregroundRefresh)|\(app.faultListRevision)"
@@ -556,20 +629,38 @@ struct FaultScreen: View {
         .task(id: [app.unit, String(app.foregroundRefresh), String(app.faultListRevision), String(isTabActive)]) {
             guard isTabActive else { return }
             Task { await userDirectory.ensureLoaded() }
-            let globalKey = "\(app.foregroundRefresh)|\(app.faultListRevision)"
-            if !lastGlobalRefreshKey.isEmpty && lastGlobalRefreshKey != globalKey {
+            if !app.isAggregateUnit && !app.unit.isEmpty {
+                let unitID = app.unit
+                Task(priority: .utility) {
+                    _ = try? await ProcessSectionStore.shared.fetch(unitId: unitID)
+                }
+            }
+            let fgChanged = lastForegroundRefresh >= 0 && lastForegroundRefresh != app.foregroundRefresh
+            let revChanged = lastFaultRevision >= 0 && lastFaultRevision != app.faultListRevision
+            if fgChanged {
                 store.invalidateCache()
+                FaultStore.invalidateDiskCache(unit: app.unit)
+            } else if revChanged {
+                // 在异常页签生成缺陷/流转后，维修/保养/处置页签均可能新增待办，同步清掉内存与磁盘缓存
+                var affected: Set<FaultTab> = (tab == .abnormity)
+                    ? [.abnormity, .repairTask, .maintainTask, .dispose]
+                    : [.abnormity]
+                if tab != .dispatch { affected.insert(tab) }
+                store.invalidateCache(only: affected)
+                FaultStore.invalidateDiskCache(tabs: affected, unit: app.unit)
             } else if !lastObservedUnit.isEmpty && lastObservedUnit != app.unit {
                 // Only `.abnormity` is plant-scoped; keep role-scoped repair/maintain/dispose caches intact
                 store.invalidateUnitScopedCache()
             }
-            lastGlobalRefreshKey = globalKey
+            lastForegroundRefresh = app.foregroundRefresh
+            lastFaultRevision = app.faultListRevision
             lastObservedUnit = app.unit
+            let globalKey = "\(app.foregroundRefresh)|\(app.faultListRevision)"
             let effectiveUnit = tab == .abnormity ? app.unit : ""
             let key = "\(effectiveUnit)|\(globalKey)"
             guard tab != .dispatch else { return }
             if store.hasLoadedCurrent && store.error == nil && lastLoadedKey == key { return }
-            await reload(force: true)
+            await reload(force: fgChanged || revChanged)
             if !Task.isCancelled && store.error == nil {
                 lastLoadedKey = key
             }
@@ -644,7 +735,7 @@ struct FaultScreen: View {
 
     private var faultList: some View {
         let items = visibleFaultRows
-        let showInitialLoading = store.loading && !store.hasLoadedCurrent && store.rows.isEmpty
+        let showInitialLoading = (store.loading || !store.hasLoadedCurrent) && store.rows.isEmpty && store.error == nil
         return PullRefreshScrollView(updatedAt: store.updatedAt,
                                      centerShortContent: !showInitialLoading && items.isEmpty,
                                      refresh: { await reload(force: true) }) {
@@ -808,7 +899,6 @@ struct FaultScreen: View {
         }()
 
         let plannedDue = WorkOrderIssuerInfo.cleanTimestamp(firstNonEmpty(Net.str(entity, "plannedenddt"), Net.str(r.raw, "plannedenddt")))
-        let overdueDays = plannedDue.isEmpty ? nil : WorkOrderIssuerInfo.overdueDays(deadlineRaw: plannedDue)
         let waitSource = firstNonEmpty(Net.str(task, "createTime"), displayTime)
         let waitText = waitSource.isEmpty ? "" : WorkOrderIssuerInfo.elapsedDurationText(from: waitSource)
         let attachmentCount: Int = {
@@ -857,8 +947,8 @@ struct FaultScreen: View {
             }
 
             let showUnclaimedPill = isUnclaimed && statusText(r.status) != "待认领"
-            let hasStatusPills = showUnclaimedPill || isMine || !assigneeName.isEmpty || (overdueDays ?? 0) > 0
-            let showPlannedDue = !plannedDue.isEmpty && (overdueDays ?? 0) <= 0
+            let hasStatusPills = showUnclaimedPill || isMine || !assigneeName.isEmpty
+            let showPlannedDue = !plannedDue.isEmpty
             let hasTimingMeta = showPlannedDue || !waitText.isEmpty || attachmentCount > 0
 
             if hasStatusPills {
@@ -869,9 +959,6 @@ struct FaultScreen: View {
                         StatusPill(text: "我负责", color: C.okGreen)
                     } else if !assigneeName.isEmpty {
                         StatusPill(text: "处理人 \(assigneeName)", color: C.barAccent)
-                    }
-                    if let overdueDays, overdueDays > 0 {
-                        StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
                     }
                     Spacer(minLength: 0)
                 }

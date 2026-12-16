@@ -23,6 +23,18 @@ final class ScheduleListStore: ObservableObject {
     private var requestNumber = 0
     private var filters: [String: String] = [:]
     private let pageSize = 20
+    private static var cachedDiskKeys: Set<String> = []
+
+    static func invalidateDiskCache(units: [String] = []) {
+        let ns = DiskSWRCache.currentNamespace()
+        for key in cachedDiskKeys {
+            DiskSWRCache.shared.remove(namespace: ns, key: key)
+        }
+        cachedDiskKeys.removeAll()
+        for unit in units where !unit.isEmpty {
+            DiskSWRCache.shared.remove(namespace: ns, key: "schedule_list|\(unit)")
+        }
+    }
 
     private func updateRows(_ next: [[String: Any]]) {
         rows = next
@@ -32,7 +44,7 @@ final class ScheduleListStore: ObservableObject {
         }
     }
 
-    func load(unit: String, keyword: String) async {
+    func load(unit: String, keyword: String, force: Bool = false) async {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         let nextFilters = ["targetCompanyId": unit, "rows": String(pageSize), "sort": "insdt", "order": "desc",
                            "searchName": trimmed]
@@ -43,12 +55,12 @@ final class ScheduleListStore: ObservableObject {
             updatedAt = nil
         }
         filters = nextFilters
-        await loadPage(requestedPage: 1, unit: unit, keyword: trimmed)
+        await loadPage(requestedPage: 1, unit: unit, keyword: trimmed, force: force)
     }
 
     func loadMore() async {
         guard page > 0, hasMore, !loading else { return }
-        await loadPage(requestedPage: page + 1, unit: filters["targetCompanyId"] ?? "", keyword: filters["searchName"] ?? "")
+        await loadPage(requestedPage: page + 1, unit: filters["targetCompanyId"] ?? "", keyword: filters["searchName"] ?? "", force: true)
     }
 
     func removeRow(id: String) {
@@ -58,7 +70,7 @@ final class ScheduleListStore: ObservableObject {
         }
     }
 
-    private func loadPage(requestedPage: Int, unit: String, keyword: String) async {
+    private func loadPage(requestedPage: Int, unit: String, keyword: String, force: Bool) async {
         requestNumber += 1
         let request = requestNumber
         loading = true
@@ -74,17 +86,29 @@ final class ScheduleListStore: ObservableObject {
         let ns = DiskSWRCache.currentNamespace()
         let diskKey = keyword.isEmpty ? "schedule_list|\(unit)" : nil
         if requestedPage == 1 && rows.isEmpty, let diskKey {
-            if let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: diskKey, maxStaleTTL: 24 * 3600),
-               requestNumber == request, rows.isEmpty,
-               let raw = try? JSONSerialization.jsonObject(with: hit.data) {
-                let root = Net.dict(raw)
-                let result = Net.dict(root["result"])
-                if let incoming = Net.objectRows(root["rows"] ?? result["rows"] ?? result["list"] ?? raw), !incoming.isEmpty {
-                    updateRows(incoming)
+            if let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: diskKey, freshTTL: 45, maxStaleTTL: 24 * 3600) {
+                let pageSize = self.pageSize
+                let rawData = hit.value
+                let parsed: (rows: [[String: Any]], hasMore: Bool)? = await Task.detached(priority: .userInitiated) {
+                    guard let raw = try? JSONSerialization.jsonObject(with: rawData) else { return nil }
+                    let root = Net.dict(raw)
+                    let result = Net.dict(root["result"])
+                    guard let incoming = Net.objectRows(root["rows"] ?? result["rows"] ?? result["list"] ?? raw),
+                          !incoming.isEmpty else { return nil }
+                    let total = max(Net.int(root, "total"), Net.int(result, "total"))
+                    let more = total > 0 ? pageSize < total : incoming.count == pageSize
+                    return (incoming, more)
+                }.value
+                if requestNumber == request, rows.isEmpty, let parsed {
+                    updateRows(parsed.rows)
                     page = 1
                     updatedAt = hit.savedAt
-                    let total = max(Net.int(root, "total"), Net.int(result, "total"))
-                    hasMore = total > 0 ? pageSize < total : incoming.count == pageSize
+                    hasMore = parsed.hasMore
+                    Self.cachedDiskKeys.insert(diskKey)
+                    UserDirectoryCache.shared.learn(from: parsed.rows)
+                    if !force && hit.isFresh {
+                        return
+                    }
                 }
             }
         }
@@ -112,9 +136,14 @@ final class ScheduleListStore: ObservableObject {
             page = requestedPage
             if requestedPage == 1 {
                 updatedAt = Date()
-                if let diskKey, JSONSerialization.isValidJSONObject(raw),
-                   let data = try? JSONSerialization.data(withJSONObject: raw) {
-                    DiskSWRCache.shared.saveRawData(data, namespace: ns, key: diskKey)
+                if let diskKey {
+                    Self.cachedDiskKeys.insert(diskKey)
+                    Task.detached(priority: .utility) {
+                        if JSONSerialization.isValidJSONObject(raw),
+                           let data = try? JSONSerialization.data(withJSONObject: raw) {
+                            DiskSWRCache.shared.saveRawData(data, namespace: ns, key: diskKey)
+                        }
+                    }
                 }
             }
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
@@ -140,6 +169,7 @@ struct ScheduleListScreen: View {
     @State private var lastLoadedKey = ""
     @State private var lastLoadedContextKey = ""
     @State private var ignoredDispatchRevision = -1
+    @State private var isVisible = false
     @State private var selectedRow: SelectedScheduleRow?
     @State private var deletingID: String?
     @State private var activeAlert: ActiveAlert?
@@ -148,7 +178,7 @@ struct ScheduleListScreen: View {
     private func triggerSearch(_ nextKeyword: String) {
         appliedKeyword = nextKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
         searchTask?.cancel()
-        searchTask = Task { await store.load(unit: app.unit, keyword: appliedKeyword) }
+        searchTask = Task { await store.load(unit: app.unit, keyword: appliedKeyword, force: true) }
     }
 
     private enum ActiveAlert: Identifiable {
@@ -284,10 +314,10 @@ struct ScheduleListScreen: View {
             // 液态玻璃搜索胶囊
             searchBar
 
-            let showInitialLoading = store.loading && store.updatedAt == nil && store.rows.isEmpty
+            let showInitialLoading = (store.loading || store.updatedAt == nil) && store.rows.isEmpty && store.error == nil
             PullRefreshScrollView(updatedAt: store.updatedAt,
                                   centerShortContent: !showInitialLoading && store.rows.isEmpty,
-                                  refresh: { await store.load(unit: app.unit, keyword: appliedKeyword) }) {
+                                  refresh: { await store.load(unit: app.unit, keyword: appliedKeyword, force: true) }) {
                 if showInitialLoading {
                     WorkOrderSkeletonList()
                 } else if store.rows.isEmpty {
@@ -297,8 +327,8 @@ struct ScheduleListScreen: View {
                         isError: store.error != nil,
                         actionTitle: store.error != nil ? "重新加载" : (appliedKeyword.isEmpty ? nil : "清除搜索"),
                         action: store.error != nil
-                            ? { Task { await store.load(unit: app.unit, keyword: appliedKeyword) } }
-                            : (appliedKeyword.isEmpty ? nil : { keyword = ""; appliedKeyword = ""; Task { await store.load(unit: app.unit, keyword: "") } })
+                            ? { Task { await store.load(unit: app.unit, keyword: appliedKeyword, force: true) } }
+                            : (appliedKeyword.isEmpty ? nil : { keyword = ""; appliedKeyword = ""; Task { await store.load(unit: app.unit, keyword: "", force: true) } })
                     )
                 } else {
                     LazyVStack(spacing: 0) {
@@ -312,7 +342,7 @@ struct ScheduleListScreen: View {
                                     .foregroundColor(C.dangerRed)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 Button("重试") {
-                                    Task { await store.load(unit: app.unit, keyword: appliedKeyword) }
+                                    Task { await store.load(unit: app.unit, keyword: appliedKeyword, force: true) }
                                 }
                                 .font(.footnote.weight(.semibold))
                                 .foregroundColor(C.barAccent)
@@ -344,7 +374,7 @@ struct ScheduleListScreen: View {
                             onLoadMore: {
                                 Task {
                                     if store.error != nil && !store.lastFailedWasNextPage {
-                                        await store.load(unit: app.unit, keyword: appliedKeyword)
+                                        await store.load(unit: app.unit, keyword: appliedKeyword, force: true)
                                     } else {
                                         await store.loadMore()
                                     }
@@ -360,7 +390,11 @@ struct ScheduleListScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
-        .onDisappear { searchTask?.cancel() }
+        .onAppear { isVisible = true }
+        .onDisappear {
+            isVisible = false
+            searchTask?.cancel()
+        }
         .push(isPresented: $creating) {
             ScheduleCreateScreen().environmentObject(app)
         }
@@ -404,7 +438,8 @@ struct ScheduleListScreen: View {
                 )
             }
         }
-        .task(id: [app.unit, String(app.foregroundRefresh), String(app.dispatchRevision)]) {
+        .task(id: [app.unit, String(app.foregroundRefresh), String(app.dispatchRevision), String(isVisible)]) {
+            guard isVisible else { return }
             Task { await userDirectory.ensureLoaded() }
             let contextKey = "\(app.unit)|\(app.foregroundRefresh)"
             let key = "\(contextKey)|\(app.dispatchRevision)"
@@ -416,8 +451,8 @@ struct ScheduleListScreen: View {
                 }
             }
             if store.updatedAt != nil && store.error == nil && lastLoadedKey == key { return }
-            await store.load(unit: app.unit, keyword: appliedKeyword)
-            userDirectory.learn(from: store.rows)
+            let shouldForce = !lastLoadedKey.isEmpty
+            await store.load(unit: app.unit, keyword: appliedKeyword, force: shouldForce)
             if !Task.isCancelled && store.error == nil {
                 lastLoadedKey = key
                 lastLoadedContextKey = contextKey
@@ -455,9 +490,8 @@ struct ScheduleListScreen: View {
             return !startDate.isEmpty ? startDate : endDate
         }()
         let levelInfo = levelBadge(PlantReadingValue.clean(Net.str(d, "adjustmentLevel")))
-        let statusColor: Color = rowStatus == "已完成" ? C.okGreen : (rowStatus == "已驳回" ? C.dangerRed : (rowStatus == "草稿" ? C.sub : C.bar))
+        let statusColor: Color = rowStatus == "已完成" ? C.okGreen : (rowStatus == "已驳回" ? C.dangerRed : (rowStatus == "草稿" ? C.sub : C.barAccent))
         let isClosed = (rowStatus == "已完成" || rowStatus == "已驳回")
-        let overdueDays = isClosed ? nil : WorkOrderIssuerInfo.overdueDays(deadlineRaw: endDate)
         let taskCreatedAt = PlantReadingValue.clean(Net.str(task, "createTime"))
         let waitText = isClosed ? "" : WorkOrderIssuerInfo.elapsedDurationText(from: taskCreatedAt.isEmpty ? issuerInfo.time : taskCreatedAt)
         return VStack(alignment: .leading, spacing: 8) {
@@ -467,7 +501,7 @@ struct ScheduleListScreen: View {
             } label: {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 8) {
-                        AdaptiveIconBadge(content: .symbol("arrow.triangle.branch"), accent: C.bar, size: 24)
+                        AdaptiveIconBadge(content: .symbol("arrow.triangle.branch"), accent: C.barAccent, size: 24)
                         let cardTitle = PlantReadingValue.clean(Net.str(d, "typeName"))
                         Text(cardTitle.isEmpty ? "工艺调度" : cardTitle)
                             .font(.subheadline.weight(.semibold))
@@ -482,14 +516,9 @@ struct ScheduleListScreen: View {
                             .foregroundStyle(.tertiary)
                             .accessibilityHidden(true)
                     }
-                    if levelInfo != nil || (overdueDays ?? 0) > 0 {
+                    if let levelInfo {
                         HStack(spacing: 6) {
-                            if let levelInfo {
-                                StatusPill(text: levelInfo.text, color: levelInfo.color)
-                            }
-                            if let overdueDays, overdueDays > 0 {
-                                StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
-                            }
+                            StatusPill(text: levelInfo.text, color: levelInfo.color)
                             Spacer(minLength: 0)
                         }
                     }
@@ -606,6 +635,7 @@ struct ScheduleListScreen: View {
         defer { deletingID = nil }
         do {
             try await DispatchStore.deleteOrder(id: target.id)
+            DispatchStore.invalidateAllCaches(businessId: target.id, unitIDs: [app.unit])
             Haptics.success()
             if reduceMotion {
                 store.removeRow(id: target.id)

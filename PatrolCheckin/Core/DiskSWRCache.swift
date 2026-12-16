@@ -33,7 +33,14 @@ final class DiskSWRCache: @unchecked Sendable {
     private let lock = NSLock()
     private var memory: [String: MemoryBox] = [:]
     private var mutationEpoch: UInt64 = 0
-    private let ioQueue = DispatchQueue(label: "com.patrol.checkin.diskSWRCache", qos: .utility)
+    private var keyWriteSeq: [String: UInt64] = [:]
+    nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
+    /// 并发 I/O 队列：读操作以 `.userInitiated` 并发执行，原子写与目录删改互不队头阻塞；
+    /// `remove` / `clearAllDisk` / `clearNamespace` 使用 `.barrier` 保证强一致。
+    private let ioQueue = DispatchQueue(label: "com.patrol.checkin.diskSWRCache.io", qos: .userInitiated, attributes: .concurrent)
+    /// 独立低优先级后台目录裁剪队列，绝不阻塞前台模块首开的磁盘缓存读取。
+    private let pruneQueue = DispatchQueue(label: "com.patrol.checkin.diskSWRCache.prune", qos: .background)
+    private let writeGroup = DispatchGroup()
     private var pendingPrune = false
     private var lastPruneUptime: TimeInterval = 0
 
@@ -54,12 +61,18 @@ final class DiskSWRCache: @unchecked Sendable {
         self.maxDiskBytes = maxDiskBytes
         self.maxDiskFiles = maxDiskFiles
 
-        NotificationCenter.default.addObserver(
+        memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
             queue: nil
         ) { [weak self] _ in
             self?.clearMemory()
+        }
+    }
+
+    deinit {
+        if let observer = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 
@@ -91,22 +104,63 @@ final class DiskSWRCache: @unchecked Sendable {
             .appendingPathComponent("\(name).\(ext)")
     }
 
-    private func setMemory(_ value: Any, savedAt: Date, compositeKey: String, expectedEpoch: UInt64? = nil) {
+    @discardableResult
+    private func setMemory(
+        _ value: Any,
+        savedAt: Date,
+        compositeKey: String,
+        expectedEpoch: UInt64? = nil,
+        expectedKeySeq: UInt64? = nil
+    ) -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
+        var snapshotForEviction: [(String, TimeInterval)]? = nil
+        var overflow = 0
         lock.lock()
         if let expectedEpoch, mutationEpoch != expectedEpoch {
             lock.unlock()
-            return
+            return false
+        }
+        if let expectedKeySeq, (keyWriteSeq[compositeKey] ?? 0) != expectedKeySeq {
+            lock.unlock()
+            return false
+        }
+        if expectedEpoch != nil, let existing = memory[compositeKey], existing.savedAt >= savedAt {
+            lock.unlock()
+            return false
         }
         memory[compositeKey] = MemoryBox(value: value, savedAt: savedAt, lastTouched: now)
         if memory.count > maxMemoryEntries {
-            let overflow = memory.count - maxMemoryEntries
-            let victims = memory.sorted { $0.value.lastTouched < $1.value.lastTouched }.prefix(overflow)
-            for (k, _) in victims {
-                memory.removeValue(forKey: k)
-            }
+            overflow = memory.count - maxMemoryEntries
+            snapshotForEviction = memory.map { ($0.key, $0.value.lastTouched) }
         }
         lock.unlock()
+
+        if let snapshot = snapshotForEviction, overflow > 0 {
+            let victims = snapshot.sorted { $0.1 < $1.1 }.prefix(overflow).map(\.0)
+            lock.lock()
+            for key in victims where memory.count > maxMemoryEntries {
+                memory.removeValue(forKey: key)
+            }
+            lock.unlock()
+        }
+        return true
+    }
+
+    private func bumpKeyWriteSeq(for compositeKey: String) -> (epoch: UInt64, seq: UInt64) {
+        lock.lock()
+        let nextSeq = (keyWriteSeq[compositeKey] ?? 0) &+ 1
+        keyWriteSeq[compositeKey] = nextSeq
+        let epoch = mutationEpoch
+        lock.unlock()
+        return (epoch, nextSeq)
+    }
+
+    private func currentVersion(for compositeKey: String) -> (epoch: UInt64, seq: UInt64) {
+        lock.lock()
+        let epoch = mutationEpoch
+        let seq = keyWriteSeq[compositeKey] ?? 0
+        lock.unlock()
+        return (epoch, seq)
     }
 
     /// 0ms 同步读取 L1 内存缓存（适合 View 切换厂区/初始化瞬显，绝不触发主线程磁盘 I/O）
@@ -156,17 +210,14 @@ final class DiskSWRCache: @unchecked Sendable {
         }
         let url = fileURL(namespace: namespace, key: key, ext: "json")
         let ck = compositeMemoryKey(namespace: namespace, key: key)
-        let loadEpoch = currentMutationEpoch()
+        let ver = currentVersion(for: ck)
         return await withCheckedContinuation { continuation in
-            ioQueue.async { [weak self] in
+            ioQueue.async(qos: .userInitiated) { [weak self] in
                 guard let self else {
                     continuation.resume(returning: nil)
                     return
                 }
-                self.lock.lock()
-                let stillValid = (self.mutationEpoch == loadEpoch)
-                self.lock.unlock()
-                guard stillValid else {
+                guard self.currentVersion(for: ck) == ver else {
                     continuation.resume(returning: nil)
                     return
                 }
@@ -177,11 +228,18 @@ final class DiskSWRCache: @unchecked Sendable {
                 }
                 let age = Date().timeIntervalSince(env.savedAt)
                 if age > maxStaleTTL {
-                    try? FileManager.default.removeItem(at: url)
+                    self.ioQueue.async(qos: .utility, flags: .barrier) { [weak self] in
+                        guard let self, self.currentVersion(for: ck) == ver else { return }
+                        try? FileManager.default.removeItem(at: url)
+                    }
                     continuation.resume(returning: nil)
                     return
                 }
-                self.setMemory(env.payload, savedAt: env.savedAt, compositeKey: ck, expectedEpoch: loadEpoch)
+                guard self.currentVersion(for: ck) == ver else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                _ = self.setMemory(env.payload, savedAt: env.savedAt, compositeKey: ck, expectedEpoch: ver.epoch, expectedKeySeq: ver.seq)
                 continuation.resume(returning: EntryResult(
                     value: env.payload,
                     savedAt: env.savedAt,
@@ -191,20 +249,30 @@ final class DiskSWRCache: @unchecked Sendable {
         }
     }
 
-    /// 立即更新 L1 内存并异步写入 L2 磁盘（零主线程 I/O）
+    /// 立即更新 L1 内存并异步写入 L2 磁盘（零主线程 I/O；使用 barrier 保证同 key 顺序一致）
     func save<T: Codable>(_ value: T, namespace: String, key: String, savedAt: Date = Date()) {
         let ck = compositeMemoryKey(namespace: namespace, key: key)
+        let ver = bumpKeyWriteSeq(for: ck)
         setMemory(value, savedAt: savedAt, compositeKey: ck)
         let url = fileURL(namespace: namespace, key: key, ext: "json")
         let env = DiskEnvelope(savedAt: savedAt, payload: value)
-        ioQueue.async { [weak self] in
-            guard let self else { return }
-            guard let data = try? JSONEncoder().encode(env) else { return }
-            let fm = FileManager.default
-            let dir = url.deletingLastPathComponent()
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: url, options: .atomic)
-            self.schedulePruneLockedOnIOQueue()
+        let group = writeGroup
+        group.enter()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self, self.currentVersion(for: ck) == ver,
+                  let data = try? JSONEncoder().encode(env) else {
+                group.leave()
+                return
+            }
+            self.ioQueue.async(qos: .utility, flags: .barrier) { [weak self] in
+                defer { group.leave() }
+                guard let self, self.currentVersion(for: ck) == ver else { return }
+                let fm = FileManager.default
+                let dir = url.deletingLastPathComponent()
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? data.write(to: url, options: .atomic)
+                self.schedulePrune()
+            }
         }
     }
 
@@ -215,19 +283,36 @@ final class DiskSWRCache: @unchecked Sendable {
         maxStaleTTL: TimeInterval = 7 * 86400
     ) async -> (data: Data, savedAt: Date)? {
         let url = fileURL(namespace: namespace, key: key, ext: "bin")
+        let ck = compositeMemoryKey(namespace: namespace, key: key) + "#bin"
+        let ver = currentVersion(for: ck)
         return await withCheckedContinuation { continuation in
-            ioQueue.async {
+            ioQueue.async(qos: .userInitiated) { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                guard self.currentVersion(for: ck) == ver else {
+                    continuation.resume(returning: nil)
+                    return
+                }
                 guard let attrs = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
                       let modDate = attrs.contentModificationDate else {
                     continuation.resume(returning: nil)
                     return
                 }
                 if Date().timeIntervalSince(modDate) > maxStaleTTL {
-                    try? FileManager.default.removeItem(at: url)
+                    self.ioQueue.async(qos: .utility, flags: .barrier) { [weak self] in
+                        guard let self, self.currentVersion(for: ck) == ver else { return }
+                        try? FileManager.default.removeItem(at: url)
+                    }
                     continuation.resume(returning: nil)
                     return
                 }
                 guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                guard self.currentVersion(for: ck) == ver else {
                     continuation.resume(returning: nil)
                     return
                 }
@@ -252,13 +337,27 @@ final class DiskSWRCache: @unchecked Sendable {
 
     func saveRawData(_ data: Data, namespace: String, key: String) {
         guard !data.isEmpty else { return }
+        let ck = compositeMemoryKey(namespace: namespace, key: key) + "#bin"
+        let ver = bumpKeyWriteSeq(for: ck)
         let url = fileURL(namespace: namespace, key: key, ext: "bin")
-        ioQueue.async { [weak self] in
-            guard let self else { return }
+        let group = writeGroup
+        group.enter()
+        ioQueue.async(qos: .utility, flags: .barrier) { [weak self] in
+            defer { group.leave() }
+            guard let self, self.currentVersion(for: ck) == ver else { return }
             let fm = FileManager.default
             try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: url, options: .atomic)
-            self.schedulePruneLockedOnIOQueue()
+            self.schedulePrune()
+        }
+    }
+
+    /// 等待所有在途异步编码与磁盘 barrier 写入完成（供测试与关键切换点确定性同步）
+    func flushPendingWrites() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            writeGroup.notify(queue: ioQueue) {
+                continuation.resume()
+            }
         }
     }
 
@@ -270,7 +369,7 @@ final class DiskSWRCache: @unchecked Sendable {
         lock.unlock()
         let jsonURL = fileURL(namespace: namespace, key: key, ext: "json")
         let binURL = fileURL(namespace: namespace, key: key, ext: "bin")
-        ioQueue.async {
+        ioQueue.async(qos: .utility, flags: .barrier) {
             try? FileManager.default.removeItem(at: jsonURL)
             try? FileManager.default.removeItem(at: binURL)
         }
@@ -286,8 +385,19 @@ final class DiskSWRCache: @unchecked Sendable {
     func clearAllDisk() {
         clearMemory()
         let root = rootDirectory
-        ioQueue.async {
+        ioQueue.async(qos: .utility, flags: .barrier) {
             try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    func clearAllDiskAndWait() async {
+        clearMemory()
+        let root = rootDirectory
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            ioQueue.async(qos: .userInitiated, flags: .barrier) {
+                try? FileManager.default.removeItem(at: root)
+                continuation.resume()
+            }
         }
     }
 
@@ -295,10 +405,13 @@ final class DiskSWRCache: @unchecked Sendable {
         let prefix = "\(namespace)#"
         lock.lock()
         mutationEpoch &+= 1
-        memory = memory.filter { !$0.key.hasPrefix(prefix) }
+        let toRemove = memory.keys.filter { $0.hasPrefix(prefix) }
+        for key in toRemove {
+            memory.removeValue(forKey: key)
+        }
         lock.unlock()
         let dir = rootDirectory.appendingPathComponent(Self.sha256Prefix(namespace, length: 20), isDirectory: true)
-        ioQueue.async {
+        ioQueue.async(qos: .utility, flags: .barrier) {
             try? FileManager.default.removeItem(at: dir)
         }
     }
@@ -319,19 +432,22 @@ final class DiskSWRCache: @unchecked Sendable {
         return total
     }
 
-    private func schedulePruneLockedOnIOQueue() {
-        let now = ProcessInfo.processInfo.systemUptime
-        guard !pendingPrune, now - lastPruneUptime > 30 else { return }
-        pendingPrune = true
-        ioQueue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+    private func schedulePrune() {
+        pruneQueue.async { [weak self] in
             guard let self else { return }
-            self.pendingPrune = false
-            self.lastPruneUptime = ProcessInfo.processInfo.systemUptime
-            self.pruneDiskLockedOnIOQueue()
+            let now = ProcessInfo.processInfo.systemUptime
+            guard !self.pendingPrune, now - self.lastPruneUptime > 30 else { return }
+            self.pendingPrune = true
+            self.pruneQueue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                guard let self else { return }
+                self.pendingPrune = false
+                self.lastPruneUptime = ProcessInfo.processInfo.systemUptime
+                self.pruneDiskOnPruneQueue()
+            }
         }
     }
 
-    private func pruneDiskLockedOnIOQueue() {
+    private func pruneDiskOnPruneQueue() {
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
             at: rootDirectory,

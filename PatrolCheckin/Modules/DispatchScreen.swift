@@ -133,15 +133,30 @@ final class DispatchStore: ObservableObject {
     }
 
     private static var detailCache: [String: CachedDetailSnapshot] = [:]
+    private var detailRequestID = UUID()
+    private var prefetchDetailsTask: Task<Void, Never>?
+
+    private struct RawBox: @unchecked Sendable { let value: Any }
+
+    private static func detailCacheKey(for orderId: String) -> String {
+        "\(Net.server)|\(Net.shared.userid)|\(orderId)"
+    }
 
     static func clearDetailCache(orderId: String? = nil) {
         let ns = DiskSWRCache.currentNamespace()
-        if let orderId {
-            detailCache.removeValue(forKey: orderId)
+        if let orderId, !orderId.isEmpty {
+            detailCache.removeValue(forKey: detailCacheKey(for: orderId))
             DiskSWRCache.shared.remove(namespace: ns, key: "dispatch_detail|\(orderId)")
         } else {
             detailCache.removeAll()
         }
+    }
+
+    static func invalidateAllCaches(businessId: String? = nil, unitIDs: [String] = []) {
+        clearDetailCache(orderId: businessId)
+        let ns = DiskSWRCache.currentNamespace()
+        DiskSWRCache.shared.remove(namespace: ns, key: "dispatch_list")
+        ScheduleListStore.invalidateDiskCache(units: unitIDs)
     }
 
     private static func buildAttachmentItems(from steps: [FlowStep]) -> (all: [RemoteAttachmentItem], byStep: [String: [RemoteAttachmentItem]]) {
@@ -152,8 +167,9 @@ final class DispatchStore: ObservableObject {
             let stepKey = step.id.isEmpty ? "step-\(idx)" : step.id
             let imgs: [RemoteAttachmentItem] = step.files.compactMap { file in
                 guard !file.filepath.isEmpty else { return nil }
+                // 统一使用 .workOrder(namespace: "taskmaterial")，既优先直连又自动兼容 download.do 404 回退
                 let item = RemoteAttachmentItem(
-                    source: .taskMaterial(path: file.filepath),
+                    source: .workOrder(path: file.filepath, namespace: "taskmaterial"),
                     filename: file.filename,
                     subtitle: stepTitle
                 )
@@ -169,7 +185,7 @@ final class DispatchStore: ObservableObject {
 
     @discardableResult
     func restoreCachedDetail(_ id: String) -> Bool {
-        guard !id.isEmpty, let snap = Self.detailCache[id] else { return false }
+        guard !id.isEmpty, let snap = Self.detailCache[Self.detailCacheKey(for: id)] else { return false }
         contents = snap.contents
         status = snap.status
         loadedEntity = snap.entity
@@ -177,29 +193,30 @@ final class DispatchStore: ObservableObject {
         cachedAllImageItems = snap.allImages
         cachedStepImagesByStepID = snap.stepImages
         detailRows = Self.fields(for: snap.entity, steps: snap.steps, userDirectory: UserDirectoryCache.shared.namesByID)
-        if !snap.allImages.isEmpty {
-            AttachmentMediaCache.shared.prefetchImages(snap.allImages, limit: 3)
-        }
         return true
     }
 
     func restoreDiskCachedDetailIfNeeded(_ id: String) async -> Bool {
         guard !id.isEmpty, steps.isEmpty else { return false }
         let ns = DiskSWRCache.currentNamespace()
-        guard let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: "dispatch_detail|\(id)", maxStaleTTL: 24 * 3600),
-              let raw = try? JSONSerialization.jsonObject(with: hit.data) else { return false }
+        guard let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: "dispatch_detail|\(id)", maxStaleTTL: 24 * 3600) else { return false }
+        let parsed: RawBox? = await Task.detached(priority: .userInitiated) {
+            guard let obj = try? JSONSerialization.jsonObject(with: hit.data) else { return nil }
+            return RawBox(value: obj)
+        }.value
+        guard let raw = parsed?.value else { return false }
         return applyDetailPayload(raw, id: id, savedAt: hit.savedAt, persistToDisk: false)
     }
 
     func isDetailCacheFresh(_ id: String, maxAge: TimeInterval = 60) -> Bool {
-        guard let snap = Self.detailCache[id] else { return false }
+        guard let snap = Self.detailCache[Self.detailCacheKey(for: id)] else { return false }
         return Date().timeIntervalSince(snap.savedAt) <= maxAge
     }
 
     // MARK: 列表
     /// 照 j5/a.smali：调度单页签走 processAdjustment/getTaskList.do
     /// 参数 page / rows / sort / order / taskIds
-    func loadList(nextPage: Bool = false) async {
+    func loadList(nextPage: Bool = false, forceRefresh: Bool = false) async {
         if nextPage {
             guard !loading, hasMore else { return }
         } else {
@@ -220,17 +237,32 @@ final class DispatchStore: ObservableObject {
         }
         let ns = DiskSWRCache.currentNamespace()
         if !nextPage && orders.isEmpty {
-            if let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: "dispatch_list", maxStaleTTL: 24 * 3600),
-               listGeneration == generation, orders.isEmpty,
-               let raw = try? JSONSerialization.jsonObject(with: hit.data) {
-                let root = Net.dict(raw)
-                let result = Net.dict(root["result"])
-                if let records = Net.objectRows(result["rows"]) ?? Net.objectRows(root["rows"]) {
-                    let cachedOrders = records.compactMap(DispatchOrder.init).filter { !deletedBusinessIDs.contains($0.businessId) }
+            if let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: "dispatch_list", freshTTL: 45, maxStaleTTL: 24 * 3600),
+               listGeneration == generation, orders.isEmpty {
+                let decoded: ([DispatchOrder], Int?)? = await Task.detached(priority: .userInitiated) {
+                    guard let raw = try? JSONSerialization.jsonObject(with: hit.value) else { return nil }
+                    let root = Net.dict(raw)
+                    let result = Net.dict(root["result"])
+                    guard let records = Net.objectRows(result["rows"]) ?? Net.objectRows(root["rows"]) else { return nil }
+                    let list = records.compactMap(DispatchOrder.init)
+                    let total = Net.optionalInt(result, "total") ?? Net.optionalInt(root, "total")
+                    return (list, total)
+                }.value
+                if listGeneration == generation, orders.isEmpty, let (parsedList, cachedTotal) = decoded {
+                    let cachedOrders = parsedList.filter { !deletedBusinessIDs.contains($0.businessId) }
                     if !cachedOrders.isEmpty {
                         orders = cachedOrders
                         listPage = 1
                         updatedAt = hit.savedAt
+                        if let cachedTotal, cachedTotal > 0 {
+                            hasMore = pageSize < cachedTotal
+                        } else {
+                            hasMore = parsedList.count == pageSize
+                        }
+                        if !forceRefresh && hit.isFresh {
+                            prefetchTopDetails(Array(cachedOrders.prefix(2).map(\.businessId)))
+                            return
+                        }
                     }
                 }
             }
@@ -256,8 +288,10 @@ final class DispatchStore: ObservableObject {
             if !nextPage {
                 let serverIDs = Set(pageOrders.map(\.businessId))
                 deletedBusinessIDs = deletedBusinessIDs.intersection(serverIDs)
-                if JSONSerialization.isValidJSONObject(raw),
-                   let data = try? JSONSerialization.data(withJSONObject: raw) {
+                let box = RawBox(value: raw)
+                Task.detached(priority: .utility) {
+                    guard JSONSerialization.isValidJSONObject(box.value),
+                          let data = try? JSONSerialization.data(withJSONObject: box.value) else { return }
                     DiskSWRCache.shared.saveRawData(data, namespace: ns, key: "dispatch_list")
                 }
             }
@@ -271,11 +305,51 @@ final class DispatchStore: ObservableObject {
             } else {
                 hasMore = records.count == pageSize
             }
-            if !nextPage { updatedAt = Date() }
+            if !nextPage {
+                updatedAt = Date()
+                prefetchTopDetails(Array(orders.prefix(2).map(\.businessId)))
+            }
         } catch {
             if listGeneration == generation && !Task.isCancelled && !(error is CancellationError) {
                 listError = error.localizedDescription
                 lastFailedWasNextPage = nextPage
+            }
+        }
+    }
+
+    /// 列表首屏加载后静默预热前 2 条未缓存调度单详情，点开即秒显流程与照片缩略图
+    func prefetchTopDetails(_ businessIDs: [String]) {
+        let targets = businessIDs.filter { !$0.isEmpty && !isDetailCacheFresh($0, maxAge: 180) }
+        guard !targets.isEmpty else { return }
+        prefetchDetailsTask?.cancel()
+        let ns = DiskSWRCache.currentNamespace()
+        prefetchDetailsTask = Task(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            for id in targets {
+                guard !Task.isCancelled else { return }
+                if await MainActor.run(body: { Net.shared.hasActiveForegroundTraffic || AttachmentMediaCache.shared.hasActiveUserDownload }) {
+                    return
+                }
+                if let diskHit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: "dispatch_detail|\(id)", freshTTL: 180, maxStaleTTL: 24 * 3600),
+                   diskHit.isFresh {
+                    continue
+                }
+                if let raw = try? await Net.shared.getQuery(
+                    "SIPAIIS_DataCenter/work/processAdjustment/showView.do",
+                    ["id": id],
+                    background: true,
+                    timeoutInterval: 10,
+                    allowSpeculativeRelogin: false,
+                    retryOnConnectionLost: false
+                ) {
+                    guard !Task.isCancelled else { return }
+                    let box = RawBox(value: raw)
+                    Task.detached(priority: .utility) {
+                        guard JSONSerialization.isValidJSONObject(box.value),
+                              let data = try? JSONSerialization.data(withJSONObject: box.value) else { return }
+                        DiskSWRCache.shared.saveRawData(data, namespace: ns, key: "dispatch_detail|\(id)")
+                    }
+                }
             }
         }
     }
@@ -343,11 +417,8 @@ final class DispatchStore: ObservableObject {
         cachedAllImageItems = built.all
         cachedStepImagesByStepID = built.byStep
         detailRows = Self.fields(for: be, steps: out, userDirectory: UserDirectoryCache.shared.namesByID)
-        // Warm only the top 3 thumbnails gently; visible tiles & gallery pager drive the rest without saturating server bandwidth!
-        if !built.all.isEmpty {
-            AttachmentMediaCache.shared.prefetchImages(built.all, limit: 3)
-        }
-        Self.detailCache[id] = CachedDetailSnapshot(
+        let cacheKey = Self.detailCacheKey(for: id)
+        Self.detailCache[cacheKey] = CachedDetailSnapshot(
             contents: contents,
             status: status,
             entity: be,
@@ -358,31 +429,39 @@ final class DispatchStore: ObservableObject {
         )
         if Self.detailCache.count > 24 {
             if let oldestKey = Self.detailCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key,
-               oldestKey != id {
+               oldestKey != cacheKey {
                 Self.detailCache.removeValue(forKey: oldestKey)
             }
         }
-        if persistToDisk, JSONSerialization.isValidJSONObject(raw),
-           let data = try? JSONSerialization.data(withJSONObject: raw) {
-            DiskSWRCache.shared.saveRawData(data, namespace: DiskSWRCache.currentNamespace(), key: "dispatch_detail|\(id)")
+        if persistToDisk {
+            let ns = DiskSWRCache.currentNamespace()
+            let box = RawBox(value: raw)
+            Task.detached(priority: .utility) {
+                guard JSONSerialization.isValidJSONObject(box.value),
+                      let data = try? JSONSerialization.data(withJSONObject: box.value) else { return }
+                DiskSWRCache.shared.saveRawData(data, namespace: ns, key: "dispatch_detail|\(id)")
+            }
         }
         return true
     }
 
-    func loadDetail(_ id: String) async {
-        guard !loading else { return }
+    func loadDetail(_ id: String, force: Bool = false) async {
+        if !force && loading { return }
+        let reqID = UUID()
+        detailRequestID = reqID
         loading = true
         detailError = nil
-        defer { loading = false }
+        defer { if detailRequestID == reqID { loading = false } }
         do {
             let raw = try await Net.shared.getQuery(
                 "SIPAIIS_DataCenter/work/processAdjustment/showView.do", ["id": id])
             try Task.checkCancellation()
+            guard detailRequestID == reqID else { return }
             guard applyDetailPayload(raw, id: id, savedAt: Date(), persistToDisk: true) else {
                 throw APIError.message(Net.message(raw))
             }
         } catch {
-            if !Task.isCancelled && !(error is CancellationError) { detailError = error.localizedDescription }
+            if detailRequestID == reqID && !Task.isCancelled && !(error is CancellationError) { detailError = error.localizedDescription }
         }
     }
 
@@ -400,6 +479,7 @@ final class DispatchStore: ObservableObject {
         guard Net.isOK(raw) else {
             throw APIError.message(Net.message(raw, fallback: "删除调度单失败"))
         }
+        invalidateAllCaches(businessId: trimmed)
     }
 
     func removeOrder(businessId: String) {
@@ -454,10 +534,10 @@ struct DispatchScreen: View {
 
     var body: some View {
         let items = visibleOrders
-        let showInitialLoading = store.loading && store.updatedAt == nil && store.orders.isEmpty
+        let showInitialLoading = (store.loading || (store.updatedAt == nil && store.listError == nil)) && store.orders.isEmpty
         return PullRefreshScrollView(updatedAt: store.updatedAt,
                                      centerShortContent: !showInitialLoading && items.isEmpty,
-                                     refresh: { await store.loadList() }) {
+                                     refresh: { await store.loadList(forceRefresh: true) }) {
             if showInitialLoading {
                 WorkOrderSkeletonList(topPadding: 6)
             } else if let error = store.listError, store.orders.isEmpty {
@@ -465,7 +545,7 @@ struct DispatchScreen: View {
                     text: error,
                     isError: true,
                     actionTitle: "重新加载",
-                    action: { Task { await store.loadList() } }
+                    action: { Task { await store.loadList(forceRefresh: true) } }
                 )
             } else if items.isEmpty {
                 EmptyHint(
@@ -484,7 +564,7 @@ struct DispatchScreen: View {
                                 .foregroundColor(C.dangerRed)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Button("重试") {
-                                Task { await store.loadList() }
+                                Task { await store.loadList(forceRefresh: true) }
                             }
                             .font(.footnote.weight(.semibold))
                             .foregroundColor(C.barAccent)
@@ -549,7 +629,10 @@ struct DispatchScreen: View {
                         hasMore: store.hasMore,
                         error: store.listError,
                         count: items.count,
-                        onLoadMore: { Task { await store.loadList(nextPage: store.listError == nil ? true : store.lastFailedWasNextPage) } }
+                        onLoadMore: {
+                            let retryNextPage = store.listError == nil ? true : store.lastFailedWasNextPage
+                            Task { await store.loadList(nextPage: retryNextPage, forceRefresh: !retryNextPage) }
+                        }
                     )
                 }
                 .padding(.horizontal, 12)
@@ -572,7 +655,8 @@ struct DispatchScreen: View {
                 }
             }
             if store.updatedAt != nil && store.listError == nil && lastLoadedKey == key { return }
-            await store.loadList()
+            let shouldForce = !lastLoadedKey.isEmpty
+            await store.loadList(forceRefresh: shouldForce)
             if !Task.isCancelled && store.listError == nil {
                 lastLoadedKey = key
                 lastLoadedRefreshKey = refreshKey
@@ -606,6 +690,7 @@ struct DispatchScreen: View {
         defer { deletingOrderID = nil }
         do {
             try await DispatchStore.deleteOrder(id: order.businessId)
+            DispatchStore.invalidateAllCaches(businessId: order.businessId, unitIDs: [app.unit])
             Haptics.success()
             if reduceMotion {
                 store.removeOrder(businessId: order.businessId)
@@ -644,7 +729,6 @@ struct DispatchScreen: View {
         }()
         let taskTime = PlantReadingValue.clean(Net.str(Net.dict(order.rawRow["task"]), "createTime"))
         let waitText = WorkOrderIssuerInfo.elapsedDurationText(from: taskTime.isEmpty ? issuer.time : taskTime)
-        let overdueDays = WorkOrderIssuerInfo.overdueDays(deadlineRaw: endDay)
         let fileCount = Net.optionalInt(order.previewOrder, "fileCount") ?? Net.array(order.previewOrder, key: "files").count
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -667,7 +751,7 @@ struct DispatchScreen: View {
                         .accessibilityHidden(true)
                 }
             }
-            if !order.company.isEmpty || !typeName.isEmpty || !dateRange.isEmpty || !waitText.isEmpty || fileCount > 0 || (overdueDays ?? 0) > 0 {
+            if !order.company.isEmpty || !typeName.isEmpty || !dateRange.isEmpty || !waitText.isEmpty || fileCount > 0 {
                 VStack(alignment: .leading, spacing: 5) {
                     if !order.company.isEmpty || !typeName.isEmpty {
                         HStack(spacing: 6) {
@@ -684,9 +768,6 @@ struct DispatchScreen: View {
                                     .lineLimit(1)
                             }
                         }
-                    }
-                    if let overdueDays, overdueDays > 0 {
-                        StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
                     }
                     if !dateRange.isEmpty || !waitText.isEmpty || fileCount > 0 {
                         HStack(spacing: 8) {
@@ -800,7 +881,7 @@ struct DispatchDetailScreen: View {
                 ),
                 back: { if !deleting { dismiss() } }
             )
-            PullRefreshScrollView(refresh: { await store.loadDetail(orderId) }) {
+            PullRefreshScrollView(refresh: { await store.loadDetail(orderId, force: true) }) {
                 VStack(alignment: .leading, spacing: 14) {
                     orderCard
                     if store.loading && store.steps.isEmpty {
@@ -921,6 +1002,7 @@ struct DispatchDetailScreen: View {
         defer { deleting = false }
         do {
             try await DispatchStore.deleteOrder(id: orderId)
+            DispatchStore.invalidateAllCaches(businessId: orderId, unitIDs: [app.unit])
             Haptics.success()
             app.dispatchRevision += 1
             app.show("调度单已同步删除", style: .success)
@@ -1139,7 +1221,7 @@ struct DispatchDetailScreen: View {
     }
 
     private func openAttachment(_ file: FlowFileItem) async {
-        let item = RemoteAttachmentItem(source: .taskMaterial(path: file.filepath), filename: file.filename)
+        let item = RemoteAttachmentItem(source: .workOrder(path: file.filepath, namespace: "taskmaterial"), filename: file.filename)
         if item.isImage {
             let allImages = store.cachedAllImageItems
             gallerySession = AttachmentGallerySession.make(items: allImages, tapped: item)

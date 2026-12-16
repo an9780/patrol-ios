@@ -389,6 +389,8 @@ struct HeaderGlassPill<Content: View>: View {
                     .environment(\.colorScheme, .dark)
             }
         }
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
         .opacity(isEnabled ? 1.0 : 0.44)
     }
 }
@@ -580,6 +582,41 @@ extension View {
     func softScrollEdges(_ edges: Edge.Set = .vertical) -> some View {
         if #available(iOS 26.0, *) {
             scrollEdgeEffectStyle(.soft, for: edges)
+        } else {
+            self
+        }
+    }
+
+    /// Marks a button or card as the morph origin for an iOS 18+/26 Liquid Glass zoom sheet transition;
+    /// gracefully no-ops on iOS 15–17.
+    @ViewBuilder
+    func adaptiveZoomTransitionSource<ID: Hashable>(id: ID, in namespace: Namespace.ID) -> some View {
+        if #available(iOS 18.0, *) {
+            matchedTransitionSource(id: id, in: namespace)
+        } else {
+            self
+        }
+    }
+
+    /// Presents a sheet with Apple's native iOS 18+/26 zoom-morph transition from its trigger button/card
+    /// (plus refined drag indicator and corner radius); falls back cleanly to standard sheet on iOS 15–17.
+    @ViewBuilder
+    func adaptiveZoomSheetTransition<ID: Hashable>(sourceID: ID, in namespace: Namespace.ID) -> some View {
+        if #available(iOS 18.0, *) {
+            navigationTransition(.zoom(sourceID: sourceID, in: namespace))
+                .presentationDragIndicator(.visible)
+        } else if #available(iOS 16.0, *) {
+            presentationDragIndicator(.visible)
+        } else {
+            self
+        }
+    }
+
+    /// Smooth rolling numeric counter transition on iOS 16+; safe no-op on iOS 15.
+    @ViewBuilder
+    func adaptiveNumericTransition() -> some View {
+        if #available(iOS 16.0, *) {
+            contentTransition(.numericText())
         } else {
             self
         }
@@ -1484,7 +1521,14 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
         var presentedID: Item.ID?
         var pendingPresentationID: Item.ID?
         weak var presentedController: TransparentCoverHostingController<AnyView>?
+        weak var dismissingController: TransparentCoverHostingController<AnyView>?
+        var pendingAfterDismiss: (@MainActor () -> Void)?
         var isDismissing = false
+    }
+
+    @MainActor
+    private final class HostRef {
+        weak var controller: TransparentCoverHostingController<AnyView>?
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -1495,10 +1539,61 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
         return vc
     }
 
+    @MainActor
+    private static func dismissController(
+        _ target: TransparentCoverHostingController<AnyView>,
+        animated: Bool,
+        coord: Coordinator
+    ) {
+        guard coord.dismissingController !== target else { return }
+        target.onDidDismiss = nil
+        if coord.presentedController === target {
+            coord.presentedID = nil
+            coord.pendingPresentationID = nil
+            coord.presentedController = nil
+        }
+        coord.dismissingController = target
+        coord.isDismissing = true
+
+        let finishCleanup: @MainActor () -> Void = {
+            if coord.dismissingController === target {
+                coord.dismissingController = nil
+            }
+            coord.isDismissing = (coord.dismissingController != nil)
+            if coord.dismissingController == nil, let next = coord.pendingAfterDismiss {
+                coord.pendingAfterDismiss = nil
+                next()
+            }
+        }
+
+        let performDismiss: @MainActor () -> Void = {
+            if let presenter = target.presentingViewController {
+                // 在 presentingViewController 上执行 dismiss，确保同时关闭挂在 host 上的分享面板/弹窗，永不卡死
+                presenter.dismiss(animated: animated) {
+                    Task { @MainActor in finishCleanup() }
+                }
+            } else {
+                finishCleanup()
+            }
+        }
+
+        if target.isBeingPresented {
+            if let tc = target.transitionCoordinator {
+                tc.animate(alongsideTransition: nil) { _ in
+                    Task { @MainActor in performDismiss() }
+                }
+            } else {
+                Task { @MainActor in performDismiss() }
+            }
+        } else {
+            performDismiss()
+        }
+    }
+
     func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
         let coord = context.coordinator
         if let current = item {
-            if coord.presentedID == current.id, let existing = coord.presentedController, !coord.isDismissing {
+            if coord.presentedID == current.id, let existing = coord.presentedController, coord.dismissingController !== existing {
                 // Do NOT overwrite existing.rootView on unrelated parent redraws (e.g. background thumbnail progress ticks),
                 // which would reset/interrupt active button taps or zoom gestures inside the gallery!
                 if existing.presentingViewController != nil || existing.isBeingPresented || coord.pendingPresentationID == current.id {
@@ -1506,30 +1601,17 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
                 }
             }
             if let existing = coord.presentedController {
-                existing.onDidDismiss = nil
-                if existing.presentingViewController != nil {
-                    existing.dismiss(animated: false)
-                }
+                Self.dismissController(existing, animated: false, coord: coord)
             }
             let expectedID = current.id
             let itemBinding = _item
+            let hostRef = HostRef()
             let dismissAction: @MainActor () -> Void = {
-                guard !coord.isDismissing else { return }
-                coord.isDismissing = true
-                let controllerToDismiss = coord.presentedController
-                controllerToDismiss?.onDidDismiss = nil
-                coord.presentedID = nil
-                coord.pendingPresentationID = nil
-                coord.presentedController = nil
                 if itemBinding.wrappedValue?.id == expectedID {
                     itemBinding.wrappedValue = nil
                 }
-                if let controllerToDismiss, controllerToDismiss.presentingViewController != nil {
-                    controllerToDismiss.dismiss(animated: true) {
-                        coord.isDismissing = false
-                    }
-                } else {
-                    coord.isDismissing = false
+                if let target = hostRef.controller ?? coord.presentedController {
+                    Self.dismissController(target, animated: true, coord: coord)
                 }
             }
             let wrapped = AnyView(
@@ -1537,6 +1619,7 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
                     .environment(\.transparentCoverDismiss, dismissAction)
             )
             let host = TransparentCoverHostingController(rootView: wrapped)
+            hostRef.controller = host
             host.modalPresentationStyle = .overFullScreen
             host.modalTransitionStyle = .crossDissolve
             host.modalPresentationCapturesStatusBarAppearance = true
@@ -1547,12 +1630,18 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
                     coord.pendingPresentationID = nil
                     coord.presentedController = nil
                 }
-                coord.isDismissing = false
+                if coord.dismissingController === host {
+                    coord.dismissingController = nil
+                }
+                coord.isDismissing = (coord.dismissingController != nil)
                 if itemBinding.wrappedValue?.id == expectedID {
                     itemBinding.wrappedValue = nil
                 }
+                if coord.dismissingController == nil, let next = coord.pendingAfterDismiss {
+                    coord.pendingAfterDismiss = nil
+                    next()
+                }
             }
-            coord.isDismissing = false
             coord.presentedID = expectedID
             coord.pendingPresentationID = expectedID
             coord.presentedController = host
@@ -1565,6 +1654,9 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
                         coord.presentedID = nil
                         coord.pendingPresentationID = nil
                         coord.presentedController = nil
+                    }
+                    if itemBinding.wrappedValue?.id == expectedID {
+                        itemBinding.wrappedValue = nil
                     }
                     return
                 }
@@ -1580,12 +1672,17 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
                             coord.pendingPresentationID = nil
                             coord.presentedController = nil
                         }
+                        if itemBinding.wrappedValue?.id == expectedID {
+                            itemBinding.wrappedValue = nil
+                        }
                         return
                     }
                     coord.pendingPresentationID = nil
                     livePresenter.present(host, animated: true)
                 }
-                if let transition = presenter.transitionCoordinator ?? presenter.presentedViewController?.transitionCoordinator {
+                if coord.dismissingController != nil {
+                    coord.pendingAfterDismiss = attemptPresent
+                } else if let transition = presenter.transitionCoordinator ?? presenter.presentedViewController?.transitionCoordinator {
                     transition.animate(alongsideTransition: nil) { _ in
                         Task { @MainActor in attemptPresent() }
                     }
@@ -1594,31 +1691,28 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
                 }
             }
         } else if let existing = coord.presentedController {
-            existing.onDidDismiss = nil
-            coord.presentedID = nil
-            coord.pendingPresentationID = nil
-            coord.presentedController = nil
-            coord.isDismissing = true
-            if existing.presentingViewController != nil {
-                existing.dismiss(animated: true) {
-                    coord.isDismissing = false
-                }
-            } else {
-                coord.isDismissing = false
-            }
+            Self.dismissController(existing, animated: true, coord: coord)
         }
     }
 
     static func dismantleUIViewController(_ uiViewController: UIViewController, coordinator: Coordinator) {
+        coordinator.pendingAfterDismiss = nil
         if let existing = coordinator.presentedController {
             existing.onDidDismiss = nil
-            if existing.presentingViewController != nil {
-                existing.dismiss(animated: false)
+            if let presenter = existing.presentingViewController {
+                presenter.dismiss(animated: false)
+            }
+        }
+        if let dismissing = coordinator.dismissingController {
+            dismissing.onDidDismiss = nil
+            if let presenter = dismissing.presentingViewController {
+                presenter.dismiss(animated: false)
             }
         }
         coordinator.presentedID = nil
         coordinator.pendingPresentationID = nil
         coordinator.presentedController = nil
+        coordinator.dismissingController = nil
         coordinator.isDismissing = false
     }
 

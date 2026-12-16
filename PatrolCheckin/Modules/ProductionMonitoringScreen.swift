@@ -240,6 +240,8 @@ struct ProductionMonitoringScreen: View {
     @State private var centralReqID = 0
     @State private var sectionReqID = 0
     @State private var sectionsLoaded = false
+    @State private var sectionsAreFresh = false
+    @State private var inFlightCentralKey = ""
     @State private var searchText = ""
     @State private var centralCache: [String: [Reading]] = [:]
     @State private var groupCache: [String: [FormOption]] = [:]
@@ -440,54 +442,31 @@ struct ProductionMonitoringScreen: View {
                 )
             )
             MonitoringTabs(titles: ["集控监视", "所有点"], selection: $tab)
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    TextField("快速筛选测点名称（如 COD、氨氮、提升泵）", text: $searchText)
-                        .font(.system(size: 14))
-                        .submitLabel(.search)
-                        .disableAutocorrection(true)
-                    if !searchText.isEmpty {
-                        Button {
-                            searchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清除筛选")
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                TextField("快速筛选测点名称（如 COD、氨氮、提升泵）", text: $searchText)
+                    .font(.system(size: 14))
+                    .submitLabel(.search)
+                    .disableAutocorrection(true)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除筛选")
                 }
-                .padding(.leading, 12)
-                .padding(.trailing, searchText.isEmpty ? 12 : 0)
-                .frame(minHeight: 44)
-                .adaptiveSearchField()
-
-                Button {
-                    Haptics.selection()
-                    app.pushRoot(.dataAnomaly)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "waveform.path.ecg")
-                            .font(.caption.weight(.semibold))
-                        Text("异常报告")
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .foregroundStyle(C.barAccent)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 44)
-                    .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-                .accessibilityLabel("数据异常报告")
             }
+            .padding(.leading, 12)
+            .padding(.trailing, searchText.isEmpty ? 12 : 0)
+            .frame(minHeight: 44)
+            .adaptiveSearchField()
             .padding(.horizontal, 12)
             .padding(.bottom, 6)
             let activeLimitAlerts: [SCADALimitAlarmBanner.AlertItem] = {
@@ -540,28 +519,49 @@ struct ProductionMonitoringScreen: View {
             if lastLoadedUnit == unitKey && loadedGroupsUnit == unitKey { return }
             let unitChanged = (lastLoadedUnit != unitKey)
             lastLoadedUnit = unitKey
+            let ns = DiskSWRCache.currentNamespace()
+            let rememberedGroup = MonitoringSelectionStore.savedGroup(for: unitKey, userID: Net.shared.userid)
+            let rememberedSection = MonitoringSelectionStore.savedSection(for: unitKey, userID: Net.shared.userid)
             if unitChanged {
                 searchText = ""
                 lastLoadedAllFilter = nil
                 lastLoadedCentralKey = ""
                 loadedCentralGroupKey = ""
                 loadedSectionsUnit = ""
+                sectionsAreFresh = false
+                sectionCode = rememberedSection
+                sections = []
+                sectionsLoaded = false
+                points = []
+                page = 0
+                more = false
             }
             loadedGroupsUnit = ""
-            let ns = DiskSWRCache.currentNamespace()
-            let rememberedGroup = MonitoringSelectionStore.savedGroup(for: unitKey, userID: Net.shared.userid)
-            let rememberedSection = MonitoringSelectionStore.savedSection(for: unitKey, userID: Net.shared.userid)
 
-            // 并行读取集控分组磁盘缓存与工艺段磁盘缓存，彻底消除冷启动「正在读取工艺段…」卡顿
+            // 并行读取集控分组、工艺段、记忆集控测点与记忆工艺段测点磁盘缓存，消除串行等待
             let needGroupDisk = (groupCache[unitKey] ?? []).isEmpty
                 && DiskSWRCache.shared.peekMemory([FormOption].self, namespace: ns, key: "scada_groups|\(unitKey)", freshTTL: 30 * 60) == nil
             let needSectionDisk = (unitChanged || !sectionsLoaded)
                 && ProcessSectionStore.shared.peekCached(unitId: unitKey) == nil
+            let rememberedCentralCacheKey = "\(unitKey)|\(rememberedGroup)"
+            let needCentralDisk = !rememberedGroup.isEmpty
+                && (centralCache[rememberedCentralCacheKey] ?? []).isEmpty
+                && DiskSWRCache.shared.peekMemory([Reading].self, namespace: ns, key: "scada_central|\(rememberedCentralCacheKey)", freshTTL: 30) == nil
+            let rememberedAllDiskKey = "scada_all|\(unitKey)|\(rememberedSection)|\(signal)"
+            let needAllPointsDisk = !rememberedSection.isEmpty
+                && DiskSWRCache.shared.peekMemory(AllPointsPageCache.self, namespace: ns, key: rememberedAllDiskKey, freshTTL: 30) == nil
+
             async let diskGroupHit: DiskSWRCache.EntryResult<[FormOption]>? = needGroupDisk
                 ? DiskSWRCache.shared.load([FormOption].self, namespace: ns, key: "scada_groups|\(unitKey)", freshTTL: 30 * 60)
                 : nil
             async let diskSectionHit: DiskSWRCache.EntryResult<[ProcessSectionItem]>? = needSectionDisk
                 ? ProcessSectionStore.shared.loadCached(unitId: unitKey)
+                : nil
+            async let diskCentralHit: DiskSWRCache.EntryResult<[Reading]>? = needCentralDisk
+                ? DiskSWRCache.shared.load([Reading].self, namespace: ns, key: "scada_central|\(rememberedCentralCacheKey)", freshTTL: 30)
+                : nil
+            async let diskAllPointsHit: DiskSWRCache.EntryResult<AllPointsPageCache>? = needAllPointsDisk
+                ? DiskSWRCache.shared.load(AllPointsPageCache.self, namespace: ns, key: rememberedAllDiskKey, freshTTL: 30)
                 : nil
 
             var hydratedGroups = groupCache[unitKey] ?? []
@@ -582,6 +582,8 @@ struct ProductionMonitoringScreen: View {
             } else {
                 resolvedSectionHit = await diskSectionHit
             }
+            let prefetchedCentralHit = await diskCentralHit
+            let prefetchedAllPointsHit = await diskAllPointsHit
             guard app.unit == unitKey else { return }
 
             if !hydratedGroups.isEmpty {
@@ -597,7 +599,13 @@ struct ProductionMonitoringScreen: View {
                 let cacheKey = "\(unitKey)|\(nextGroup)"
                 var cachedCentral = centralCache[cacheKey] ?? []
                 if cachedCentral.isEmpty, !nextGroup.isEmpty {
-                    if let hit = await DiskSWRCache.shared.load([Reading].self, namespace: ns, key: "scada_central|\(cacheKey)", freshTTL: 30) {
+                    if let mem = DiskSWRCache.shared.peekMemory([Reading].self, namespace: ns, key: "scada_central|\(cacheKey)", freshTTL: 30) {
+                        cachedCentral = mem.value
+                        centralCache[cacheKey] = cachedCentral
+                    } else if cacheKey == rememberedCentralCacheKey, let pre = prefetchedCentralHit {
+                        cachedCentral = pre.value
+                        centralCache[cacheKey] = cachedCentral
+                    } else if let hit = await DiskSWRCache.shared.load([Reading].self, namespace: ns, key: "scada_central|\(cacheKey)", freshTTL: 30) {
                         guard app.unit == unitKey else { return }
                         cachedCentral = hit.value
                         centralCache[cacheKey] = cachedCentral
@@ -618,24 +626,34 @@ struct ProductionMonitoringScreen: View {
                 if let secHit = resolvedSectionHit, !secHit.value.isEmpty {
                     sections = secHit.value.map(\.optionByCode)
                     sectionsLoaded = true
+                    sectionsAreFresh = secHit.isFresh
                     loadedSectionsUnit = unitKey
                     if !rememberedSection.isEmpty,
-                       let ptHit = DiskSWRCache.shared.peekMemory(AllPointsPageCache.self, namespace: ns, key: "scada_all|\(unitKey)|\(rememberedSection)|\(signal)", freshTTL: 30) {
+                       let ptHit = DiskSWRCache.shared.peekMemory(AllPointsPageCache.self, namespace: ns, key: rememberedAllDiskKey, freshTTL: 30) ?? prefetchedAllPointsHit {
                         points = ptHit.value.points
                         more = ptHit.value.more
                         page = ptHit.value.points.isEmpty ? 0 : 1
                     } else if unitChanged {
                         points = []
+                        page = 0
+                        more = false
                     }
                 } else if unitChanged {
                     points = []
                     sections = []
                     sectionsLoaded = false
+                    sectionsAreFresh = false
+                }
+            }
+            // 在集控监视页时后台低优先级预热工艺段，切换到「所有点」0ms 秒开
+            if tab == 0 && (!sectionsLoaded || !sectionsAreFresh) {
+                Task(priority: .utility) {
+                    _ = try? await ProcessSectionStore.shared.fetch(unitId: unitKey)
                 }
             }
             // 仅负责加载集控分组（工艺段由 allPointsMonitoring 的唯一 .task 负责，杜绝重复请求与自取消）
             if !groupsAreFresh {
-                if tab == 0 && !rememberedGroup.isEmpty && centralPoints.isEmpty {
+                if tab == 0 && !rememberedGroup.isEmpty && centralPoints.isEmpty && !groups.isEmpty {
                     async let centralOptions: Void = loadGroups()
                     async let rememberedPoints: Void = loadGroupPoints(quiet: false)
                     _ = await (centralOptions, rememberedPoints)
@@ -934,7 +952,7 @@ struct ProductionMonitoringScreen: View {
         // 任务 1：工艺段目录（独立生命周期，不因 sectionsLoaded 变化而自取消！）
         .task(id: "\(app.unit)|\(tab == 1 && isTabActive && !app.isAggregateUnit)") {
             guard tab == 1 && isTabActive && !app.isAggregateUnit, !app.unit.isEmpty else { return }
-            if loadedSectionsUnit == app.unit && sectionsLoaded && sectionError == nil { return }
+            if loadedSectionsUnit == app.unit && sectionsLoaded && sectionsAreFresh && sectionError == nil { return }
             await loadSections(quiet: !sections.isEmpty)
         }
         // 任务 2：测点列表（有记忆工艺段时与工艺段目录并发拉取，彻底消除 2-RTT 串行瀑布）
@@ -1091,7 +1109,7 @@ struct ProductionMonitoringScreen: View {
             let key = "\(app.unit)|\(group)|\(app.foregroundRefresh)"
             if lastLoadedCentralKey == key && centralError == nil { return }
             await loadGroupPoints(quiet: !centralPoints.isEmpty && loadedCentralGroupKey == "\(app.unit)|\(group)")
-            if !Task.isCancelled && centralError == nil {
+            if !Task.isCancelled && centralError == nil && loadedCentralGroupKey == "\(app.unit)|\(group)" {
                 lastLoadedCentralKey = key
             }
         }
@@ -1227,6 +1245,7 @@ struct ProductionMonitoringScreen: View {
         defer {
             if groupReqID == reqID {
                 let willLoadPointsNext = !Task.isCancelled
+                    && isTabActive
                     && centralError == nil
                     && requestedUnit == app.unit
                     && tab == 0
@@ -1295,14 +1314,24 @@ struct ProductionMonitoringScreen: View {
             centralLoading = false
             return
         }
+        let cacheKey = "\(requestedUnit)|\(requestedGroup)"
+        if inFlightCentralKey == cacheKey { return }
+        inFlightCentralKey = cacheKey
         centralReqID += 1
         let reqID = centralReqID
-        let cacheKey = "\(requestedUnit)|\(requestedGroup)"
+        defer {
+            if centralReqID == reqID { centralLoading = false }
+            if inFlightCentralKey == cacheKey { inFlightCentralKey = "" }
+        }
         let ns = DiskSWRCache.currentNamespace()
         let switchingGroup = loadedCentralGroupKey != cacheKey
         if switchingGroup {
             var cached = centralCache[cacheKey] ?? []
             if cached.isEmpty,
+               let memHit = DiskSWRCache.shared.peekMemory([Reading].self, namespace: ns, key: "scada_central|\(cacheKey)", freshTTL: 30) {
+                cached = memHit.value
+                centralCache[cacheKey] = cached
+            } else if cached.isEmpty,
                let diskHit = await DiskSWRCache.shared.load([Reading].self, namespace: ns, key: "scada_central|\(cacheKey)", freshTTL: 30) {
                 guard centralReqID == reqID, requestedGroup == group, requestedUnit == app.unit else { return }
                 cached = diskHit.value
@@ -1317,7 +1346,6 @@ struct ProductionMonitoringScreen: View {
         let suppressError = silentError && !centralPoints.isEmpty
         if showSpinner { centralLoading = true }
         if !silentError { centralError = nil }
-        defer { if centralReqID == reqID { centralLoading = false } }
         do {
             let response = try await Net.shared.query(
                 "SIPAIIS_DataCenter/work/scadaPic/getMPointList.do",
@@ -1510,9 +1538,11 @@ struct ProductionMonitoringScreen: View {
             guard sectionReqID == reqID, app.unit == requestedUnit else { return }
             applySections(cached.value.map(\.optionByCode), for: requestedUnit)
             hydratedFresh = cached.isFresh
+            sectionsAreFresh = cached.isFresh
             if hydratedFresh { return }
         } else if !quiet && sections.isEmpty {
             sectionsLoaded = false
+            sectionsAreFresh = false
         }
 
         do {
@@ -1520,6 +1550,7 @@ struct ProductionMonitoringScreen: View {
             try Task.checkCancellation()
             guard sectionReqID == reqID, app.unit == requestedUnit else { return }
             applySections(items.map(\.optionByCode), for: requestedUnit)
+            sectionsAreFresh = true
             if sections.isEmpty { sectionError = "当前厂区暂无可用工艺段" }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && sectionReqID == reqID && app.unit == requestedUnit {
@@ -1531,17 +1562,17 @@ struct ProductionMonitoringScreen: View {
     }
 
     private func applySections(_ decoded: [FormOption], for requestedUnit: String) {
+        let savedForUnit = MonitoringSelectionStore.savedSection(for: requestedUnit, userID: Net.shared.userid)
+        let currentCodeMatchesUnit = (loadedSectionsUnit == requestedUnit) && !sectionCode.isEmpty
+        let preferredCode = currentCodeMatchesUnit ? sectionCode : savedForUnit
         sections = decoded
         loadedSectionsUnit = requestedUnit
-        let preferredCode = sectionCode.isEmpty
-            ? MonitoringSelectionStore.savedSection(for: requestedUnit, userID: Net.shared.userid)
-            : sectionCode
         if !preferredCode.isEmpty && sections.contains(where: { $0.id == preferredCode }) {
             if sectionCode != preferredCode {
                 sectionCode = preferredCode
             }
         } else if !sections.isEmpty {
-            if !preferredCode.isEmpty {
+            if !savedForUnit.isEmpty && !sections.contains(where: { $0.id == savedForUnit }) {
                 MonitoringSelectionStore.saveSection("", for: requestedUnit, userID: Net.shared.userid)
             }
             sectionCode = ""

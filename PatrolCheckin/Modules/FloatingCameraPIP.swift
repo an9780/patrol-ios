@@ -139,12 +139,17 @@ final class FloatingCameraPIPManager: ObservableObject {
 
     @Published var activeStream: ActiveStream? = nil
     @Published var returnTarget: ReturnTarget? = nil
+    private var isSceneActive: Bool = true
     @Published var isMuted: Bool = true {
         didSet {
             if activeStream != nil {
-                CameraAudioSessionCoordinator.shared.register(token: audioToken, wantsAudio: !isMuted)
+                CameraAudioSessionCoordinator.shared.register(token: audioToken, wantsAudio: !isMuted && isSceneActive)
             }
         }
+    }
+
+    var isTransitioningOrActive: Bool {
+        activeStream != nil || returnTarget != nil || pendingOpenWork != nil || isResolvingURL || isPlaying
     }
     @Published var widthFraction: CGFloat = {
         let saved = UserDefaults.standard.double(forKey: widthFractionKey)
@@ -190,6 +195,27 @@ final class FloatingCameraPIPManager: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.activeStream != nil, !self.isMuted else { return }
                 self.isMuted = true
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .cameraAudioInterruptionBegan,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeStream != nil else { return }
+                if !self.isMuted { self.isMuted = true }
+                CameraAudioSessionCoordinator.shared.register(token: self.audioToken, wantsAudio: false)
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .cameraAudioInterruptionEnded,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeStream != nil else { return }
+                CameraAudioSessionCoordinator.shared.register(token: self.audioToken, wantsAudio: !self.isMuted && self.isSceneActive)
             }
         }
     }
@@ -265,12 +291,13 @@ final class FloatingCameraPIPManager: ObservableObject {
             initialStreamURL: freshURL,
             startInFullscreen: fullscreen
         )
-        // 先关闭小窗释放 RTSP 并发通道，再平滑弹出完整播放页（可取消定时器，绝不在登出后误弹）
+        // 同步释放小窗 VLC 通道（零 NVR 并发争抢、杜绝连点重入），等待 60ms 退场动画稳态后再挂载完整播放页
         dismiss()
         scheduleOpenReturnTarget(target, attemptsRemaining: 3, delay: 0.06)
     }
 
     private func scheduleOpenReturnTarget(_ target: ReturnTarget, attemptsRemaining: Int, delay: TimeInterval) {
+        pendingOpenWork?.cancel()
         let work = DispatchWorkItem { @MainActor [weak self] in
             guard let self else { return }
             self.pendingOpenWork = nil
@@ -287,11 +314,19 @@ final class FloatingCameraPIPManager: ObservableObject {
     }
 
     private static func hasActivePresentedModal() -> Bool {
+        func hasPresented(in vc: UIViewController) -> Bool {
+            if vc.presentedViewController != nil { return true }
+            for child in vc.children {
+                if hasPresented(in: child) { return true }
+            }
+            return false
+        }
         for scene in UIApplication.shared.connectedScenes {
             guard let ws = scene as? UIWindowScene,
                   ws.activationState == .foregroundActive || ws.activationState == .foregroundInactive else { continue }
-            for window in ws.windows where !window.isHidden && window.windowLevel == .normal {
-                if window.rootViewController?.presentedViewController != nil {
+            for window in ws.windows where !window.isHidden {
+                if window.windowLevel == .alert { return true }
+                if window.windowLevel == .normal, let root = window.rootViewController, hasPresented(in: root) {
                     return true
                 }
             }
@@ -323,18 +358,29 @@ final class FloatingCameraPIPManager: ObservableObject {
     }
 
     func handleSceneDeactivated(enteredBackground: Bool) {
+        isSceneActive = false
         if enteredBackground {
             CameraAudioSessionCoordinator.shared.unregister(token: audioToken)
+        } else if activeStream != nil {
+            // 通知中心/控制中心/来电横幅等 .inactive 期间降级为静音环境会话，绝不霸占 .playback 打断其他音频
+            CameraAudioSessionCoordinator.shared.register(token: audioToken, wantsAudio: false)
+        }
+    }
+
+    func handleSceneActivated(wasBackgrounded: Bool) {
+        isSceneActive = true
+        guard let cur = activeStream else { return }
+        CameraAudioSessionCoordinator.shared.register(token: audioToken, wantsAudio: !isMuted)
+        if wasBackgrounded {
+            let code = Net.str(cur.camera.raw, "cameraIndexCode").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !code.isEmpty || Date().timeIntervalSince(cur.urlFetchedAt) > 15 {
+                reconnectActiveStream(resetFallback: true)
+            }
         }
     }
 
     func handleForegroundResume() {
-        guard let cur = activeStream else { return }
-        CameraAudioSessionCoordinator.shared.register(token: audioToken, wantsAudio: !isMuted)
-        let code = Net.str(cur.camera.raw, "cameraIndexCode").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !code.isEmpty || Date().timeIntervalSince(cur.urlFetchedAt) > 15 {
-            reconnectActiveStream(resetFallback: true)
-        }
+        handleSceneActivated(wasBackgrounded: true)
     }
 
     func requestMidStreamReconnect(for revision: UUID) {
@@ -482,6 +528,12 @@ struct FloatingCameraPIPReturnHost: View {
             .accessibilityHidden(true)
             .fullScreenCover(item: $manager.returnTarget, onDismiss: {
                 FloatingCameraPIPManager.shared.returnTarget = nil
+                AppOrientationDelegate.returnToPortrait()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                    if FloatingCameraPIPManager.shared.returnTarget == nil {
+                        AppOrientationDelegate.returnToPortrait()
+                    }
+                }
             }) { target in
                 StackNavigation {
                     CameraDetail(
@@ -652,7 +704,7 @@ struct FloatingCameraPIPOverlay: View {
                     dragOffset = .zero
                     pinchScale = 1.0
                     isDragging = false
-                    wasBackgrounded = (scenePhase != .active)
+                    wasBackgrounded = (scenePhase == .background)
                     scheduleControlAutoHide()
                 }
                 .onDisappear {
@@ -670,9 +722,12 @@ struct FloatingCameraPIPOverlay: View {
                     if phase == .background {
                         wasBackgrounded = true
                         manager.handleSceneDeactivated(enteredBackground: true)
-                    } else if phase == .active && wasBackgrounded {
-                        manager.handleForegroundResume()
+                    } else if phase == .inactive {
+                        manager.handleSceneDeactivated(enteredBackground: false)
+                    } else if phase == .active {
+                        let returningFromBg = wasBackgrounded
                         wasBackgrounded = false
+                        manager.handleSceneActivated(wasBackgrounded: returningFromBg)
                     }
                 }
             }
@@ -1135,6 +1190,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
         private var receivedBytes = 0
         private var stableTicks = 0
         private var lastWatchdogFrames = 0
+        private var lastWatchdogDisplayed = 0
         private var lastWatchdogBytes = 0
         private var stallTicks = 0
         private var fallbackTimer: DispatchWorkItem?
@@ -1171,9 +1227,9 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                 if currentActive || player != nil {
                     currentActive = false
                     teardownPlayerOnly()
-                    if isPausedForBackground {
-                        notifyStateAsync(false, "已暂停")
-                    }
+                }
+                if isPausedForBackground {
+                    notifyStateAsync(false, "已暂停")
                 }
                 return
             }
@@ -1209,6 +1265,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             receivedBytes = 0
             stableTicks = 0
             lastWatchdogFrames = 0
+            lastWatchdogDisplayed = 0
             lastWatchdogBytes = 0
             stallTicks = 0
 
@@ -1223,7 +1280,8 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
 
             let flag = StopFlag(muted: muted)
             stopFlag = flag
-            let queue = DispatchQueue(label: "com.patrol.checkin.pip.run.\(revision.uuidString.prefix(8))", qos: .userInitiated)
+            // 每次起播分配独立串行队列，避免阻塞中的旧 player.stop() 拖死新连接的 play() 与统计轮询
+            let queue = DispatchQueue(label: "com.patrol.checkin.pip.vlc.\(revision.uuidString.prefix(8))", qos: .userInitiated)
             activeQueue = queue
 
             notifyStateAsync(false, softwareDecode ? "连接中…" : "硬解连接中…")
@@ -1308,17 +1366,19 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                     audio.isMuted = desiredMuted
                 }
                 let stats = media.statistics
-                let displayed = stats.displayedPictures > 0
+                let displayedCount = Int(stats.displayedPictures)
+                let displayed = displayedCount > 0
                 let decoded = Int(stats.decodedVideo)
                 let received = max(Int(stats.readBytes), Int(stats.demuxReadBytes))
                 let hasVideoOut = player.hasVideoOut
                 let videoSize = hasVideoOut ? player.videoSize : .zero
-                let ready = displayed || (hasVideoOut && videoSize.width > 0 && videoSize.height > 0 && decoded > 0)
                 Task { @MainActor [weak self] in
                     guard let self, self.currentRevision == revision, !flag.isCancelled else { return }
                     if videoSize.width > 1 && videoSize.height > 1 {
                         self.containerView?.videoSize = videoSize
                     }
+                    // 硬解模式必须真实出图（displayedPictures > 0），严禁 VideoToolbox 黑屏假就绪绕过软解回退
+                    let ready = displayed || (self.currentSoftware && hasVideoOut && videoSize.width > 0 && videoSize.height > 0 && decoded > 0)
                     if !self.hasReceivedPicture {
                         self.receivedBytes = max(self.receivedBytes, received)
                         let now = Date()
@@ -1327,13 +1387,14 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                         }
                         if ready {
                             self.lastWatchdogFrames = decoded
+                            self.lastWatchdogDisplayed = displayedCount
                             self.lastWatchdogBytes = received
                             self.stallTicks = 0
                             self.stableTicks = 0
                             self.markPictureReady()
                         } else if !self.didFallback,
                                   let firstAt = self.firstBytesReceivedAt,
-                                  decoded == 0 && !displayed,
+                                  !displayed,
                                   now.timeIntervalSince(firstAt) >= 3.0 {
                             self.didFallback = true
                             self.teardownPlayerOnly()
@@ -1342,10 +1403,13 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                         }
                         self.scheduleReadyPoll(player: player, media: media, queue: queue, flag: flag, revision: revision)
                     } else {
-                        // Mid-playback stall watchdog (~10s with zero new decoded frames & zero new bytes -> 1 auto-reconnect)
-                        let progressed = (decoded > self.lastWatchdogFrames) || (received > self.lastWatchdogBytes)
+                        // Mid-playback stall watchdog (~10s with zero new rendered frames & zero new bytes -> 1 auto-reconnect)
+                        let progressed: Bool = self.currentSoftware
+                            ? ((decoded > self.lastWatchdogFrames) || (received > self.lastWatchdogBytes))
+                            : (displayedCount > self.lastWatchdogDisplayed)
                         if progressed {
                             self.lastWatchdogFrames = decoded
+                            self.lastWatchdogDisplayed = displayedCount
                             self.lastWatchdogBytes = received
                             self.stallTicks = 0
                             self.stableTicks += 1

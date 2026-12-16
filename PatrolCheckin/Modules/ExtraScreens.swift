@@ -21,7 +21,8 @@ final class ScheduleOptionsCache {
     }
 
     static let shared = ScheduleOptionsCache()
-    private var entries: [String: Entry] = [:]
+    private var entries: [String: (entry: Entry, savedAt: Date)] = [:]
+    private let freshTTL: TimeInterval = 30 * 60
 
     private func key(for unit: String) -> String {
         "\(Net.server)|\(Net.shared.userid)|\(unit)"
@@ -29,21 +30,26 @@ final class ScheduleOptionsCache {
 
     func entry(for unit: String) -> Entry? {
         guard !unit.isEmpty else { return nil }
-        return entries[key(for: unit)]
+        return entries[key(for: unit)]?.entry
+    }
+
+    func entryWithFreshness(for unit: String) -> (entry: Entry, isFresh: Bool)? {
+        guard !unit.isEmpty, let hit = entries[key(for: unit)] else { return nil }
+        return (hit.entry, Date().timeIntervalSince(hit.savedAt) <= freshTTL)
     }
 
     func loadDiskEntry(for unit: String) async -> (entry: Entry, isFresh: Bool)? {
         guard !unit.isEmpty else { return nil }
-        if let mem = entry(for: unit) { return (mem, true) }
+        if let mem = entryWithFreshness(for: unit) { return mem }
         let hit = await DiskSWRCache.shared.load(
             Entry.self,
             namespace: DiskSWRCache.currentNamespace(),
             key: "schedule_options|\(unit)",
-            freshTTL: 30 * 60,
+            freshTTL: freshTTL,
             maxStaleTTL: 7 * 86400
         )
         if let hit {
-            entries[key(for: unit)] = hit.value
+            entries[key(for: unit)] = (hit.value, hit.savedAt)
             return (hit.value, hit.isFresh)
         }
         return nil
@@ -51,7 +57,7 @@ final class ScheduleOptionsCache {
 
     func store(_ entry: Entry, for unit: String) {
         guard !unit.isEmpty, !entry.plants.isEmpty, !entry.types.isEmpty, !entry.reviewers.isEmpty else { return }
-        entries[key(for: unit)] = entry
+        entries[key(for: unit)] = (entry, Date())
         DiskSWRCache.shared.save(entry, namespace: DiskSWRCache.currentNamespace(), key: "schedule_options|\(unit)")
     }
 
@@ -206,20 +212,23 @@ struct ScheduleCreateScreen: View {
         }
         .task(id: app.unit) {
             if loadedUnit == app.unit && !plants.isEmpty && !types.isEmpty { return }
+            if let mem = ScheduleOptionsCache.shared.entryWithFreshness(for: app.unit) {
+                applyOptions(mem.entry, for: app.unit, markLoaded: mem.isFresh)
+                if mem.isFresh { return }
+                await loadOptions(quiet: true)
+                return
+            }
             if loadedUnit != app.unit {
                 plants = []
                 types = []
+                reviewers = []
+                plant = ""
+                type = ""
                 loadedUnit = ""
             }
-            if applyCachedOptionsIfAvailable() { return }
             if let diskHit = await ScheduleOptionsCache.shared.loadDiskEntry(for: app.unit) {
                 guard !Task.isCancelled else { return }
-                plants = diskHit.entry.plants
-                reviewers = diskHit.entry.reviewers
-                types = diskHit.entry.types
-                loadedUnit = app.unit
-                if plant.isEmpty, plants.contains(where: { $0.id == app.unit }) { plant = app.unit }
-                if type.isEmpty { type = types.first?.id ?? "" }
+                applyOptions(diskHit.entry, for: app.unit, markLoaded: diskHit.isFresh)
                 if diskHit.isFresh { return }
                 await loadOptions(quiet: true)
                 return
@@ -324,22 +333,30 @@ struct ScheduleCreateScreen: View {
         }
     }
 
+    private func applyOptions(_ cached: ScheduleOptionsCache.Entry, for targetUnit: String, markLoaded: Bool = true) {
+        plants = cached.plants
+        reviewers = cached.reviewers
+        types = cached.types
+        if markLoaded {
+            loadedUnit = targetUnit
+        }
+        if plant.isEmpty || !plants.contains(where: { $0.id == plant }) {
+            plant = plants.contains(where: { $0.id == targetUnit }) ? targetUnit : (plants.first?.id ?? "")
+        }
+        if type.isEmpty || !types.contains(where: { $0.id == type }) {
+            type = types.first?.id ?? ""
+        }
+        loadingOptions = false
+    }
+
     @discardableResult
     private func applyCachedOptionsIfAvailable() -> Bool {
         let targetUnit = app.unit
         guard (loadedUnit != targetUnit || plants.isEmpty || types.isEmpty),
-              let cached = ScheduleOptionsCache.shared.entry(for: targetUnit) else {
+              let hit = ScheduleOptionsCache.shared.entryWithFreshness(for: targetUnit) else {
             return loadedUnit == targetUnit && !plants.isEmpty && !types.isEmpty
         }
-        plants = cached.plants
-        reviewers = cached.reviewers
-        types = cached.types
-        loadedUnit = targetUnit
-        if plant.isEmpty, plants.contains(where: { $0.id == targetUnit }) {
-            plant = targetUnit
-        }
-        if type.isEmpty { type = types.first?.id ?? "" }
-        loadingOptions = false
+        applyOptions(hit.entry, for: targetUnit, markLoaded: hit.isFresh)
         return true
     }
 
@@ -594,6 +611,7 @@ struct ScheduleCreateScreen: View {
                 return
             }
             Haptics.success()
+            DispatchStore.invalidateAllCaches(businessId: nil, unitIDs: [app.unit, plant])
             app.dispatchRevision += 1
             app.show("调度单已提交", style: .success)
             onCreated()

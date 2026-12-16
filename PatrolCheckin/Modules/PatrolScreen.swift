@@ -252,6 +252,15 @@ final class PatrolStore: ObservableObject {
         "patrol_shifts_v1|\(unit)|\(date)"
     }
 
+    private static func pointsDiskKey(shiftID: String) -> String {
+        "patrol_points_v1|\(shiftID)"
+    }
+
+    private static func savePointsToDisk(_ points: [Point], shiftID: String) {
+        guard !shiftID.isEmpty, !points.isEmpty else { return }
+        DiskSWRCache.shared.save(points, namespace: DiskSWRCache.currentNamespace(), key: pointsDiskKey(shiftID: shiftID))
+    }
+
     nonisolated static func decodeShifts(
         from taskRows: [[String: Any]],
         existingPointsByShiftID: [String: [Point]] = [:],
@@ -306,14 +315,35 @@ final class PatrolStore: ObservableObject {
                 sharedShiftsCache.removeValue(forKey: oldest)
             }
         }
+        // 点位单独持久化于 patrol_points_v1|<shiftId>，避免首页班次摘要覆盖已缓存点位
         DiskSWRCache.shared.save(decoded, namespace: DiskSWRCache.currentNamespace(), key: diskCacheKey(unit: unit, date: date))
     }
 
-    private func syncCurrentShiftsToCache() {
+    private func syncCurrentShiftsToCache(savingPointsFor shiftID: String? = nil) {
         guard !demonstration, !loadedUnit.isEmpty, !loadedDate.isEmpty else { return }
         let ckey = Self.cacheKey(unit: loadedUnit, date: loadedDate)
         Self.sharedShiftsCache[ckey] = (shifts: shifts, savedAt: updatedAt ?? Date())
         DiskSWRCache.shared.save(shifts, namespace: DiskSWRCache.currentNamespace(), key: Self.diskCacheKey(unit: loadedUnit, date: loadedDate))
+        if let shiftID, let matched = shifts.first(where: { $0.id == shiftID }), !matched.points.isEmpty {
+            Self.savePointsToDisk(matched.points, shiftID: shiftID)
+        }
+    }
+
+    /// 优先从独立点位 SWR 缓存（内存/磁盘）立即回填点位，返回缓存是否仍在新鲜期内
+    func hydrateCachedPoints(for shiftID: String) async -> Bool {
+        guard !demonstration, !shiftID.isEmpty else { return false }
+        let ns = DiskSWRCache.currentNamespace()
+        let key = Self.pointsDiskKey(shiftID: shiftID)
+        if let hit = await DiskSWRCache.shared.load([Point].self, namespace: ns, key: key, freshTTL: 20, maxStaleTTL: 24 * 3600),
+           !hit.value.isEmpty {
+            if let idx = shifts.firstIndex(where: { $0.id == shiftID }) {
+                if shifts[idx].points.isEmpty {
+                    shifts[idx].points = hit.value
+                }
+            }
+            return hit.isFresh
+        }
+        return false
     }
 
     init(demonstration: Bool) {
@@ -336,6 +366,7 @@ final class PatrolStore: ObservableObject {
         let reqID = UUID()
         loadRequestID = reqID
         let ckey = Self.cacheKey(unit: unit, date: date)
+        Task { await UserDirectoryCache.shared.ensureLoaded() }
         var freshlySeeded = false
         if loadedUnit != unit || loadedDate != date || shifts.isEmpty {
             if let cached = Self.sharedShiftsCache[ckey] {
@@ -353,6 +384,7 @@ final class PatrolStore: ObservableObject {
                 shifts = disk.value
                 updatedAt = disk.savedAt
                 Self.sharedShiftsCache[ckey] = (shifts: disk.value, savedAt: disk.savedAt)
+                freshlySeeded = !forceRefresh && disk.isFresh
             } else {
                 guard !Task.isCancelled, loadRequestID == reqID else { return }
                 if loadedUnit != unit || loadedDate != date {
@@ -404,7 +436,6 @@ final class PatrolStore: ObservableObject {
                 }
             }
             DiskSWRCache.shared.save(out, namespace: DiskSWRCache.currentNamespace(), key: Self.diskCacheKey(unit: unit, date: date))
-            Task { await UserDirectoryCache.shared.ensureLoaded() }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && loadRequestID == reqID {
                 self.error = error.localizedDescription
@@ -450,13 +481,28 @@ final class PatrolStore: ObservableObject {
         }
     }
 
-    func loadDetail(_ id: String) async throws {
+    func loadDetail(_ id: String, preserveLocalDone: Bool = false) async throws {
         guard !demonstration else { return }
-        let points = try await loadPoints(recordId: id)
+        let fetched = try await loadPoints(recordId: id)
         try Task.checkCancellation()
         if let index = shifts.firstIndex(where: { $0.id == id }) {
-            shifts[index].points = points
-            syncCurrentShiftsToCache()
+            var merged = fetched
+            if preserveLocalDone {
+                let localDone = Dictionary(
+                    shifts[index].points.filter(\.isDone).map { ("\($0.id)|\($0.recordId)", $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                for i in merged.indices where !merged[i].isDone {
+                    let key = "\(merged[i].id)|\(merged[i].recordId)"
+                    if let confirmed = localDone[key] {
+                        merged[i] = confirmed
+                    }
+                }
+            }
+            shifts[index].points = merged
+            syncCurrentShiftsToCache(savingPointsFor: id)
+        } else {
+            Self.savePointsToDisk(fetched, shiftID: id)
         }
     }
 
@@ -493,7 +539,7 @@ final class PatrolStore: ObservableObject {
         if let i = shifts.firstIndex(where: { $0.id == shiftID }),
            let j = shifts[i].points.firstIndex(where: { $0.recordId == current.recordId && $0.id == point.id }) {
             shifts[i].points[j] = current
-            syncCurrentShiftsToCache()
+            syncCurrentShiftsToCache(savingPointsFor: shiftID)
         }
         if current.finish.isEmpty || current.worker.isEmpty {
             refreshPointDetails(afterCheckInFor: shiftID)
@@ -525,7 +571,7 @@ final class PatrolStore: ObservableObject {
             if !record.finish.isEmpty { points[position].finish = record.finish }
         }
         shifts[index].points = points
-        syncCurrentShiftsToCache()
+        syncCurrentShiftsToCache(savingPointsFor: shiftID)
     }
 
     func refreshEquipmentPoint(_ point: Point, shiftID: String) async {
@@ -540,7 +586,7 @@ final class PatrolStore: ObservableObject {
                   let j = shifts[i].points.firstIndex(where: { $0.id == point.id && $0.isEquipmentPoint })
             else { continue }
             shifts[i].points[j] = confirmed
-            syncCurrentShiftsToCache()
+            syncCurrentShiftsToCache(savingPointsFor: shiftID)
             return
         }
     }
@@ -569,7 +615,7 @@ final class PatrolStore: ObservableObject {
             submittingShiftID = nil
         }
         let workerID = Net.shared.userid
-        let fix = try await location.read()
+        let fix = try await location.read(timeoutSeconds: automatic ? 6 : 15)
         locatingForSubmission = false
         guard Net.shared.userid == workerID else { throw APIError.authenticationRequired }
         guard let liveShift = shifts.first(where: { $0.id == shiftID }) else {
@@ -697,12 +743,12 @@ struct PatrolScreen: View {
         .onChange(of: app.foregroundRefresh) { _ in
             guard listVisible else { return }
             let key = "\(app.unit)|\(app.date)"
-            Task { await loadForCurrentKey(key) }
+            Task { await loadForCurrentKey(key, forceRefresh: true) }
         }
     }
 
-    private func loadForCurrentKey(_ key: String) async {
-        await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit)
+    private func loadForCurrentKey(_ key: String, forceRefresh: Bool = false) async {
+        await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit, forceRefresh: forceRefresh)
         if store.error == nil && "\(app.unit)|\(app.date)" == key {
             lastLoadedKey = key
         }
@@ -790,19 +836,24 @@ struct PatrolScreen: View {
             // 列表
             TimelineView(.everyMinute) { clock in
                 List {
-                    if store.loading && store.updatedAt == nil && store.shifts.isEmpty {
+                    if (store.loading || store.updatedAt == nil) && store.shifts.isEmpty && store.error == nil {
                         WorkOrderSkeletonList(horizontalPadding: 0, topPadding: 4)
                             .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
                             .listRowSeparator(.hidden)
                             .listRowBackground(shiftListRowBackground)
                     } else if visibleShifts.isEmpty {
+                        let emptySymbol: String = {
+                            if store.error != nil { return "exclamationmark.triangle" }
+                            if #available(iOS 16.0, *) { return "checklist" }
+                            return "list.bullet.rectangle"
+                        }()
                         EmptyHint(
                             text: store.error ?? "暂无任务",
-                            systemImage: store.error != nil ? "exclamationmark.triangle" : "checklist",
+                            systemImage: emptySymbol,
                             isError: store.error != nil,
                             actionTitle: store.error != nil ? "重试" : nil,
                             action: store.error != nil ? {
-                                Task { await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit) }
+                                Task { await loadForCurrentKey("\(app.unit)|\(app.date)", forceRefresh: true) }
                             } : nil
                         )
                         .frame(maxWidth: .infinity)
@@ -814,7 +865,7 @@ struct PatrolScreen: View {
                             Text(error).font(.footnote).foregroundColor(C.errorText)
                             Spacer(minLength: 4)
                             Button("重试") {
-                                Task { await loadForCurrentKey("\(app.unit)|\(app.date)") }
+                                Task { await loadForCurrentKey("\(app.unit)|\(app.date)", forceRefresh: true) }
                             }
                             .font(.caption.weight(.semibold))
                             .buttonStyle(.bordered)
@@ -958,7 +1009,7 @@ struct PatrolScreen: View {
 
     private func refreshTasks() async {
         let previous = store.updatedAt
-        await store.load(unit: app.unit, date: app.date, isAggregate: app.isAggregateUnit, forceRefresh: true)
+        await loadForCurrentKey("\(app.unit)|\(app.date)", forceRefresh: true)
         if store.updatedAt != previous { didPullToRefresh = true }
     }
 
@@ -1224,14 +1275,18 @@ struct PatrolDetailScreen: View {
             .onDisappear { isVisible = false }
             .onChange(of: app.foregroundRefresh) { _ in
                 guard isVisible, !store.demonstration else { return }
-                Task { await loadDetails(quiet: !(shift?.points.isEmpty ?? true)) }
+                Task { await loadDetails(quiet: !(shift?.points.isEmpty ?? true), preserveLocalDone: true) }
             }
             .task(id: shiftId) {
                 draftRemarksPreview = currentRemarks
+                let cachedFresh = await store.hydrateCachedPoints(for: shiftId)
                 if shift?.points.isEmpty != false {
-                    await loadDetails()
+                    await loadDetails(quiet: false)
                 } else {
                     loadingDetails = false
+                    if !cachedFresh && !store.demonstration {
+                        await loadDetails(quiet: true, preserveLocalDone: true)
+                    }
                 }
             }
             .onChange(of: shift?.allPointsDone ?? false) { allDone in
@@ -1485,16 +1540,16 @@ struct PatrolDetailScreen: View {
         }
     }
 
-    private func loadDetails(quiet: Bool = false) async {
+    private func loadDetails(quiet: Bool = false, preserveLocalDone: Bool = false) async {
         if !quiet || shift?.points.isEmpty != false {
             loadingDetails = true
         }
         detailsError = nil
         pointErrors = [:]
         defer { loadingDetails = false }
-        do { try await store.loadDetail(shiftId) }
+        do { try await store.loadDetail(shiftId, preserveLocalDone: preserveLocalDone) }
         catch {
-            if !Task.isCancelled && !(error is CancellationError) {
+            if !Task.isCancelled && !(error is CancellationError) && (!quiet || shift?.points.isEmpty != false) {
                 detailsError = error.localizedDescription
             }
         }
@@ -1518,6 +1573,10 @@ struct PatrolDetailScreen: View {
             submissionMessage = "现场照片正在处理中，请等待上传完成后再提交"
             return
         }
+        guard failedUploadPhotos.isEmpty else {
+            submissionMessage = "尚有 \(failedUploadPhotos.count) 张现场照片上传失败，请先重试或处理后再提交"
+            return
+        }
         guard !loadingDetails, !shift.points.isEmpty else {
             submissionMessage = "点位未加载完成，请稍后重试"
             return
@@ -1531,6 +1590,7 @@ struct PatrolDetailScreen: View {
             submissionMessage = "还有 \(shift.points.count - shift.doneCount) 个未巡检点位。请完成打卡，或填写备注说明原因后提交。"
             return
         }
+        PatrolSubmissionLocation.warmUpIfAuthorized()
         confirmSubmission = true
     }
 
@@ -1541,6 +1601,8 @@ struct PatrolDetailScreen: View {
 
     private func submitWhenComplete() async {
         guard scenePhase == .active, !store.demonstration, !loadingDetails, !uploadingPhotos, importingPhotoCount == 0,
+              failedUploadPhotos.isEmpty,
+              PatrolSubmissionLocation.isAuthorizedForAutomaticSubmit,
               store.checkingInRecords.isEmpty, store.submittingShiftID == nil, !confirmSubmission,
               shift?.points.isEmpty == false,
               shift?.canAutomaticallySubmit(at: Date()) == true else { return }
@@ -1579,6 +1641,7 @@ struct PatrolDetailScreen: View {
                 }
             } else {
                 pointErrors[p.id] = nil
+                PatrolSubmissionLocation.warmUpIfAuthorized()
                 Task {
                     do {
                         try await store.checkIn(p, shiftID: shiftId)

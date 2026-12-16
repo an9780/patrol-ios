@@ -64,24 +64,43 @@ private final class CameraAudioSessionWorker: @unchecked Sendable {
     private let lock = NSLock()
     private var latestGeneration: UInt64 = 0
 
-    func schedule(mode: CameraAudioSessionMode) {
+    func schedule(mode: CameraAudioSessionMode, previousMode: CameraAudioSessionMode = .inactive) {
         lock.lock()
         latestGeneration &+= 1
         let generation = latestGeneration
         lock.unlock()
 
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let isCurrent = (generation == self.latestGeneration)
-            self.lock.unlock()
-            guard isCurrent else { return }
+        func isStillCurrent() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return generation == latestGeneration
+        }
 
+        func deactivateWithRetry(attempt: Int) {
+            guard isStillCurrent() else { return }
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setActive(false, options: .notifyOthersOnDeactivation)
+            } catch let nsErr as NSError where nsErr.code == AVAudioSession.ErrorCode.isBusy.rawValue && attempt < 3 {
+                queue.asyncAfter(deadline: .now() + .milliseconds(180)) { [weak self] in
+                    guard self != nil else { return }
+                    deactivateWithRetry(attempt: attempt + 1)
+                }
+            } catch {
+                // Best-effort deactivation
+            }
+        }
+
+        queue.async { [weak self] in
+            guard self != nil, isStillCurrent() else { return }
             let session = AVAudioSession.sharedInstance()
             switch mode {
             case .inactive:
-                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                deactivateWithRetry(attempt: 0)
             case .ambientMix:
+                if previousMode == .audiblePlayback {
+                    try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                }
                 try? session.setCategory(.ambient, mode: .default, options: [])
                 try? session.setActive(true, options: [])
             case .audiblePlayback:
@@ -97,6 +116,7 @@ final class CameraAudioSessionCoordinator {
     static let shared = CameraAudioSessionCoordinator()
 
     private var activeTokens: [UUID: Bool] = [:] // token -> wantsAudiblePlayback
+    private var mountedVideoSessions: Set<UUID> = []
     private(set) var isInterrupted: Bool = false
     private var currentMode: CameraAudioSessionMode = .inactive
     private var observersInstalled = false
@@ -107,7 +127,15 @@ final class CameraAudioSessionCoordinator {
     }
 
     var hasActivePlayback: Bool {
-        !activeTokens.isEmpty
+        !activeTokens.isEmpty || !mountedVideoSessions.isEmpty
+    }
+
+    func beginVideoSession(token: UUID) {
+        mountedVideoSessions.insert(token)
+    }
+
+    func endVideoSession(token: UUID) {
+        mountedVideoSessions.remove(token)
     }
 
     private init() {
@@ -186,8 +214,9 @@ final class CameraAudioSessionCoordinator {
             currentMode = .inactive
             return
         }
+        let prevMode = currentMode
         currentMode = target
-        worker.schedule(mode: target)
+        worker.schedule(mode: target, previousMode: prevMode)
     }
 }
 
@@ -1049,11 +1078,11 @@ final class CameraMP4Recorder: @unchecked Sendable {
         let captureThumb = (firstThumbnail == nil)
         lock.unlock()
 
-        guard input.isReadyForMoreMediaData, let cgImage = image.cgImage else { return }
         if writer.status == .failed {
             handleEncoderFailure(writer.error ?? APIError.message("视频编码写入异常"))
             return
         }
+        guard writer.status == .writing, input.isReadyForMoreMediaData, let cgImage = image.cgImage else { return }
         var effectiveStartT = startT
         let isFirstFrame = !started
         if isFirstFrame {
@@ -1375,6 +1404,7 @@ struct CameraClipPlayerSheet: UIViewControllerRepresentable {
         var loadedURL: URL?
         let audioToken = UUID()
         var muteObservation: NSKeyValueObservation?
+        var isDismantled = false
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -1383,12 +1413,15 @@ struct CameraClipPlayerSheet: UIViewControllerRepresentable {
         let vc = AVPlayerViewController()
         let player = AVPlayer(url: url)
         player.isMuted = true
-        context.coordinator.loadedURL = url
-        let token = context.coordinator.audioToken
+        let coordinator = context.coordinator
+        coordinator.loadedURL = url
+        coordinator.isDismantled = false
+        let token = coordinator.audioToken
         CameraAudioSessionCoordinator.shared.register(token: token, wantsAudio: false)
-        context.coordinator.muteObservation = player.observe(\.isMuted, options: [.new]) { observed, _ in
+        coordinator.muteObservation = player.observe(\.isMuted, options: [.new]) { [weak coordinator] observed, _ in
             let wantsAudio = !observed.isMuted
             Task { @MainActor in
+                guard let coordinator, !coordinator.isDismantled else { return }
                 CameraAudioSessionCoordinator.shared.register(token: token, wantsAudio: wantsAudio)
             }
         }
@@ -1410,15 +1443,13 @@ struct CameraClipPlayerSheet: UIViewControllerRepresentable {
     }
 
     static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: Coordinator) {
+        coordinator.isDismantled = true
         coordinator.muteObservation?.invalidate()
         coordinator.muteObservation = nil
         uiViewController.player?.pause()
         uiViewController.player?.replaceCurrentItem(with: nil)
         uiViewController.player = nil
-        let token = coordinator.audioToken
-        Task { @MainActor in
-            CameraAudioSessionCoordinator.shared.unregister(token: token)
-        }
+        CameraAudioSessionCoordinator.shared.unregister(token: coordinator.audioToken)
     }
 }
 
@@ -2022,15 +2053,18 @@ struct CameraMotionEventDetailSheet: View {
             .task(id: liveEvent.id) {
                 imageLoadCompleted = false
                 if let cached = store.image(for: liveEvent) {
+                    // 先用 320px 缩略图 0ms 占位，同时后台升级为磁盘全分辨率原图，确保详情预览、分享与异常上报均为高清原图
                     loadedImage = cached
-                    imageLoadCompleted = true
-                } else if let fileURL = store.imageFileURL(for: liveEvent) {
-                    let img = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                }
+                if let fileURL = store.imageFileURL(for: liveEvent) {
+                    let fullImg = await Task.detached(priority: .userInitiated) { () -> UIImage? in
                         guard let data = try? Data(contentsOf: fileURL) else { return nil }
                         return UIImage(data: data)
                     }.value
                     if !Task.isCancelled {
-                        loadedImage = img
+                        if let fullImg {
+                            loadedImage = fullImg
+                        }
                         imageLoadCompleted = true
                     }
                 } else {
@@ -2408,8 +2442,9 @@ enum RTSPStreamProber {
                 let hasMedia = sdpLow.contains("m=video") || sdpLow.contains("m=")
                 return finish(hasMedia ? .online : .inconclusive)
             }
-            // Only mark offline on explicit server-side channel/device unavailability codes (including RFC 2326 462).
-            if [404, 410, 454, 462, 500, 502, 503, 504].contains(describeResp.statusCode) {
+            // 仅在明确的通道/设备不可达状态码（404/410/454/462）判定离线；
+            // 500/502/503/504 多为海康 ISC/NVR 并发过载抖动，归为 .inconclusive 避免误标 24h 离线！
+            if [404, 410, 454, 462].contains(describeResp.statusCode) {
                 return finish(.offline)
             }
             return finish(.inconclusive)

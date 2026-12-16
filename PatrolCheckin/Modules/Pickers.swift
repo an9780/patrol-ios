@@ -301,12 +301,16 @@ enum PatrolPhotoUploader {
         recordId: String,
         onProgress: ((Int, Int) -> Void)? = nil
     ) async -> BatchResult {
-        guard !recordId.isEmpty, !drafts.isEmpty else {
+        guard !drafts.isEmpty else {
             return BatchResult(uploadedDrafts: [], remaining: [], error: nil)
+        }
+        guard !recordId.isEmpty else {
+            return BatchResult(uploadedDrafts: [], remaining: drafts, error: APIError.message("缺少巡检记录编号"))
         }
         let total = drafts.count
         var succeededIDs = Set<UUID>()
         var firstError: Error?
+        var cancelledError: Error?
         var completedCount = 0
         var nextIndex = 0
         let concurrency = min(3, total)
@@ -323,12 +327,20 @@ enum PatrolPhotoUploader {
                         let jpeg: Data
                         if let cached = draft.jpegData {
                             jpeg = cached
+                        } else if draft.useOriginalQuality, let orig = draft.originalJPEGData, !orig.isEmpty {
+                            jpeg = orig
                         } else {
-                            let encoded = try await UIImage.uploadJPEGs([draft.image], quality: 0.72)
-                            guard let first = encoded.first else {
-                                throw APIError.message("第 \(idx + 1) 张照片无法读取")
+                            let prepared = await draft.withQualityMode(original: draft.useOriginalQuality, standardQuality: 0.72)
+                            if let encoded = prepared.jpegData {
+                                jpeg = encoded
+                            } else {
+                                let fallbackQuality: CGFloat = draft.useOriginalQuality ? 0.84 : 0.72
+                                let encoded = try await UIImage.uploadJPEGs([draft.image], quality: fallbackQuality)
+                                guard let first = encoded.first else {
+                                    throw APIError.message("第 \(idx + 1) 张照片无法读取")
+                                }
+                                jpeg = first
                             }
-                            jpeg = first
                         }
                         let file = Net.UploadFile(
                             field: "filelist",
@@ -356,6 +368,10 @@ enum PatrolPhotoUploader {
             for _ in 0..<concurrency { enqueueNext() }
             for await (draftID, err) in group {
                 if let err {
+                    if err is CancellationError || (err as? URLError)?.code == .cancelled {
+                        if cancelledError == nil { cancelledError = err }
+                        continue
+                    }
                     if firstError == nil { firstError = err }
                     if err is APIError, case APIError.authenticationRequired = err {
                         group.cancelAll()
@@ -372,7 +388,8 @@ enum PatrolPhotoUploader {
         }
         let succeeded = drafts.filter { succeededIDs.contains($0.id) }
         let remaining = drafts.filter { !succeededIDs.contains($0.id) }
-        return BatchResult(uploadedDrafts: succeeded, remaining: remaining, error: firstError)
+        let effectiveError: Error? = firstError ?? (remaining.isEmpty ? nil : (cancelledError ?? CancellationError()))
+        return BatchResult(uploadedDrafts: succeeded, remaining: remaining, error: effectiveError)
     }
 }
 
@@ -520,7 +537,9 @@ struct PhotoGrid: View {
                     )
                 }
         )
-        .fullScreenCover(item: $reviewPresentation) { presentation in
+        .fullScreenCover(item: $reviewPresentation, onDismiss: {
+            DispatchQueue.main.async { presentPendingReviewIfReady() }
+        }) { presentation in
             WeChatPhotoReviewSheet(
                 mode: presentation.mode,
                 drafts: presentation.drafts,
@@ -549,9 +568,15 @@ struct PhotoGrid: View {
     }
 
     private func queueReview(_ batch: [UploadPhotoDraft]) {
-        let deduped = UploadPhotoDraft.deduplicate(incoming: batch, existing: photos)
+        let existing = photos + (pendingBatchReview ?? [])
+        let deduped = UploadPhotoDraft.deduplicate(incoming: batch, existing: existing)
         guard !deduped.accepted.isEmpty else { return }
-        pendingBatchReview = deduped.accepted
+        if var queued = pendingBatchReview {
+            queued.append(contentsOf: deduped.accepted)
+            pendingBatchReview = queued
+        } else {
+            pendingBatchReview = deduped.accepted
+        }
         if !showCameraPicker && !showLibraryPicker && photoPickerDismissed {
             presentPendingReviewIfReady()
         }

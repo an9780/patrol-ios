@@ -803,6 +803,7 @@ struct PointHistoryScreen: View {
 
     @State private var interval: DateInterval
     @State private var query: DateInterval
+    @State private var selectedMonthShortcut = false
     @State private var reloadCount = 0
     @State private var lastForegroundRefresh = 0
     @State private var samples: [HistorySample] = []
@@ -815,6 +816,7 @@ struct PointHistoryScreen: View {
     @State private var compareSamples: [String: [HistorySample]] = [:]
     @State private var compareLoading: Set<String> = []
     @State private var compareErrors: [String: String] = [:]
+    @State private var incompleteCompareIDs: Set<String> = []
     @State private var compareRequestID = UUID()
     @State private var loadedCompareWindow: DateInterval?
     @State private var independentAxes = true
@@ -893,8 +895,8 @@ struct PointHistoryScreen: View {
 
     private static let seriesPalette: [Color] = [
         chartColor(light: 0x2563EB, dark: 0x5B9BFF), // 主曲线：通透品牌蓝（与顶部栏/指标高亮和谐统一）
-        chartColor(light: 0x0EA5A4, dark: 0x2DD4BF), // 叠加曲线 1：明快青绿
-        chartColor(light: 0xF59E0B, dark: 0xFBBF24)  // 叠加曲线 2：亮琥珀橙
+        chartColor(light: 0x0F766E, dark: 0x2DD4BF), // 叠加曲线 1：浅色模式深青绿（WCAG AA ≥5.4:1），深色模式明快青绿
+        chartColor(light: 0xD97706, dark: 0xFBBF24)  // 叠加曲线 2：浅色模式沉稳琥珀，深色模式亮琥珀橙
     ]
 
     init(
@@ -1044,7 +1046,8 @@ struct PointHistoryScreen: View {
             if foregroundOnly && query.end < Date().addingTimeInterval(-300) {
                 return
             }
-            await loadAll(window: query, quiet: foregroundOnly)
+            let manualRefresh = reloadCount > 0 || foregroundOnly
+            await loadAll(window: query, quiet: foregroundOnly, forceRefresh: manualRefresh)
         }
         .onAppear {
             if verticalSizeClass == .compact {
@@ -1077,8 +1080,9 @@ struct PointHistoryScreen: View {
                     updateDate($0, start: boundary == .start)
                 }
             case .compare:
+                let resolvedID = resolvedCurvePlant.id
                 ComparePointPickerSheet(
-                    unit: app.unit,
+                    unit: resolvedID.isEmpty ? app.unit : resolvedID,
                     primaryPointID: PlantReadingValue.clean(pointId),
                     selected: $compareTargets,
                     onApply: {
@@ -1162,11 +1166,12 @@ struct PointHistoryScreen: View {
 
                 if filtersExpanded {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 6) {
                             quickRangeChip("近6小时", hours: 6)
                             quickRangeChip("近24小时", hours: 24)
                             quickRangeChip("近3天", hours: 72)
                             quickRangeChip("近7天", hours: 168)
+                            thisMonthRangeChip
                         }
                         .padding(.horizontal, 2)
                         .padding(.vertical, 2)
@@ -1540,19 +1545,59 @@ struct PointHistoryScreen: View {
         return "arrow.up.arrow.down"
     }
 
-    private func quickRangeChip(_ title: String, hours: Double) -> some View {
-        let targetDuration = hours * 3600
-        let isSelected = abs(query.duration - targetDuration) < 300 && abs(query.end.timeIntervalSinceNow) < 900
+    private var isThisMonthSelected: Bool {
+        let now = Date()
+        let cal = DateRangeBar.calendar
+        guard let monthStart = cal.date(from: cal.dateComponents([.year, .month], from: now)) else { return false }
+        guard abs(query.start.timeIntervalSince(monthStart)) < 300,
+              abs(query.end.timeIntervalSinceNow) < 900 else {
+            return false
+        }
+        if selectedMonthShortcut { return true }
+        let matchesHourPreset = [6.0, 24.0, 72.0, 168.0].contains { abs(query.duration - $0 * 3600) < 300 }
+        return !matchesHourPreset
+    }
+
+    private var thisMonthRangeChip: some View {
+        let isSelected = isThisMonthSelected
         return Button {
             Haptics.selection()
             let now = Date()
+            let cal = DateRangeBar.calendar
+            let monthStart = cal.date(from: cal.dateComponents([.year, .month], from: now)) ?? now.addingTimeInterval(-86_400)
+            let safeEnd = max(monthStart.addingTimeInterval(3600), now)
+            selectedMonthShortcut = true
+            interval = DateInterval(start: monthStart, end: safeEnd)
+            runQuery()
+        } label: {
+            Text("本月")
+                .font(.caption.weight(isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? Color.white : C.barAccent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(minHeight: 36)
+                .liquidGlassChip(selected: isSelected, unselectedFill: C.cardBg)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+
+    private func quickRangeChip(_ title: String, hours: Double) -> some View {
+        let targetDuration = hours * 3600
+        let isSelected = !selectedMonthShortcut && abs(query.duration - targetDuration) < 300 && abs(query.end.timeIntervalSinceNow) < 900
+        return Button {
+            Haptics.selection()
+            let now = Date()
+            selectedMonthShortcut = false
             interval = DateInterval(start: now.addingTimeInterval(-targetDuration), end: now)
             runQuery()
         } label: {
             Text(title)
                 .font(.caption.weight(isSelected ? .semibold : .medium))
                 .foregroundStyle(isSelected ? Color.white : C.barAccent)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .frame(minHeight: 36)
                 .liquidGlassChip(selected: isSelected, unselectedFill: C.cardBg)
@@ -1584,6 +1629,7 @@ struct PointHistoryScreen: View {
     }
 
     private func updateDate(_ date: Date, start: Bool) {
+        selectedMonthShortcut = false
         let span = max(3600, interval.duration)
         if start {
             let newEnd = date < interval.end ? interval.end : min(Date(), date.addingTimeInterval(span))
@@ -1612,6 +1658,7 @@ struct PointHistoryScreen: View {
     }
 
     private func shift(_ days: Int) {
+        selectedMonthShortcut = false
         let seconds = TimeInterval(days) * 86_400
         let duration = max(3600, interval.duration)
         if days > 0 {
@@ -1637,15 +1684,15 @@ struct PointHistoryScreen: View {
         independentAxes = !allPH
     }
 
-    private func loadAll(window: DateInterval, quiet: Bool = false) async {
-        async let primary: Void = loadPrimary(window: window, quiet: quiet)
-        async let compares: Void = loadCompareSeries(window: window)
+    private func loadAll(window: DateInterval, quiet: Bool = false, forceRefresh: Bool = false) async {
+        async let primary: Void = loadPrimary(window: window, quiet: quiet, forceRefresh: forceRefresh)
+        async let compares: Void = loadCompareSeries(window: window, forceRefresh: forceRefresh)
         _ = await (primary, compares)
     }
 
     private var candidateBizIDs: [String] {
         var ids: [String] = []
-        for candidate in [app.unit, Net.shared.bizid] {
+        for candidate in [explicitPlantId ?? "", app.unit, Net.shared.bizid] {
             let clean = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty && !ids.contains(clean) {
                 ids.append(clean)
@@ -1701,7 +1748,7 @@ struct PointHistoryScreen: View {
         }
     }
 
-    private func loadPrimary(window: DateInterval, quiet: Bool = false) async {
+    private func loadPrimary(window: DateInterval, quiet: Bool = false, forceRefresh: Bool = false) async {
         let id = PlantReadingValue.clean(pointId)
         guard !id.isEmpty else {
             loading = false
@@ -1721,7 +1768,7 @@ struct PointHistoryScreen: View {
         }
         let cacheKey = Self.seriesCacheKey(pointID: id, bizIDs: bizIDs, window: window)
         let ttl: TimeInterval = window.end < Date().addingTimeInterval(-300) ? 600 : 45
-        if !quiet, let cached = HistorySeriesMemoryCache.shared.get(key: cacheKey, ttl: ttl) {
+        if !quiet && !forceRefresh, let cached = HistorySeriesMemoryCache.shared.get(key: cacheKey, ttl: ttl) {
             samples = cached
             loading = false
             error = nil
@@ -1734,11 +1781,13 @@ struct PointHistoryScreen: View {
         error = nil
         defer { if !Task.isCancelled { loading = false } }
         do {
-            let fetched = try await Self.fetchSeries(pointID: id, bizIDs: bizIDs, window: window)
+            let result = try await Self.fetchSeriesDetailed(pointID: id, bizIDs: bizIDs, window: window)
             try Task.checkCancellation()
-            HistorySeriesMemoryCache.shared.set(fetched, forKey: cacheKey)
-            samples = fetched
-            if let latest = fetched.last,
+            if result.isComplete {
+                HistorySeriesMemoryCache.shared.set(result.samples, forKey: cacheKey)
+            }
+            samples = result.samples
+            if let latest = result.samples.last,
                abs(latest.time.timeIntervalSinceNow) <= 3600,
                abs(window.end.timeIntervalSinceNow) <= 3600 {
                 limitStore.notifyIfNewlyExceeded([(pointID: pointId, name: pointName, valueText: String(latest.value), digital: false)])
@@ -1753,6 +1802,11 @@ struct PointHistoryScreen: View {
     private func loadCompareSeries(window: DateInterval, forceRefresh: Bool = false) async {
         let reqID = UUID()
         compareRequestID = reqID
+        defer {
+            if compareRequestID == reqID {
+                compareLoading.removeAll()
+            }
+        }
         let targets = compareTargets
         guard !targets.isEmpty else {
             compareSamples = [:]
@@ -1765,22 +1819,27 @@ struct PointHistoryScreen: View {
         guard !bizIDs.isEmpty, window.duration > 0 else { return }
         let sameWindow = (loadedCompareWindow == window)
         loadedCompareWindow = window
+        if !sameWindow {
+            incompleteCompareIDs.removeAll()
+        }
         let targetIDs = Set(targets.map(\.id))
         // Clean removed compare series without disturbing already-loaded targets for the same window
         for existingID in Array(compareSamples.keys) where !targetIDs.contains(existingID) {
             compareSamples.removeValue(forKey: existingID)
             compareErrors.removeValue(forKey: existingID)
+            incompleteCompareIDs.remove(existingID)
         }
         let ttl: TimeInterval = window.end < Date().addingTimeInterval(-300) ? 600 : 45
         var toFetch: [ComparePointOption] = []
         for target in targets {
-            if !forceRefresh && sameWindow && compareSamples[target.id] != nil && compareErrors[target.id] == nil {
+            if !forceRefresh && sameWindow && compareSamples[target.id] != nil && compareErrors[target.id] == nil && !incompleteCompareIDs.contains(target.id) {
                 continue
             }
             let cKey = Self.seriesCacheKey(pointID: target.id, bizIDs: bizIDs, window: window)
             if !forceRefresh, let hit = HistorySeriesMemoryCache.shared.get(key: cKey, ttl: ttl) {
                 compareSamples[target.id] = hit
                 compareErrors.removeValue(forKey: target.id)
+                incompleteCompareIDs.remove(target.id)
                 compareLoading.remove(target.id)
                 continue
             }
@@ -1794,13 +1853,13 @@ struct PointHistoryScreen: View {
         compareLoading = fetchIDs
         for id in fetchIDs { compareErrors.removeValue(forKey: id) }
 
-        await withTaskGroup(of: (String, String, Result<[HistorySample], Error>).self) { group in
+        await withTaskGroup(of: (String, String, Result<(samples: [HistorySample], isComplete: Bool), Error>).self) { group in
             for target in toFetch {
                 let cKey = Self.seriesCacheKey(pointID: target.id, bizIDs: bizIDs, window: window)
                 group.addTask {
                     do {
-                        let list = try await Self.fetchSeries(pointID: target.id, bizIDs: bizIDs, window: window)
-                        return (target.id, cKey, .success(list))
+                        let res = try await Self.fetchSeriesDetailed(pointID: target.id, bizIDs: bizIDs, window: window)
+                        return (target.id, cKey, .success(res))
                     } catch {
                         return (target.id, cKey, .failure(error))
                     }
@@ -1811,9 +1870,14 @@ struct PointHistoryScreen: View {
                 compareLoading.remove(id)
                 guard compareTargets.contains(where: { $0.id == id }) else { continue }
                 switch outcome {
-                case .success(let list):
-                    HistorySeriesMemoryCache.shared.set(list, forKey: cKey)
-                    compareSamples[id] = list
+                case .success(let res):
+                    if res.isComplete {
+                        incompleteCompareIDs.remove(id)
+                        HistorySeriesMemoryCache.shared.set(res.samples, forKey: cKey)
+                    } else {
+                        incompleteCompareIDs.insert(id)
+                    }
+                    compareSamples[id] = res.samples
                     compareErrors.removeValue(forKey: id)
                 case .failure(let err):
                     compareSamples[id] = []
@@ -2009,29 +2073,39 @@ struct PointHistoryScreen: View {
 
     nonisolated private static let resolvedBizIDStore = ResolvedBizIDStore()
 
-    nonisolated static func fetchSeries(
-        pointID: String,
-        bizIDs: [String],
-        window: DateInterval,
-        background: Bool = false
-    ) async throws -> [HistorySample] {
-        var orderedBizIDs = bizIDs
-        if orderedBizIDs.count > 1,
-           let preferred = resolvedBizIDStore.preferredBizID(for: pointID),
-           let idx = orderedBizIDs.firstIndex(of: preferred),
-           idx > 0 {
-            orderedBizIDs.remove(at: idx)
-            orderedBizIDs.insert(preferred, at: 0)
+    /// 当查询跨度大于 7 天（例如「本月」或整月异常巡检）时自动按 7 天切片，避免后端单次历史接口截断或超时。
+    nonisolated static func chunkedWindows(
+        for window: DateInterval,
+        maxChunkDays: Double = 7
+    ) -> [DateInterval] {
+        let chunkSpan = max(3600, maxChunkDays * 86_400)
+        guard window.duration > chunkSpan + 3600 else { return [window] }
+        var chunks: [DateInterval] = []
+        var cursor = window.start
+        while cursor < window.end {
+            let next = min(window.end, cursor.addingTimeInterval(chunkSpan))
+            chunks.append(DateInterval(start: cursor, end: next))
+            if next >= window.end { break }
+            cursor = next
         }
+        return chunks
+    }
+
+    nonisolated private static func fetchSingleWindowSamples(
+        pointID: String,
+        orderedBizIDs: [String],
+        window: DateInterval,
+        background: Bool
+    ) async throws -> (samples: [HistorySample], resolvedBizID: String?) {
         var records: [[String: Any]] = []
-        var hadSuccessfulResponse = false
+        var resolvedBizID: String?
         var lastError: Error?
         for candidate in orderedBizIDs {
             do {
                 let fetched = try await fetchRecords(bizID: candidate, pointID: pointID, window: window, background: background)
-                hadSuccessfulResponse = true
                 if !fetched.isEmpty {
                     records = fetched
+                    resolvedBizID = candidate
                     resolvedBizIDStore.record(bizID: candidate, for: pointID)
                     break
                 }
@@ -2043,7 +2117,7 @@ struct PointHistoryScreen: View {
                 if Net.isUnconfirmedNetworkError(error) { break }
             }
         }
-        if !hadSuccessfulResponse, let lastError {
+        if records.isEmpty, let lastError {
             throw lastError
         }
         try Task.checkCancellation()
@@ -2065,7 +2139,142 @@ struct PointHistoryScreen: View {
         if !records.isEmpty && decoded.isEmpty {
             throw APIError.message("历史数据格式异常，请稍后重试")
         }
-        return decoded
+        return (decoded, resolvedBizID)
+    }
+
+    nonisolated static func fetchSeries(
+        pointID: String,
+        bizIDs: [String],
+        window: DateInterval,
+        background: Bool = false
+    ) async throws -> [HistorySample] {
+        try await fetchSeriesDetailed(pointID: pointID, bizIDs: bizIDs, window: window, background: background).samples
+    }
+
+    nonisolated private static func fetchSeriesDetailed(
+        pointID: String,
+        bizIDs: [String],
+        window: DateInterval,
+        background: Bool = false
+    ) async throws -> (samples: [HistorySample], isComplete: Bool) {
+        var orderedBizIDs = bizIDs
+        let cachedPreferred = resolvedBizIDStore.preferredBizID(for: pointID)
+        if orderedBizIDs.count > 1,
+           let preferred = cachedPreferred,
+           let idx = orderedBizIDs.firstIndex(of: preferred),
+           idx > 0 {
+            orderedBizIDs.remove(at: idx)
+            orderedBizIDs.insert(preferred, at: 0)
+        }
+        let chunks = chunkedWindows(for: window, maxChunkDays: 7)
+        if chunks.count <= 1 {
+            let res = try await fetchSingleWindowSamples(
+                pointID: pointID,
+                orderedBizIDs: orderedBizIDs,
+                window: window,
+                background: background
+            )
+            return (res.samples, true)
+        }
+
+        var mergedByTimestamp: [TimeInterval: HistorySample] = [:]
+        var successCount = 0
+        var failedCount = 0
+        var firstError: Error?
+        var activeBizIDs = orderedBizIDs
+
+        // 单一 bizID 或已记忆命中 bizID 时直接全分段 4 路并发，免去串行 latestChunk 门控 RTT
+        let skipSerialProbe = (activeBizIDs.count == 1) || (cachedPreferred != nil && activeBizIDs.first == cachedPreferred)
+        let parallelChunks: [DateInterval]
+        if skipSerialProbe {
+            parallelChunks = Array(chunks.reversed())
+        } else {
+            if let latestChunk = chunks.last {
+                do {
+                    let firstResult = try await fetchSingleWindowSamples(
+                        pointID: pointID,
+                        orderedBizIDs: activeBizIDs,
+                        window: latestChunk,
+                        background: background
+                    )
+                    successCount += 1
+                    if let hitBiz = firstResult.resolvedBizID {
+                        activeBizIDs = [hitBiz]
+                    }
+                    for sample in firstResult.samples {
+                        mergedByTimestamp[sample.time.timeIntervalSince1970] = sample
+                    }
+                } catch {
+                    if Task.isCancelled || error is CancellationError { throw error }
+                    if case APIError.authenticationRequired = error { throw error }
+                    if Net.isUnconfirmedNetworkError(error) { throw error }
+                    failedCount += 1
+                    firstError = error
+                }
+            }
+            parallelChunks = Array(chunks.dropLast().reversed())
+        }
+
+        if !parallelChunks.isEmpty {
+            let chunkConcurrency = min(background ? 1 : 4, parallelChunks.count)
+            let bizIDsForChunks = activeBizIDs
+            try await withThrowingTaskGroup(of: Result<[HistorySample], Error>.self) { group in
+                var nextIdx = 0
+                func enqueue() {
+                    guard !Task.isCancelled, nextIdx < parallelChunks.count else { return }
+                    let slice = parallelChunks[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        do {
+                            let res = try await fetchSingleWindowSamples(
+                                pointID: pointID,
+                                orderedBizIDs: bizIDsForChunks,
+                                window: slice,
+                                background: background
+                            )
+                            return .success(res.samples)
+                        } catch {
+                            return .failure(error)
+                        }
+                    }
+                }
+                for _ in 0..<chunkConcurrency { enqueue() }
+                for try await result in group {
+                    switch result {
+                    case .success(let list):
+                        successCount += 1
+                        for sample in list {
+                            let ts = sample.time.timeIntervalSince1970
+                            if mergedByTimestamp[ts] == nil {
+                                mergedByTimestamp[ts] = sample
+                            }
+                        }
+                    case .failure(let err):
+                        if Task.isCancelled || err is CancellationError {
+                            group.cancelAll()
+                            throw err
+                        }
+                        if case APIError.authenticationRequired = err {
+                            group.cancelAll()
+                            throw err
+                        }
+                        failedCount += 1
+                        if firstError == nil { firstError = err }
+                        if successCount == 0 && Net.isUnconfirmedNetworkError(err) {
+                            group.cancelAll()
+                            throw err
+                        }
+                    }
+                    enqueue()
+                }
+            }
+        }
+
+        if successCount == 0, let firstError {
+            throw firstError
+        }
+        try Task.checkCancellation()
+        return (mergedByTimestamp.values.sorted { $0.time < $1.time }, failedCount == 0)
     }
 
     /// Lockless numeric fast-path bypassing NSRegularExpression for 99.9% of SCADA numeric readings.
@@ -3600,8 +3809,16 @@ private struct HistoryChart: View {
                             if series.isPrimary && sy.isFinite { anchorY = sy }
                             let rawVal = PlantReadingValue.displayValue(String(sample.value))
                             let displayVal = (series.isPrimary && !primaryUnit.isEmpty) ? "\(rawVal) \(primaryUnit)" : rawVal
+                            let hudAccentColor: Color = {
+                                if exceeded { return Color(hex: 0xFCA5A5) }
+                                switch series.seriesIndex {
+                                case 0: return Color(hex: 0x60A5FA)
+                                case 1: return Color(hex: 0x2DD4BF)
+                                default: return Color(hex: 0xFBBF24)
+                                }
+                            }()
                             hudRows.append((
-                                color: exceeded ? C.dangerRed : series.color,
+                                color: hudAccentColor,
                                 seriesIndex: series.seriesIndex,
                                 name: series.name,
                                 valueText: displayVal,

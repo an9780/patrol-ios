@@ -600,7 +600,7 @@ struct HomePlantReadings: View {
     }
 
     private func syncUnitStateFromCache(for targetUnit: String) {
-        if !targetUnit.isEmpty, let cached = Self.loadCachedReadings(unit: targetUnit) {
+        if !targetUnit.isEmpty, let cached = Self.peekCachedReadings(unit: targetUnit) {
             readings = cached.readings
             displayedUnit = targetUnit
             updatedAt = cached.savedAt
@@ -609,7 +609,7 @@ struct HomePlantReadings: View {
             error = nil
         } else {
             readings = [:]
-            displayedUnit = targetUnit
+            displayedUnit = ""
             updatedAt = nil
             isFromCache = false
             error = nil
@@ -650,8 +650,14 @@ struct HomePlantReadings: View {
     @MainActor
     static func fetchOrCached(unit: String, maxAge: TimeInterval = 0, background: Bool = false) async throws -> [Category: [Reading]] {
         try Task.checkCancellation()
-        if maxAge > 0, let cached = cachedMemoryReadings(unit: unit, maxAge: maxAge) {
-            return cached
+        if maxAge > 0 {
+            if let cached = cachedMemoryReadings(unit: unit, maxAge: maxAge) {
+                return cached
+            }
+            if let disk = await loadDiskCachedReadings(unit: unit, freshTTL: maxAge),
+               disk.isFresh, !disk.readings.isEmpty {
+                return disk.readings
+            }
         }
         let key = readingsCacheKey(unit: unit) ?? unit
         let gen = cacheGeneration
@@ -668,8 +674,8 @@ struct HomePlantReadings: View {
             Task { @MainActor in
                 do {
                     let fresh = try await task.value
-                    if cacheGeneration == gen, !fresh.isEmpty, let cKey = readingsCacheKey(unit: unit) {
-                        memoryCache[cKey] = (fresh, Date())
+                    if cacheGeneration == gen, !fresh.isEmpty {
+                        saveCachedReadings(fresh, unit: unit, savedAt: Date())
                     }
                     completeSingleFlight(key: key, entry: created, result: .success(fresh))
                 } catch {
@@ -744,36 +750,64 @@ struct HomePlantReadings: View {
         return "com.patrol.checkin.homeReadings.\(Net.server).\(uid).\(unit)"
     }
 
+    private static func readingsDiskKey(unit: String) -> String {
+        "home_readings_v1|\(unit)"
+    }
+
+    nonisolated private static func decodeEnvelope(_ env: CachedEnvelope) -> [Category: [Reading]] {
+        var mapped: [Category: [Reading]] = [:]
+        for (k, v) in env.readings {
+            if let cat = Category(rawValue: k) { mapped[cat] = v }
+        }
+        return mapped
+    }
+
     @MainActor
-    static func loadCachedReadings(unit: String) -> (readings: [Category: [Reading]], savedAt: Date?)? {
+    static func peekCachedReadings(unit: String) -> (readings: [Category: [Reading]], savedAt: Date?)? {
         guard let key = readingsCacheKey(unit: unit) else { return nil }
         if let mem = memoryCache[key] {
             return (mem.readings, mem.savedAt)
         }
-        guard let data = UserDefaults.standard.data(forKey: key) else {
-            return nil
-        }
-        if let env = try? JSONDecoder().decode(CachedEnvelope.self, from: data) {
-            var mapped: [Category: [Reading]] = [:]
-            for (k, v) in env.readings {
-                if let cat = Category(rawValue: k) { mapped[cat] = v }
-            }
+        if let hit = DiskSWRCache.shared.peekMemory(
+            CachedEnvelope.self,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: readingsDiskKey(unit: unit),
+            freshTTL: 300,
+            maxStaleTTL: 7 * 86400
+        ) {
+            let mapped = decodeEnvelope(hit.value)
             if !mapped.isEmpty {
-                memoryCache[key] = (mapped, env.savedAt)
-                return (mapped, env.savedAt)
+                memoryCache[key] = (mapped, hit.value.savedAt)
+                return (mapped, hit.value.savedAt)
             }
-            return nil
         }
-        if let raw = try? JSONDecoder().decode([String: [Reading]].self, from: data) {
-            var mapped: [Category: [Reading]] = [:]
-            for (k, v) in raw {
-                if let cat = Category(rawValue: k) { mapped[cat] = v }
-            }
+        return nil
+    }
+
+    @MainActor
+    static func loadCachedReadings(unit: String) -> (readings: [Category: [Reading]], savedAt: Date?)? {
+        peekCachedReadings(unit: unit)
+    }
+
+    @MainActor
+    static func loadDiskCachedReadings(unit: String, freshTTL: TimeInterval = 300) async -> (readings: [Category: [Reading]], savedAt: Date?, isFresh: Bool)? {
+        guard let key = readingsCacheKey(unit: unit) else { return nil }
+        if let mem = memoryCache[key] {
+            return (mem.readings, mem.savedAt, Date().timeIntervalSince(mem.savedAt) <= freshTTL)
+        }
+        let ns = DiskSWRCache.currentNamespace()
+        if let hit = await DiskSWRCache.shared.load(
+            CachedEnvelope.self,
+            namespace: ns,
+            key: readingsDiskKey(unit: unit),
+            freshTTL: freshTTL,
+            maxStaleTTL: 7 * 86400
+        ) {
+            let mapped = decodeEnvelope(hit.value)
             if !mapped.isEmpty {
-                memoryCache[key] = (mapped, Date.distantPast)
-                return (mapped, nil)
+                memoryCache[key] = (mapped, hit.value.savedAt)
+                return (mapped, hit.value.savedAt, hit.isFresh)
             }
-            return nil
         }
         return nil
     }
@@ -782,49 +816,60 @@ struct HomePlantReadings: View {
     private static func saveCachedReadings(_ map: [Category: [Reading]], unit: String, savedAt: Date) {
         guard !map.isEmpty, let key = readingsCacheKey(unit: unit) else { return }
         memoryCache[key] = (map, savedAt)
-        DefaultsCacheIO.queue.async {
-            var raw: [String: [Reading]] = [:]
-            for (k, v) in map { raw[k.rawValue] = v }
-            let env = CachedEnvelope(readings: raw, savedAt: savedAt)
-            if let data = try? JSONEncoder().encode(env) {
-                UserDefaults.standard.set(data, forKey: key)
-            }
-        }
+        var raw: [String: [Reading]] = [:]
+        for (k, v) in map { raw[k.rawValue] = v }
+        let env = CachedEnvelope(readings: raw, savedAt: savedAt)
+        DiskSWRCache.shared.save(env, namespace: DiskSWRCache.currentNamespace(), key: readingsDiskKey(unit: unit))
     }
 
     @discardableResult
     private func load(quiet: Bool = false, maxAge: TimeInterval = 0) async -> Bool {
         guard !unit.isEmpty, unit == app.unit else { return false }
-        var effectiveQuiet = quiet
-        if displayedUnit != unit {
-            updatedAt = nil
-            isFromCache = false
-            error = nil
-            if let cached = Self.loadCachedReadings(unit: unit) {
-                readings = cached.readings
-                updatedAt = cached.savedAt
-                let isRecentMemoryHit = cached.savedAt.map { Date().timeIntervalSince($0) <= 25 } ?? false
-                isFromCache = !isRecentMemoryHit
-                effectiveQuiet = true
-            } else {
-                readings = [:]
-                effectiveQuiet = false
-            }
-            displayedUnit = unit
-            publishSnapshot()
-        }
         let id = UUID()
         loadID = id
-        inFlight = true
-        if !effectiveQuiet {
-            loading = true
-            error = nil
-        }
         defer {
             if loadID == id {
                 loading = false
                 inFlight = false
             }
+        }
+        var effectiveQuiet = quiet
+        if displayedUnit != unit || readings.isEmpty {
+            if displayedUnit != unit {
+                updatedAt = nil
+                isFromCache = false
+                error = nil
+            }
+            if let mem = Self.peekCachedReadings(unit: unit) {
+                readings = mem.readings
+                updatedAt = mem.savedAt
+                let isRecentMemoryHit = mem.savedAt.map { Date().timeIntervalSince($0) <= 25 } ?? false
+                isFromCache = !isRecentMemoryHit
+                effectiveQuiet = true
+                displayedUnit = unit
+                publishSnapshot()
+            } else {
+                displayedUnit = unit
+                if readings.isEmpty { loading = true }
+                if let disk = await Self.loadDiskCachedReadings(unit: unit, freshTTL: max(25, maxAge)) {
+                    guard loadID == id, unit == app.unit else { return false }
+                    readings = disk.readings
+                    updatedAt = disk.savedAt
+                    isFromCache = !disk.isFresh
+                    effectiveQuiet = true
+                    publishSnapshot()
+                } else {
+                    guard loadID == id, unit == app.unit else { return false }
+                    readings = [:]
+                    effectiveQuiet = false
+                    publishSnapshot()
+                }
+            }
+        }
+        inFlight = true
+        if !effectiveQuiet {
+            loading = true
+            error = nil
         }
         do {
             let next = try await Self.fetchOrCached(unit: unit, maxAge: maxAge)
@@ -837,17 +882,11 @@ struct HomePlantReadings: View {
             let nextClock = Self.updateClock.string(from: now)
             if changed { readings = next }
             if displayedUnit != unit { displayedUnit = unit }
-            if wasFromCache || prevClock != nextClock { updatedAt = now }
+            if wasFromCache || prevClock != nextClock || updatedAt == nil { updatedAt = now }
             if isFromCache { isFromCache = false }
             if error != nil { error = nil }
-            if changed {
-                Self.saveCachedReadings(next, unit: unit, savedAt: now)
-            } else if let key = Self.readingsCacheKey(unit: unit) {
-                Self.memoryCache[key] = (next, now)
-            }
-            if changed || wasFromCache {
-                publishSnapshot()
-            }
+            Self.saveCachedReadings(next, unit: unit, savedAt: now)
+            publishSnapshot()
             var seenLiveKeys = Set<String>()
             var flat: [(pointID: String, name: String, valueText: String, digital: Bool)] = []
             for cat in Category.allCases {

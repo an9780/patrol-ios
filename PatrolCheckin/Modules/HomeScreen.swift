@@ -51,17 +51,12 @@ final class HomeStore: ObservableObject {
         var pendingOrderCount: Int?
     }
 
-    private static func cacheKey(unit: String, date: String) -> String? {
-        let uid = Net.shared.userid
-        guard !uid.isEmpty, !unit.isEmpty, !date.isEmpty else { return nil }
-        return "com.patrol.checkin.homeSummary.\(Net.server).\(uid).\(unit).\(date)"
+    private static func diskKey(unit: String, date: String) -> String? {
+        guard !unit.isEmpty, !date.isEmpty else { return nil }
+        return "home_summary_v1|\(unit)|\(date)"
     }
 
-    @discardableResult
-    func restoreCached(unit: String, date: String) -> Bool {
-        guard let key = Self.cacheKey(unit: unit, date: date),
-              let data = UserDefaults.standard.data(forKey: key),
-              let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return false }
+    private func applySnapshot(_ snap: Snapshot, unit: String, date: String) {
         total = snap.total
         unsubmitted = snap.unsubmitted
         submitted = snap.submitted
@@ -75,6 +70,19 @@ final class HomeStore: ObservableObject {
         loadedUnit = unit
         loadedDate = date
         hasLoaded = true
+    }
+
+    @discardableResult
+    func restoreCached(unit: String, date: String) -> Bool {
+        guard let key = Self.diskKey(unit: unit, date: date),
+              let hit = DiskSWRCache.shared.peekMemory(
+                Snapshot.self,
+                namespace: DiskSWRCache.currentNamespace(),
+                key: key,
+                freshTTL: 300,
+                maxStaleTTL: 24 * 3600
+              ) else { return false }
+        applySnapshot(hit.value, unit: unit, date: date)
         return true
     }
 
@@ -82,6 +90,7 @@ final class HomeStore: ObservableObject {
         guard !unit.isEmpty else { return }
         let reqID = UUID()
         loadID = reqID
+        let ns = DiskSWRCache.currentNamespace()
         if loadedUnit != unit || loadedDate != date {
             if !restoreCached(unit: unit, date: date) {
                 total = 0
@@ -97,6 +106,12 @@ final class HomeStore: ObservableObject {
                 hasLoaded = false
                 loadedUnit = unit
                 loadedDate = date
+                if let key = Self.diskKey(unit: unit, date: date),
+                   let hit = await DiskSWRCache.shared.load(Snapshot.self, namespace: ns, key: key, freshTTL: 300, maxStaleTTL: 24 * 3600) {
+                    guard !Task.isCancelled, loadID == reqID, loadedUnit == unit, loadedDate == date else { return }
+                    applySnapshot(hit.value, unit: unit, date: date)
+                }
+                guard !Task.isCancelled, loadID == reqID, loadedUnit == unit, loadedDate == date else { return }
             }
             loadError = nil
         }
@@ -152,29 +167,14 @@ final class HomeStore: ObservableObject {
                 }
             }
 
-            if let key = Self.cacheKey(unit: unit, date: date) {
+            if let key = Self.diskKey(unit: unit, date: date) {
                 let snap = Snapshot(
                     total: total, unsubmitted: unsubmitted, submitted: submitted,
                     currentTask: currentTask, duration: duration,
                     flowInstant: flowInstant, flowYesterday: flowYesterday, flowMonth: flowMonth,
                     activeAlarmCount: activeAlarmCount, pendingOrderCount: pendingOrderCount
                 )
-                let todayPrefix = ".\(date)"
-                let shouldPruneOldDays = !Self.didPruneOldSummaryDays
-                Self.didPruneOldSummaryDays = true
-                DefaultsCacheIO.queue.async {
-                    if let encoded = try? JSONEncoder().encode(snap) {
-                        UserDefaults.standard.set(encoded, forKey: key)
-                    }
-                    // 仅每次冷启动清理一次过期历史日期快照，避免每次刷首页都扫描全量 UserDefaults
-                    if shouldPruneOldDays {
-                        let defaults = UserDefaults.standard
-                        for existingKey in defaults.dictionaryRepresentation().keys
-                        where existingKey.hasPrefix("com.patrol.checkin.homeSummary.") && !existingKey.hasSuffix(todayPrefix) {
-                            defaults.removeObject(forKey: existingKey)
-                        }
-                    }
-                }
+                DiskSWRCache.shared.save(snap, namespace: ns, key: key)
             }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && loadID == reqID {
@@ -340,6 +340,11 @@ struct HomeScreen: View {
     @State private var lastLoadedHomeKey = ""
     @State private var readingsSnapshot: HomePlantReadings.BriefSnapshot? = nil
 
+    private static var checklistSymbol: String {
+        if #available(iOS 16.0, *) { return "checklist" }
+        return "list.bullet.rectangle"
+    }
+
     var body: some View {
         let isCompactH = verticalSizeClass == .compact
         ZStack(alignment: .top) {
@@ -396,7 +401,7 @@ struct HomeScreen: View {
                                     app.pushRoot(.patrol)
                                 } label: {
                                     HStack(spacing: 0) {
-                                        stat("今日任务", systemName: "checklist", value: store.total)
+                                        stat("今日任务", systemName: Self.checklistSymbol, value: store.total)
                                         stat("未提交", systemName: unsubmittedIcon, value: store.unsubmitted)
                                         stat("已提交", systemName: "checkmark.circle.fill", value: store.submitted)
                                     }
@@ -478,7 +483,9 @@ struct HomeScreen: View {
                             .background(colorScheme == .dark ? Color.clear : C.bg)
                         }
                     }
+                    .tint(C.barAccent)
                 }
+                .tint(colorScheme == .dark ? C.barAccent : .white)
                 .dismissKeyboardOnDrag()
             }
         }
@@ -487,9 +494,6 @@ struct HomeScreen: View {
             if !app.isAggregateUnit && !app.unit.isEmpty && store.loadedUnit != app.unit {
                 store.restoreCached(unit: app.unit, date: app.date)
             }
-        }
-        .onChange(of: app.unit) { _ in
-            readingsSnapshot = nil
         }
         .task(id: [app.unit, String(app.foregroundRefresh), String(app.patrolRevision), String(app.isAggregateUnit), String(isTabActive)]) {
             guard !app.isAggregateUnit, isTabActive else { return }
@@ -572,7 +576,7 @@ struct HomeScreen: View {
             repeating: GridItem(.flexible(), spacing: 6),
             count: dynamicTypeSize.isAccessibilitySize ? 2 : 4
         ), spacing: 7) {
-            module("巡检任务", systemName: "checklist", accent: C.barAccent, target: .patrol)
+            module("巡检任务", systemName: Self.checklistSymbol, accent: C.barAccent, target: .patrol)
             module("异常上报", systemName: "exclamationmark.triangle.fill", accent: C.barAccent, target: .faultReport)
             module("调度申请", systemName: "arrow.triangle.branch", accent: C.barAccent, target: .schedule)
             module("设备查询", systemName: "gearshape.2.fill", accent: C.barAccent, target: .equipment)
@@ -905,6 +909,11 @@ private struct HomeAggregateOverview: View {
         case .loadDesc: return base.sorted { $0.loadRate > $1.loadRate }
         case .flowDesc: return base.sorted { $0.flowValue > $1.flowValue }
         }
+    }
+
+    private static var checklistSymbol: String {
+        if #available(iOS 16.0, *) { return "checklist" }
+        return "list.bullet.rectangle"
     }
 
     var body: some View {
@@ -1309,25 +1318,23 @@ private struct HomeAggregateOverview: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private static func cacheKey(unit: String) -> String {
-        "com.patrol.checkin.aggregateOverview.\(Net.server).\(Net.shared.userid).\(unit)"
-    }
-
-    static func loadCachedPlants(unit: String) -> [PlantSummary] {
-        guard !unit.isEmpty,
-              let data = UserDefaults.standard.data(forKey: cacheKey(unit: unit)),
-              let payload = try? JSONDecoder().decode(CachePayload.self, from: data) else { return [] }
-        return payload.plants
+    private static func diskKey(unit: String) -> String {
+        "home_agg_v1|\(unit)"
     }
 
     @discardableResult
     private func restoreCached() -> Bool {
         guard !unit.isEmpty,
-              let data = UserDefaults.standard.data(forKey: Self.cacheKey(unit: unit)),
-              let payload = try? JSONDecoder().decode(CachePayload.self, from: data) else { return false }
-        plants = payload.plants
-        runOverview = payload.runOverview
-        return !payload.plants.isEmpty
+              let hit = DiskSWRCache.shared.peekMemory(
+                CachePayload.self,
+                namespace: DiskSWRCache.currentNamespace(),
+                key: Self.diskKey(unit: unit),
+                freshTTL: 120,
+                maxStaleTTL: 7 * 86400
+              ) else { return false }
+        plants = hit.value.plants
+        runOverview = hit.value.runOverview
+        return !hit.value.plants.isEmpty
     }
 
     private func load() async {
@@ -1335,11 +1342,19 @@ private struct HomeAggregateOverview: View {
         guard !requestedUnit.isEmpty else { return }
         let reqID = UUID()
         loadID = reqID
+        let ns = DiskSWRCache.currentNamespace()
+        let dKey = Self.diskKey(unit: requestedUnit)
         if displayedUnit != requestedUnit {
             plantQuery = ""
             if !restoreCached() {
                 plants = []
                 runOverview = nil
+                if let hit = await DiskSWRCache.shared.load(CachePayload.self, namespace: ns, key: dKey, freshTTL: 120, maxStaleTTL: 7 * 86400) {
+                    guard !Task.isCancelled, loadID == reqID, unit == requestedUnit else { return }
+                    plants = hit.value.plants
+                    runOverview = hit.value.runOverview
+                }
+                guard !Task.isCancelled, loadID == reqID, unit == requestedUnit else { return }
             }
             displayedUnit = requestedUnit
         }
@@ -1370,13 +1385,8 @@ private struct HomeAggregateOverview: View {
                 }
             }
             let payload = CachePayload(runOverview: runOverview, plants: list)
-            let key = Self.cacheKey(unit: requestedUnit)
             if !Net.shared.userid.isEmpty {
-                DefaultsCacheIO.queue.async {
-                    if let data = try? JSONEncoder().encode(payload) {
-                        UserDefaults.standard.set(data, forKey: key)
-                    }
-                }
+                DiskSWRCache.shared.save(payload, namespace: ns, key: dKey)
             }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && loadID == reqID && displayedUnit == requestedUnit {

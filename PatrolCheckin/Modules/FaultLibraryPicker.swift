@@ -19,6 +19,16 @@ final class FaultLibraryCache {
 
     private init() {}
 
+    func peekCategories() -> DiskSWRCache.EntryResult<[FormOption]>? {
+        DiskSWRCache.shared.peekMemory(
+            [FormOption].self,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: Self.classesDiskKey,
+            freshTTL: classFreshTTL,
+            maxStaleTTL: classMaxStaleTTL
+        )
+    }
+
     func loadCategories() async -> DiskSWRCache.EntryResult<[FormOption]>? {
         await DiskSWRCache.shared.load(
             [FormOption].self,
@@ -35,6 +45,17 @@ final class FaultLibraryCache {
             categories,
             namespace: DiskSWRCache.currentNamespace(),
             key: Self.classesDiskKey
+        )
+    }
+
+    func peekPage1(category: String) -> DiskSWRCache.EntryResult<CachedPage>? {
+        guard !category.isEmpty else { return nil }
+        return DiskSWRCache.shared.peekMemory(
+            CachedPage.self,
+            namespace: DiskSWRCache.currentNamespace(),
+            key: "fault_lib_p1|\(category)",
+            freshTTL: pageFreshTTL,
+            maxStaleTTL: pageMaxStaleTTL
         )
     }
 
@@ -81,6 +102,7 @@ struct FaultLibraryPicker: View {
     @State private var loading = false
     @State private var error: String?
     @State private var requestID = UUID()
+    @State private var swrRefreshID = UUID()
     @State private var retryPage = 1
     @State private var loadMoreTask: Task<Void, Never>?
 
@@ -255,15 +277,33 @@ struct FaultLibraryPicker: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
             }
+            .onAppear {
+                if categories.isEmpty, let memCats = FaultLibraryCache.shared.peekCategories(), !memCats.value.isEmpty {
+                    categories = memCats.value
+                    if categoryID.isEmpty, let first = memCats.value.first?.id {
+                        categoryID = first
+                    }
+                }
+                if entries.isEmpty && searchedKeyword.isEmpty && !categoryID.isEmpty,
+                   let memPage = FaultLibraryCache.shared.peekPage1(category: categoryID) {
+                    entries = memPage.value.entries
+                    hasMore = memPage.value.hasMore
+                }
+            }
             .task { await readCategories() }
             .task(id: "\(categoryID)|\(searchedKeyword)|\(searchNonce)") {
                 loadMoreTask?.cancel()
                 loadMoreTask = nil
                 guard !categoryID.isEmpty else { return }
+                let requestedCategory = categoryID
+                let requestedSearch = searchedKeyword
                 page = 1
                 hasMore = false
-                if searchedKeyword.isEmpty,
-                   let cached = await FaultLibraryCache.shared.loadPage1(category: categoryID) {
+                if requestedSearch.isEmpty,
+                   let cached = await FaultLibraryCache.shared.loadPage1(category: requestedCategory) {
+                    guard !Task.isCancelled,
+                          categoryID == requestedCategory,
+                          searchedKeyword == requestedSearch else { return }
                     entries = cached.value.entries
                     hasMore = cached.value.hasMore
                     error = nil
@@ -271,10 +311,13 @@ struct FaultLibraryPicker: View {
                         loading = false
                         return
                     }
-                    await readEntries(category: categoryID, search: searchedKeyword, page: 1, quiet: true)
+                    await readEntries(category: requestedCategory, search: requestedSearch, page: 1, quiet: true)
                 } else {
+                    guard !Task.isCancelled,
+                          categoryID == requestedCategory,
+                          searchedKeyword == requestedSearch else { return }
                     entries = []
-                    await readEntries(category: categoryID, search: searchedKeyword, page: 1)
+                    await readEntries(category: requestedCategory, search: requestedSearch, page: 1)
                 }
             }
             .onDisappear {
@@ -302,6 +345,7 @@ struct FaultLibraryPicker: View {
     private func readCategories() async {
         var quiet = false
         if let cached = await FaultLibraryCache.shared.loadCategories(), !cached.value.isEmpty {
+            guard !Task.isCancelled else { return }
             categories = cached.value
             if categoryID.isEmpty, let first = categories.first?.id {
                 categoryID = first
@@ -353,20 +397,29 @@ struct FaultLibraryPicker: View {
     }
 
     private func readEntries(category: String, search: String, page requestedPage: Int, quiet: Bool = false, forceRefresh: Bool = false) async {
+        let isQuietPage1SWR = quiet && requestedPage == 1
         let id = UUID()
-        requestID = id
-        retryPage = requestedPage
-        if !quiet {
+        if isQuietPage1SWR {
+            swrRefreshID = id
+        } else {
+            requestID = id
+            retryPage = requestedPage
             loading = true
             error = nil
         }
-        defer { if requestID == id { loading = false } }
+        defer { if !isQuietPage1SWR && requestID == id { loading = false } }
         do {
             let raw = try await Net.shared.query("SIPAIIS_Equipment/maintenance/faultLibrary/getList.do",
                 ["page": String(requestedPage), "rows": String(pageSize), "sort": "unit_id", "order": "asc",
                  "pid": category, "search_name": search])
             try Task.checkCancellation()
-            guard requestID == id, category == categoryID, search == searchedKeyword else { return }
+            guard category == categoryID, search == searchedKeyword else { return }
+            if isQuietPage1SWR {
+                // 若用户已向下翻页，静默首屏回源不覆盖已加载多页列表，仅更新磁盘缓存
+                guard swrRefreshID == id else { return }
+            } else {
+                guard requestID == id else { return }
+            }
             let root = Net.dict(raw)
             let payload = Net.dict(root["result"] ?? raw)
             guard let rows = Net.objectRows(payload["rows"]) else {
@@ -380,20 +433,24 @@ struct FaultLibraryPicker: View {
                 return FaultLibraryEntry(option: FormOption(id: id, name: name), description: Net.str($0, "faultDescribe"),
                              number: Net.str($0, "faultNumber"))
             }
-            if requestedPage == 1 { entries = received }
-            else { entries.append(contentsOf: received) }
-            page = requestedPage
             let total = Net.int(payload, "total")
-            hasMore = !received.isEmpty && (total > 0 ? requestedPage * pageSize < total : rows.count == pageSize)
+            let nextHasMore = !received.isEmpty && (total > 0 ? requestedPage * pageSize < total : rows.count == pageSize)
             if requestedPage == 1 && search.isEmpty {
                 FaultLibraryCache.shared.savePage1(
-                    FaultLibraryCache.CachedPage(entries: received, hasMore: hasMore),
+                    FaultLibraryCache.CachedPage(entries: received, hasMore: nextHasMore),
                     category: category
                 )
             }
+            if isQuietPage1SWR && (page > 1 || loading) {
+                return
+            }
+            if requestedPage == 1 { entries = received }
+            else { entries.append(contentsOf: received) }
+            page = requestedPage
+            hasMore = nextHasMore
         } catch {
-            if !Task.isCancelled && !(error is CancellationError), requestID == id {
-                if !quiet || entries.isEmpty || forceRefresh {
+            if !Task.isCancelled && !(error is CancellationError) {
+                if !isQuietPage1SWR && requestID == id && (!quiet || entries.isEmpty || forceRefresh) {
                     self.error = error.localizedDescription
                 }
             }

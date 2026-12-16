@@ -23,14 +23,28 @@ final class MaintainStore: ObservableObject {
     }
 
     private static var sharedCache: [String: CacheEntry] = [:]
+    private static var diskKeysByUnit: [String: Set<String>] = [:]
 
     static func clearCache() {
+        let ns = DiskSWRCache.currentNamespace()
+        for keys in diskKeysByUnit.values {
+            for dKey in keys {
+                DiskSWRCache.shared.remove(namespace: ns, key: dKey)
+            }
+        }
+        diskKeysByUnit.removeAll()
         sharedCache.removeAll()
     }
 
     static func invalidateUnitCache(_ unit: String) {
         let prefix = "\(Net.server)|\(Net.shared.userid)|\(unit)|"
         sharedCache = sharedCache.filter { !$0.key.hasPrefix(prefix) }
+        if let keys = diskKeysByUnit.removeValue(forKey: unit) {
+            let ns = DiskSWRCache.currentNamespace()
+            for dKey in keys {
+                DiskSWRCache.shared.remove(namespace: ns, key: dKey)
+            }
+        }
     }
 
     private static func cacheKey(for filterKey: String) -> String {
@@ -77,7 +91,11 @@ final class MaintainStore: ObservableObject {
         return Date().timeIntervalSince(cached.updatedAt) <= maxAge
     }
 
-    func load(unit: String, start: Date, end: Date, status: String, nextPage: Bool = false) async {
+    private static func diskKey(for filterKey: String) -> String {
+        "maintain_list_v1|\(filterKey)"
+    }
+
+    func load(unit: String, start: Date, end: Date, status: String, nextPage: Bool = false, force: Bool = false) async {
         guard DateRangeBar.calendar.compare(start, to: end, toGranularity: .day) != .orderedDescending else {
             error = "开始日期不能晚于结束日期"
             loading = false
@@ -106,6 +124,35 @@ final class MaintainStore: ObservableObject {
                 loadingMore = false
             }
         }
+        let ns = DiskSWRCache.currentNamespace()
+        let dKey = Self.diskKey(for: filterKey)
+        if !nextPage && rows.isEmpty {
+            if let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: dKey, freshTTL: 45, maxStaleTTL: 24 * 3600) {
+                let pageSize = self.pageSize
+                let rawData = hit.value
+                let decoded: (rows: [GenericRow], hasMore: Bool)? = await Task.detached(priority: .userInitiated) {
+                    guard let obj = try? JSONSerialization.jsonObject(with: rawData) else { return nil }
+                    let root = Net.dict(obj)
+                    let result = Net.dict(root["result"])
+                    guard let rawRows = Net.objectRows(root["rows"] ?? result["rows"] ?? obj) else { return nil }
+                    let mapped = rawRows.enumerated().map { GenericRow.from($0.element, index: $0.offset) }
+                    let total = max(Net.int(root, "total"), Net.int(result, "total"))
+                    let more = !mapped.isEmpty && (total > 0 ? pageSize < total : mapped.count == pageSize)
+                    return (mapped, more)
+                }.value
+                if requestNumber == request, rows.isEmpty, let decoded {
+                    rows = decoded.rows
+                    updatedAt = hit.savedAt
+                    page = decoded.rows.isEmpty ? 0 : 1
+                    hasMore = decoded.hasMore
+                    Self.sharedCache[Self.cacheKey(for: filterKey)] = CacheEntry(rows: decoded.rows, hasMore: decoded.hasMore, updatedAt: hit.savedAt)
+                    Self.diskKeysByUnit[unit, default: []].insert(dKey)
+                    if !force && hit.isFresh {
+                        return
+                    }
+                }
+            }
+        }
         do {
             var fields = ["page": String(requestedPage), "rows": String(pageSize), "sort": "insdt", "order": "desc",
                           "companyid": unit, "begin_time": from,
@@ -114,16 +161,25 @@ final class MaintainStore: ObservableObject {
             let raw = try await Net.shared.getQuery("SIPAIIS_Equipment/maintenance/getListMaintenance.do", fields)
             try Task.checkCancellation()
             guard requestNumber == request else { return }
-            let root = Net.dict(raw)
-            let result = Net.dict(root["result"])
-            let records = root["rows"] ?? result["rows"] ?? raw
-            guard let rawRows = Net.objectRows(records) else {
+            let baseOffset = (requestedPage - 1) * pageSize
+            let pageSize = self.pageSize
+            let parsed: (incoming: [GenericRow], nextHasMore: Bool)? = await Task.detached(priority: .userInitiated) {
+                let root = Net.dict(raw)
+                let result = Net.dict(root["result"])
+                let records = root["rows"] ?? result["rows"] ?? raw
+                guard let rawRows = Net.objectRows(records) else { return nil }
+                let incoming = rawRows.enumerated().map { GenericRow.from($0.element, index: baseOffset + $0.offset) }
+                let total = max(Net.int(root, "total"), Net.int(result, "total"))
+                let nextHasMore = !incoming.isEmpty && (total > 0 ? requestedPage * pageSize < total : incoming.count == pageSize)
+                return (incoming, nextHasMore)
+            }.value
+            try Task.checkCancellation()
+            guard requestNumber == request else { return }
+            guard let parsed else {
                 throw APIError.message(Net.message(raw, fallback: "未获取到维保工单"))
             }
-            let baseOffset = (requestedPage - 1) * pageSize
-            let incoming = rawRows.enumerated().map { GenericRow.from($0.element, index: baseOffset + $0.offset) }
-            let total = max(Net.int(root, "total"), Net.int(result, "total"))
-            let nextHasMore = !incoming.isEmpty && (total > 0 ? requestedPage * pageSize < total : incoming.count == pageSize)
+            let incoming = parsed.incoming
+            let nextHasMore = parsed.nextHasMore
             if nextPage {
                 var seen = Set(rows.map(\.id))
                 rows.append(contentsOf: incoming.filter { seen.insert($0.id).inserted })
@@ -139,6 +195,13 @@ final class MaintainStore: ObservableObject {
                     }
                 }
                 Self.sharedCache[Self.cacheKey(for: filterKey)] = CacheEntry(rows: unique, hasMore: nextHasMore, updatedAt: now)
+                Self.diskKeysByUnit[unit, default: []].insert(dKey)
+                Task.detached(priority: .utility) {
+                    if JSONSerialization.isValidJSONObject(raw),
+                       let data = try? JSONSerialization.data(withJSONObject: raw) {
+                        DiskSWRCache.shared.saveRawData(data, namespace: ns, key: dKey)
+                    }
+                }
             }
             page = requestedPage
             hasMore = nextHasMore
@@ -161,10 +224,11 @@ struct MaintainScreen: View {
     @State private var end = Date()
     @State private var lastLoadedTaskKey = ""
     @State private var lastRevisionKey = ""
+    @State private var isVisible = false
     @State private var selectedOrder: GenericRow?
 
-    private func reload(nextPage: Bool = false) async {
-        await store.load(unit: app.unit, start: start, end: end, status: status, nextPage: nextPage)
+    private func reload(nextPage: Bool = false, force: Bool = false) async {
+        await store.load(unit: app.unit, start: start, end: end, status: status, nextPage: nextPage, force: force)
         userDirectory.learn(from: store.rows.map(\.raw))
     }
 
@@ -236,7 +300,7 @@ struct MaintainScreen: View {
                         .foregroundColor(C.dangerRed)
                     Text(error).font(.footnote).foregroundColor(C.dangerRed)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Button("重试") { Task { await reload(nextPage: false) } }
+                    Button("重试") { Task { await reload(nextPage: false, force: true) } }
                         .font(.footnote.weight(.semibold))
                         .foregroundColor(C.barAccent)
                         .frame(minWidth: 44, minHeight: 44)
@@ -249,10 +313,10 @@ struct MaintainScreen: View {
                 .padding(.top, 4)
             }
 
-            let showInitialLoading = store.loading && store.updatedAt == nil && store.rows.isEmpty
+            let showInitialLoading = (store.loading || store.updatedAt == nil) && store.rows.isEmpty && store.error == nil
             PullRefreshScrollView(updatedAt: store.updatedAt,
                                   centerShortContent: !showInitialLoading && store.rows.isEmpty,
-                                  refresh: { await reload() }) {
+                                  refresh: { await reload(force: true) }) {
                 if showInitialLoading {
                     WorkOrderSkeletonList()
                 } else if store.rows.isEmpty {
@@ -260,7 +324,7 @@ struct MaintainScreen: View {
                         text: store.error ?? "暂无保养工单",
                         isError: store.error != nil,
                         actionTitle: store.error != nil ? "重新加载" : nil,
-                        action: store.error != nil ? { Task { await reload() } } : nil
+                        action: store.error != nil ? { Task { await reload(force: true) } } : nil
                     )
                 } else {
                     LazyVStack(spacing: 10) {
@@ -297,15 +361,23 @@ struct MaintainScreen: View {
                 .environmentObject(app)
         }
         .onAppear {
+            isVisible = true
             store.prepareFilter(unit: app.unit, start: start, end: end, status: status)
         }
-        .task(id: "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)|\(app.maintainRevision)") {
+        .onDisappear {
+            isVisible = false
+        }
+        .task(id: "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(app.foregroundRefresh)|\(app.maintainRevision)|\(isVisible)") {
+            guard isVisible else { return }
             Task { await userDirectory.ensureLoaded() }
             let revKey = "\(app.foregroundRefresh)|\(app.maintainRevision)"
             let key = "\(app.unit)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)|\(status)|\(revKey)"
             if store.updatedAt != nil && store.error == nil && lastLoadedTaskKey == key { return }
+            let fgChanged = !lastRevisionKey.isEmpty && lastRevisionKey.split(separator: "|").first.map(String.init) != String(app.foregroundRefresh)
             let revisionChanged = !lastRevisionKey.isEmpty && lastRevisionKey != revKey
-            if revisionChanged {
+            if fgChanged {
+                MaintainStore.clearCache()
+            } else if revisionChanged {
                 MaintainStore.invalidateUnitCache(app.unit)
             }
             store.prepareFilter(unit: app.unit, start: start, end: end, status: status)
@@ -315,7 +387,7 @@ struct MaintainScreen: View {
                 lastRevisionKey = revKey
                 return
             }
-            await reload()
+            await reload(force: revisionChanged)
             if !Task.isCancelled && store.error == nil {
                 lastLoadedTaskKey = key
                 lastRevisionKey = revKey
@@ -329,8 +401,6 @@ struct MaintainScreen: View {
         let issuerInfo = WorkOrderIssuerInfo(person: meta.issuer, time: meta.issuedAt)
         let primaryTitle = meta.orderTitle.isEmpty ? meta.plantName : meta.orderTitle
         let showPlantSubtitle = !meta.plantName.isEmpty && meta.plantName != primaryTitle && (app.orgUnits.count > 1 || app.isAggregateUnit)
-        let rawDue = MaintainOrderMeta.firstClean([Net.str(row.raw, "plannedenddt"), Net.str(row.raw, "endDate"), Net.str(row.raw, "endTime")])
-        let overdueDays: Int? = (meta.statusCode != "3" && !rawDue.isEmpty) ? WorkOrderIssuerInfo.overdueDays(deadlineRaw: rawDue) : nil
         let waitDuration: String = (meta.statusCode != "3" && !meta.issuedAt.isEmpty) ? WorkOrderIssuerInfo.elapsedDurationText(from: meta.issuedAt) : ""
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
@@ -347,14 +417,9 @@ struct MaintainScreen: View {
                     .padding(.top, 3)
                     .accessibilityHidden(true)
             }
-            if !meta.monthText.isEmpty || (overdueDays ?? 0) > 0 {
+            if !meta.monthText.isEmpty {
                 HStack(spacing: 6) {
-                    if !meta.monthText.isEmpty {
-                        StatusPill(text: meta.monthText, color: C.barAccent)
-                    }
-                    if let overdueDays, overdueDays > 0 {
-                        StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
-                    }
+                    StatusPill(text: meta.monthText, color: C.barAccent)
                     Spacer(minLength: 0)
                 }
             }

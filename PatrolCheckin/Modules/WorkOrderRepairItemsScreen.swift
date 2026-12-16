@@ -27,6 +27,7 @@ struct WorkOrderRepairItemsScreen: View {
 
     @State private var initialSnapshot: DraftSnapshot?
     @State private var cachedCatalogParts: [String: [EquipmentPartOption]] = [:]
+    @State private var detailRequestID = UUID()
     @State private var activeAlert: RepairAlert?
 
     private struct DraftSnapshot: Equatable {
@@ -44,7 +45,7 @@ struct WorkOrderRepairItemsScreen: View {
         return currentDraftSnapshot != initialSnapshot
     }
 
-    private struct Device: Identifiable {
+    private struct Device: Identifiable, Codable {
         let id: String
         let name: String
         let recordID: String
@@ -233,8 +234,21 @@ struct WorkOrderRepairItemsScreen: View {
     }
 
     private func loadDevices() async {
-        loading = true
+        loading = devices.isEmpty
         message = nil
+        let ns = DiskSWRCache.currentNamespace()
+        let cacheKey = "repair_devices_v1|\(recordID)"
+        if devices.isEmpty,
+           let cached = await DiskSWRCache.shared.load([Device].self, namespace: ns, key: cacheKey, freshTTL: 60, maxStaleTTL: 24 * 3600),
+           !cached.value.isEmpty {
+            devices = cached.value
+            if selectedID.isEmpty, let first = devices.first?.id {
+                selectedID = first
+            }
+            if cached.isFresh {
+                return
+            }
+        }
         do {
             let raw = try await Net.shared.getQuery(
                 "SIPAIIS_Equipment/maintenancePlanRecordEquipment/getList", ["recordId": recordID])
@@ -243,7 +257,7 @@ struct WorkOrderRepairItemsScreen: View {
                 throw APIError.message(Net.message(raw, fallback: "未获取到工单设备"))
             }
             var ids = Set<String>()
-            devices = rows.compactMap {
+            let nextDevices: [Device] = rows.compactMap {
                 let id = Net.str($0, "equipmentId")
                 let workRecord = Net.str($0, "recordId")
                 guard !id.isEmpty, !workRecord.isEmpty, ids.insert(id).inserted else { return nil }
@@ -251,9 +265,15 @@ struct WorkOrderRepairItemsScreen: View {
                 return Device(id: id, name: name.isEmpty ? id : name, recordID: workRecord,
                               taskDescription: PlantReadingValue.clean(Net.str($0, "taskDesc")))
             }
+            devices = nextDevices
+            if !nextDevices.isEmpty {
+                DiskSWRCache.shared.save(nextDevices, namespace: ns, key: cacheKey)
+            }
             if let first = devices.first?.id {
                 // `.task(id: selectedID)` triggers `loadDetails(first)` cleanly without firing duplicate concurrent fetches.
-                selectedID = first
+                if selectedID.isEmpty || !devices.contains(where: { $0.id == selectedID }) {
+                    selectedID = first
+                }
             } else {
                 selectedID = ""
                 loading = false
@@ -261,8 +281,8 @@ struct WorkOrderRepairItemsScreen: View {
                 message = "此工单暂无可登记的设备"
             }
         } catch {
-            loading = false
-            if !Task.isCancelled && !(error is CancellationError) {
+            if devices.isEmpty { loading = false }
+            if !Task.isCancelled && !(error is CancellationError) && devices.isEmpty {
                 messageIsError = true
                 message = error.localizedDescription
             }
@@ -274,29 +294,52 @@ struct WorkOrderRepairItemsScreen: View {
             loading = false
             return
         }
+        let reqID = UUID()
+        detailRequestID = reqID
         if !quiet {
             loading = true
             loadedDeviceID = ""
             message = nil
         }
-        defer { if id == selectedID && !Task.isCancelled { loading = false } }
+        defer { if detailRequestID == reqID && id == selectedID && !Task.isCancelled { loading = false } }
         do {
+            // 立即并发拉取工单故障项，不再串行阻塞在备件磁盘缓存读取之后
+            async let faultReply = Net.shared.getQuery(
+                "SIPAIIS_Equipment/maintenancePlanRecordEquipment/getRecordEmAndFaultBlockList.do",
+                ["equipmentId": id, "recordId": recordID])
+
             var knownParts: [EquipmentPartOption]? = reuseParts ? cachedCatalogParts[id] : nil
-            if knownParts == nil, let cached = await EquipmentPartsCatalogCache.shared.load(equipmentId: id), cached.isFresh {
-                knownParts = cached.value
-                cachedCatalogParts[id] = cached.value
+            var needsBackgroundPartsRefresh = false
+            if knownParts == nil {
+                if let mem = EquipmentPartsCatalogCache.shared.peek(equipmentId: id) {
+                    knownParts = mem.value
+                    cachedCatalogParts[id] = mem.value
+                    needsBackgroundPartsRefresh = !mem.isFresh
+                } else if let cached = await EquipmentPartsCatalogCache.shared.load(equipmentId: id) {
+                    knownParts = cached.value
+                    cachedCatalogParts[id] = cached.value
+                    needsBackgroundPartsRefresh = !cached.isFresh
+                }
             }
+
             let faultRaw: Any
             let catalogParts: [EquipmentPartOption]
             if let knownParts {
-                faultRaw = try await Net.shared.getQuery(
-                    "SIPAIIS_Equipment/maintenancePlanRecordEquipment/getRecordEmAndFaultBlockList.do",
-                    ["equipmentId": id, "recordId": recordID])
+                faultRaw = try await faultReply
                 catalogParts = knownParts
+                if needsBackgroundPartsRefresh {
+                    Task(priority: .utility) {
+                        if let partRaw = try? await Net.shared.getQuery(
+                            "SIPAIIS_Equipment/equipment/equipmentParts/selectEquipmentById.do", ["id": id], background: true) {
+                            let partResult = Net.dict(Net.dict(partRaw)["result"])
+                            if let partRows = Net.objectRows(partResult["equipmentPartsList"]) {
+                                let decodedParts = EquipmentPartOption.decodeRows(partRows)
+                                EquipmentPartsCatalogCache.shared.save(decodedParts, equipmentId: id)
+                            }
+                        }
+                    }
+                }
             } else {
-                async let faultReply = Net.shared.getQuery(
-                    "SIPAIIS_Equipment/maintenancePlanRecordEquipment/getRecordEmAndFaultBlockList.do",
-                    ["equipmentId": id, "recordId": recordID])
                 async let partReply = Net.shared.getQuery(
                     "SIPAIIS_Equipment/equipment/equipmentParts/selectEquipmentById.do", ["id": id])
                 let (fetchedFault, partRaw) = try await (faultReply, partReply)
@@ -311,7 +354,7 @@ struct WorkOrderRepairItemsScreen: View {
                 EquipmentPartsCatalogCache.shared.save(decodedParts, equipmentId: id)
             }
             try Task.checkCancellation()
-            guard id == selectedID else { return }
+            guard detailRequestID == reqID, id == selectedID else { return }
             let faultResult = Net.dict(Net.dict(faultRaw)["result"])
             guard let faultRows = Net.objectRows(faultResult["faults"]) else {
                 throw APIError.message("未获取到故障项目或备件列表")
@@ -352,7 +395,7 @@ struct WorkOrderRepairItemsScreen: View {
             loadedDeviceID = id
             initialSnapshot = currentDraftSnapshot
         } catch {
-            if !Task.isCancelled && !(error is CancellationError), id == selectedID {
+            if !Task.isCancelled && !(error is CancellationError), detailRequestID == reqID, id == selectedID, !quiet {
                 messageIsError = true
                 message = error.localizedDescription
             }
@@ -385,13 +428,13 @@ struct WorkOrderRepairItemsScreen: View {
         saving = true
         message = nil
         messageIsError = true
+        defer { saving = false }
         do {
             let raw = try await Net.shared.postJSONArray(
                 "SIPAIIS_Equipment/maintenancePlanRecordEquipment/updateRecordEmFaultBlock.do", [payload])
             guard Net.str(Net.dict(raw), "code") == "1" else {
                 throw APIError.message(Net.message(raw, fallback: "保存未完成，请重试"))
             }
-            saving = false
             Haptics.success()
             messageIsError = false
             message = "登记已保存"
@@ -399,7 +442,6 @@ struct WorkOrderRepairItemsScreen: View {
             initialSnapshot = currentDraftSnapshot
             await loadDetails(device.id, quiet: true, reuseParts: true)
         } catch {
-            saving = false
             if !(error is CancellationError) {
                 Haptics.error()
                 messageIsError = true

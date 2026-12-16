@@ -162,6 +162,54 @@ final class AlarmStore: ObservableObject {
     private var currentDefaultCacheKey = ""
     private var isDefaultQuery = false
 
+    private struct MemoryCacheEntry {
+        let rows: [[String: Any]]
+        let parsed: [AlarmParsedRecord]
+        let keys: Set<String>
+        let total: Int?
+        let hasMore: Bool
+        let savedAt: Date
+    }
+
+    private static var memoryPage1Cache: [String: MemoryCacheEntry] = [:]
+
+    static func clearMemoryCache() {
+        memoryPage1Cache.removeAll()
+    }
+
+    private static func memoryKey(for diskKey: String) -> String {
+        "\(DiskSWRCache.currentNamespace())|\(diskKey)"
+    }
+
+    func prepareInitialLoad(unit: String, start: Date, end: Date, presetTag: String, query: String, level: String, category: String) {
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedQuery.isEmpty && level.isEmpty && category.isEmpty && !unit.isEmpty else { return }
+        let cacheKey = Self.buildCacheKey(unit: unit, start: start, end: end, presetTag: presetTag)
+        if let mem = Self.memoryPage1Cache[Self.memoryKey(for: cacheKey)] {
+            rows = mem.rows
+            parsedRecords = mem.parsed
+            loadedRowKeys = mem.keys
+            knownAlarmKeys.formUnion(mem.keys)
+            updatedAt = mem.savedAt
+            page = mem.rows.isEmpty ? 0 : 1
+            hasMore = mem.hasMore
+            loading = false
+            currentDefaultCacheKey = cacheKey
+        } else if rows.isEmpty && updatedAt == nil {
+            loading = true
+        }
+    }
+
+    private static func buildCacheKey(unit: String, start: Date, end: Date, presetTag: String) -> String {
+        let format = Self.dateTimeFormatter
+        let s = format.string(from: start)
+        let e = format.string(from: end)
+        if presetTag == "custom" || presetTag == "自定义" {
+            return "alarm_p1_v3|\(unit)|custom|\(s)|\(e)"
+        }
+        return "alarm_p1_v3|\(unit)|\(presetTag)|\(String(s.prefix(10)))|\(String(e.prefix(10)))"
+    }
+
     var loadedPageCount: Int { page }
 
     nonisolated static func displayTime(_ row: [String: Any]) -> String {
@@ -313,7 +361,7 @@ final class AlarmStore: ObservableObject {
         return format
     }()
 
-    func load(unit: String, start: Date, end: Date, query: String, level: String, category: String) async {
+    func load(unit: String, start: Date, end: Date, query: String, level: String, category: String, presetTag: String = "custom", force: Bool = false) async {
         guard DateRangeBar.calendar.compare(start, to: end, toGranularity: .minute) != .orderedDescending else {
             requestNumber += 1
             loading = false
@@ -332,9 +380,7 @@ final class AlarmStore: ObservableObject {
         var nextFilters = nextCore
         nextFilters["eddt"] = nextEddt
         let defaultScope = trimmedQuery.isEmpty && level.isEmpty && category.isEmpty
-        let startDay = String(nextCore["stdt"]?.prefix(10) ?? "")
-        let endDay = String(nextEddt.prefix(10))
-        let cacheKey = defaultScope && !unit.isEmpty ? "alarm_p1_v2|\(unit)|\(startDay)|\(endDay)" : ""
+        let cacheKey = defaultScope && !unit.isEmpty ? Self.buildCacheKey(unit: unit, start: start, end: end, presetTag: presetTag) : ""
         currentUnit = unit
         isDefaultQuery = defaultScope
         currentDefaultCacheKey = cacheKey
@@ -357,23 +403,59 @@ final class AlarmStore: ObservableObject {
         requestNumber += 1
         let req = requestNumber
         if !cacheKey.isEmpty && rows.isEmpty {
-            await hydrateDefaultPage1FromDisk(cacheKey: cacheKey, request: req)
+            let hydratedFresh = await hydrateDefaultPage1FromCache(cacheKey: cacheKey, request: req)
+            if !force && hydratedFresh {
+                loading = false
+                error = nil
+                return
+            }
         }
         guard !Task.isCancelled, requestNumber == req else { return }
         await loadPage(1, request: req)
     }
 
-    private func hydrateDefaultPage1FromDisk(cacheKey: String, request: Int) async {
+    private func hydrateDefaultPage1FromCache(cacheKey: String, request: Int) async -> Bool {
+        let memKey = Self.memoryKey(for: cacheKey)
+        if let mem = Self.memoryPage1Cache[memKey] {
+            rows = mem.rows
+            parsedRecords = mem.parsed
+            loadedRowKeys = mem.keys
+            knownAlarmKeys.formUnion(mem.keys)
+            updatedAt = mem.savedAt
+            page = mem.rows.isEmpty ? 0 : 1
+            hasMore = mem.hasMore
+            return Date().timeIntervalSince(mem.savedAt) <= 30
+        }
         guard let hit = await DiskSWRCache.shared.loadRawData(
             namespace: DiskSWRCache.currentNamespace(),
             key: cacheKey,
             freshTTL: 30,
             maxStaleTTL: 24 * 3600
-        ) else { return }
-        guard !Task.isCancelled, requestNumber == request, rows.isEmpty else { return }
-        let parsed: ([[String: Any]], [AlarmParsedRecord], Set<String>)? = await Task.detached(priority: .userInitiated) {
-            guard let obj = try? JSONSerialization.jsonObject(with: hit.value),
-                  let rawRows = Net.objectRows(obj) else { return nil }
+        ) else { return false }
+        guard !Task.isCancelled, requestNumber == request, rows.isEmpty else { return false }
+        let pageSize = self.pageSize
+        let parsed: ([[String: Any]], [AlarmParsedRecord], Set<String>, Int?, Bool)? = await Task.detached(priority: .userInitiated) {
+            guard let obj = try? JSONSerialization.jsonObject(with: hit.value) else { return nil }
+            let rawRows: [[String: Any]]
+            let savedTotal: Int?
+            let savedMore: Bool
+            if let dict = obj as? [String: Any], let arr = Net.objectRows(dict["rows"]) {
+                rawRows = arr
+                savedTotal = Net.optionalInt(dict, "total")
+                if let explicitMore = dict["hasMore"] as? Bool {
+                    savedMore = explicitMore
+                } else if let t = savedTotal, t > 0 {
+                    savedMore = !arr.isEmpty && pageSize < t
+                } else {
+                    savedMore = arr.count == pageSize
+                }
+            } else if let arr = Net.objectRows(obj) {
+                rawRows = arr
+                savedTotal = nil
+                savedMore = arr.count == pageSize
+            } else {
+                return nil
+            }
             var seen = Set<String>()
             var kept: [[String: Any]] = []
             var recs: [AlarmParsedRecord] = []
@@ -386,14 +468,21 @@ final class AlarmStore: ObservableObject {
                     recs.append(rec)
                 }
             }
-            return (kept, recs, seen)
+            return (kept, recs, seen, savedTotal, savedMore)
         }.value
-        guard !Task.isCancelled, let (kept, recs, seen) = parsed, requestNumber == request, rows.isEmpty else { return }
+        guard !Task.isCancelled, let (kept, recs, seen, savedTotal, savedMore) = parsed,
+              requestNumber == request, rows.isEmpty else { return false }
         rows = kept
         parsedRecords = recs
         loadedRowKeys = seen
         knownAlarmKeys.formUnion(seen)
         updatedAt = hit.savedAt
+        page = kept.isEmpty ? 0 : 1
+        hasMore = savedMore
+        Self.memoryPage1Cache[memKey] = MemoryCacheEntry(
+            rows: kept, parsed: recs, keys: seen, total: savedTotal, hasMore: savedMore, savedAt: hit.savedAt
+        )
+        return hit.isFresh
     }
 
     func markConfirmed(id: String) {
@@ -404,20 +493,35 @@ final class AlarmStore: ObservableObject {
             }
             if isDefaultQuery && !currentDefaultCacheKey.isEmpty {
                 let page1Rows = Array(rows.prefix(pageSize))
-                if JSONSerialization.isValidJSONObject(page1Rows),
-                   let data = try? JSONSerialization.data(withJSONObject: page1Rows) {
-                    DiskSWRCache.shared.saveRawData(
-                        data,
-                        namespace: DiskSWRCache.currentNamespace(),
-                        key: currentDefaultCacheKey
-                    )
+                let page1Recs = Array(parsedRecords.prefix(pageSize))
+                let memKey = Self.memoryKey(for: currentDefaultCacheKey)
+                let savedTotal = Self.memoryPage1Cache[memKey]?.total
+                let savedHasMore = self.hasMore || rows.count > pageSize
+                Self.memoryPage1Cache[memKey] = MemoryCacheEntry(
+                    rows: page1Rows,
+                    parsed: page1Recs,
+                    keys: Set(page1Recs.map(\.key)),
+                    total: savedTotal,
+                    hasMore: savedHasMore,
+                    savedAt: updatedAt ?? Date()
+                )
+                let ns = DiskSWRCache.currentNamespace()
+                let diskKey = currentDefaultCacheKey
+                var wrapped: [String: Any] = ["rows": page1Rows, "hasMore": savedHasMore]
+                if let savedTotal { wrapped["total"] = savedTotal }
+                let payload = wrapped
+                Task.detached(priority: .utility) {
+                    if JSONSerialization.isValidJSONObject(payload),
+                       let data = try? JSONSerialization.data(withJSONObject: payload) {
+                        DiskSWRCache.shared.saveRawData(data, namespace: ns, key: diskKey)
+                    }
                 }
             }
         }
     }
 
     func loadMore() async {
-        guard hasMore, !loading, !loadingMore else { return }
+        guard hasMore, !loading, !loadingMore, !isRefreshing else { return }
         requestNumber += 1
         await loadPage(page + 1, request: requestNumber)
     }
@@ -472,20 +576,45 @@ final class AlarmStore: ObservableObject {
             }.value
             try Task.checkCancellation()
             guard requestNumber == request else { return }
+            let nextHasMore: Bool
+            if let count, count > 0 {
+                nextHasMore = !received.isEmpty && nextPage * pageSize < count
+            } else {
+                nextHasMore = received.count == pageSize
+            }
             if nextPage == 1 {
+                let now = Date()
                 rows = filteredRows
                 parsedRecords = filteredRecs
                 loadedRowKeys = nextKeys
-                updatedAt = Date()
+                updatedAt = now
                 notifyIfNewAlarms(filteredRecs)
-                if isDefaultQuery && !currentDefaultCacheKey.isEmpty,
-                   JSONSerialization.isValidJSONObject(filteredRows),
-                   let data = try? JSONSerialization.data(withJSONObject: filteredRows) {
-                    DiskSWRCache.shared.saveRawData(
-                        data,
-                        namespace: DiskSWRCache.currentNamespace(),
-                        key: currentDefaultCacheKey
+                if isDefaultQuery && !currentDefaultCacheKey.isEmpty {
+                    let memKey = Self.memoryKey(for: currentDefaultCacheKey)
+                    Self.memoryPage1Cache[memKey] = MemoryCacheEntry(
+                        rows: filteredRows,
+                        parsed: filteredRecs,
+                        keys: nextKeys,
+                        total: count,
+                        hasMore: nextHasMore,
+                        savedAt: now
                     )
+                    if Self.memoryPage1Cache.count > 12,
+                       let oldest = Self.memoryPage1Cache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key,
+                       oldest != memKey {
+                        Self.memoryPage1Cache.removeValue(forKey: oldest)
+                    }
+                    let ns = DiskSWRCache.currentNamespace()
+                    let diskKey = currentDefaultCacheKey
+                    var wrapped: [String: Any] = ["rows": filteredRows, "hasMore": nextHasMore]
+                    if let count { wrapped["total"] = count }
+                    let payload = wrapped
+                    Task.detached(priority: .utility) {
+                        if JSONSerialization.isValidJSONObject(payload),
+                           let data = try? JSONSerialization.data(withJSONObject: payload) {
+                            DiskSWRCache.shared.saveRawData(data, namespace: ns, key: diskKey)
+                        }
+                    }
                 }
             } else {
                 rows.append(contentsOf: filteredRows)
@@ -493,11 +622,7 @@ final class AlarmStore: ObservableObject {
                 loadedRowKeys = nextKeys
             }
             page = nextPage
-            if let count, count > 0 {
-                hasMore = !received.isEmpty && nextPage * pageSize < count
-            } else {
-                hasMore = received.count == pageSize
-            }
+            hasMore = nextHasMore
             lastFailedWasNextPage = false
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && requestNumber == request {
@@ -638,6 +763,15 @@ struct AlarmScreen: View {
             }
         }
     }
+    private enum DatePreset: String, CaseIterable, Identifiable {
+        case today = "今日"
+        case days3 = "近3天"
+        case days7 = "近7天"
+        case thisMonth = "本月"
+        case custom = "自定义"
+        var id: Self { self }
+    }
+
     @EnvironmentObject var app: AppState
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -651,6 +785,8 @@ struct AlarmScreen: View {
     @State private var category = Category.all
     @State private var statusFilter = ""
     @State private var plantFilter = ""
+    @Namespace private var datePresetPillNS
+    @State private var datePreset: DatePreset = .days7
     @State private var start = DateRangeBar.calendar.date(byAdding: .day, value: -7, to: Date()) ?? Date()
     @State private var end = Date()
     @State private var pendingAlert: AlarmAlert?
@@ -680,6 +816,7 @@ struct AlarmScreen: View {
         let name: String
         let plantID: String?
         let plantName: String?
+        let interval: DateInterval?
     }
 
     private enum AlarmAlert {
@@ -770,12 +907,52 @@ struct AlarmScreen: View {
         )
     }
 
-    private func reload() async {
+    private func applyDatePreset(_ preset: DatePreset) {
+        Haptics.selection()
+        let update = {
+            datePreset = preset
+            let now = Date()
+            let cal = DateRangeBar.calendar
+            switch preset {
+            case .today:
+                start = cal.startOfDay(for: now)
+                end = now
+            case .days3:
+                start = cal.date(byAdding: .day, value: -3, to: now) ?? now.addingTimeInterval(-3 * 86_400)
+                end = now
+            case .days7:
+                start = cal.date(byAdding: .day, value: -7, to: now) ?? now.addingTimeInterval(-7 * 86_400)
+                end = now
+            case .thisMonth:
+                start = cal.date(from: cal.dateComponents([.year, .month], from: now)) ?? now.addingTimeInterval(-7 * 86_400)
+                end = now
+            case .custom:
+                break
+            }
+        }
+        if reduceMotion { update() } else { withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) { update() } }
+    }
+
+    private var hasActiveFilters: Bool {
+        !level.isEmpty || category != .all || !statusFilter.isEmpty || !plantFilter.isEmpty || !appliedQuery.isEmpty
+    }
+
+    private func resetAllFilters() {
+        Haptics.selection()
+        level = ""
+        category = .all
+        statusFilter = ""
+        plantFilter = ""
+        draftQuery = ""
+        appliedQuery = ""
+    }
+
+    private func reload(force: Bool = false) async {
         confirmationError = nil
         lastFailedConfirmID = nil
         let effectiveEnd = DateRangeBar.calendar.isDateInToday(end) ? max(end, Date()) : end
         await store.load(unit: app.unit, start: start, end: effectiveEnd, query: appliedQuery, level: level,
-                         category: category.rawValue)
+                         category: category.rawValue, presetTag: datePreset.rawValue, force: force)
     }
 
     var body: some View {
@@ -801,31 +978,88 @@ struct AlarmScreen: View {
                     }
                 }
             )
-            DateRangeBar(start: $start, end: $end, includesTime: true)
 
-            Group {
-                if compactHeaderFilters {
-                    VStack(spacing: 6) {
-                        if app.orgUnits.count > 1 {
-                            plantMenuButton(fullWidth: true)
+            // 1. 快捷时间胶囊（今日 / 近3天 / 近7天 / 本月 / 自定义），默认收起冗长日期栏以释放列表视野
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(DatePreset.allCases) { preset in
+                        let selected = datePreset == preset
+                        Button {
+                            applyDatePreset(preset)
+                        } label: {
+                            HStack(spacing: 3) {
+                                if preset == .custom {
+                                    Image(systemName: "calendar")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                }
+                                Text(preset.rawValue)
+                                    .font(.caption.weight(selected ? .semibold : .medium))
+                            }
+                            .foregroundStyle(selected ? Color.white : C.bodyText)
+                            .padding(.horizontal, 11)
+                            .frame(minHeight: 32)
+                            .background {
+                                if selected {
+                                    Capsule()
+                                        .fill(C.bar)
+                                        .matchedGeometryEffect(id: "alarmDatePresetPill", in: datePresetPillNS)
+                                } else {
+                                    Capsule()
+                                        .fill(C.surface)
+                                        .overlay(
+                                            Capsule().strokeBorder(C.cardHairline, lineWidth: 0.7)
+                                        )
+                                }
+                            }
+                            .frame(minHeight: 40)
+                            .contentShape(Rectangle())
                         }
-                        HStack(spacing: 6) {
-                            categoryPicker
-                            levelPicker
-                        }
-                    }
-                } else {
-                    HStack(spacing: 6) {
-                        if app.orgUnits.count > 1 {
-                            plantMenuButton(fullWidth: false)
-                        }
-                        categoryPicker
-                        levelPicker
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                        .accessibilityAddTraits(selected ? [.isSelected] : [])
                     }
                 }
+                .padding(.horizontal, 12)
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 6)
+            .padding(.top, 6)
+            .padding(.bottom, datePreset == .custom ? 0 : 4)
+
+            if datePreset == .custom {
+                DateRangeBar(start: $start, end: $end, includesTime: true)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            // 2. 紧凑条件筛选条（厂区 / 类别 / 级别 / 一键重置），告别原先两块臃肿全宽条
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    if app.orgUnits.count > 1 {
+                        plantMenuButton(fullWidth: compactHeaderFilters)
+                    }
+                    categoryPicker
+                    levelPicker
+                    if hasActiveFilters {
+                        Button {
+                            resetAllFilters()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrow.counterclockwise")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("重置")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(C.barAccent)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 32)
+                            .background(C.barAccent.opacity(colorScheme == .dark ? 0.18 : 0.10), in: Capsule())
+                            .frame(minHeight: 38)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+                        .accessibilityLabel("重置全部筛选条件")
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+            .padding(.bottom, 3)
 
             // Live KPI status summary & clickable quick-filter strip (replaces cramped 4-segment overflow on 375pt)
             ScrollView(.horizontal, showsIndicators: false) {
@@ -861,14 +1095,14 @@ struct AlarmScreen: View {
 
             let resolvedKeys = snapshot.resolvedKeys
             let hiddenTotal = hiddenStore.hiddenCount
-            let showInitialLoading = store.loading && store.updatedAt == nil && store.rows.isEmpty
+            let showInitialLoading = (store.loading || (store.updatedAt == nil && store.error == nil)) && store.rows.isEmpty
             let items = snapshot.items
             if !items.isEmpty && (!resolvedKeys.isEmpty || hiddenTotal > 0) {
                 HStack(spacing: 8) {
                     if hiddenTotal > 0 {
                         HStack(spacing: 4) {
                             Text(snapshot.hiddenInLoadedCount > 0 ? "本页已删 \(snapshot.hiddenInLoadedCount) 条" : "本机已删 \(hiddenTotal) 条")
-                                .font(.caption)
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
                             Button("恢复") {
@@ -883,9 +1117,9 @@ struct AlarmScreen: View {
                                 if reduceMotion { restoreAction() } else { withAnimation(.easeOut(duration: 0.18)) { restoreAction() } }
                                 app.show(snapshot.hiddenInLoadedKeys.isEmpty ? "已恢复全部已删报警记录" : "已恢复本页删除的报警记录")
                             }
-                            .font(.caption.weight(.semibold))
+                            .font(.caption2.weight(.semibold))
                             .foregroundStyle(C.barAccent)
-                            .frame(minHeight: 44)
+                            .frame(minHeight: 32)
                             .contentShape(Rectangle())
                         }
                     }
@@ -896,19 +1130,20 @@ struct AlarmScreen: View {
                             pendingAlert = .clearResolved(keys: resolvedKeys)
                         } label: {
                             Label("清理已恢复 (\(resolvedKeys.count))", systemImage: "trash")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color(uiColor: .secondarySystemFill), in: Capsule())
-                                .frame(minHeight: 44)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(C.sub)
+                                .padding(.horizontal, 9)
+                                .frame(minHeight: 28)
+                                .background(C.surface, in: Capsule())
+                                .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.6))
+                                .frame(minHeight: 34)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.bottom, 4)
+                .padding(.bottom, 2)
             }
             if let error = store.error, !store.rows.isEmpty, !store.lastFailedWasNextPage {
                 HStack(spacing: 8) {
@@ -954,7 +1189,7 @@ struct AlarmScreen: View {
             }
             PullRefreshScrollView(updatedAt: store.updatedAt,
                                   centerShortContent: !showInitialLoading && items.isEmpty,
-                                  refresh: { await reload() }) {
+                                  refresh: { await reload(force: true) }) {
                 if showInitialLoading {
                     WorkOrderSkeletonList()
                 } else if items.isEmpty {
@@ -975,17 +1210,25 @@ struct AlarmScreen: View {
                             systemImage: store.error != nil ? "exclamationmark.triangle" : "bell.slash",
                             isError: store.error != nil,
                             actionTitle: store.error != nil ? "重试" : (!plantFilter.isEmpty ? "查看全部厂区" : nil),
-                            action: store.error != nil ? { Task { await reload() } } : (!plantFilter.isEmpty ? { plantFilter = "" } : nil)
+                            action: store.error != nil ? {
+                                Task {
+                                    if store.lastFailedWasNextPage && !store.rows.isEmpty {
+                                        await store.loadMore()
+                                    } else {
+                                        await reload(force: true)
+                                    }
+                                }
+                            } : (!plantFilter.isEmpty ? { plantFilter = "" } : nil)
                         )
                         if store.error == nil {
                             HStack(spacing: 10) {
                                 if store.hasMore {
-                                    Button((store.loading || store.loadingMore) ? "加载中…" : "继续加载更多") {
+                                    Button((store.loading || store.loadingMore || store.isRefreshing) ? "加载中…" : "继续加载更多") {
                                         Task { await store.loadMore() }
                                     }
                                     .buttonStyle(.bordered)
                                     .tint(C.barAccent)
-                                    .disabled(store.loading || store.loadingMore)
+                                    .disabled(store.loading || store.loadingMore || store.isRefreshing)
                                 }
                                 if snapshot.hiddenInLoadedCount > 0 || hiddenTotal > 0 {
                                     Button("恢复已删") {
@@ -1011,7 +1254,7 @@ struct AlarmScreen: View {
                         ForEach(items) { item in
                             alarmRow(item.record, resolvedPlantName: item.plantName)
                                 .onAppear {
-                                    if store.hasMore && !store.loading && store.error == nil && item.index >= items.count - 3 {
+                                    if store.hasMore && !store.loading && !store.isRefreshing && !store.loadingMore && store.error == nil && item.index >= items.count - 3 {
                                         Task { await store.loadMore() }
                                     }
                                 }
@@ -1037,6 +1280,7 @@ struct AlarmScreen: View {
             PointHistoryScreen(
                 pointId: target.pointID,
                 pointName: target.name,
+                initialInterval: target.interval,
                 plantId: target.plantID,
                 plantName: target.plantName
             )
@@ -1046,9 +1290,20 @@ struct AlarmScreen: View {
         .onAppear {
             isScreenVisible = true
             hiddenStore.syncNamespaceIfNeeded()
+            if store.rows.isEmpty && store.updatedAt == nil {
+                store.prepareInitialLoad(
+                    unit: app.unit,
+                    start: start,
+                    end: end,
+                    presetTag: datePreset.rawValue,
+                    query: appliedQuery,
+                    level: level,
+                    category: category.rawValue
+                )
+            }
             if pendingForegroundReload {
                 pendingForegroundReload = false
-                Task { await reload() }
+                Task { await reload(force: true) }
             }
         }
         .onDisappear {
@@ -1061,7 +1316,7 @@ struct AlarmScreen: View {
         }
         .onChange(of: app.foregroundRefresh) { _ in
             if isScreenVisible {
-                Task { await reload() }
+                Task { await reload(force: true) }
             } else {
                 pendingForegroundReload = true
             }
@@ -1162,16 +1417,19 @@ struct AlarmScreen: View {
             }
             .foregroundStyle(C.barAccent)
             .padding(.horizontal, 10)
-            .frame(maxWidth: fullWidth ? .infinity : 114, minHeight: 44)
-            .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
-            .contentShape(Capsule())
+            .frame(maxWidth: fullWidth ? 180 : 128, minHeight: 32)
+            .background(C.surface, in: Capsule())
+            .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.7))
+            .frame(minHeight: 38)
+            .contentShape(Rectangle())
         }
         .accessibilityLabel("切换厂区")
         .accessibilityValue(app.unitName)
     }
 
     private var categoryPicker: some View {
-        Menu {
+        let isFiltered = category != .all
+        return Menu {
             ForEach(Category.allCases) { item in
                 Button {
                     if category != item {
@@ -1186,17 +1444,24 @@ struct AlarmScreen: View {
         } label: {
             HStack(spacing: 4) {
                 Text(category.title)
-                    .font(.caption.weight(.medium))
+                    .font(.caption.weight(isFiltered ? .semibold : .medium))
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .accessibilityHidden(true)
             }
-            .foregroundStyle(C.barAccent)
-            .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
-            .contentShape(Capsule())
+            .foregroundStyle(isFiltered ? C.barAccent : C.bodyText)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 32)
+            .background(
+                isFiltered ? C.barAccent.opacity(colorScheme == .dark ? 0.20 : 0.12) : C.surface,
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().strokeBorder(isFiltered ? C.barAccent.opacity(0.35) : C.cardHairline, lineWidth: 0.7)
+            )
+            .frame(minHeight: 38)
+            .contentShape(Rectangle())
         }
         .accessibilityLabel("报警类别")
         .accessibilityValue(category.title)
@@ -1204,6 +1469,7 @@ struct AlarmScreen: View {
 
     private var levelPicker: some View {
         let levelTitle = level.isEmpty ? "全部级别" : levelName(level)
+        let isFiltered = !level.isEmpty
         return Menu {
             Button {
                 if !level.isEmpty {
@@ -1229,17 +1495,24 @@ struct AlarmScreen: View {
         } label: {
             HStack(spacing: 4) {
                 Text(levelTitle)
-                    .font(.caption.weight(.medium))
+                    .font(.caption.weight(isFiltered ? .semibold : .medium))
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .accessibilityHidden(true)
             }
-            .foregroundStyle(C.barAccent)
-            .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
-            .contentShape(Capsule())
+            .foregroundStyle(isFiltered ? levelAccent(level) : C.bodyText)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 32)
+            .background(
+                isFiltered ? levelAccent(level).opacity(colorScheme == .dark ? 0.20 : 0.12) : C.surface,
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().strokeBorder(isFiltered ? levelAccent(level).opacity(0.35) : C.cardHairline, lineWidth: 0.7)
+            )
+            .frame(minHeight: 38)
+            .contentShape(Rectangle())
         }
         .accessibilityLabel("报警级别")
         .accessibilityValue(levelTitle)
@@ -1250,17 +1523,25 @@ struct AlarmScreen: View {
         let countText = count > 999 ? "999+" : String(count)
         return Button {
             Haptics.selection()
-            statusFilter = (selected && !tag.isEmpty) ? "" : tag
+            let nextTag = (selected && !tag.isEmpty) ? "" : tag
+            if reduceMotion {
+                statusFilter = nextTag
+            } else {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    statusFilter = nextTag
+                }
+            }
         } label: {
             HStack(spacing: 5) {
                 Text(title)
                     .font(.caption.weight(selected ? .semibold : .medium))
                 Text(countText)
                     .font(.caption.weight(.bold).monospacedDigit())
+                    .adaptiveNumericTransition()
                     .padding(.horizontal, 5.5)
                     .padding(.vertical, 1.5)
                     .background(
-                        selected ? Color.white.opacity(0.24) : tint.opacity(0.14),
+                        selected ? Color.black.opacity(0.18) : tint.opacity(0.14),
                         in: Capsule()
                     )
             }
@@ -1296,7 +1577,7 @@ struct AlarmScreen: View {
                     .lineLimit(1)
                 Text("\(count)")
                     .font(.caption2.weight(.semibold).monospacedDigit())
-                    .opacity(0.8)
+                    .opacity(selected ? 0.92 : 0.85)
             }
             .foregroundStyle(selected ? Color.white : C.barAccent)
             .padding(.horizontal, 9)
@@ -1339,7 +1620,42 @@ struct AlarmScreen: View {
         }
     }
 
-    /// 报警记录现代卡片（14pt 连续圆角 + 厂区/工艺段标识 + 状态胶囊 + 测点曲线跳转 + 删除清理）
+    /// 构造历史报警对应的曲线定位窗口（以报警时刻为中心前后各留 2 小时，便于直接定位超限/突刺点）
+    private func curveWindow(for rec: AlarmParsedRecord) -> DateInterval? {
+        guard let startTime = WorkOrderIssuerInfo.parseFlexibleDate(rec.displayTime) else { return nil }
+        let now = Date()
+        let endBase = WorkOrderIssuerInfo.parseFlexibleDate(rec.recoverTime) ?? startTime
+        let pad: TimeInterval = 2 * 3600
+        let winStart = startTime.addingTimeInterval(-pad)
+        let winEnd = min(now, max(endBase.addingTimeInterval(pad), startTime.addingTimeInterval(pad)))
+        return DateInterval(start: winStart, end: max(winStart.addingTimeInterval(3600), winEnd))
+    }
+
+    private func shortAlarmClock(_ raw: String) -> String {
+        let s = String(raw.prefix(16))
+        guard s.count >= 16 else { return s }
+        // 截掉当前年份前缀（如 "2026-12-15 22:00" -> "12-15 22:00"），跨年保留完整年份
+        let currentYearPrefix = String(DateRangeBar.calendar.component(.year, from: Date())) + "-"
+        return s.hasPrefix(currentYearPrefix) ? String(s.dropFirst(5)) : s
+    }
+
+    private func levelAccent(_ value: String) -> Color {
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "1": return C.dangerRed
+        case "2": return C.warnOrange
+        case "3": return C.barAccent
+        default: return C.sub
+        }
+    }
+
+    private func shortLevelName(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let low = trimmed.lowercased()
+        if trimmed.isEmpty || low == "null" || low == "<null>" { return "" }
+        return ["1": "一级", "2": "二级", "3": "三级", "4": "四级"][trimmed] ?? trimmed
+    }
+
+    /// 报警记录现代卡片（左侧语义色条 + 测点主标题 + 发生/恢复时长条 + 精确定位曲线跳转）
     private func alarmRow(_ rec: AlarmParsedRecord, resolvedPlantName: String) -> some View {
         let state = rec.status
         let stateText = ["0": "报警中", "1": "已确认", "2": "已恢复"][state] ?? state
@@ -1357,117 +1673,161 @@ struct AlarmScreen: View {
             let resolved = UserDirectoryCache.shared.namesByID[rec.confirmUserRaw] ?? rec.confirmUserRaw
             return resolved.count < 24 ? resolved : ""
         }()
-        let stateSymbol: String = state == "0"
-            ? "bell.badge.fill"
-            : (state == "2" ? "checkmark.circle.fill" : "checkmark.shield.fill")
-        let showLocationPill = (app.isAggregateUnit && !plantTitle.isEmpty) || !sectionTitle.isEmpty
-        let hasMultipleActions = (!pointID.isEmpty ? 1 : 0) + (state == "0" && !id.isEmpty ? 1 : 0) + (!key.isEmpty && key != "|" ? 1 : 0) >= 3
-        return HStack(alignment: .top, spacing: 10) {
-            AdaptiveIconBadge(
-                content: .symbol(stateSymbol),
-                accent: stateColor,
-                size: 38
-            )
+        let levelShort = shortLevelName(rec.alarmLevel)
+        let headlineTitle: String = {
+            if !pointName.isEmpty && pointName != "报警测点" { return pointName }
+            let lvl = levelName(rec.alarmLevel)
+            if !lvl.isEmpty { return lvl }
+            return rec.categoryName.isEmpty ? "报警记录" : rec.categoryName
+        }()
+        let metaSummary: String = {
+            var parts: [String] = []
+            if app.isAggregateUnit && !plantTitle.isEmpty {
+                parts.append(plantTitle)
+            }
+            if !sectionTitle.isEmpty && !parts.contains(where: { $0.contains(sectionTitle) }) {
+                parts.append(sectionTitle)
+            }
+            if !rec.categoryName.isEmpty && rec.categoryName != headlineTitle {
+                parts.append(rec.categoryName)
+            }
+            return parts.joined(separator: " · ")
+        }()
+        let durationText: String = {
+            guard !recoverTime.isEmpty,
+                  let startDt = WorkOrderIssuerInfo.parseFlexibleDate(rec.displayTime),
+                  let endDt = WorkOrderIssuerInfo.parseFlexibleDate(recoverTime),
+                  endDt > startDt else { return "" }
+            let mins = max(1, Int((endDt.timeIntervalSince(startDt) / 60.0).rounded()))
+            return DataAnomalyRecord.formatDuration(minutes: mins)
+        }()
+        let startDisplay = shortAlarmClock(rec.displayTime)
+        let recoverDisplay: String = {
+            guard !recoverTime.isEmpty else { return "" }
+            let shortRec = shortAlarmClock(recoverTime)
+            if startDisplay.count >= 5 && shortRec.count >= 11 && startDisplay.prefix(5) == shortRec.prefix(5) {
+                return String(shortRec.dropFirst(6))
+            }
+            return shortRec
+        }()
+        let targetPlantID = rec.unitIDHints.first { !$0.isEmpty } ?? (app.isAggregateUnit ? nil : app.unit)
+        let hasActions = !pointID.isEmpty || (state == "0" && !id.isEmpty) || (!key.isEmpty && key != "|")
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    let levelText = levelName(rec.alarmLevel)
-                    if !levelText.isEmpty {
-                        Text(levelText)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(state == "0" ? C.dangerRed : C.text)
-                            .lineLimit(1)
-                    }
-                    let cat = rec.categoryName
-                    if !cat.isEmpty {
-                        Text(cat)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                    if !stateText.isEmpty {
-                        StatusPill(text: stateText, color: stateColor)
-                    }
+        return VStack(alignment: .leading, spacing: 8) {
+            // 1. 测点主标题 + 报警级别 + 状态胶囊
+            HStack(alignment: .center, spacing: 6) {
+                Text(headlineTitle)
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(C.text)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !levelShort.isEmpty && levelName(rec.alarmLevel) != headlineTitle {
+                    StatusPill(text: levelShort, color: levelAccent(rec.alarmLevel))
                 }
+                Spacer(minLength: 4)
+                if !stateText.isEmpty {
+                    StatusPill(text: stateText, color: stateColor)
+                }
+            }
 
-                if showLocationPill {
-                    let locationText: String = {
-                        if app.isAggregateUnit && !plantTitle.isEmpty && !sectionTitle.isEmpty && !plantTitle.contains(sectionTitle) {
-                            return "\(plantTitle) · \(sectionTitle)"
-                        }
-                        if app.isAggregateUnit && !plantTitle.isEmpty { return plantTitle }
-                        return sectionTitle
-                    }()
-                    HStack(spacing: 4) {
+            // 2. 厂区 / 工艺段 / 报警分类轻上下文行
+            if !metaSummary.isEmpty {
+                HStack(spacing: 4) {
+                    if (app.isAggregateUnit && !plantTitle.isEmpty) || !sectionTitle.isEmpty {
                         Image(systemName: "building.2.fill")
                             .font(.system(size: 10, weight: .semibold))
-                        Text(locationText)
-                            .font(.caption.weight(.medium))
-                            .lineLimit(1)
+                            .foregroundStyle(C.barAccent)
                     }
-                    .foregroundStyle(C.barAccent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2.5)
-                    .background(C.barAccent.opacity(0.12), in: Capsule())
+                    Text(metaSummary)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(C.sub)
+                        .lineLimit(1)
                 }
+            }
 
+            // 3. 报警详情内容（全宽阅读，无左侧图标挤压）
+            if !desc.isEmpty {
                 Text(desc)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(C.text)
+                    .font(.subheadline)
+                    .foregroundStyle(C.bodyText)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+            }
 
-                if !recoverTime.isEmpty || !confirmUser.isEmpty {
-                    HStack(spacing: 10) {
-                        if !recoverTime.isEmpty {
-                            Text("恢复：\(recoverTime)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundColor(C.okGreen)
-                        }
-                        if !confirmUser.isEmpty {
-                            Text("确认人：\(confirmUser)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-
-                let timeLabel = Text(String(rec.displayTime.prefix(16)))
-                    .font(.caption)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .foregroundStyle(.secondary)
-
-                let targetPlantID = rec.unitIDHints.first { !$0.isEmpty } ?? (app.isAggregateUnit ? nil : app.unit)
-                if hasMultipleActions || dynamicTypeSize >= .xLarge {
-                    VStack(alignment: .leading, spacing: 6) {
-                        timeLabel
-                        HStack(spacing: 8) {
-                            alarmRowActions(state: state, id: id, key: key, pointID: pointID, pointName: pointName, plantID: targetPlantID, plantName: plantTitle)
-                            Spacer(minLength: 0)
-                        }
+            // 4. 发生 / 恢复时间线与持续时长条
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: recoverTime.isEmpty ? "clock.fill" : "checkmark.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(recoverTime.isEmpty ? stateColor : C.okGreen)
+                if !recoverDisplay.isEmpty {
+                    Text("\(startDisplay) → 恢复 \(recoverDisplay)")
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(C.text)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    if !durationText.isEmpty {
+                        Text("· \(durationText)")
+                            .font(.caption2.weight(.medium).monospacedDigit())
+                            .foregroundStyle(C.okGreen)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 } else {
-                    HStack(spacing: 6) {
-                        timeLabel
-                        Spacer(minLength: 4)
-                        alarmRowActions(state: state, id: id, key: key, pointID: pointID, pointName: pointName, plantID: targetPlantID, plantName: plantTitle)
-                    }
+                    Text("触发 \(startDisplay)")
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(C.text)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 2)
+                if !confirmUser.isEmpty {
+                    Text("确认 \(confirmUser)")
+                        .font(.caption2)
+                        .foregroundStyle(C.sub)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(C.cardBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            // 5. 底部快捷操作（曲线直达报警时段 / 确认报警 / 删除）
+            if hasActions {
+                Divider()
+                HStack(spacing: 8) {
+                    alarmRowActions(
+                        rec: rec,
+                        state: state,
+                        id: id,
+                        key: key,
+                        pointID: pointID,
+                        pointName: pointName,
+                        plantID: targetPlantID,
+                        plantName: plantTitle
+                    )
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
+        .padding(.top, 12)
+        .padding(.bottom, hasActions ? 8 : 12)
+        .padding(.trailing, 12)
+        .padding(.leading, 15)
+        .overlay(alignment: .leading) {
+            Capsule()
+                .fill(stateColor.opacity(0.90))
+                .frame(width: 3.5)
+                .padding(.vertical, 12)
+                .padding(.leading, 5)
+        }
         .elevatedCard(
-            cornerRadius: 14,
-            borderColor: state == "0" ? C.dangerRed.opacity(0.32) : C.cardHairline,
-            borderWidth: 0.7
+            cornerRadius: 15,
+            borderColor: state == "0" ? C.dangerRed.opacity(0.34) : C.cardHairline,
+            borderWidth: 0.75
         )
         .accessibilityElement(children: .contain)
         .contextMenu {
             Button {
-                UIPasteboard.general.string = [plantTitle, desc, rec.displayTime]
+                UIPasteboard.general.string = [plantTitle, headlineTitle, desc, rec.displayTime]
                     .filter { !$0.isEmpty }
                     .joined(separator: " ")
                 app.show("已复制报警内容")
@@ -1498,7 +1858,7 @@ struct AlarmScreen: View {
     }
 
     @ViewBuilder
-    private func alarmRowActions(state: String, id: String, key: String, pointID: String, pointName: String, plantID: String?, plantName: String) -> some View {
+    private func alarmRowActions(rec: AlarmParsedRecord, state: String, id: String, key: String, pointID: String, pointName: String, plantID: String?, plantName: String) -> some View {
         if !pointID.isEmpty {
             Button {
                 Haptics.selection()
@@ -1506,26 +1866,27 @@ struct AlarmScreen: View {
                     pointID: pointID,
                     name: pointName,
                     plantID: plantID,
-                    plantName: plantName.isEmpty ? nil : plantName
+                    plantName: plantName.isEmpty ? nil : plantName,
+                    interval: curveWindow(for: rec)
                 )
             } label: {
-                HStack(spacing: 3) {
+                HStack(spacing: 4) {
                     Image(systemName: Self.chartCurveSymbol)
                         .font(.system(size: 11, weight: .semibold))
-                    Text("曲线")
+                    Text("看曲线")
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
                 }
                 .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(C.barAccent)
-                .padding(.horizontal, 10)
-                .frame(minHeight: 36)
+                .padding(.horizontal, 11)
+                .frame(minHeight: 34)
                 .background(C.barAccent.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
-                .frame(minHeight: 44)
+                .frame(minHeight: 42)
                 .contentShape(Rectangle())
             }
             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
-            .accessibilityLabel("查看\(pointName)历史曲线")
+            .accessibilityLabel("查看\(pointName)报警时段历史曲线")
         }
         if state == "0", !id.isEmpty {
             let isConfirming = confirmingIDs.contains(id)
@@ -1545,26 +1906,27 @@ struct AlarmScreen: View {
                 }
                 .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(.white)
-                .padding(.horizontal, 11)
-                .frame(minHeight: 36)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 34)
                 .background(C.bar, in: Capsule())
-                .frame(minHeight: 44)
+                .frame(minHeight: 42)
                 .contentShape(Rectangle())
             }
             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
             .disabled(isConfirming)
         }
+        Spacer(minLength: 4)
         if !key.isEmpty && key != "|" {
             Button {
                 Haptics.selection()
                 pendingAlert = .deleteSingle(key: key)
             } label: {
                 Image(systemName: "trash")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.secondary)
-                    .frame(width: 36, height: 36)
-                    .background(Color(uiColor: .secondarySystemFill).opacity(0.85), in: Capsule())
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(width: 34, height: 34)
+                    .background(C.cardBg, in: Circle())
+                    .frame(minWidth: 42, minHeight: 42)
                     .contentShape(Rectangle())
             }
             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))

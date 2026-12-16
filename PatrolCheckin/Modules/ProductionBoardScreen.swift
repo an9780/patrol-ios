@@ -299,17 +299,14 @@ struct ProductionBoardScreen: View {
                     }
                     .listRowBackground(C.surface)
                 }
-                if loading && groups.isEmpty {
+                let currentTaskKey = "\(app.unit)|\(kind.rawValue)|\(app.foregroundRefresh)"
+                let showInitialLoading = (loading || (lastLoadedKey != currentTaskKey && message == nil)) && groups.isEmpty
+                if showInitialLoading {
                     Section {
-                        HStack {
-                            Spacer()
-                            ProgressView("正在读取看板数据…")
-                                .font(.footnote)
-                            Spacer()
-                        }
-                        .padding(.vertical, 16)
+                        WorkOrderSkeletonList(count: 3, horizontalPadding: 0, topPadding: 2)
                     }
-                    .listRowBackground(C.surface)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 } else if let message {
                     Section {
                         VStack(alignment: .leading, spacing: 8) {
@@ -404,6 +401,23 @@ struct ProductionBoardScreen: View {
                         .environmentObject(app)
                         .hideTabBar()
                 }
+        }
+        .onAppear {
+            guard groups.isEmpty, !app.unit.isEmpty else { return }
+            let ns = DiskSWRCache.currentNamespace()
+            let cacheKey = "prod_board|\(app.unit)|\(kind.rawValue)"
+            if let memHit = DiskSWRCache.shared.peekMemory(BoardCacheEntry.self, namespace: ns, key: cacheKey, freshTTL: 60),
+               !memHit.value.groups.isEmpty {
+                groups = memHit.value.groups
+                snapshot = memHit.value.snapshot
+            } else if !app.isAggregateUnit,
+                      let readings = HomePlantReadings.cachedMemoryReadings(unit: app.unit, maxAge: 300) {
+                let fallback = ProductionBoardGroup.snapshot(readings, kind: kind)
+                if !fallback.isEmpty {
+                    groups = fallback
+                    snapshot = true
+                }
+            }
         }
         .task(id: [app.unit, kind.rawValue, String(app.foregroundRefresh), String(!embedded || isTabActive)]) {
             if embedded && !isTabActive { return }
@@ -604,6 +618,7 @@ struct ProductionBoardScreen: View {
                 }
             }
         }
+        guard !Task.isCancelled, loadID == id else { return false }
         let effectiveQuiet = quiet || hydratedFromCache
         message = nil
         if !effectiveQuiet { loading = true }
@@ -617,7 +632,7 @@ struct ProductionBoardScreen: View {
             var qualityReadError: String?
             let aggregate = app.isAggregateUnit
             if selectedKind == .quality && !aggregate {
-                // 单厂出水水质与首页使用同一组厂区实时指标。
+                // 单厂出水水质严格使用本厂实时指标，绝不回退到多厂汇总接口
                 do {
                     try await loadSnapshot(unit: unit, kind: selectedKind, id: id, forceRefresh: forceRefresh)
                 } catch {
@@ -634,11 +649,23 @@ struct ProductionBoardScreen: View {
                     if forceRefresh {
                         app.show("刷新失败：\(qualityReadError ?? "")", style: .warning)
                     }
-                    // 静默刷新失败时保留现有单厂水质，不回退到多厂接口覆盖当前厂区快照
                     return false
                 }
+                if let qualityReadError {
+                    message = qualityReadError
+                    return false
+                }
+                return true
             }
             if selectedKind == .flow {
+                if !aggregate && groups.isEmpty,
+                   let memReadings = HomePlantReadings.cachedMemoryReadings(unit: unit, maxAge: 300) {
+                    let seed = ProductionBoardGroup.snapshot(memReadings, kind: .flow)
+                    if !seed.isEmpty {
+                        groups = seed
+                        snapshot = true
+                    }
+                }
                 async let plantReadingsTask: [HomePlantReadings.Category: [HomePlantReadings.Reading]]? = {
                     guard !aggregate else { return nil }
                     return try? await HomePlantReadings.fetchOrCached(unit: unit, maxAge: forceRefresh ? 0 : 120)
@@ -676,11 +703,26 @@ struct ProductionBoardScreen: View {
                 snapshot = false
                 return true
             }
+            // 单厂运行概况：并发预拉本厂实时读数，monitorInfo4Visual.do 为空/格式异常时零延迟切换快照
+            async let overviewFallbackTask: [HomePlantReadings.Category: [HomePlantReadings.Reading]]? = {
+                guard selectedKind == .overview && !aggregate else { return nil }
+                return try? await HomePlantReadings.fetchOrCached(unit: unit, maxAge: forceRefresh ? 0 : 90, background: true)
+            }()
             let result: [ProductionBoardGroup]
             do {
                 result = try await selectedKind.fetch(unit: unit, from: from, through: through)
             } catch let error as ProductionBoardPayloadError {
                 if selectedKind != .quality && !aggregate {
+                    if let readings = await overviewFallbackTask {
+                        guard loadID == id else { return false }
+                        let snap = ProductionBoardGroup.snapshot(readings, kind: selectedKind)
+                        if !snap.isEmpty {
+                            groups = snap
+                            snapshot = true
+                            persistIfNonEmpty()
+                            return true
+                        }
+                    }
                     try await loadSnapshot(unit: unit, kind: selectedKind, id: id, forceRefresh: forceRefresh)
                     persistIfNonEmpty()
                 }
@@ -690,6 +732,15 @@ struct ProductionBoardScreen: View {
             try Task.checkCancellation()
             guard loadID == id else { return false }
             if result.isEmpty, selectedKind != .quality, !aggregate {
+                if let readings = await overviewFallbackTask {
+                    let snap = ProductionBoardGroup.snapshot(readings, kind: selectedKind)
+                    if !snap.isEmpty {
+                        groups = snap
+                        snapshot = true
+                        persistIfNonEmpty()
+                        return true
+                    }
+                }
                 try await loadSnapshot(unit: unit, kind: selectedKind, id: id, forceRefresh: forceRefresh)
                 persistIfNonEmpty()
             } else {

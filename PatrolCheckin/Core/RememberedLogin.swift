@@ -289,6 +289,28 @@ struct PersistedSession: Codable {
             if let fileURL = fallbackFileURL { try? FileManager.default.removeItem(at: fileURL) }
         }
     }
+
+    /// 彻底卸载重装时同步清理系统钥匙串中残留的会话（iOS 卸载 App 默认不删除钥匙串项）。
+    static func purgeAllKeychainItemsSynchronously() {
+        cacheLock.lock()
+        cachedValue = nil
+        hasLoadedCache = true
+        fallbackCleaned = false
+        writeGeneration &+= 1
+        cacheLock.unlock()
+        UserDefaults.standard.removeObject(forKey: activeHintDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: fallbackDefaultsKey)
+        ioQueue.sync {
+            let serviceQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service
+            ]
+            SecItemDelete(serviceQuery as CFDictionary)
+            if let fileURL = fallbackFileURL {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+        }
+    }
 }
 
 enum RememberedLogin {
@@ -489,5 +511,60 @@ enum RememberedLogin {
                 SecItemDelete(query(Net.server) as CFDictionary)
             }
         }
+    }
+
+    /// 彻底卸载重装时同步清理系统钥匙串中残留的记住密码。
+    static func purgeAllKeychainItemsSynchronously() {
+        cacheLock.lock()
+        cachedPasswords.removeAll()
+        writeGenerations.removeAll()
+        legacyChecked = false
+        cacheLock.unlock()
+        ioQueue.sync {
+            let serviceQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "com.patrol.checkin.login"
+            ]
+            SecItemDelete(serviceQuery as CFDictionary)
+        }
+    }
+}
+
+/// 区分「覆盖安装更新」与「彻底卸载后重装」：
+/// - iOS 覆盖更新会保留 `UserDefaults`，登录态与厂区保持无缝延续；
+/// - iOS 卸载 App 会清空 `UserDefaults`，但系统钥匙串（Keychain）默认仍残留在该设备本机。
+/// 启动首帧检测若 `UserDefaults` 无任何历史安装标记，说明是全新安装或卸载重装，立即同步清空本机残留钥匙串。
+enum AppInstallGuard {
+    static let installMarkerKey = "com.patrol.checkin.installMarker.v1"
+
+    private static let legacyInstallationKeys: [String] = [
+        "com.patrol.checkin.session.hasActive",
+        "com.patrol.checkin.session.fallback",
+        "user",
+        "recentAccounts",
+        "rememberPassword",
+        "autoLogin",
+        "appAppearanceMode"
+    ]
+
+    @discardableResult
+    static func purgeKeychainIfFreshInstall(
+        defaults: UserDefaults = .standard,
+        purgeAction: () -> Void = {
+            PersistedSession.purgeAllKeychainItemsSynchronously()
+            RememberedLogin.purgeAllKeychainItemsSynchronously()
+        }
+    ) -> Bool {
+        if defaults.bool(forKey: installMarkerKey) {
+            return false
+        }
+        let hasLegacyState = legacyInstallationKeys.contains { defaults.object(forKey: $0) != nil }
+        if hasLegacyState {
+            defaults.set(true, forKey: installMarkerKey)
+            return false
+        }
+        purgeAction()
+        defaults.set(true, forKey: installMarkerKey)
+        return true
     }
 }

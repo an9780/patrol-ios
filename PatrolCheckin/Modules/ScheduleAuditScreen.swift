@@ -190,7 +190,7 @@ struct ScheduleAuditScreen: View {
                 } else if let error = loadError {
                     Section {
                         Text(error).foregroundStyle(C.dangerRed)
-                        Button("重试") { Task { await load() } }
+                        Button("重试") { Task { await load(forceRefresh: true) } }
                     }
                     .listRowBackground(C.surface)
                 } else {
@@ -225,7 +225,11 @@ struct ScheduleAuditScreen: View {
             }
         }
         .task(id: app.unit) {
-            if !previewOnly && typeNames.isEmpty { await loadTypeNames() }
+            let hasPreviewTypeName = !PlantReadingValue.clean(Net.str(previewOrder, "typeName")).isEmpty
+            let hasOrderTypeName = !PlantReadingValue.clean(Net.str(order, "typeName")).isEmpty
+            if !previewOnly && typeNames.isEmpty && !hasPreviewTypeName && !hasOrderTypeName {
+                await loadTypeNames()
+            }
         }
         .background {
             Color.clear
@@ -263,7 +267,9 @@ struct ScheduleAuditScreen: View {
         }
         .background {
             Color.clear
-                .fullScreenCover(item: $reviewPresentation) { presentation in
+                .fullScreenCover(item: $reviewPresentation, onDismiss: {
+                    DispatchQueue.main.async { presentPendingReviewIfReady() }
+                }) { presentation in
                     WeChatPhotoReviewSheet(
                         mode: presentation.mode,
                         drafts: presentation.drafts,
@@ -335,8 +341,11 @@ struct ScheduleAuditScreen: View {
         defer { deleting = false }
         do {
             try await DispatchStore.deleteOrder(id: businessId)
+            DispatchStore.invalidateAllCaches(businessId: businessId, unitIDs: [app.unit])
             Haptics.success()
-            Self.auditDetailCache.removeValue(forKey: "\(Net.server)|\(taskId)")
+            Self.auditDetailCache.removeValue(forKey: Self.detailCacheKey(taskId: taskId))
+            DiskSWRCache.shared.remove(namespace: DiskSWRCache.currentNamespace(), key: "schedule_audit|\(taskId)")
+            DispatchStore.invalidateAllCaches(businessId: businessId, unitIDs: [app.unit])
             app.dispatchRevision += 1
             app.show("调度单已同步删除", style: .success)
             if let onDeleted {
@@ -353,12 +362,18 @@ struct ScheduleAuditScreen: View {
 
     private func handleImportedBatch(_ imported: [UploadPhotoDraft]) {
         guard !imported.isEmpty else { return }
-        let deduped = UploadPhotoDraft.deduplicate(incoming: imported, existing: photos)
+        let existingAll = photos + (pendingBatchReview ?? [])
+        let deduped = UploadPhotoDraft.deduplicate(incoming: imported, existing: existingAll)
         if deduped.skipped > 0 {
             app.show("已自动跳过 \(deduped.skipped) 张重复照片")
         }
         guard !deduped.accepted.isEmpty else { return }
-        pendingBatchReview = deduped.accepted
+        if var queued = pendingBatchReview {
+            queued.append(contentsOf: deduped.accepted)
+            pendingBatchReview = queued
+        } else {
+            pendingBatchReview = deduped.accepted
+        }
         if !showCamera && !showLibrary && photoPickerDismissed {
             presentPendingReviewIfReady()
         }
@@ -407,17 +422,9 @@ struct ScheduleAuditScreen: View {
         let currentNode = PlantReadingValue.clean(Net.str(task, "name"))
         let taskCreatedAt = PlantReadingValue.clean(Net.str(task, "createTime"))
         let waitDuration = WorkOrderIssuerInfo.elapsedDurationText(from: taskCreatedAt.isEmpty ? issuerInfo.time : taskCreatedAt)
-        let overdueDays = WorkOrderIssuerInfo.overdueDays(deadlineRaw: end)
         return Section("调度详情") {
             if !currentNode.isEmpty { detailRow("当前节点", currentNode) }
             if !waitDuration.isEmpty { detailRow("待办时长", waitDuration) }
-            if let overdueDays, overdueDays > 0 {
-                HStack {
-                    Text("时效状态")
-                    Spacer()
-                    StatusPill(text: "已超期 \(overdueDays) 天", color: C.dangerRed)
-                }
-            }
             detailRow("调度厂区", companyName.isEmpty ? Net.str(company, "sname") : companyName)
             detailRow("下发人", issuerInfo.person)
             detailRow("下发时间", issuerInfo.time)
@@ -623,17 +630,17 @@ struct ScheduleAuditScreen: View {
                                             .frame(width: 20, height: 20)
                                             .background(Color.black.opacity(0.76), in: Circle())
                                             .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.8))
-                                            .frame(width: 44, height: 44, alignment: .topTrailing)
-                                            .contentShape(Rectangle())
+                                            .frame(width: 28, height: 28, alignment: .center)
+                                            .contentShape(Circle())
                                     }
                                     .buttonStyle(.borderless)
-                                    .offset(x: 6, y: -6)
+                                    .offset(x: 8, y: -8)
                                     .accessibilityLabel("删除第 \(index + 1) 张附件")
                                 }
                             }
-                            .padding(.top, 6)
+                            .padding(.top, 8)
                             .padding(.bottom, 2)
-                            .padding(.trailing, 6)
+                            .padding(.trailing, 8)
                         }
                     }
                 }
@@ -803,6 +810,16 @@ struct ScheduleAuditScreen: View {
 
     @MainActor private static var auditDetailCache: [String: CachedAuditEntry] = [:]
 
+    @MainActor
+    static func clearAuditDetailCache() {
+        auditDetailCache.removeAll()
+    }
+
+    @MainActor
+    private static func detailCacheKey(taskId: String) -> String {
+        "\(Net.server)|\(Net.shared.userid)|\(taskId)"
+    }
+
     private func loadViewRecordsQuietly() async -> Any? {
         guard !businessId.isEmpty else { return nil }
         return try? await Net.shared.getQuery(
@@ -813,7 +830,9 @@ struct ScheduleAuditScreen: View {
     }
 
     private func load(forceRefresh: Bool = false) async {
-        let cacheKey = "\(Net.server)|\(taskId)"
+        let cacheKey = Self.detailCacheKey(taskId: taskId)
+        let ns = DiskSWRCache.currentNamespace()
+        let diskKey = "schedule_audit|\(taskId)"
         if !forceRefresh, let hit = Self.auditDetailCache[cacheKey], Date().timeIntervalSince(hit.savedAt) < 60 {
             task = hit.task
             order = hit.order
@@ -823,6 +842,35 @@ struct ScheduleAuditScreen: View {
             loading = false
             loadError = nil
             return
+        }
+        if !forceRefresh && task.isEmpty {
+            if let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: diskKey, freshTTL: 45, maxStaleTTL: 12 * 3600) {
+                let targetTaskId = taskId
+                let targetBusinessId = businessId
+                let rawData = hit.value
+                let decoded: (task: [String: Any], order: [String: Any], workTasks: [[String: Any]])? = await Task.detached(priority: .userInitiated) {
+                    guard let obj = try? JSONSerialization.jsonObject(with: rawData) else { return nil }
+                    let root = Net.dict(obj)
+                    let metadata = Net.dict(root["task"])
+                    let entity = Net.dict(root["businessEntity"])
+                    guard Net.str(metadata, "id") == targetTaskId, Net.str(entity, "id") == targetBusinessId,
+                          !Net.str(metadata, "taskDefinitionKey").isEmpty else { return nil }
+                    return (metadata, entity, Net.array(root, key: "workTasks"))
+                }.value
+                if let decoded, !Task.isCancelled {
+                    task = decoded.task
+                    order = decoded.order
+                    workTasks = decoded.workTasks
+                    if route.isEmpty { route = routes.first?.id ?? "" }
+                    userDirectory.learn(from: [decoded.order, decoded.task])
+                    Self.auditDetailCache[cacheKey] = CachedAuditEntry(
+                        task: decoded.task, order: decoded.order, workTasks: decoded.workTasks, flow: flow, savedAt: hit.savedAt
+                    )
+                    loading = false
+                    loadError = nil
+                    if hit.isFresh { return }
+                }
+            }
         }
         loading = task.isEmpty
         loadError = nil
@@ -848,7 +896,9 @@ struct ScheduleAuditScreen: View {
             task = metadata
             order = entity
             workTasks = Net.array(result, key: "workTasks")
-            route = routes.first?.id ?? ""
+            if route.isEmpty || !routes.contains(where: { $0.id == route }) {
+                route = routes.first?.id ?? ""
+            }
             userDirectory.learn(from: [entity, metadata])
             Self.auditDetailCache[cacheKey] = CachedAuditEntry(task: metadata, order: entity, workTasks: workTasks, flow: flow, savedAt: Date())
             if Self.auditDetailCache.count > 16,
@@ -856,27 +906,43 @@ struct ScheduleAuditScreen: View {
                oldest != cacheKey {
                 Self.auditDetailCache.removeValue(forKey: oldest)
             }
+            let payloadToSave: [String: Any] = ["task": metadata, "businessEntity": entity, "workTasks": workTasks]
+            Task.detached(priority: .utility) {
+                if JSONSerialization.isValidJSONObject(payloadToSave),
+                   let data = try? JSONSerialization.data(withJSONObject: payloadToSave) {
+                    DiskSWRCache.shared.saveRawData(data, namespace: ns, key: diskKey)
+                }
+            }
             loading = false
 
-            // Only fetch showView.do in background if issuer person/time is still unresolved (ScheduleAuditScreen does not display flow!)
+            // Only fetch showView.do asynchronously in background if issuer person/time is still unresolved
             let mergedData = previewOrder.merging(entity) { p, l in
                 if l is NSNull || (l as? String)?.isEmpty == true { return p }
                 return l
             }
             let currentIssuer = WorkOrderIssuerInfo.resolve(dicts: [mergedData, metadata], userDirectory: userDirectory.namesByID)
             if currentIssuer.person.isEmpty || currentIssuer.time.isEmpty {
-                if let viewRaw = await loadViewRecordsQuietly(), !Task.isCancelled {
-                    let viewResult = Net.dict(Net.dict(viewRaw)["result"])
-                    let decodedFlow = WorkOrderFlowEntry.decode(viewResult)
-                    flow = decodedFlow
-                    Self.auditDetailCache[cacheKey] = CachedAuditEntry(task: metadata, order: entity, workTasks: workTasks, flow: decodedFlow, savedAt: Date())
-                    let viewRecords = Net.array(viewResult, key: "businessUnitRecords")
-                    userDirectory.learn(from: [Net.dict(viewResult["businessEntity"])] + viewRecords)
+                let capturedWorkTasks = workTasks
+                Task {
+                    if let viewRaw = await loadViewRecordsQuietly(), !Task.isCancelled {
+                        let viewResult = Net.dict(Net.dict(viewRaw)["result"])
+                        let decodedFlow = WorkOrderFlowEntry.decode(viewResult)
+                        flow = decodedFlow
+                        Self.auditDetailCache[cacheKey] = CachedAuditEntry(
+                            task: metadata, order: entity, workTasks: capturedWorkTasks, flow: decodedFlow, savedAt: Date()
+                        )
+                        let viewRecords = Net.array(viewResult, key: "businessUnitRecords")
+                        userDirectory.learn(from: [Net.dict(viewResult["businessEntity"])] + viewRecords)
+                    }
                 }
             }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) {
-                loadError = error.localizedDescription
+                if task.isEmpty {
+                    loadError = error.localizedDescription
+                } else {
+                    submitError = error.localizedDescription
+                }
             }
         }
     }
@@ -1042,7 +1108,9 @@ struct ScheduleAuditScreen: View {
                 throw APIError.message(Net.message(response))
             }
             Haptics.success()
-            Self.auditDetailCache.removeValue(forKey: "\(Net.server)|\(taskId)")
+            Self.auditDetailCache.removeValue(forKey: Self.detailCacheKey(taskId: taskId))
+            DiskSWRCache.shared.remove(namespace: DiskSWRCache.currentNamespace(), key: "schedule_audit|\(taskId)")
+            DispatchStore.invalidateAllCaches(businessId: businessId, unitIDs: [app.unit])
             app.dispatchRevision += 1
             app.show("调度审核已提交")
             onSubmitted()

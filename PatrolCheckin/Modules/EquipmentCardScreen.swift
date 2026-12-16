@@ -42,6 +42,19 @@ struct EquipmentCardScreen: View {
     @State private var selectedRecord: IdentifiableRecord?
     @State private var selectedPoint: IdentifiablePoint?
 
+    @MainActor
+    private static var detailMemoryCache: [String: (detail: [String: Any], savedAt: Date)] = [:]
+
+    @MainActor
+    static func clearCache() {
+        detailMemoryCache.removeAll()
+    }
+
+    @MainActor
+    private static func detailMemKey(equipmentId: String) -> String {
+        "\(Net.server)|\(Net.shared.userid)|\(equipmentId)"
+    }
+
     private struct IdentifiableRecord: Identifiable {
         let id: String
         let record: [String: Any]
@@ -195,8 +208,9 @@ struct EquipmentCardScreen: View {
                 lastLoadedKey = key
             }
         }
-        .task(id: "\(equipmentId)|\(tab)") {
+        .task(id: "\(equipmentId)|\(tab)|\(hasLoadedDetail)") {
             guard tab == 1, !hasLoadedRecords, !loadingRecords else { return }
+            if app.isAggregateUnit && reportTargetUnitId.isEmpty && !hasLoadedDetail { return }
             await loadRecords()
         }
     }
@@ -724,7 +738,7 @@ struct EquipmentCardScreen: View {
 
             if activeList.isEmpty {
                 listStatus(
-                    loading: loadingRecords && !hasLoadedRecords,
+                    loading: loadingRecords,
                     error: activeError,
                     empty: recordKind == 0 ? "暂无维修记录" : "暂无保养记录",
                     onRetry: activeError != nil ? { Task { await loadRecords() } } : nil
@@ -1001,22 +1015,21 @@ struct EquipmentCardScreen: View {
     private func reload(includeRecords: Bool? = nil, forceRefresh: Bool = false) async {
         let shouldLoadRecords = includeRecords ?? (tab == 1 || hasLoadedRecords)
         if app.isAggregateUnit && reportTargetUnitId.isEmpty {
-            // 汇总层级尚未拿到归属厂区时，先完成设备详情解析出真实 unitId，再并发拉备件与维保记录，避免回退查询误传汇总 unitId
+            // selectEquipmentById.do 仅需 equipmentId，可立即与设备详情并发；仅维保记录等待详情解析出真实 unitId
             async let users: Void = userDirectory.ensureLoaded()
+            async let spareParts: Void = loadParts(forceRefresh: forceRefresh)
             await loadDetail(forceRefresh: forceRefresh)
             guard !Task.isCancelled else { return }
             if shouldLoadRecords {
-                async let repair: Void = loadRecords()
-                async let spareParts: Void = loadParts(forceRefresh: forceRefresh)
+                async let repair: Void = loadRecords(forceRefresh: forceRefresh)
                 _ = await (repair, spareParts, users)
             } else {
-                async let spareParts: Void = loadParts(forceRefresh: forceRefresh)
                 _ = await (spareParts, users)
             }
         } else {
             if shouldLoadRecords {
                 async let card: Void = loadDetail(forceRefresh: forceRefresh)
-                async let repair: Void = loadRecords()
+                async let repair: Void = loadRecords(forceRefresh: forceRefresh)
                 async let spareParts: Void = loadParts(forceRefresh: forceRefresh)
                 async let users: Void = userDirectory.ensureLoaded()
                 _ = await (card, repair, spareParts, users)
@@ -1041,26 +1054,37 @@ struct EquipmentCardScreen: View {
         let reqID = UUID()
         detailRequestID = reqID
         var quiet = false
+        let memKey = Self.detailMemKey(equipmentId: equipmentId)
         let diskKey = "eq_detail_v1|\(equipmentId)"
-        if !forceRefresh && detail.isEmpty,
-           let cached = await DiskSWRCache.shared.loadRawData(
+        if !forceRefresh && detail.isEmpty {
+            if let mem = Self.detailMemoryCache[memKey], !mem.detail.isEmpty {
+                detail = mem.detail
+                hasLoadedDetail = true
+                loadingDetail = false
+                detailError = nil
+                if Date().timeIntervalSince(mem.savedAt) <= 120 { return }
+                quiet = true
+            } else if let cached = await DiskSWRCache.shared.loadRawData(
                 namespace: DiskSWRCache.currentNamespace(),
                 key: diskKey,
                 freshTTL: 120,
                 maxStaleTTL: 24 * 3600
-           ) {
-            let parsed = await Task.detached(priority: .userInitiated) {
-                (try? JSONSerialization.jsonObject(with: cached.value)) as? [String: Any]
-            }.value
-            if let parsed, !parsed.isEmpty, detailRequestID == reqID {
-                detail = parsed
-                hasLoadedDetail = true
-                loadingDetail = false
-                detailError = nil
-                if cached.isFresh { return }
-                quiet = true
+            ) {
+                let parsed = await Task.detached(priority: .userInitiated) {
+                    (try? JSONSerialization.jsonObject(with: cached.value)) as? [String: Any]
+                }.value
+                if let parsed, !parsed.isEmpty, detailRequestID == reqID {
+                    detail = parsed
+                    hasLoadedDetail = true
+                    loadingDetail = false
+                    detailError = nil
+                    Self.detailMemoryCache[memKey] = (parsed, cached.savedAt)
+                    if cached.isFresh { return }
+                    quiet = true
+                }
             }
         }
+        guard !Task.isCancelled, detailRequestID == reqID else { return }
         if !quiet {
             loadingDetail = true
             detailError = nil
@@ -1081,9 +1105,18 @@ struct EquipmentCardScreen: View {
                     || returnedId.isEmpty && !value(row, "equipmentname").isEmpty {
                     detail = row
                     hasLoadedDetail = true
-                    if JSONSerialization.isValidJSONObject(row),
-                       let data = try? JSONSerialization.data(withJSONObject: row) {
-                        DiskSWRCache.shared.saveRawData(data, namespace: DiskSWRCache.currentNamespace(), key: diskKey)
+                    Self.detailMemoryCache[memKey] = (row, Date())
+                    if Self.detailMemoryCache.count > 24,
+                       let oldest = Self.detailMemoryCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key,
+                       oldest != memKey {
+                        Self.detailMemoryCache.removeValue(forKey: oldest)
+                    }
+                    let ns = DiskSWRCache.currentNamespace()
+                    Task.detached(priority: .utility) {
+                        if JSONSerialization.isValidJSONObject(row),
+                           let data = try? JSONSerialization.data(withJSONObject: row) {
+                            DiskSWRCache.shared.saveRawData(data, namespace: ns, key: diskKey)
+                        }
                     }
                     return
                 }
@@ -1127,7 +1160,8 @@ struct EquipmentCardScreen: View {
         ) {
             let root = Net.dict(raw)
             let res = Net.dict(root["result"])
-            if let parsed = Net.objectRows(res["equipmentPartsList"] ?? root["rows"] ?? res["rows"] ?? root["result"]) {
+            let candidates: [Any?] = [res["equipmentPartsList"], root["rows"], res["rows"], root["result"]]
+            if let parsed = candidates.lazy.compactMap({ Net.objectRows($0) }).first {
                 rows = parsed
                 succeeded = true
             }
@@ -1143,7 +1177,8 @@ struct EquipmentCardScreen: View {
             ) {
                 let root = Net.dict(listRaw)
                 let res = Net.dict(root["result"])
-                if let parsed = Net.objectRows(root["rows"] ?? res["rows"] ?? root["result"] ?? listRaw) {
+                let candidates: [Any?] = [root["rows"], res["rows"], root["result"], listRaw]
+                if let parsed = candidates.lazy.compactMap({ Net.objectRows($0) }).first {
                     rows = parsed
                     succeeded = true
                 }
@@ -1179,7 +1214,7 @@ struct EquipmentCardScreen: View {
         DiskSWRCache.shared.save(builtParts, namespace: ns, key: cardCacheKey)
     }
 
-    private func loadRecords() async {
+    private func loadRecords(forceRefresh: Bool = false) async {
         guard !equipmentId.isEmpty else {
             loadingRecords = false
             hasLoadedRecords = true
@@ -1187,7 +1222,31 @@ struct EquipmentCardScreen: View {
         }
         let reqID = UUID()
         recordsRequestID = reqID
-        loadingRecords = true
+        let ns = DiskSWRCache.currentNamespace()
+        let diskKey = "eq_records_v1|\(equipmentId)"
+        var hydratedQuiet = false
+        if !forceRefresh && !hasLoadedRecords && records.isEmpty && maintainRecords.isEmpty,
+           let cached = await DiskSWRCache.shared.loadRawData(namespace: ns, key: diskKey, freshTTL: 45, maxStaleTTL: 24 * 3600) {
+            let parsed: (repair: [[String: Any]], maintain: [[String: Any]])? = await Task.detached(priority: .userInitiated) {
+                guard let dict = (try? JSONSerialization.jsonObject(with: cached.value)) as? [String: Any] else { return nil }
+                let rep = Net.objectRows(dict["repair"]) ?? []
+                let mnt = Net.objectRows(dict["maintain"]) ?? []
+                return (rep, mnt)
+            }.value
+            if let parsed, recordsRequestID == reqID {
+                records = parsed.repair
+                maintainRecords = parsed.maintain
+                hasLoadedRecords = true
+                loadingRecords = false
+                userDirectory.learn(from: parsed.repair + parsed.maintain)
+                if cached.isFresh { return }
+                hydratedQuiet = true
+            }
+        }
+        guard !Task.isCancelled, recordsRequestID == reqID else { return }
+        if !hydratedQuiet {
+            loadingRecords = true
+        }
         repairError = nil
         maintainError = nil
         defer { if recordsRequestID == reqID { loadingRecords = false } }
@@ -1220,22 +1279,20 @@ struct EquipmentCardScreen: View {
         let (rRes, mRes) = await (repairResult, maintainResult)
         guard !Task.isCancelled, recordsRequestID == reqID else { return }
 
+        var repairOK = false
         switch rRes {
         case .success(let rRaw):
             let root = Net.dict(rRaw)
             let result = Net.dict(root["result"])
-            if let rows = root["rows"] ?? result["rows"] {
-                if rows is NSNull {
-                    records = []
-                } else {
-                    let parsed = Net.array(rows)
-                    records = parsed
-                    userDirectory.learn(from: parsed)
-                }
-            } else if !Net.isOK(rRaw) {
-                repairError = Net.message(rRaw, fallback: "维修记录加载失败，可点击重试")
-            } else {
+            if let parsed = Net.objectRows(root["rows"]) ?? Net.objectRows(result["rows"]) {
+                records = parsed
+                userDirectory.learn(from: parsed)
+                repairOK = true
+            } else if root["rows"] is NSNull || result["rows"] is NSNull || Net.isOK(rRaw) {
                 records = []
+                repairOK = true
+            } else {
+                repairError = Net.message(rRaw, fallback: "维修记录加载失败，可点击重试")
             }
         case .failure(let error):
             if !(error is CancellationError) {
@@ -1243,22 +1300,20 @@ struct EquipmentCardScreen: View {
             }
         }
 
+        var maintainOK = false
         switch mRes {
         case .success(let mRaw):
             let root = Net.dict(mRaw)
             let result = Net.dict(root["result"])
-            if let rows = root["rows"] ?? result["rows"] {
-                if rows is NSNull {
-                    maintainRecords = []
-                } else {
-                    let parsed = Net.array(rows)
-                    maintainRecords = parsed
-                    userDirectory.learn(from: parsed)
-                }
-            } else if !Net.isOK(mRaw) {
-                maintainError = Net.message(mRaw, fallback: "保养记录加载失败，可点击重试")
-            } else {
+            if let parsed = Net.objectRows(root["rows"]) ?? Net.objectRows(result["rows"]) {
+                maintainRecords = parsed
+                userDirectory.learn(from: parsed)
+                maintainOK = true
+            } else if root["rows"] is NSNull || result["rows"] is NSNull || Net.isOK(mRaw) {
                 maintainRecords = []
+                maintainOK = true
+            } else {
+                maintainError = Net.message(mRaw, fallback: "保养记录加载失败，可点击重试")
             }
         case .failure(let error):
             if !(error is CancellationError) {
@@ -1266,5 +1321,14 @@ struct EquipmentCardScreen: View {
             }
         }
         hasLoadedRecords = true
+        if repairOK && maintainOK {
+            let payload: [String: Any] = ["repair": records, "maintain": maintainRecords]
+            Task.detached(priority: .utility) {
+                if JSONSerialization.isValidJSONObject(payload),
+                   let data = try? JSONSerialization.data(withJSONObject: payload) {
+                    DiskSWRCache.shared.saveRawData(data, namespace: ns, key: diskKey)
+                }
+            }
+        }
     }
 }

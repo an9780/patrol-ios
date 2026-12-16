@@ -484,7 +484,22 @@ enum KnowledgeOfflineCache {
 
     static func saveDetail(_ detail: CachedDocDetail, forDocId docId: String, defaults: UserDefaults = .standard) {
         guard !docId.isEmpty, let data = try? JSONEncoder().encode(detail) else { return }
+        let prevDetail = loadDetail(forDocId: docId, defaults: defaults)
         defaults.set(data, forKey: detailKey(docId: docId))
+        if defaults === UserDefaults.standard && isFavorite(docId: docId, defaults: defaults) {
+            let oldKeys = Set((prevDetail?.attachments ?? []).map {
+                RemoteAttachmentItem(source: .knowledge(path: $0.path), filename: $0.name).cacheKey
+            })
+            let newKeys = Set(detail.attachments.map {
+                RemoteAttachmentItem(source: .knowledge(path: $0.path), filename: $0.name).cacheKey
+            })
+            for added in newKeys.subtracting(oldKeys) {
+                AttachmentMediaCache.shared.pinKey(added)
+            }
+            for removed in oldKeys.subtracting(newKeys) {
+                AttachmentMediaCache.shared.unpinKey(removed)
+            }
+        }
         var order = defaults.stringArray(forKey: detailIndexKey()) ?? []
         order.removeAll { $0 == docId }
         order.append(docId)
@@ -608,20 +623,58 @@ enum KnowledgeOfflineCache {
         return nowFavorite
     }
 
-    static func clear(forServer server: String, userID: String, defaults: UserDefaults = .standard) {
+    static func clear(forServer server: String, userID: String, preserveFavorites: Bool = false, defaults: UserDefaults = .standard) {
         let uid = PlantReadingValue.clean(userID)
         let ns = "\(server)|\(uid)"
-        if defaults === UserDefaults.standard && cachedFavoritesNamespace == ns {
-            clearMemory()
+        if defaults === UserDefaults.standard {
+            if cachedFavoritesNamespace == ns && !preserveFavorites {
+                cachedFavoritesNamespace = nil
+                cachedFavoritesList = nil
+                cachedFavoriteIDSet = nil
+            }
+            treeFetchedAtByNS.removeValue(forKey: ns)
+            for k in Array(docsFetchedAtByKey.keys) where k.hasPrefix("\(ns)|") {
+                docsFetchedAtByKey.removeValue(forKey: k)
+            }
         }
-        let prefixes = [
+        let favKey = "com.patrol.checkin.kb.favorites.v1.\(ns)"
+        let detailIndex = "com.patrol.checkin.kb.detailIndex.v1.\(ns)"
+        var preservedFavIDs = Set<String>()
+        var preservedDetailKeys = Set<String>()
+        if preserveFavorites,
+           let favData = defaults.data(forKey: favKey),
+           let favDocs = try? JSONDecoder().decode([CachedDoc].self, from: favData) {
+            preservedFavIDs = Set(favDocs.map(\.id).filter { !$0.isEmpty })
+            for fid in preservedFavIDs {
+                preservedDetailKeys.insert("com.patrol.checkin.kb.detail.v1.\(ns).\(fid)")
+            }
+        }
+        var prefixes = [
             "com.patrol.checkin.kb.tree.v1.\(ns)",
             "com.patrol.checkin.kb.docs.v1.\(ns).",
-            "com.patrol.checkin.kb.detail.v1.\(ns).",
-            "com.patrol.checkin.kb.detailIndex.v1.\(ns)",
-            "com.patrol.checkin.kb.favorites.v1.\(ns)"
+            "com.patrol.checkin.kb.detail.v1.\(ns)."
         ]
+        if !preserveFavorites {
+            prefixes.append(detailIndex)
+            prefixes.append(favKey)
+        }
         for key in defaults.dictionaryRepresentation().keys {
+            if preserveFavorites && key == detailIndex {
+                if preservedFavIDs.isEmpty {
+                    defaults.removeObject(forKey: key)
+                } else if let existing = defaults.stringArray(forKey: key) {
+                    let kept = existing.filter { preservedFavIDs.contains($0) }
+                    if kept.isEmpty {
+                        defaults.removeObject(forKey: key)
+                    } else {
+                        defaults.set(kept, forKey: key)
+                    }
+                }
+                continue
+            }
+            if preserveFavorites && preservedDetailKeys.contains(key) {
+                continue
+            }
             if prefixes.contains(where: { key == $0 || key.hasPrefix($0) }) {
                 defaults.removeObject(forKey: key)
             }
@@ -986,26 +1039,41 @@ struct KnowledgeDocScreen: View {
                     WorkOrderSkeletonList(count: 4)
                 } else if displayed.isEmpty {
                     VStack(spacing: 10) {
-                        EmptyHint(
-                            text: error ?? (appliedQuery.isEmpty ? "该分类下暂无文档" : "未找到包含「\(appliedQuery)」的文档")
-                        )
-                        if error != nil {
-                            Button("重试") { Task { await load() } }
+                        if favoritesOnly {
+                            EmptyHint(
+                                text: appliedQuery.isEmpty ? "暂无离线收藏文档，点击右侧星标可离线收藏" : "未找到包含「\(appliedQuery)」的收藏文档",
+                                systemImage: appliedQuery.isEmpty ? "star" : "magnifyingglass"
+                            )
+                            if !appliedQuery.isEmpty {
+                                Button("清除搜索") {
+                                    query = ""
+                                    appliedQuery = ""
+                                }
                                 .buttonStyle(.bordered)
                                 .tint(C.barAccent)
-                        } else if !appliedQuery.isEmpty {
-                            Button("清除搜索") {
-                                query = ""
-                                appliedQuery = ""
-                                Task { await load() }
                             }
-                            .buttonStyle(.bordered)
-                            .tint(C.barAccent)
+                        } else {
+                            EmptyHint(
+                                text: error ?? (appliedQuery.isEmpty ? "该分类下暂无文档" : "未找到包含「\(appliedQuery)」的文档")
+                            )
+                            if error != nil {
+                                Button("重试") { Task { await load() } }
+                                    .buttonStyle(.bordered)
+                                    .tint(C.barAccent)
+                            } else if !appliedQuery.isEmpty {
+                                Button("清除搜索") {
+                                    query = ""
+                                    appliedQuery = ""
+                                    Task { await load() }
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(C.barAccent)
+                            }
                         }
                     }
                 } else {
                     LazyVStack(spacing: 10) {
-                        if let error {
+                        if let error, !favoritesOnly, !lastFailedWasNextPage {
                             HStack(spacing: 8) {
                                 Text(showingOfflineCache ? "离线模式：正在展示上次缓存的文档（已下载附件可直接查看）" : error)
                                     .font(.footnote)
@@ -1131,7 +1199,7 @@ struct KnowledgeDocScreen: View {
                                 }
                             }
                         }
-                        if !showingOfflineCache {
+                        if !showingOfflineCache && !favoritesOnly {
                             ListPaginationFooter(
                                 loadingMore: loadingMore,
                                 hasMore: hasMore,
@@ -1325,8 +1393,18 @@ struct EquipmentSearchScreen: View {
     @State private var lastFailedWasNextPage = false
     @State private var updatedAt: Date?
     @State private var lastLoadedKey = ""
+    @State private var isScreenVisible = false
+    @State private var pendingForegroundReload = false
     @State private var searchRequestID = UUID()
     @State private var selectedEquipment: IdentifiableEquipmentRow?
+
+    @MainActor
+    private static var defaultPage1MemoryCache: [String: (rows: [[String: Any]], total: Int, savedAt: Date)] = [:]
+
+    @MainActor
+    private static func page1MemKey(diskKey: String) -> String {
+        "\(DiskSWRCache.currentNamespace())|\(diskKey)"
+    }
 
     private let pageSize = 20
 
@@ -1356,11 +1434,7 @@ struct EquipmentSearchScreen: View {
                 text: $keyword,
                 onBack: { dismiss() },
                 onSubmit: { Task { await search() } },
-                onClear: {
-                    if !activeKeyword.isEmpty {
-                        Task { await search() }
-                    }
-                }
+                onClear: {}
             )
             if !sectionName.isEmpty {
                 Label(sectionName, systemImage: "mappin")
@@ -1430,7 +1504,7 @@ struct EquipmentSearchScreen: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
 
-            let showInitialLoading = loading && updatedAt == nil && rows.isEmpty
+            let showInitialLoading = (loading || (updatedAt == nil && error == nil)) && rows.isEmpty
             PullRefreshScrollView(updatedAt: updatedAt,
                                   centerShortContent: !showInitialLoading && rows.isEmpty,
                                   refresh: {
@@ -1524,7 +1598,7 @@ struct EquipmentSearchScreen: View {
                         ListPaginationFooter(
                             loadingMore: loadingMore,
                             hasMore: hasMore,
-                            error: error,
+                            error: lastFailedWasNextPage ? error : nil,
                             count: items.count,
                             itemUnit: "台设备",
                             onLoadMore: {
@@ -1551,8 +1625,40 @@ struct EquipmentSearchScreen: View {
             EquipmentCardScreen(equipment: item.data)
                 .environmentObject(app)
         }
-        .task(id: [effectiveUnit, String(app.foregroundRefresh)]) {
-            let key = "\(effectiveUnit)|\(app.foregroundRefresh)"
+        .onAppear {
+            isScreenVisible = true
+            if rows.isEmpty && updatedAt == nil && keyword.isEmpty && equipmentClass.isEmpty {
+                let dKey = "eq_search_p1_v1|\(effectiveUnit)|\(sectionId)"
+                if let mem = Self.defaultPage1MemoryCache[Self.page1MemKey(diskKey: dKey)] {
+                    rows = mem.rows
+                    indexedRows = rebuildIndexedRows(from: mem.rows)
+                    page = mem.rows.isEmpty ? 0 : 1
+                    activeKeyword = ""
+                    activeClass = ""
+                    activeUnit = effectiveUnit
+                    totalCount = mem.total > 0 ? mem.total : mem.rows.count
+                    hasMore = !mem.rows.isEmpty && (mem.total > 0 ? pageSize < mem.total : mem.rows.count == pageSize)
+                    updatedAt = mem.savedAt
+                    loading = false
+                }
+            }
+            if pendingForegroundReload {
+                pendingForegroundReload = false
+                Task { await search(quiet: !rows.isEmpty) }
+            }
+        }
+        .onDisappear {
+            isScreenVisible = false
+        }
+        .onChange(of: app.foregroundRefresh) { _ in
+            if isScreenVisible {
+                Task { await search(quiet: !rows.isEmpty) }
+            } else {
+                pendingForegroundReload = true
+            }
+        }
+        .task(id: effectiveUnit) {
+            let key = effectiveUnit
             if updatedAt != nil && error == nil && lastLoadedKey == key { return }
             let isQuiet = updatedAt != nil && activeUnit == effectiveUnit
             async let list: Void = search(quiet: isQuiet)
@@ -1673,6 +1779,7 @@ struct EquipmentSearchScreen: View {
     @MainActor
     static func clearClassCache() {
         cachedClassesEntry = nil
+        defaultPage1MemoryCache.removeAll()
     }
 
     private func loadClasses() async {
@@ -1714,6 +1821,12 @@ struct EquipmentSearchScreen: View {
         if nextPage && loading { return }
         let reqID = UUID()
         searchRequestID = reqID
+        defer {
+            if searchRequestID == reqID {
+                loading = false
+                loadingMore = false
+            }
+        }
         let targetUnit = effectiveUnit
         let targetClass = equipmentClass
         let requestedNextPage = nextPage && targetUnit == activeUnit && targetClass == activeClass
@@ -1725,36 +1838,58 @@ struct EquipmentSearchScreen: View {
             : nil
         var effectiveQuiet = quiet
         if let diskKey = defaultDiskKey, (rows.isEmpty || filterChanged) {
-            if let hit = await DiskSWRCache.shared.loadRawData(
-                namespace: DiskSWRCache.currentNamespace(),
-                key: diskKey,
-                freshTTL: 60,
-                maxStaleTTL: 24 * 3600
-            ) {
-                let decoded: (rows: [[String: Any]], total: Int)? = await Task.detached(priority: .userInitiated) {
-                    guard let obj = try? JSONSerialization.jsonObject(with: hit.value) as? [String: Any],
-                          let list = Net.objectRows(obj["rows"]) else { return nil }
-                    return (list, Net.int(obj, "total"))
-                }.value
-                if let decoded, searchRequestID == reqID {
-                    rows = decoded.rows
-                    indexedRows = rebuildIndexedRows(from: decoded.rows)
-                    page = 1
-                    activeKeyword = ""
-                    activeClass = ""
-                    activeUnit = targetUnit
-                    totalCount = decoded.total > 0 ? decoded.total : decoded.rows.count
-                    hasMore = !decoded.rows.isEmpty && (decoded.total > 0 ? pageSize < decoded.total : decoded.rows.count == pageSize)
-                    updatedAt = hit.savedAt
-                    error = nil
-                    effectiveQuiet = true
-                    if hit.isFresh && !quiet {
-                        loading = false
-                        return
+            let mKey = Self.page1MemKey(diskKey: diskKey)
+            if let mem = Self.defaultPage1MemoryCache[mKey] {
+                rows = mem.rows
+                indexedRows = rebuildIndexedRows(from: mem.rows)
+                page = mem.rows.isEmpty ? 0 : 1
+                activeKeyword = ""
+                activeClass = ""
+                activeUnit = targetUnit
+                totalCount = mem.total > 0 ? mem.total : mem.rows.count
+                hasMore = !mem.rows.isEmpty && (mem.total > 0 ? pageSize < mem.total : mem.rows.count == pageSize)
+                updatedAt = mem.savedAt
+                error = nil
+                effectiveQuiet = true
+                if Date().timeIntervalSince(mem.savedAt) <= 60 && !quiet {
+                    loading = false
+                    return
+                }
+            } else {
+                if rows.isEmpty { loading = true }
+                if let hit = await DiskSWRCache.shared.loadRawData(
+                    namespace: DiskSWRCache.currentNamespace(),
+                    key: diskKey,
+                    freshTTL: 60,
+                    maxStaleTTL: 24 * 3600
+                ) {
+                    let decoded: (rows: [[String: Any]], total: Int)? = await Task.detached(priority: .userInitiated) {
+                        guard let obj = try? JSONSerialization.jsonObject(with: hit.value) as? [String: Any],
+                              let list = Net.objectRows(obj["rows"]) else { return nil }
+                        return (list, Net.int(obj, "total"))
+                    }.value
+                    if let decoded, searchRequestID == reqID {
+                        rows = decoded.rows
+                        indexedRows = rebuildIndexedRows(from: decoded.rows)
+                        page = 1
+                        activeKeyword = ""
+                        activeClass = ""
+                        activeUnit = targetUnit
+                        totalCount = decoded.total > 0 ? decoded.total : decoded.rows.count
+                        hasMore = !decoded.rows.isEmpty && (decoded.total > 0 ? pageSize < decoded.total : decoded.rows.count == pageSize)
+                        updatedAt = hit.savedAt
+                        error = nil
+                        effectiveQuiet = true
+                        Self.defaultPage1MemoryCache[mKey] = (decoded.rows, decoded.total, hit.savedAt)
+                        if hit.isFresh && !quiet {
+                            loading = false
+                            return
+                        }
                     }
                 }
             }
         }
+        guard !Task.isCancelled, searchRequestID == reqID else { return }
         if !requestedNextPage && (!effectiveQuiet || (filterChanged && rows.isEmpty)) {
             rows = []
             indexedRows = []
@@ -1766,12 +1901,6 @@ struct EquipmentSearchScreen: View {
         loadingMore = requestedNextPage
         error = nil
         lastFailedWasNextPage = false
-        defer {
-            if searchRequestID == reqID {
-                loading = false
-                loadingMore = false
-            }
-        }
         do {
             let raw = try await Net.shared.query(
                 "SIPAIIS_Equipment/equipment/getList.do",
@@ -1806,10 +1935,20 @@ struct EquipmentSearchScreen: View {
             totalCount = total > 0 ? total : current.count
             hasMore = !received.isEmpty && (total > 0 ? page * pageSize < total : received.count == pageSize)
             if let diskKey = defaultDiskKey {
+                let mKey = Self.page1MemKey(diskKey: diskKey)
+                Self.defaultPage1MemoryCache[mKey] = (current, totalCount, updatedAt ?? Date())
+                if Self.defaultPage1MemoryCache.count > 12,
+                   let oldest = Self.defaultPage1MemoryCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key,
+                   oldest != mKey {
+                    Self.defaultPage1MemoryCache.removeValue(forKey: oldest)
+                }
+                let ns = DiskSWRCache.currentNamespace()
                 let payload: [String: Any] = ["rows": current, "total": totalCount]
-                if JSONSerialization.isValidJSONObject(payload),
-                   let data = try? JSONSerialization.data(withJSONObject: payload) {
-                    DiskSWRCache.shared.saveRawData(data, namespace: DiskSWRCache.currentNamespace(), key: diskKey)
+                Task.detached(priority: .utility) {
+                    if JSONSerialization.isValidJSONObject(payload),
+                       let data = try? JSONSerialization.data(withJSONObject: payload) {
+                        DiskSWRCache.shared.saveRawData(data, namespace: ns, key: diskKey)
+                    }
                 }
             }
         } catch {

@@ -267,6 +267,7 @@ final class AppState: ObservableObject {
     }
 
     func pushRootView<V: View>(@ViewBuilder _ content: @escaping () -> V) {
+        guard tabRouter.rootDestination == nil else { return }
         tabRouter.rootDestination = .custom(id: UUID(), build: { AnyView(content()) })
     }
 
@@ -298,6 +299,14 @@ final class AppState: ObservableObject {
     var showsRunOverview: Bool { currentOrgUnit?.showsRunOverview == true }
     var isGroupCompanyUnit: Bool { currentOrgUnit?.isGroupCompany == true }
     var hasMultipleUnits: Bool { orgUnits.count > 1 }
+    /// 是否具备多厂区领导查看权限（管辖多个厂区或当前位于公司/片区/集团汇总层级）
+    var isMultiPlantLeader: Bool {
+        let leafFromPlants = Set(plants.map(\.id).filter { !$0.isEmpty })
+        if leafFromPlants.count > 1 { return true }
+        let leafFromTree = Set(orgUnits.filter(\.isPlant).map(\.id).filter { !$0.isEmpty })
+        if leafFromTree.count > 1 { return true }
+        return isAggregateUnit
+    }
     var topAggregateUnit: OrgUnit? { orgUnits.first(where: \.isAggregate) }
     @Published var user: String
     var currentUserName: String { caption.isEmpty ? user : caption }
@@ -347,6 +356,9 @@ final class AppState: ObservableObject {
                 orgUnits = cachedUnits
                 let leaf = cachedUnits.filter(\.isPlant).map { FormOption(id: $0.id, name: $0.name) }
                 plants = leaf.isEmpty ? cachedUnits.map { FormOption(id: $0.id, name: $0.name) } : leaf
+                if unit.isEmpty || !cachedUnits.contains(where: { $0.id == unit }) {
+                    unit = OrgUnit.defaultUnit(in: cachedUnits, bizid: saved.bizid)
+                }
                 hasFreshPlantsInSession = Self.isCachedOrgUnitsFresh(userid: saved.userid)
             }
             attemptedAutoLogin = true
@@ -360,13 +372,25 @@ final class AppState: ObservableObject {
     }
 
     func syncAuthorizedAnomalyPlants() {
+        let uid = Net.shared.userid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !uid.isEmpty else { return }
         var ids = Set<String>()
-        for u in orgUnits where !u.id.isEmpty { ids.insert(u.id) }
+        // 严格收集当前账号可管辖的实体厂区 ID：普通单厂账号仅纳入本厂 1 个 ID，高权限领导账号纳入所辖全部厂区 ID
+        for u in orgUnits where u.isPlant && !u.id.isEmpty { ids.insert(u.id) }
         for p in plants where !p.id.isEmpty { ids.insert(p.id) }
-        if !unit.isEmpty { ids.insert(unit) }
-        if !ids.isEmpty {
-            DataAnomalyStore.shared.updateAuthorizedPlants(ids)
+        if !unit.isEmpty {
+            let unitNode = orgUnits.first(where: { $0.id == unit })
+            if ids.isEmpty || unitNode?.isPlant == true {
+                ids.insert(unit)
+            }
         }
+        guard !ids.isEmpty else { return }
+        DataAnomalyStore.shared.bindAccountSession(
+            server: Net.server,
+            userID: uid,
+            authorizedPlantIDs: ids,
+            isMultiPlantLeader: isMultiPlantLeader
+        )
     }
 
     private func resetSession(sendServerLogout: Bool, expiredMessage: String?) {
@@ -420,9 +444,15 @@ final class AppState: ObservableObject {
         UserPickerScreen.clearCache()
         PointHistoryScreen.clearCompareOptionsCache()
         EquipmentSearchScreen.clearClassCache()
+        EquipmentCardScreen.clearCache()
         PipelineMapScreen.clearCache()
         KnowledgeOfflineCache.clearMemory()
         MaintainStore.clearCache()
+        FaultAuditDetailCache.shared.clear()
+        WorkOrderAttachmentListCache.shared.clear()
+        MaintainDetailCache.shared.clear()
+        ScheduleAuditScreen.clearAuditDetailCache()
+        AlarmStore.clearMemoryCache()
         DataAnomalyStore.shared.resetSessionTransientState()
         PatrolAlarmLiveActivityManager.shared.endAllImmediately()
         if sendServerLogout {
@@ -431,14 +461,23 @@ final class AppState: ObservableObject {
             Task.detached(priority: .utility) {
                 let defaults = UserDefaults.standard
                 let allKeys = Array(defaults.dictionaryRepresentation().keys)
-                let kbPrefix = "com.patrol.checkin.kb."
+                // 精准清理知识库列表/详情缓存，严禁误删用户主动收藏的 kb.favorites.v1 列表
+                let kbCachePrefixes = [
+                    "com.patrol.checkin.kb.tree.v1.",
+                    "com.patrol.checkin.kb.docs.v1.",
+                    "com.patrol.checkin.kb.detail.v1.",
+                    "com.patrol.checkin.kb.detailIndex.v1."
+                ]
+                let userDirPrefix = "com.patrol.checkin.userDirectory.v1."
                 let homePrefixes = [
                     "com.patrol.checkin.homeSummary.",
                     "com.patrol.checkin.homeReadings.",
                     "com.patrol.checkin.aggregateOverview."
                 ]
                 for key in allKeys {
-                    if key.hasPrefix(kbPrefix) && key.contains("\(server)|\(uid)") {
+                    if kbCachePrefixes.contains(where: { key.hasPrefix($0) }) && key.contains("\(server)|\(uid)") {
+                        defaults.removeObject(forKey: key)
+                    } else if key.hasPrefix(userDirPrefix) && key.contains(server) {
                         defaults.removeObject(forKey: key)
                     } else if !uid.isEmpty && homePrefixes.contains(where: { key.hasPrefix($0) }) && key.contains(uid) {
                         defaults.removeObject(forKey: key)
@@ -565,6 +604,7 @@ final class AppState: ObservableObject {
         sessionExpiredMessage = nil
         setAutoLogin(false)
         let saved = await RememberedLogin.passwordAsync(for: account) ?? ""
+        guard user == account else { return "" }
         let hasSaved = !saved.isEmpty
         rememberPassword = hasSaved
         UserDefaults.standard.set(hasSaved, forKey: "rememberPassword")
@@ -619,7 +659,9 @@ final class AppState: ObservableObject {
         plantError = nil
         do {
             let r = try await Net.shared.login(user: account, password: password)
+            DataAnomalyStore.shared.resetSessionTransientState()
             UserDirectoryCache.shared.resetForNewSession()
+            DispatchStore.clearDetailCache()
             SCADALimitStore.shared.resetForNewSession()
             AlarmHiddenStore.shared.syncNamespaceIfNeeded()
             // 优先命中本地缓存厂区树（或登录返回的 bizid）立刻放行进首页，免去登录态串行阻塞等待第 2 个 RTT
@@ -785,6 +827,13 @@ final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
         return false
     }
 
+    private static func matchesOrientationIntent(current: UIInterfaceOrientationMask, requested: UIInterfaceOrientationMask) -> Bool {
+        if requested == .portrait {
+            return current == .portrait
+        }
+        return current != .portrait
+    }
+
     static func enterLandscape() {
         landscapeWidenTask?.cancel()
         // Respect physical device hold side: UIDevice.landscapeRight corresponds to UIInterfaceOrientation.landscapeLeft.
@@ -793,10 +842,20 @@ final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
         let initialTarget: UIInterfaceOrientation = preferLeft ? .landscapeLeft : .landscapeRight
         setOrientation(initialMask, rotateTo: initialTarget)
         landscapeWidenTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 420_000_000)
-            guard !Task.isCancelled, orientationMask == initialMask else { return }
+            // 务必先等待场景真正进入横屏（最多轮询 1.5s），再放宽为双侧横屏，绝不提前改写 mask 打断在途旋转重试
+            for _ in 0..<7 {
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard !Task.isCancelled, matchesOrientationIntent(current: orientationMask, requested: initialMask) else { return }
+                if isAnySceneLandscape {
+                    break
+                }
+            }
+            guard !Task.isCancelled, matchesOrientationIntent(current: orientationMask, requested: initialMask) else { return }
             orientationMask = [.landscapeLeft, .landscapeRight]
             refreshSupportedOrientations()
+            if #unavailable(iOS 16.0) {
+                UIViewController.attemptRotationToDeviceOrientation()
+            }
         }
     }
 
@@ -843,20 +902,39 @@ final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
                     windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in
                         guard retriesRemaining > 0 else { return }
                         Task { @MainActor in
-                            guard Self.orientationMask == mask else { return }
-                            Self.geometryRetryTask?.cancel()
-                            Self.geometryRetryTask = Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 250_000_000)
-                                guard !Task.isCancelled, Self.orientationMask == mask else { return }
-                                Self.setOrientation(mask, rotateTo: target, retriesRemaining: retriesRemaining - 1)
-                            }
+                            guard Self.matchesOrientationIntent(current: Self.orientationMask, requested: mask) else { return }
+                            Self.scheduleOrientationRetry(mask: mask, target: target, retriesRemaining: retriesRemaining - 1, delayMs: 220)
                         }
                     }
                 }
             }
+            // iOS 16–26 在 fullScreenCover 关闭动画期间可能静默忽略 requestGeometryUpdate 且不回调 errorHandler；
+            // 无论是否报错均在 320ms 后核验真实窗口方向，未到位则自动补发，杜绝退出监控后页面卡死在横屏。
+            if retriesRemaining > 0 {
+                scheduleOrientationRetry(mask: mask, target: target, retriesRemaining: retriesRemaining - 1, delayMs: 320)
+            }
         } else {
+            // iOS 15：若 UIDevice 当前值恰好等于 target，先写入 .unknown 强制触发 UIKit 旋转管线，并复用核验重试
+            if UIDevice.current.orientation.rawValue == target.rawValue {
+                UIDevice.current.setValue(UIDeviceOrientation.unknown.rawValue, forKey: "orientation")
+            }
             UIDevice.current.setValue(target.rawValue, forKey: "orientation")
             UIViewController.attemptRotationToDeviceOrientation()
+            if retriesRemaining > 0 {
+                scheduleOrientationRetry(mask: mask, target: target, retriesRemaining: retriesRemaining - 1, delayMs: 320)
+            }
+        }
+    }
+
+    private static func scheduleOrientationRetry(mask: UIInterfaceOrientationMask, target: UIInterfaceOrientation, retriesRemaining: Int, delayMs: UInt64) {
+        geometryRetryTask?.cancel()
+        geometryRetryTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            guard !Task.isCancelled, Self.matchesOrientationIntent(current: Self.orientationMask, requested: mask) else { return }
+            let needsPortrait = (mask == .portrait && Self.isAnySceneLandscape)
+            let needsLandscape = (mask != .portrait && !Self.isAnySceneLandscape)
+            guard needsPortrait || needsLandscape else { return }
+            Self.setOrientation(mask, rotateTo: target, retriesRemaining: retriesRemaining)
         }
     }
 }
@@ -916,6 +994,7 @@ final class ProMotion120Hz: NSObject {
 
     private var displayLink: CADisplayLink?
     private var boostUntil: CFTimeInterval = 0
+    private var pauseTask: Task<Void, Never>?
     private var installed = false
     private var cachedMaxFPS = 60
     private let observedWindows = NSHashTable<UIWindow>.weakObjects()
@@ -961,13 +1040,38 @@ final class ProMotion120Hz: NSObject {
             return
         }
         ensureDisplayLink()
-        let target = CACurrentMediaTime() + max(0.25, duration)
+        let now = CACurrentMediaTime()
+        let target = now + max(0.25, duration)
+        let shouldReschedulePause = pauseTask == nil || (target - boostUntil) > 0.12
         if target > boostUntil { boostUntil = target }
-        displayLink?.isPaused = false
+        if displayLink?.isPaused != false {
+            displayLink?.isPaused = false
+        }
+        if shouldReschedulePause {
+            schedulePauseCheck()
+        }
+    }
+
+    private func schedulePauseCheck() {
+        pauseTask?.cancel()
+        pauseTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled {
+                let remaining = self.boostUntil - CACurrentMediaTime()
+                if remaining <= 0 || self.shouldThrottleForPowerOrThermal {
+                    self.displayLink?.isPaused = true
+                    self.pauseTask = nil
+                    return
+                }
+                let sleepNs = UInt64(max(0.05, remaining) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: sleepNs)
+            }
+        }
     }
 
     func pauseNow() {
         boostUntil = 0
+        pauseTask?.cancel()
+        pauseTask = nil
         displayLink?.isPaused = true
     }
 
@@ -1011,12 +1115,7 @@ final class ProMotion120Hz: NSObject {
     }
 
     @objc nonisolated private func handleTick(_ link: CADisplayLink) {
-        let now = CACurrentMediaTime()
-        Task { @MainActor in
-            if now >= self.boostUntil || self.shouldThrottleForPowerOrThermal {
-                link.isPaused = true
-            }
-        }
+        // 零每帧 Task 分配：CADisplayLink 仅维持 ProMotion 高刷提示，停帧由单次可取消 pauseTask 精准调度
     }
 }
 
@@ -1027,6 +1126,8 @@ struct PatrolCheckinApp: App {
     @UIApplicationDelegateAdaptor(AppOrientationDelegate.self) private var appDelegate
 
     init() {
+        // 卸载后重装时清空本机残留的系统钥匙串登录态，覆盖更新则保留已有登录
+        AppInstallGuard.purgeKeychainIfFreshInstall()
         // iOS 15 lacks `.scrollDismissesKeyboard(.interactively)` and `.scrollContentBackground(.hidden)`.
         // Configure UIKit appearances once at launch, keeping `UITextView.keyboardDismissMode = .none` so
         // scrolling inside multi-line TextEditors never dismisses the keyboard!
@@ -1103,6 +1204,7 @@ struct RootView: View {
     @AppStorage("appAppearanceMode") private var appearanceModeRaw = 0
     @StateObject private var app = AppState()
     @State private var backgroundedAt: Date? = nil
+    @State private var lastForegroundRefreshUptime: TimeInterval = 0
     @State private var foregroundResumeTask: Task<Void, Never>? = nil
     @State private var pendingAnomalyDeepLink = false
 
@@ -1189,7 +1291,11 @@ struct RootView: View {
             let today = AppState.today()
             if app.date != today {
                 app.date = today
-                if app.loggedIn { app.refreshAfterReturningToForeground() }
+                let nowUp = ProcessInfo.processInfo.systemUptime
+                if app.loggedIn && (nowUp - lastForegroundRefreshUptime) > 2.0 {
+                    lastForegroundRefreshUptime = nowUp
+                    app.refreshAfterReturningToForeground()
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification).receive(on: DispatchQueue.main)) { _ in
@@ -1210,7 +1316,7 @@ struct RootView: View {
                 ProMotion120Hz.shared.installIfNeeded()
                 if app.loggedIn, !app.unit.isEmpty, (!app.orgUnits.isEmpty || !app.plants.isEmpty) {
                     app.syncAuthorizedAnomalyPlants()
-                    DataAnomalyStore.shared.syncLiveActivity(activePlantID: app.isAggregateUnit ? nil : app.unit)
+                    DataAnomalyStore.shared.syncLiveActivity(activePlantID: nil)
                 } else if !app.loggedIn {
                     PatrolAlarmLiveActivityManager.shared.endAllImmediately()
                 }
@@ -1226,6 +1332,9 @@ struct RootView: View {
                             // 仅短暂让出 40ms 等网卡就绪后直接刷新当前可见页，不再串行阻塞等待弃用组织树接口
                             try? await Task.sleep(nanoseconds: 40_000_000)
                             guard !Task.isCancelled else { return }
+                            let nowUp = ProcessInfo.processInfo.systemUptime
+                            guard (nowUp - lastForegroundRefreshUptime) > 2.0 else { return }
+                            lastForegroundRefreshUptime = nowUp
                             app.refreshAfterReturningToForeground()
                         }
                     }
@@ -1437,7 +1546,9 @@ struct LoginView: View {
         }
         .environment(\.colorScheme, .dark)
         .task {
+            let initialUser = app.user
             let saved = await app.savedPasswordAsync()
+            guard !Task.isCancelled, app.user == initialUser, password.isEmpty else { return }
             password = saved
             passwordFromKeychain = !saved.isEmpty
             await app.loginOnLaunch(password: password)
@@ -1562,19 +1673,23 @@ struct LoginView: View {
         let canLogin = !app.busy && !app.user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
         return VStack(spacing: 12) {
             loginField(icon: "person") {
-                TextField("账号", text: Binding(
-                    get: { app.user },
-                    set: { newValue in
-                        if newValue != app.user {
-                            app.user = newValue
-                            if app.sessionExpiredMessage != nil { app.sessionExpiredMessage = nil }
-                            if passwordFromKeychain {
-                                password = ""
-                                passwordFromKeychain = false
+                TextField(
+                    "账号",
+                    text: Binding(
+                        get: { app.user },
+                        set: { newValue in
+                            if newValue != app.user {
+                                app.user = newValue
+                                if app.sessionExpiredMessage != nil { app.sessionExpiredMessage = nil }
+                                if passwordFromKeychain {
+                                    password = ""
+                                    passwordFromKeychain = false
+                                }
                             }
                         }
-                    }
-                ))
+                    ),
+                    prompt: Text("账号").foregroundColor(.white.opacity(0.76))
+                )
                     .textContentType(.username)
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
@@ -1589,6 +1704,7 @@ struct LoginView: View {
                                 showPassword = false
                                 Task { @MainActor in
                                     let saved = await app.chooseAccountAsync(account)
+                                    guard app.user == account else { return }
                                     password = saved
                                     passwordFromKeychain = !saved.isEmpty
                                 }
@@ -1610,23 +1726,31 @@ struct LoginView: View {
             loginField(icon: "lock") {
                 Group {
                     if showPassword {
-                        TextField("密码", text: Binding(
-                            get: { password },
-                            set: { newValue in
-                                password = newValue
-                                passwordFromKeychain = false
-                            }
-                        ))
+                        TextField(
+                            "密码",
+                            text: Binding(
+                                get: { password },
+                                set: { newValue in
+                                    password = newValue
+                                    passwordFromKeychain = false
+                                }
+                            ),
+                            prompt: Text("密码").foregroundColor(.white.opacity(0.76))
+                        )
                             .autocapitalization(.none)
                             .disableAutocorrection(true)
                     } else {
-                        SecureField("密码", text: Binding(
-                            get: { password },
-                            set: { newValue in
-                                password = newValue
-                                passwordFromKeychain = false
-                            }
-                        ))
+                        SecureField(
+                            "密码",
+                            text: Binding(
+                                get: { password },
+                                set: { newValue in
+                                    password = newValue
+                                    passwordFromKeychain = false
+                                }
+                            ),
+                            prompt: Text("密码").foregroundColor(.white.opacity(0.76))
+                        )
                     }
                 }
                 .textContentType(.password)
@@ -1794,21 +1918,35 @@ struct MainTabView: View {
             .task {
                 CameraMP4Recorder.cleanupStaleTempFiles(olderThanSeconds: 60)
                 if app.orgUnits.isEmpty || app.plants.isEmpty {
-                    await app.loadPlants()
+                    if app.unit.isEmpty {
+                        await app.loadPlants()
+                    } else {
+                        Task { await app.loadPlants() }
+                    }
                 } else if !app.hasFreshPlantsInSession {
                     Task { await app.loadPlants() }
                 }
-                // 延迟 800ms 后台预热人员目录（走低优后台连接池）与 VLC 引擎，把冷启动首屏网络与主线程完全让给首页实时数据
-                try? await Task.sleep(nanoseconds: 800_000_000)
+                // 延迟 900ms 后台预热 VLC 引擎与人员目录，再在网络空闲时按需预热常用模块缓存，让首开工单/监视秒出
+                try? await Task.sleep(nanoseconds: 900_000_000)
                 guard !Task.isCancelled else { return }
                 VideoCatalogScreen.prewarmPlayer()
                 await UserDirectoryCache.shared.ensureLoaded()
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                guard !Task.isCancelled, app.loggedIn, !app.unit.isEmpty else { return }
+                // 仅在网络与图片下载均空闲时静默预热工艺段目录（避免首开异常上报/所有点等待 1-5 轮分页）
+                if !Net.shared.hasActiveForegroundTraffic && !AttachmentMediaCache.shared.hasActiveUserDownload {
+                    let targetUnit = app.unit
+                    let cached = await ProcessSectionStore.shared.loadCached(unitId: targetUnit)
+                    if cached == nil || cached?.isFresh == false {
+                        _ = try? await ProcessSectionStore.shared.fetch(unitId: targetUnit)
+                    }
+                }
             }
-            .task(id: "\(app.unit)|\(app.foregroundRefresh)|\(app.loggedIn)|\(app.orgUnits.count)|\(app.plants.count)") {
+            .task(id: "\(app.unit)|\(app.loggedIn)|\(app.orgUnits.count)|\(app.plants.count)") {
                 guard app.loggedIn, !app.unit.isEmpty, (!app.orgUnits.isEmpty || !app.plants.isEmpty) else { return }
                 app.syncAuthorizedAnomalyPlants()
                 let resolvedPlantName = app.unitName == "正在加载…" ? "" : app.unitName
-                DataAnomalyStore.shared.syncLiveActivity(activePlantID: app.isAggregateUnit ? nil : app.unit)
+                DataAnomalyStore.shared.syncLiveActivity(activePlantID: nil)
                 DataAnomalyStore.shared.scheduleAutoScanIfNeeded(
                     plantID: app.unit,
                     plantName: resolvedPlantName,
@@ -1844,12 +1982,8 @@ struct MainTabView: View {
             tabBarRoot
                 .hideSystemNavBar()
                 .push(item: $tabRouter.rootDestination) { target in
-                    if #available(iOS 16.0, *) {
-                        rootDestinationView(for: target)
-                            .id(target.id)
-                    } else {
-                        rootDestinationView(for: target)
-                    }
+                    rootDestinationView(for: target)
+                        .id(target.id)
                 }
         }
     }
@@ -2222,19 +2356,7 @@ extension View {
             }
         } else {
             background {
-                NavigationLink(isActive: isPresented) {
-                    ZStack {
-                        if isPresented.wrappedValue {
-                            destination()
-                                .hideTabBar()
-                                .hideSystemNavBar()
-                        }
-                    }
-                    .hideTabBar()
-                    .hideSystemNavBar()
-                } label: { EmptyView() }
-                    .isDetailLink(false)
-                    .accessibilityHidden(true)
+                RetainedBoolNavigationLink(isPresented: isPresented, destination: destination)
             }
         }
     }
@@ -2383,6 +2505,52 @@ private struct RetainedNavigationLink<Item, Destination: View>: View {
     }
 }
 
+private struct RetainedBoolNavigationLink<Destination: View>: View {
+    @Binding var isPresented: Bool
+    let destination: () -> Destination
+    @State private var retained = false
+    @State private var clearWork: DispatchWorkItem?
+
+    var body: some View {
+        NavigationLink(isActive: $isPresented) {
+            ZStack {
+                if isPresented || retained {
+                    destination()
+                        .hideTabBar()
+                        .hideSystemNavBar()
+                        .onDisappear {
+                            if !isPresented { retained = false }
+                        }
+                }
+            }
+            .hideTabBar()
+            .hideSystemNavBar()
+        } label: { EmptyView() }
+        .isDetailLink(false)
+        .accessibilityHidden(true)
+        .onAppear {
+            if isPresented { retained = true }
+        }
+        .onDisappear {
+            clearWork?.cancel()
+            clearWork = nil
+        }
+        .onChange(of: isPresented) { active in
+            clearWork?.cancel()
+            clearWork = nil
+            if active {
+                retained = true
+            } else {
+                let work = DispatchWorkItem { @MainActor in
+                    if !isPresented { retained = false }
+                }
+                clearWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: work)
+            }
+        }
+    }
+}
+
 // MARK: - 主页
 
 
@@ -2460,9 +2628,10 @@ struct BlueHeader: View {
         let effectiveL = hasLeading ? leadingWidth : 0
         let effectiveT = (hasTrailing && trailingWidth > 0) ? (trailingWidth + 10) : 0
         let total = effectiveL + effectiveT
-        if !useInlineStack && total > 204 {
+        let sideMax = max(effectiveL, effectiveT)
+        if !useInlineStack && (total > 176 || sideMax > 96) {
             useInlineStack = true
-        } else if useInlineStack && total < 176 {
+        } else if useInlineStack && total < 150 && sideMax < 84 {
             useInlineStack = false
         }
     }

@@ -2044,6 +2044,426 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertEqual(store.records.first?.recoveredAt, t21)
         XCTAssertEqual(store.records.first?.leaderBriefText, "12月12日19时出水流量超标，21时恢复正常")
     }
+
+    @MainActor
+    func testCumulativeOutflowFlowNeverTriggersAndPurgesStoredRecords() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        func cst(_ month: Int, _ day: Int, _ hour: Int, _ minute: Int = 0) -> Date {
+            cal.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour, minute: minute))!
+        }
+
+        // 1. 累计/累积流量表名及纯体积单位（m³ / 吨）绝不纳入监测，也绝不触发超标
+        XCTAssertTrue(DataAnomalyDetector.isCumulativeFlowName("出水流量累积"))
+        XCTAssertTrue(DataAnomalyDetector.isCumulativeFlowName("累计出水流量"))
+        XCTAssertTrue(DataAnomalyDetector.isCumulativeFlowName("总累计水量"))
+        XCTAssertFalse(DataAnomalyDetector.isCumulativeFlowName("出水瞬时流量"))
+        XCTAssertFalse(DataAnomalyDetector.isCumulativeFlowName("出水流量"))
+
+        XCTAssertTrue(DataAnomalyDetector.isCumulativeVolumeUnit("m³"))
+        XCTAssertTrue(DataAnomalyDetector.isCumulativeVolumeUnit("m3"))
+        XCTAssertTrue(DataAnomalyDetector.isCumulativeVolumeUnit("吨"))
+        XCTAssertFalse(DataAnomalyDetector.isCumulativeVolumeUnit("m³/h"))
+        XCTAssertFalse(DataAnomalyDetector.isCumulativeVolumeUnit("m3/h"))
+        XCTAssertFalse(DataAnomalyDetector.isCumulativeVolumeUnit("L/s"))
+
+        XCTAssertFalse(DataAnomalyDetector.isInflowOutflowMonitoredPoint("出水流量累积", unitText: "m³"))
+        XCTAssertFalse(DataAnomalyDetector.isInflowOutflowMonitoredPoint("出水流量", unitText: "m³"))
+        XCTAssertTrue(DataAnomalyDetector.isInflowOutflowMonitoredPoint("出水瞬时流量", unitText: "m³/h"))
+        XCTAssertTrue(DataAnomalyDetector.isInflowOutflowMonitoredPoint("出水流量", unitText: "m³/h"))
+
+        let custom120 = SCADALimitRange(lower: nil, upper: 120, label: "自定义")
+        XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "出水流量累积", customLimit: custom120, outflowFlowUpperLimit: 120, unitText: "m³"))
+        XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "出水流量", customLimit: custom120, outflowFlowUpperLimit: 120, unitText: "m³"))
+        XCTAssertNotNil(DataAnomalyDetector.effectiveStandardLimit(for: "出水瞬时流量", customLimit: nil, outflowFlowUpperLimit: 120, unitText: "m³/h"))
+
+        let cumSamples = [
+            HistorySample(time: cst(12, 16, 8, 0), value: 1585800),
+            HistorySample(time: cst(12, 16, 10, 0), value: 1585865),
+            HistorySample(time: cst(12, 16, 12, 0), value: 1585920)
+        ]
+        XCTAssertTrue(DataAnomalyDetector.analyzeSeries(
+            samples: cumSamples, pointID: "cum-flow", pointName: "出水流量累积", unitText: "m³",
+            plantID: "p1", plantName: "那霍镇", customLimit: custom120, flatlineHours: 3.0,
+            source: .autoScan, operatorName: "测试", now: cst(12, 16, 12, 30), outflowFlowUpperLimit: 120
+        ).isEmpty)
+
+        // 2. 启动加载旧档案时，已误存入磁盘的「出水流量累积」记录会被自动清理，真实超标记录完好保留
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("patrol-cum-purge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let bogusCumulative = DataAnomalyRecord(
+            id: "bogus-cum", dedupKey: "exceed|p1|cum|hi|202612161200", kind: .exceedance, source: .passiveLive,
+            status: .pending, plantID: "p1", plantName: "那霍镇", pointID: "cum", pointName: "出水流量累积",
+            unitText: "m³", startedAt: cst(12, 16, 12, 0), endedAt: cst(12, 16, 12, 10),
+            recoveredAt: nil, recoveredValue: "", peakNumeric: 1585865, violatedUpper: true,
+            detectedAt: cst(12, 16, 12, 0), durationMinutes: 10, sampleCount: 2,
+            observedValue: "峰值 1585865 m³", thresholdText: "自定义 ≤120", reason: "", operatorName: "测试"
+        )
+        let validTN = DataAnomalyRecord(
+            id: "valid-tn", dedupKey: "exceed|p1|tn|hi|202612151643", kind: .exceedance, source: .autoScan,
+            status: .pending, plantID: "p1", plantName: "那霍镇", pointID: "tn", pointName: "出水 TN",
+            unitText: "mg/L", startedAt: cst(12, 15, 16, 43), endedAt: cst(12, 15, 17, 43),
+            recoveredAt: cst(12, 15, 17, 43), recoveredValue: "0.5064 mg/L", peakNumeric: 26.4323, violatedUpper: true,
+            detectedAt: cst(12, 15, 17, 45), durationMinutes: 60, sampleCount: 5,
+            observedValue: "峰值 26.4323 mg/L", thresholdText: "≤15", reason: "", operatorName: "测试"
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let seedData = try encoder.encode([bogusCumulative, validTN])
+        try seedData.write(to: tempDir.appendingPathComponent("records_v1.json"))
+
+        let store = DataAnomalyStore(directory: tempDir)
+        store.updateAuthorizedPlants(["p1"])
+        XCTAssertEqual(store.records.map(\.id), ["valid-tn"])
+
+        // 实时观测收到「出水流量累积」也绝不建档
+        store.config.setOutflowFlowUpperLimit(120, forPlantID: "p1")
+        store.observeLiveReadings(
+            plantID: "p1",
+            plantName: "那霍镇",
+            readings: [
+                (pointID: "cum", name: "出水流量累积", valueText: "1585865 m³", digital: false),
+                (pointID: "cum2", name: "出水流量", valueText: "1585865 m³", digital: false)
+            ],
+            operatorName: "测试",
+            now: cst(12, 16, 12, 15),
+            playFeedback: false
+        )
+        XCTAssertEqual(store.records.map(\.id), ["valid-tn"])
+    }
+
+    func testMonthlyScanWindowAndChunkedHistoryWindows() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        func cst(_ month: Int, _ day: Int, _ hour: Int, _ minute: Int = 0, _ second: Int = 0) -> Date {
+            cal.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour, minute: minute, second: second))!
+        }
+
+        let now = cst(12, 16, 12, 30, 0)
+        // 当前月窗口：本月 1 日 00:00:00 至 now
+        let decWindow = DataAnomalyScanRange.monthWindow(forMonthKey: "2026-12", now: now)
+        XCTAssertEqual(decWindow.start, cst(12, 1, 0, 0, 0))
+        XCTAssertEqual(decWindow.end, now)
+
+        // 历史整月窗口：11 月 1 日 00:00:00 至 11 月 30 日 23:59:59
+        let novWindow = DataAnomalyScanRange.monthWindow(forMonthKey: "2026-11", now: now)
+        XCTAssertEqual(novWindow.start, cst(11, 1, 0, 0, 0))
+        XCTAssertEqual(novWindow.end, cst(11, 30, 23, 59, 59))
+
+        // <= 7 天保持单段直拉，> 7 天自动 7 天无漏缝切片
+        let shortWindow = DateInterval(start: cst(12, 9, 12, 30), end: now)
+        XCTAssertEqual(PointHistoryScreen.chunkedWindows(for: shortWindow, maxChunkDays: 7).count, 1)
+
+        let monthChunks = PointHistoryScreen.chunkedWindows(for: novWindow, maxChunkDays: 7)
+        XCTAssertEqual(monthChunks.count, 5)
+        XCTAssertEqual(monthChunks.first?.start, novWindow.start)
+        XCTAssertEqual(monthChunks.last?.end, novWindow.end)
+        for idx in 1..<monthChunks.count {
+            XCTAssertEqual(monthChunks[idx].start, monthChunks[idx - 1].end)
+        }
+    }
+
+    func testAppInstallGuardPurgesFreshInstallAndPreservesUpgrade() {
+        // 1. 全新安装 / 卸载重装（UserDefaults 为空）-> 触发钥匙串清理并写入安装标记
+        let freshSuite = "patrol.installguard.fresh.\(UUID().uuidString)"
+        let freshDefaults = UserDefaults(suiteName: freshSuite)!
+        defer { freshDefaults.removePersistentDomain(forName: freshSuite) }
+
+        var freshPurgeCount = 0
+        XCTAssertTrue(AppInstallGuard.purgeKeychainIfFreshInstall(defaults: freshDefaults) {
+            freshPurgeCount += 1
+        })
+        XCTAssertEqual(freshPurgeCount, 1)
+        XCTAssertTrue(freshDefaults.bool(forKey: AppInstallGuard.installMarkerKey))
+
+        // 后续启动不再重复清理
+        XCTAssertFalse(AppInstallGuard.purgeKeychainIfFreshInstall(defaults: freshDefaults) {
+            freshPurgeCount += 1
+        })
+        XCTAssertEqual(freshPurgeCount, 1)
+
+        // 2. 老版本覆盖升级（UserDefaults 保留了历史 user / session 标记）-> 绝不清理钥匙串，保持免登
+        let upgradeSuite = "patrol.installguard.upgrade.\(UUID().uuidString)"
+        let upgradeDefaults = UserDefaults(suiteName: upgradeSuite)!
+        defer { upgradeDefaults.removePersistentDomain(forName: upgradeSuite) }
+        upgradeDefaults.set("tester", forKey: "user")
+
+        var upgradePurgeCount = 0
+        XCTAssertFalse(AppInstallGuard.purgeKeychainIfFreshInstall(defaults: upgradeDefaults) {
+            upgradePurgeCount += 1
+        })
+        XCTAssertEqual(upgradePurgeCount, 0)
+        XCTAssertTrue(upgradeDefaults.bool(forKey: AppInstallGuard.installMarkerKey))
+    }
+
+    @MainActor
+    func testDiskSWRCacheConcurrentReadsAndClearAllDiskAndWait() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("patrol-swr-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let cache = DiskSWRCache(directory: tempDir)
+        let ns = "https://swr.test|u1"
+        for i in 0..<8 {
+            cache.save(["item-\(i)", "value-\(i)"], namespace: ns, key: "k-\(i)")
+        }
+        // 确认 L1 内存立即可读，且清空 L1 后可并发从 L2 磁盘回填
+        XCTAssertEqual(cache.peekMemory([String].self, namespace: ns, key: "k-3", freshTTL: 60)?.value, ["item-3", "value-3"])
+        // 确定性等待异步编码与 barrier 写盘全部落定，杜绝 sleep 抖动
+        await cache.flushPendingWrites()
+        cache.clearMemory()
+        XCTAssertNil(cache.peekMemory([String].self, namespace: ns, key: "k-3", freshTTL: 60))
+
+        var loadedCount = 0
+        await withTaskGroup(of: Bool.self) { group in
+            for i in 0..<8 {
+                group.addTask {
+                    let hit = await cache.load([String].self, namespace: ns, key: "k-\(i)", freshTTL: 60)
+                    return hit?.value == ["item-\(i)", "value-\(i)"] && hit?.isFresh == true
+                }
+            }
+            for await ok in group {
+                if ok { loadedCount += 1 }
+            }
+        }
+        XCTAssertEqual(loadedCount, 8)
+        XCTAssertGreaterThan(cache.diskUsageBytes(), 0)
+
+        await cache.clearAllDiskAndWait()
+        XCTAssertEqual(cache.diskUsageBytes(), 0)
+        let afterClear = await cache.load([String].self, namespace: ns, key: "k-0", freshTTL: 60)
+        XCTAssertNil(afterClear)
+    }
+
+    @MainActor
+    func testDataAnomalyMultiDayRecoveryClearRecoveryCustomLimitAndExclusionReason() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("patrol-v133-anomaly-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let limitSuite = "patrol.v133.limits.\(UUID().uuidString)"
+        let limitDefaults = UserDefaults(suiteName: limitSuite)!
+        defer { limitDefaults.removePersistentDomain(forName: limitSuite) }
+        let isolatedLimitStore = SCADALimitStore(defaults: limitDefaults, storageKey: "limits", namespaceProvider: { "https://v133.test" })
+        isolatedLimitStore.setLimit(SCADALimitRange(lower: 1.5, upper: 5.0, label: "自定义"), forPointID: "do-1", name: "好氧池溶解氧")
+
+        let store = DataAnomalyStore(directory: tempDir, limitStore: isolatedLimitStore)
+        store.updateAuthorizedPlants(["p1"])
+        let t0 = Date(timeIntervalSince1970: 1_797_000_000)
+
+        // 1. P1-58: 跨 5 天（120 小时 > 旧 72h 截断）的超标仍可正常刷新峰值并自动盖戳恢复
+        store.observeLiveReadings(
+            plantID: "p1", plantName: "那霍镇",
+            readings: [(pointID: "tn-long", name: "出水总氮", valueText: "17.2 mg/L", digital: false)],
+            operatorName: "测试", now: t0, playFeedback: false
+        )
+        let tDay4 = t0.addingTimeInterval(96 * 3600)
+        store.observeLiveReadings(
+            plantID: "p1", plantName: "那霍镇",
+            readings: [(pointID: "tn-long", name: "出水总氮", valueText: "19.8 mg/L", digital: false)],
+            operatorName: "测试", now: tDay4, playFeedback: false
+        )
+        XCTAssertEqual(store.records.count, 1)
+        XCTAssertEqual(store.records.first?.peakNumeric ?? 0, 19.8, accuracy: 0.001)
+
+        let tDay5 = t0.addingTimeInterval(120 * 3600)
+        store.observeLiveReadings(
+            plantID: "p1", plantName: "那霍镇",
+            readings: [(pointID: "tn-long", name: "出水总氮", valueText: "12.4 mg/L", digital: false)],
+            operatorName: "测试", now: tDay5, playFeedback: false
+        )
+        XCTAssertEqual(store.records.count, 1)
+        XCTAssertEqual(store.records.first?.recoveredAt, tDay5)
+        XCTAssertEqual(store.records.first?.recoveredValue, "12.4 mg/L")
+        XCTAssertEqual(store.records.first?.durationMinutes, 120 * 60)
+
+        // 2. P1-62: 清空恢复时间时同步重置 endedAt、durationMinutes 与 recoveredValue
+        if let recID = store.records.first?.id {
+            store.updateRecord(id: recID, status: .pending, reason: "复核中", recoveredAt: .some(nil), recoveredValue: "")
+            let cleared = store.records.first { $0.id == recID }
+            XCTAssertNil(cleared?.recoveredAt)
+            XCTAssertEqual(cleared?.endedAt, t0)
+            XCTAssertEqual(cleared?.durationMinutes, 0)
+            XCTAssertEqual(cleared?.recoveredValue, "")
+        } else {
+            XCTFail("Expected TN record")
+        }
+
+        // 3. P1-56: 配置了自定义警戒线的非进出水测点（好氧池溶解氧）在 inflowOutflowOnly=true 下也能正常建档并持久化
+        store.observeLiveReadings(
+            plantID: "p1", plantName: "那霍镇",
+            readings: [(pointID: "do-1", name: "好氧池溶解氧", valueText: "6.4 mg/L", digital: false)],
+            operatorName: "测试", now: tDay5, playFeedback: false
+        )
+        XCTAssertTrue(store.records.contains { $0.pointID == "do-1" })
+        store.flushPendingWritesForTesting()
+        let reloaded = DataAnomalyStore(directory: tempDir, limitStore: isolatedLimitStore)
+        XCTAssertTrue(reloaded.records.contains { $0.pointID == "do-1" })
+
+        // 4. P1-61: 排除原因准确区分累计流量、SS 与进水非监测项
+        XCTAssertNotNil(DataAnomalyStore.exclusionReason(kind: .exceedance, source: .curveImport, pointName: "出水流量累积", unitText: "m³", inflowOutflowOnly: false))
+        XCTAssertNotNil(DataAnomalyStore.exclusionReason(kind: .exceedance, source: .curveImport, pointName: "出水 SS", unitText: "mg/L", inflowOutflowOnly: false))
+        XCTAssertNotNil(DataAnomalyStore.exclusionReason(kind: .flatline, source: .curveImport, pointName: "进水 PH", unitText: "", inflowOutflowOnly: false))
+        XCTAssertNotNil(DataAnomalyStore.exclusionReason(kind: .flatline, source: .curveImport, pointName: "进水流量", unitText: "m³/h", inflowOutflowOnly: false))
+        XCTAssertNil(DataAnomalyStore.exclusionReason(kind: .exceedance, source: .curveImport, pointName: "出水 COD", unitText: "mg/L", inflowOutflowOnly: false))
+        XCTAssertNil(DataAnomalyStore.exclusionReason(kind: .flatline, source: .curveImport, pointName: "进水氨氮", unitText: "mg/L", inflowOutflowOnly: false))
+    }
+
+    @MainActor
+    func testKnowledgeOfflineCacheClearRespectsPreserveFavorites() {
+        let suite = "com.patrol.checkin.tests.kb.preserve.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let doc = KnowledgeOfflineCache.CachedDoc(
+            id: "fav-doc-1", title: "风机巡检作业指导书", subtitle: "离线必读",
+            status: "1", version: "1.0", updatedAt: "2026-12-16", categoryName: "设备SOP", fileCount: 1
+        )
+        KnowledgeOfflineCache.saveDocs([doc], forTypeId: "cat-1", defaults: defaults)
+        KnowledgeOfflineCache.saveDetail(
+            .init(summary: "收藏详情", version: "1.0", updatedAt: "2026-12-16", attachments: [.init(name: "sop.pdf", path: "/kb/sop.pdf")]),
+            forDocId: "fav-doc-1",
+            defaults: defaults
+        )
+        KnowledgeOfflineCache.saveDetail(
+            .init(summary: "非收藏详情", version: "1.0", updatedAt: "2026-12-16", attachments: []),
+            forDocId: "plain-doc-2",
+            defaults: defaults
+        )
+        XCTAssertTrue(KnowledgeOfflineCache.toggleFavorite(doc, defaults: defaults))
+        XCTAssertTrue(KnowledgeOfflineCache.isFavorite(docId: "fav-doc-1", defaults: defaults))
+
+        KnowledgeOfflineCache.clear(forServer: Net.server, userID: Net.shared.userid, preserveFavorites: true, defaults: defaults)
+        XCTAssertTrue(KnowledgeOfflineCache.loadDocs(forTypeId: "cat-1", defaults: defaults).isEmpty)
+        XCTAssertTrue(KnowledgeOfflineCache.isFavorite(docId: "fav-doc-1", defaults: defaults))
+        XCTAssertNotNil(KnowledgeOfflineCache.loadDetail(forDocId: "fav-doc-1", defaults: defaults))
+        XCTAssertNil(KnowledgeOfflineCache.loadDetail(forDocId: "plain-doc-2", defaults: defaults))
+
+        KnowledgeOfflineCache.clear(forServer: Net.server, userID: Net.shared.userid, preserveFavorites: false, defaults: defaults)
+        XCTAssertFalse(KnowledgeOfflineCache.isFavorite(docId: "fav-doc-1", defaults: defaults))
+        XCTAssertNil(KnowledgeOfflineCache.loadDetail(forDocId: "fav-doc-1", defaults: defaults))
+    }
+
+    @MainActor
+    func testDataAnomalyPerAccountAndPerPlantSeparateDiskStorageAndLeaderAccess() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("patrol-v134-account-plant-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let limitSuite = "patrol.v134.limits.\(UUID().uuidString)"
+        let limitDefaults = UserDefaults(suiteName: limitSuite)!
+        defer { limitDefaults.removePersistentDomain(forName: limitSuite) }
+        let isolatedLimitStore = SCADALimitStore(defaults: limitDefaults, storageKey: "limits", namespaceProvider: { "https://v134.test" })
+
+        let server = "https://v134.test"
+        let t0 = Date(timeIntervalSince1970: 1_797_100_000)
+        let monthKey = DataAnomalyRecord.monthKey(for: t0)
+
+        // 0. 模拟旧版 v1.32 混合单文件 records_v1.json（同时含 A厂 与 B厂 历史记录）
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let legacyA = DataAnomalyRecord(
+            id: "leg-A", dedupKey: "exceed|pA|tn-a|hi|leg", kind: .exceedance, source: .autoScan,
+            status: .confirmed, plantID: "pA", plantName: "那霍镇", pointID: "tn-a", pointName: "出水总氮",
+            unitText: "mg/L", startedAt: t0, endedAt: t0.addingTimeInterval(3600),
+            recoveredAt: t0.addingTimeInterval(3600), recoveredValue: "12.0 mg/L",
+            peakNumeric: 18.2, violatedUpper: true, detectedAt: t0, durationMinutes: 60, sampleCount: 3,
+            observedValue: "峰值 18.2 mg/L", thresholdText: "≤15", reason: "", operatorName: "旧记录"
+        )
+        let legacyB = DataAnomalyRecord(
+            id: "leg-B", dedupKey: "exceed|pB|tp-b|hi|leg", kind: .exceedance, source: .autoScan,
+            status: .confirmed, plantID: "pB", plantName: "霞洞镇", pointID: "tp-b", pointName: "出水总磷",
+            unitText: "mg/L", startedAt: t0, endedAt: t0.addingTimeInterval(3600),
+            recoveredAt: t0.addingTimeInterval(3600), recoveredValue: "0.31 mg/L",
+            peakNumeric: 0.68, violatedUpper: true, detectedAt: t0, durationMinutes: 60, sampleCount: 3,
+            observedValue: "峰值 0.68 mg/L", thresholdText: "≤0.5", reason: "", operatorName: "旧记录"
+        )
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        try enc.encode([legacyA, legacyB]).write(to: tempDir.appendingPathComponent("records_v1.json"))
+
+        let store = DataAnomalyStore(directory: tempDir, limitStore: isolatedLimitStore)
+
+        // 1. 普通 A厂 账号 userA 登录：只迁移并看见 A厂，绝不看见 B厂，且无法写入 B厂 数据
+        store.bindAccountSession(server: server, userID: "userA", authorizedPlantIDs: ["pA"], isMultiPlantLeader: false, loadSynchronously: true)
+        XCTAssertFalse(store.isMultiPlantLeader)
+        XCTAssertEqual(store.records.map(\.id), ["leg-A"])
+        store.config.flatlineHours = 6
+        store.config.setOutflowFlowUpperLimit(120, forPlantID: "pA")
+        store.observeLiveReadings(
+            plantID: "pA", plantName: "那霍镇",
+            readings: [(pointID: "cod-a", name: "出水 COD", valueText: "48.5 mg/L", digital: false)],
+            operatorName: "员工A", now: t0.addingTimeInterval(7200), playFeedback: false
+        )
+        // 越权写入 B厂 必须被拦截
+        store.observeLiveReadings(
+            plantID: "pB", plantName: "霞洞镇",
+            readings: [(pointID: "cod-b", name: "出水 COD", valueText: "52.0 mg/L", digital: false)],
+            operatorName: "员工A", now: t0.addingTimeInterval(7200), playFeedback: false
+        )
+        XCTAssertEqual(store.records.count, 2)
+        XCTAssertTrue(store.records.allSatisfy { $0.plantID == "pA" })
+        store.flushPendingWritesForTesting()
+
+        // 2. 退出并切换至普通 B厂 账号 userB：内存先清零，只看见 B厂 历史，配置完全独立
+        store.resetSessionTransientState()
+        XCTAssertTrue(store.records.isEmpty)
+        store.bindAccountSession(server: server, userID: "userB", authorizedPlantIDs: ["pB"], isMultiPlantLeader: false, loadSynchronously: true)
+        XCTAssertEqual(store.records.map(\.id), ["leg-B"])
+        XCTAssertEqual(store.config.flatlineHours, 3)
+        XCTAssertNil(store.config.effectiveOutflowFlowUpperLimit(forPlantID: "pB"))
+        // B厂 越权读取或写入 A厂 均被隔离
+        XCTAssertEqual(store.records(forMonth: monthKey, plantID: "pA").count, 0)
+        store.observeLiveReadings(
+            plantID: "pA", plantName: "那霍镇",
+            readings: [(pointID: "tn-a2", name: "出水总氮", valueText: "20.0 mg/L", digital: false)],
+            operatorName: "员工B", now: t0.addingTimeInterval(10800), playFeedback: false
+        )
+        XCTAssertTrue(store.records.allSatisfy { $0.plantID == "pB" })
+        store.flushPendingWritesForTesting()
+
+        // 3. 同在 A厂 的另一名员工账号 userA2：与 userA 各自独立保存，互不混用配置和新增记录
+        store.resetSessionTransientState()
+        store.bindAccountSession(server: server, userID: "userA2", authorizedPlantIDs: ["pA"], isMultiPlantLeader: false, loadSynchronously: true)
+        XCTAssertEqual(store.records.map(\.id), ["leg-A"])
+        XCTAssertEqual(store.config.flatlineHours, 3)
+
+        // 4. 切回 userA：完整恢复 userA 自己的 2 条记录与 6 小时配置，仍无任何 B厂 记录
+        store.resetSessionTransientState()
+        store.bindAccountSession(server: server, userID: "userA", authorizedPlantIDs: ["pA"], isMultiPlantLeader: false, loadSynchronously: true)
+        XCTAssertEqual(store.records.count, 2)
+        XCTAssertEqual(store.config.flatlineHours, 6)
+        XCTAssertEqual(store.config.effectiveOutflowFlowUpperLimit(forPlantID: "pA"), 120)
+        XCTAssertTrue(store.records.allSatisfy { $0.plantID == "pA" })
+
+        // 5. 高权限领导账号 leader1（管辖 pA/pB/pC）：可查看全部所辖厂区，且每个厂区按独立文件落盘保存
+        store.resetSessionTransientState()
+        store.bindAccountSession(server: server, userID: "leader1", authorizedPlantIDs: ["pA", "pB", "pC"], isMultiPlantLeader: true, loadSynchronously: true)
+        XCTAssertTrue(store.isMultiPlantLeader)
+        XCTAssertEqual(Set(store.records.map(\.plantID)), ["pA", "pB"])
+        store.observeLiveReadings(
+            plantID: "pC", plantName: "望夫镇",
+            readings: [(pointID: "nh3-c", name: "出水氨氮", valueText: "8.2 mg/L", digital: false)],
+            operatorName: "领导", now: t0.addingTimeInterval(14400), playFeedback: false
+        )
+        store.flushPendingWritesForTesting()
+        let leaderSummary = store.monthlySummary(monthKey: monthKey, plantID: nil)
+        XCTAssertEqual(leaderSummary.effectiveTotal, 3)
+        XCTAssertEqual(leaderSummary.plantBreakdown.count, 3)
+
+        // 校验领导目录下 pA/pB/pC 各自保存为 3 个独立厂区 JSON 文件
+        let leaderPlantsDir = DataAnomalyStore.accountDirectoryURL(root: tempDir, accountKey: "\(server)|leader1")
+            .appendingPathComponent("plants", isDirectory: true)
+        let savedFiles = try FileManager.default.contentsOfDirectory(atPath: leaderPlantsDir.path).filter { $0.hasSuffix(".json") }
+        XCTAssertEqual(savedFiles.count, 3)
+
+        // 删除 pB 记录后重登 leader1：pB 厂区文件被同步清除，不会僵尸复活，pA 与 pC 完好保留
+        store.deleteRecord(id: "leg-B")
+        store.flushPendingWritesForTesting()
+        store.resetSessionTransientState()
+        store.bindAccountSession(server: server, userID: "leader1", authorizedPlantIDs: ["pA", "pB", "pC"], isMultiPlantLeader: true, loadSynchronously: true)
+        XCTAssertEqual(Set(store.records.map(\.plantID)), ["pA", "pC"])
+        XCTAssertEqual(store.records.count, 2)
+    }
 }
 
 private final class SessionFixture {

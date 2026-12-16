@@ -206,7 +206,11 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
             manager.startUpdatingLocation()
             stopTask?.cancel()
             stopTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                do {
+                    try await Task.sleep(nanoseconds: 6_000_000_000)
+                } catch {
+                    return
+                }
                 self?.stop()
             }
         }
@@ -270,10 +274,20 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
         manager.delegate = nil
     }
 
-    func read() async throws -> PatrolLocationFix {
+    private var isLocating = false
+    private var activeTimeoutSeconds: TimeInterval = 15
+
+    static var isAuthorizedForAutomaticSubmit: Bool {
+        let status = CLLocationManager().authorizationStatus
+        return status == .authorizedWhenInUse || status == .authorizedAlways
+    }
+
+    func read(timeoutSeconds: TimeInterval = 15) async throws -> PatrolLocationFix {
         guard result == nil else { throw APIError.message("正在获取现场定位") }
         bestCandidateFix = nil
         sawOutOfChinaFix = false
+        isLocating = false
+        activeTimeoutSeconds = max(3, timeoutSeconds)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 guard !Task.isCancelled else {
@@ -304,7 +318,7 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
     }
 
     private func startIfAuthorized() {
-        guard result != nil else { return }
+        guard result != nil, !isLocating else { return }
         switch manager.authorizationStatus {
         case .authorizedWhenInUse, .authorizedAlways:
             if manager.accuracyAuthorization == .reducedAccuracy {
@@ -357,6 +371,7 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
             }
             timeout?.cancel()
             fallbackSettleTask?.cancel()
+            isLocating = true
             manager.startUpdatingLocation()
             if let seededBest = bestCandidateFix, seededBest.horizontalAccuracy <= timeoutFallbackMaxAccuracy {
                 fallbackSettleTask = Task { [weak self] in
@@ -370,8 +385,9 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
                     self.finish(.success(fix))
                 }
             }
+            let waitNs = UInt64(max(3, activeTimeoutSeconds) * 1_000_000_000)
             timeout = Task { [weak self] in
-                do { try await Task.sleep(nanoseconds: 15_000_000_000) }
+                do { try await Task.sleep(nanoseconds: waitNs) }
                 catch { return }
                 guard let self else { return }
                 if let fallback = self.bestCandidateFix,
@@ -405,6 +421,7 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
         self.result = nil
         bestCandidateFix = nil
         sawOutOfChinaFix = false
+        isLocating = false
         timeout?.cancel()
         timeout = nil
         fallbackSettleTask?.cancel()

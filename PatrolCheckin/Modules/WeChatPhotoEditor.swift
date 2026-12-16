@@ -141,12 +141,13 @@ struct UploadPhotoDraft: Identifiable {
                      capturedDate: Date? = nil) async -> UploadPhotoDraft {
         await Task.detached(priority: .userInitiated) {
             autoreleasepool {
+                let rawMaxSide = max(rawImage.size.width * rawImage.scale, rawImage.size.height * rawImage.scale)
                 let targetMax: CGFloat = useOriginalQuality ? 2048 : 1280
-                let activeImg = rawImage.normalizedUpForEditing(maxSide: targetMax)
-                let thumb = activeImg.normalizedUpForEditing(maxSide: 240)
+                let activeImg: UIImage
                 let originalData: Data?
                 let data: Data?
                 if useOriginalQuality {
+                    activeImg = rawImage.normalizedUpForEditing(maxSide: targetMax)
                     if let preserved = preservedOriginalJPEGData, !isEdited {
                         originalData = preserved
                         data = preserved
@@ -156,9 +157,20 @@ struct UploadPhotoDraft: Identifiable {
                         data = enc
                     }
                 } else {
+                    if let preserved = preservedOriginalJPEGData, !isEdited {
+                        activeImg = rawImage.normalizedUpForEditing(maxSide: targetMax)
+                        originalData = preserved
+                    } else if rawMaxSide > 1300 {
+                        let hiRes = rawImage.normalizedUpForEditing(maxSide: 2048)
+                        originalData = hiRes.jpegData(compressionQuality: 0.84)
+                        activeImg = hiRes.normalizedUpForEditing(maxSide: targetMax)
+                    } else {
+                        activeImg = rawImage.normalizedUpForEditing(maxSide: targetMax)
+                        originalData = nil
+                    }
                     data = Self.encodeStandardJPEG(activeImg, preferredQuality: quality)
-                    originalData = preservedOriginalJPEGData
                 }
+                let thumb = activeImg.normalizedUpForEditing(maxSide: 240)
                 let hash = data.map(Self.sha256Hex)
                 return UploadPhotoDraft(
                     id: id,
@@ -213,17 +225,41 @@ struct UploadPhotoDraft: Identifiable {
                                              quality: CGFloat,
                                              useOriginalQuality: Bool) -> UploadPhotoDraft? {
         let meta = Self.readEXIFMetadata(from: source)
-        let targetMax: CGFloat = useOriginalQuality ? 2048 : 1280
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let srcW = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue ?? 0
+        let srcH = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue ?? 0
+        let srcMaxSide = max(srcW, srcH)
+        let decodeHiRes = useOriginalQuality || srcMaxSide == 0 || srcMaxSide > 1300
+        let decodeMax: CGFloat = decodeHiRes ? 2048 : 1280
         let thumbOpts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: targetMax
+            kCGImageSourceThumbnailMaxPixelSize: decodeMax
         ]
         guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
             return nil
         }
-        let activeImg = UIImage(cgImage: cg, scale: 1, orientation: .up)
+        let decodedImg = UIImage(cgImage: cg, scale: 1, orientation: .up)
+        let activeImg: UIImage
+        let data: Data?
+        let originalData: Data?
+        if useOriginalQuality {
+            activeImg = decodedImg
+            let enc = decodedImg.jpegData(compressionQuality: 0.84)
+            data = enc
+            originalData = enc
+        } else {
+            let actualMax = max(decodedImg.size.width * decodedImg.scale, decodedImg.size.height * decodedImg.scale)
+            if actualMax > 1300 {
+                originalData = decodedImg.jpegData(compressionQuality: 0.84)
+                activeImg = decodedImg.normalizedUpForEditing(maxSide: 1280)
+            } else {
+                originalData = nil
+                activeImg = decodedImg
+            }
+            data = Self.encodeStandardJPEG(activeImg, preferredQuality: quality)
+        }
         let smallOpts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
@@ -236,10 +272,6 @@ struct UploadPhotoDraft: Identifiable {
         } else {
             thumb = activeImg.normalizedUpForEditing(maxSide: 240)
         }
-        let data = useOriginalQuality
-            ? activeImg.jpegData(compressionQuality: 0.84)
-            : Self.encodeStandardJPEG(activeImg, preferredQuality: quality)
-        let originalData: Data? = useOriginalQuality ? data : nil
         let hash = data.map(Self.sha256Hex)
         return UploadPhotoDraft(
             id: id,
@@ -1106,14 +1138,10 @@ struct WeChatPhotoReviewSheet: View {
         let stdBytes = target.byteSize(forOriginal: false)
         Task {
             defer { isOpeningEditor = false }
-            let decoded: UIImage
-            if let origData {
-                decoded = await Task.detached(priority: .userInitiated) {
-                    UIImage(data: origData) ?? fallbackImg
-                }.value
-            } else {
-                decoded = fallbackImg
-            }
+            let decoded: UIImage = await Task.detached(priority: .userInitiated) {
+                let raw = origData.flatMap(UIImage.init(data:)) ?? fallbackImg
+                return raw.normalizedUpForEditing(maxSide: 2048)
+            }.value
             guard editingSession == nil else { return }
             editingSession = EditingSession(
                 draftID: draftID,
@@ -2061,12 +2089,15 @@ struct WeChatPhotoEditorView: View {
 
     private var needsPixelMosaic: Bool {
         (activeTool == .mosaic && mosaicStyle == .pixel)
+            || activeStroke?.mosaicStyle == .pixel
             || strokes.contains { $0.mosaicStyle == .pixel }
     }
 
     private var needsBlurMosaic: Bool {
         (activeTool == .mosaic && mosaicStyle == .blur)
             || (activeTool == .shape && shapeKind == .blurBox)
+            || activeStroke?.mosaicStyle == .blur
+            || activeShape?.kind == .blurBox
             || strokes.contains { $0.mosaicStyle == .blur }
             || shapes.contains { $0.kind == .blurBox }
     }
@@ -2185,7 +2216,13 @@ struct WeChatPhotoEditorView: View {
         }
         .onChange(of: selectedTextID) { _ in isSliderAdjusting = false }
         .onChange(of: selectedStickerID) { _ in isSliderAdjusting = false }
-        .onChange(of: activeTool) { _ in isSliderAdjusting = false }
+        .onChange(of: activeTool) { newTool in
+            isSliderAdjusting = false
+            if newTool == .brush || newTool == .mosaic || newTool == .shape || newTool == .crop {
+                selectedTextID = nil
+                selectedStickerID = nil
+            }
+        }
         .task(id: RenderCacheKey(
             baseRevision: baseImageRevision,
             enhanceRaw: enhancementMode.rawValue,
@@ -2197,14 +2234,42 @@ struct WeChatPhotoEditorView: View {
             let mode = enhancementMode
             let wantPixel = needsPixelMosaic
             let wantBlur = needsBlurMosaic
+            let cachedEnhanced = matchingEnhancedCache()
+            let cachedPixel = matchingPixelMosaicCache()
+            let cachedBlur = matchingBlurMosaicCache()
+            let needEnhanceWork = (mode != .original && cachedEnhanced == nil)
+            let needPixelWork = (wantPixel && cachedPixel == nil)
+            let needBlurWork = (wantBlur && cachedBlur == nil)
+            if !needEnhanceWork && !needPixelWork && !needBlurWork {
+                if mode == .original {
+                    enhancedBaseImage = nil
+                    enhancedCacheTag = nil
+                }
+                if !wantPixel {
+                    pixelMosaicImage = nil
+                    pixelCacheTag = nil
+                }
+                if !wantBlur {
+                    blurMosaicImage = nil
+                    blurCacheTag = nil
+                }
+                return
+            }
             let work = Task.detached(priority: .userInitiated) { () -> (UIImage?, UIImage?, UIImage?) in
                 if Task.isCancelled { return (nil, nil, nil) }
-                let enhanced = mode == .original ? nil : current.applyingEnhancement(mode)
+                let enhanced: UIImage?
+                if mode == .original {
+                    enhanced = nil
+                } else if let cachedEnhanced {
+                    enhanced = cachedEnhanced
+                } else {
+                    enhanced = current.applyingEnhancement(mode)
+                }
                 if Task.isCancelled { return (nil, nil, nil) }
                 let src = enhanced ?? current
-                let pixel = wantPixel ? src.pixelatedForMosaic() : nil
+                let pixel: UIImage? = wantPixel ? (cachedPixel ?? src.pixelatedForMosaic()) : nil
                 if Task.isCancelled { return (nil, nil, nil) }
-                let blur = wantBlur ? src.blurredForMosaic() : nil
+                let blur: UIImage? = wantBlur ? (cachedBlur ?? src.blurredForMosaic()) : nil
                 return (enhanced, pixel, blur)
             }
             let result = await withTaskCancellationHandler {
@@ -2415,10 +2480,10 @@ struct WeChatPhotoEditorView: View {
             .frame(width: geo.size.width, height: geo.size.height)
             .coordinateSpace(name: "editorCanvasSpace")
             .contentShape(Rectangle())
-            // 仅在激活绘制工具且未进行双指缩放时启用画布涂鸦/标注手势
+            // 仅在激活绘制工具且未选中文字/贴纸时启用画布涂鸦/标注手势，避免双指捏合旋转叠加层时误划出杂笔
             .gesture(
                 canvasGesture(in: frame),
-                including: (activeTool == .brush || activeTool == .mosaic || activeTool == .shape) ? .all : .none
+                including: (!hasSelectedOverlay && (activeTool == .brush || activeTool == .mosaic || activeTool == .shape)) ? .all : .none
             )
             // 画布全局双指缩放（选中文字/贴纸后在画布任意空白处都能丝滑捏合放大缩小，彻底解决小文字捏不到痛点！）
             .simultaneousGesture(
@@ -5108,25 +5173,30 @@ struct WeChatPhotoEditorView: View {
             let cg = rendererCtx.cgContext
             img.draw(in: fullRect)
 
-            // 1) 方块 & 模糊马赛克笔刷
+            // 1) 方块 & 模糊马赛克笔刷（按样式合并单次裁剪绘制，避免每笔重复整图 blit）
             for (group, sourceImg) in [(pixelStrokes, pixelImg), (blurStrokes, blurImg)] {
-                guard let sourceImg else { continue }
+                guard !group.isEmpty, let sourceImg else { continue }
+                let combined = CGMutablePath()
                 for stroke in group {
                     let width = max(minSide * 0.028, stroke.widthRatio * minSide * 2.3)
-                    cg.saveGState()
                     if stroke.points.count <= 1, let first = stroke.points.first {
                         let p = CGPoint(x: first.x * size.width, y: first.y * size.height)
-                        cg.addEllipse(in: CGRect(x: p.x - width / 2, y: p.y - width / 2, width: width, height: width))
-                        cg.clip()
+                        combined.addEllipse(in: CGRect(x: p.x - width / 2, y: p.y - width / 2, width: width, height: width))
                     } else {
                         let path = Self.smoothedPath(points: stroke.points, in: fullRect)
-                        cg.setLineCap(.round)
-                        cg.setLineJoin(.round)
-                        cg.setLineWidth(width)
-                        cg.addPath(path.cgPath)
-                        cg.replacePathWithStrokedPath()
-                        cg.clip()
+                        let stroked = path.cgPath.copy(
+                            strokingWithWidth: width,
+                            lineCap: .round,
+                            lineJoin: .round,
+                            miterLimit: 10
+                        )
+                        combined.addPath(stroked)
                     }
+                }
+                if !combined.isEmpty {
+                    cg.saveGState()
+                    cg.addPath(combined)
+                    cg.clip()
                     sourceImg.draw(in: fullRect)
                     cg.restoreGState()
                 }
@@ -5328,7 +5398,7 @@ struct WeChatPhotoEditorView: View {
                         string: item.content,
                         attributes: [.font: font, .foregroundColor: UIColor.white, .paragraphStyle: para]
                     )
-                    let measured = Self.measureCoreText(attr, maxSize: CGSize(width: size.width * 0.8, height: size.height * 0.5))
+                    let measured = Self.measureCoreText(attr, maxSize: CGSize(width: size.width * 0.8, height: max(size.height * 4, 16_384)))
                     let padH = max(14, minSide * 0.032 * item.scale)
                     let padV = max(8, minSide * 0.017 * item.scale)
                     let pillRect = CGRect(
@@ -5355,7 +5425,7 @@ struct WeChatPhotoEditorView: View {
                     let fontSize = max(44, minSide * Self.baseEmojiRatio * item.scale)
                     let font = UIFont.systemFont(ofSize: fontSize)
                     let attr = NSAttributedString(string: item.content, attributes: [.font: font])
-                    let measured = Self.measureCoreText(attr, maxSize: CGSize(width: size.width * 0.8, height: size.height * 0.8))
+                    let measured = Self.measureCoreText(attr, maxSize: CGSize(width: size.width * 0.8, height: max(size.height * 4, 16_384)))
                     Self.drawCoreText(
                         attr,
                         in: CGRect(x: -measured.width / 2, y: -measured.height / 2,
@@ -5394,7 +5464,7 @@ struct WeChatPhotoEditorView: View {
                         ))
                     }
                     let maxTextW = size.width * 0.78
-                    let measured = Self.measureCoreText(composed, maxSize: CGSize(width: maxTextW, height: size.height * 0.6))
+                    let measured = Self.measureCoreText(composed, maxSize: CGSize(width: maxTextW, height: max(size.height * 4, 16_384)))
                     let barW = max(5, headSize * 0.22)
                     let barGap = max(10, headSize * 0.48)
                     let padH = max(14, headSize * 0.72)
@@ -5436,7 +5506,7 @@ struct WeChatPhotoEditorView: View {
                     ]
                     let attrStr = NSAttributedString(string: item.text, attributes: attrs)
                     let maxBoxW = size.width * 0.90
-                    let measured = Self.measureCoreText(attrStr, maxSize: CGSize(width: maxBoxW, height: size.height))
+                    let measured = Self.measureCoreText(attrStr, maxSize: CGSize(width: maxBoxW, height: max(size.height * 4, 16_384)))
                     if item.style == .solidPill || item.style == .softPill {
                         let padH: CGFloat = max(14, fontSize * 0.44)
                         let padV: CGFloat = max(7, fontSize * 0.24)

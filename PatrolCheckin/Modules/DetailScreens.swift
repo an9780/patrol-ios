@@ -14,8 +14,7 @@ final class UserDirectoryCache: ObservableObject {
     private(set) var cachedTreeUsers: [FormOption] = []
     private(set) var cachedTreeRows: [[String: Any]] = []
 
-    private var loadedServer = ""
-    private var loading = false
+    private var loadedNamespace = ""
     private var inFlightTreeTask: Task<TreeParseResult, Error>?
     private var lastFailureAt: Date?
     private var sessionGeneration = 0
@@ -26,7 +25,12 @@ final class UserDirectoryCache: ObservableObject {
     init(defaults: UserDefaults = .standard, storagePrefix: String = "com.patrol.checkin.userDirectory.v1.") {
         self.defaults = defaults
         self.storagePrefix = storagePrefix
-        loadCachedIfAvailable()
+        seedCurrentUser()
+        // 优先从 L1 内存零阻塞读取已缓存的人名映射，避免主线程读 UserDefaults 大 plist
+        let ns = DiskSWRCache.currentNamespace()
+        if let hit = DiskSWRCache.shared.peekMemory([String: String].self, namespace: ns, key: "user_names_map", freshTTL: 12 * 3600, maxStaleTTL: 7 * 86400) {
+            mergeNames(hit.value)
+        }
     }
 
     func cacheTreeSnapshot(users: [FormOption], rows: [[String: Any]]) {
@@ -36,28 +40,34 @@ final class UserDirectoryCache: ObservableObject {
     }
 
     private func persistTreeToDisk(rows: [[String: Any]]) {
-        guard !rows.isEmpty, JSONSerialization.isValidJSONObject(rows) else { return }
+        guard !rows.isEmpty else { return }
         let ns = DiskSWRCache.currentNamespace()
+        let box = RawPayloadBox(value: rows)
         Task.detached(priority: .utility) {
-            if let data = try? JSONSerialization.data(withJSONObject: rows) {
-                DiskSWRCache.shared.saveRawData(data, namespace: ns, key: "user_tree_rows")
-            }
+            guard JSONSerialization.isValidJSONObject(box.value),
+                  let data = try? JSONSerialization.data(withJSONObject: box.value) else { return }
+            DiskSWRCache.shared.saveRawData(data, namespace: ns, key: "user_tree_rows")
         }
     }
 
-    /// Single-flight + DiskSWRCache backed full user tree loader shared by all pickers (0ms after cold restart!).
-    func loadTreeIfNeeded(forceRefresh: Bool = false) async throws -> (users: [FormOption], rows: [[String: Any]]) {
-        if !forceRefresh && !cachedTreeUsers.isEmpty && !cachedTreeRows.isEmpty {
+    /// 统一单飞（Single-Flight）+ DiskSWRCache 人员组织树加载器：供所有选人器与 ensureLoaded 共用，彻底消除双发与 UserDefaults 阻塞
+    func loadTreeIfNeeded(forceRefresh: Bool = false, background: Bool = false) async throws -> (users: [FormOption], rows: [[String: Any]]) {
+        let ns = DiskSWRCache.currentNamespace()
+        if !forceRefresh && !cachedTreeUsers.isEmpty && !cachedTreeRows.isEmpty && loadedNamespace == ns {
             return (cachedTreeUsers, cachedTreeRows)
         }
         let generation = sessionGeneration
-        let ns = DiskSWRCache.currentNamespace()
         if !forceRefresh,
-           let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: "user_tree_rows", maxStaleTTL: 7 * 86400) {
+           let hit = await DiskSWRCache.shared.loadRawData(
+               namespace: ns,
+               key: "user_tree_rows",
+               freshTTL: 12 * 3600,
+               maxStaleTTL: 7 * 86400
+           ) {
             try Task.checkCancellation()
             guard sessionGeneration == generation else { throw CancellationError() }
-            let parsed = await Task.detached(priority: .userInitiated) { () -> TreeParseResult in
-                let decoded = (try? JSONSerialization.jsonObject(with: hit.data)) ?? []
+            let parsed = await Task.detached(priority: background ? .utility : .userInitiated) { () -> TreeParseResult in
+                let decoded = (try? JSONSerialization.jsonObject(with: hit.value)) ?? []
                 let rows = Net.objectRows(decoded) ?? []
                 let opts = FormOption.treeOptions(from: rows, users: true)
                 return TreeParseResult(options: opts, treeRows: rows)
@@ -67,6 +77,17 @@ final class UserDirectoryCache: ObservableObject {
             if !parsed.options.isEmpty && !parsed.treeRows.isEmpty {
                 cachedTreeUsers = parsed.options
                 cachedTreeRows = parsed.treeRows
+                mergeOptionsIntoNames(parsed.options, persist: false)
+                if hit.isFresh {
+                    loadedNamespace = ns
+                    return (parsed.options, parsed.treeRows)
+                }
+                // 陈旧缓存先秒出，同时低优后台静默刷新一次
+                if !background && inFlightTreeTask == nil {
+                    Task { @MainActor [weak self] in
+                        _ = try? await self?.loadTreeIfNeeded(forceRefresh: true, background: true)
+                    }
+                }
                 return (parsed.options, parsed.treeRows)
             }
         }
@@ -75,10 +96,10 @@ final class UserDirectoryCache: ObservableObject {
             return (res.options, res.treeRows)
         }
         let task = Task<TreeParseResult, Error> {
-            let raw = try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do")
+            let raw = try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do", background: background)
             try Task.checkCancellation()
             let rawBox = RawPayloadBox(value: raw)
-            return await Task.detached(priority: .userInitiated) { () -> TreeParseResult in
+            return await Task.detached(priority: background ? .utility : .userInitiated) { () -> TreeParseResult in
                 let opts = FormOption.treeOptions(from: rawBox.value, users: true)
                 let rows = Net.objectRows(Net.dict(rawBox.value)["result"]) ?? Net.array(rawBox.value)
                 return TreeParseResult(options: opts, treeRows: rows)
@@ -97,7 +118,11 @@ final class UserDirectoryCache: ObservableObject {
                 cachedTreeRows = res.treeRows
                 persistTreeToDisk(rows: res.treeRows)
             }
-            learn(pairs: res.options.map { (id: $0.id, name: $0.name) })
+            mergeOptionsIntoNames(res.options, persist: true)
+            if !res.options.isEmpty || !namesByID.isEmpty {
+                loadedNamespace = ns
+                lastFailureAt = nil
+            }
         }
         return (res.options, res.treeRows)
     }
@@ -111,70 +136,66 @@ final class UserDirectoryCache: ObservableObject {
         let value: Any
     }
 
+    private func mergeNames(_ saved: [String: String]) {
+        guard !saved.isEmpty else { return }
+        var merged = saved
+        for (id, name) in namesByID where !id.isEmpty && WorkOrderIssuerInfo.isReadableHumanName(name) {
+            merged[id] = name
+        }
+        let uid = PlantReadingValue.clean(Net.shared.userid)
+        let cap = PlantReadingValue.clean(Net.shared.caption)
+        if !uid.isEmpty && WorkOrderIssuerInfo.isReadableHumanName(cap) {
+            merged[uid] = cap
+        }
+        if merged != namesByID {
+            namesByID = merged
+        }
+    }
+
+    private func mergeOptionsIntoNames(_ options: [FormOption], persist: Bool) {
+        var merged = namesByID
+        for opt in options {
+            let id = PlantReadingValue.clean(opt.id)
+            let name = PlantReadingValue.clean(opt.name)
+            if !id.isEmpty && WorkOrderIssuerInfo.isReadableHumanName(name) {
+                merged[id] = name
+            }
+        }
+        let uid = PlantReadingValue.clean(Net.shared.userid)
+        let cap = PlantReadingValue.clean(Net.shared.caption)
+        if !uid.isEmpty && WorkOrderIssuerInfo.isReadableHumanName(cap) {
+            merged[uid] = cap
+        }
+        if merged != namesByID {
+            namesByID = merged
+            if persist {
+                saveToDisk(merged, server: Net.server)
+            }
+        }
+    }
+
     func ensureLoaded() async {
         seedCurrentUser()
-        let server = Net.server
         guard !Net.shared.token.isEmpty else { return }
-        if loadedServer == server && !namesByID.isEmpty { return }
-        // 若本地磁盘缓存 12 小时内已拉取过且有数据，直接复用，冷启动不再重复下载全公司人员树
-        loadCachedIfAvailable()
-        let tsKey = timestampKey(for: server)
-        let lastSync = defaults.double(forKey: tsKey)
-        if !namesByID.isEmpty && lastSync > 0 && (Date().timeIntervalSince1970 - lastSync) < 12 * 3600 {
-            loadedServer = server
-            return
+        let ns = DiskSWRCache.currentNamespace()
+        if loadedNamespace == ns && !namesByID.isEmpty { return }
+        let generation = sessionGeneration
+        if let hit = await DiskSWRCache.shared.load([String: String].self, namespace: ns, key: "user_names_map", freshTTL: 12 * 3600, maxStaleTTL: 7 * 86400) {
+            guard !Task.isCancelled, sessionGeneration == generation else { return }
+            mergeNames(hit.value)
+            if hit.isFresh && !namesByID.isEmpty {
+                loadedNamespace = ns
+                return
+            }
         }
         // 失败后冷却 60 秒，避免弱网时每个页面反复重撞人员树接口
         if let lastFail = lastFailureAt, Date().timeIntervalSince(lastFail) < 60 { return }
-        guard !loading else { return }
-        let generation = sessionGeneration
-        loading = true
-        defer { if sessionGeneration == generation { loading = false } }
         do {
-            let raw = try await Net.shared.query("SIPAIIS_Base/user/getUnitForTree_User.do", background: true)
-            try Task.checkCancellation()
-            guard sessionGeneration == generation else { return }
-            let rawBox = RawPayloadBox(value: raw)
-            let parsed = await Task.detached(priority: .utility) { () -> TreeParseResult in
-                let opts = FormOption.treeOptions(from: rawBox.value, users: true)
-                let rows = Net.objectRows(Net.dict(rawBox.value)["result"]) ?? Net.array(rawBox.value)
-                return TreeParseResult(options: opts, treeRows: rows)
-            }.value
-            try Task.checkCancellation()
-            guard sessionGeneration == generation else { return }
-            let options = parsed.options
-            if !options.isEmpty { cachedTreeUsers = options }
-            if !parsed.treeRows.isEmpty {
-                cachedTreeRows = parsed.treeRows
-                persistTreeToDisk(rows: parsed.treeRows)
-            }
-            var merged = namesByID
-            for opt in options {
-                let id = PlantReadingValue.clean(opt.id)
-                let name = PlantReadingValue.clean(opt.name)
-                if !id.isEmpty && WorkOrderIssuerInfo.isReadableHumanName(name) {
-                    merged[id] = name
-                }
-            }
-            let uid = PlantReadingValue.clean(Net.shared.userid)
-            let cap = PlantReadingValue.clean(Net.shared.caption)
-            if !uid.isEmpty && WorkOrderIssuerInfo.isReadableHumanName(cap) {
-                merged[uid] = cap
-            }
-            if merged != namesByID {
-                namesByID = merged
-                saveToDisk(merged, server: server)
-            }
-            if !options.isEmpty || !merged.isEmpty {
-                loadedServer = server
-                lastFailureAt = nil
-                defaults.set(Date().timeIntervalSince1970, forKey: tsKey)
-            }
+            _ = try await loadTreeIfNeeded(forceRefresh: false, background: true)
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && sessionGeneration == generation {
                 lastFailureAt = Date()
             }
-            // Silently ignore network/cancel errors; cached names and payload fields remain usable.
         }
     }
 
@@ -207,8 +228,7 @@ final class UserDirectoryCache: ObservableObject {
         inFlightTreeTask = nil
         pendingSaveTask?.cancel()
         pendingSaveTask = nil
-        loadedServer = ""
-        loading = false
+        loadedNamespace = ""
         lastFailureAt = nil
         cachedTreeUsers = []
         cachedTreeRows = []
@@ -256,48 +276,15 @@ final class UserDirectoryCache: ObservableObject {
         }
     }
 
-    private func cacheKey(for server: String) -> String {
-        let uid = PlantReadingValue.clean(Net.shared.userid)
-        return uid.isEmpty ? (storagePrefix + server) : "\(storagePrefix)\(server).\(uid)"
-    }
-
-    private func timestampKey(for server: String) -> String {
-        cacheKey(for: server) + ".ts"
-    }
-
-    private func loadCachedIfAvailable() {
-        let key = cacheKey(for: Net.server)
-        if let saved = defaults.dictionary(forKey: key) as? [String: String], !saved.isEmpty {
-            var merged = saved
-            // 保留内存中已学到的最新映射，避免旧盘缓存覆盖新名称
-            for (id, name) in namesByID where !id.isEmpty && WorkOrderIssuerInfo.isReadableHumanName(name) {
-                merged[id] = name
-            }
-            let uid = PlantReadingValue.clean(Net.shared.userid)
-            let cap = PlantReadingValue.clean(Net.shared.caption)
-            if !uid.isEmpty && WorkOrderIssuerInfo.isReadableHumanName(cap) {
-                merged[uid] = cap
-            }
-            if merged != namesByID {
-                namesByID = merged
-            }
-        } else {
-            seedCurrentUser()
-        }
-    }
-
     private func saveToDisk(_ map: [String: String], server: String) {
         guard !map.isEmpty else { return }
-        let key = cacheKey(for: server)
+        let ns = DiskSWRCache.currentNamespace()
         let snapshot = map
-        let storage = defaults
         pendingSaveTask?.cancel()
         pendingSaveTask = Task(priority: .utility) {
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard !Task.isCancelled else { return }
-            await Task.detached(priority: .utility) {
-                storage.set(snapshot, forKey: key)
-            }.value
+            DiskSWRCache.shared.save(snapshot, namespace: ns, key: "user_names_map")
         }
     }
 }
@@ -889,16 +876,6 @@ struct WorkOrderFlowSection: View {
                 }
             }
             .listRowBackground(C.surface)
-            .task(id: allImages.map(\.id)) {
-                if !allImages.isEmpty {
-                    AttachmentMediaCache.shared.prefetchImages(allImages, limit: 3)
-                }
-            }
-            .onDisappear {
-                if !mediaPresenter.isPresentingMedia && !allImages.isEmpty {
-                    AttachmentMediaCache.shared.cancelGalleryPrefetches(for: allImages)
-                }
-            }
         } header: {
             HStack {
                 Text("流程记录")
@@ -1042,14 +1019,10 @@ struct HistoryDetailScreen: View {
                                  Net.str(record, "actualFinishDate"), Net.str(record, "solvetime")))
         let durationText = finish.isEmpty ? "" : WorkOrderIssuerInfo.elapsedDurationText(from: issuerInfo.time, to: finish)
         let scheduleTag: (text: String, color: Color)? = {
-            guard !plannedDue.isEmpty else { return nil }
-            let isClosedOrDone = (status == "1" || status == "3" || status == "4")
-            if isClosedOrDone && finish.isEmpty { return nil }
+            guard !plannedDue.isEmpty, !finish.isEmpty else { return nil }
             let refDate = WorkOrderIssuerInfo.parseFlexibleDate(finish) ?? Date()
-            guard let diff = WorkOrderIssuerInfo.overdueDays(deadlineRaw: plannedDue, comparedTo: refDate) else { return nil }
-            if diff > 0 { return ("逾期 \(diff) 天", C.dangerRed) }
-            if !finish.isEmpty { return ("按期完成", C.okGreen) }
-            return nil
+            guard let diff = WorkOrderIssuerInfo.overdueDays(deadlineRaw: plannedDue, comparedTo: refDate), diff <= 0 else { return nil }
+            return ("按期完成", C.okGreen)
         }()
         let planMoney = first(Net.str(detail, "planMoney"), Net.str(record, "planMoney"))
         let actualMoney = first(Net.str(detail, "actualMoney"), Net.str(record, "actualMoney"))

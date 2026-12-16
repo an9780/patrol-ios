@@ -86,7 +86,9 @@ struct MyScreen: View {
                                 app.pushRoot(.knowledge)
                             }
                             rowDivider
-                            MyDataAnomalyMenuRow {
+                            MyDataAnomalyMenuRow(
+                                plantID: app.isMultiPlantLeader ? nil : (app.plants.first?.id ?? (app.unit.isEmpty ? nil : app.unit))
+                            ) {
                                 app.pushRoot(.dataAnomaly)
                             }
                             rowDivider
@@ -124,6 +126,13 @@ struct MyScreen: View {
                     .background(colorScheme == .dark ? Color.clear : C.bg)
                 }
             }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if colorScheme != .dark {
+                    C.headerTop
+                        .frame(height: 1)
+                        .background(C.headerTop.ignoresSafeArea(edges: .top))
+                }
+            }
             .softScrollEdges(colorScheme == .dark ? .vertical : .bottom)
         }
         .hideSystemNavBar()
@@ -147,7 +156,7 @@ struct MyScreen: View {
             case .clearCache:
                 return Alert(
                     title: Text("清理缓存"),
-                    message: Text("将清理本地临时缓存、下载附件与动检录像缓存，不会退出登录、清除监控收藏或数据异常报告档案。"),
+                    message: Text("将清理本地临时缓存、非收藏附件与动检录像缓存，不会退出登录、清除知识库离线收藏、监控收藏或数据异常报告档案。"),
                     primaryButton: .destructive(Text("立即清理")) { clearLocalCache() },
                     secondaryButton: .cancel(Text("取消"))
                 )
@@ -408,7 +417,7 @@ struct MyScreen: View {
         cacheSizeTask?.cancel()
         cacheSizeText = "清理中…"
         Task {
-            // 同步清理内存缓存
+            // 同步清理内存缓存（保留知识库离线收藏清单与监控收藏）
             UserDirectoryCache.shared.resetForNewSession()
             HomePlantReadings.clearMemoryCache()
             DispatchStore.clearDetailCache()
@@ -416,17 +425,24 @@ struct MyScreen: View {
             UserPickerScreen.clearCache()
             PointHistoryScreen.clearCompareOptionsCache()
             EquipmentSearchScreen.clearClassCache()
+            EquipmentCardScreen.clearCache()
             PipelineMapScreen.clearCache()
-            KnowledgeOfflineCache.clearMemory()
+            KnowledgeOfflineCache.clear(forServer: Net.server, userID: Net.shared.userid, preserveFavorites: true)
             MaintainStore.clearCache()
             FaultReportSectionCache.shared.clear()
             ScheduleOptionsCache.shared.clear()
             ProcessSectionStore.shared.clear()
-            DiskSWRCache.shared.clearAllDisk()
+            FaultAuditDetailCache.shared.clear()
+            WorkOrderAttachmentListCache.shared.clear()
+            MaintainDetailCache.shared.clear()
+            ScheduleAuditScreen.clearAuditDetailCache()
+            AlarmStore.clearMemoryCache()
+            VideoCatalogScreen.clearSessionCaches(clearDisk: false)
 
-            // 并行清理所有磁盘缓存并在同一次遍历内统计剩余临时文件体积，免去清理后二次遍历
+            // 并行等待全部磁盘缓存落盘清理完成（保护知识库离线收藏对应附件），再统一统计剩余体积
+            async let clearSWR: Void = DiskSWRCache.shared.clearAllDiskAndWait()
             async let clearThumbs: Void = VideoCatalogScreen.clearThumbnailCacheAndWait()
-            async let clearAttachments: Void = AttachmentMediaCache.shared.clearAllCacheAndWait()
+            async let clearAttachments: Void = AttachmentMediaCache.shared.clearAllCacheAndWait(preservePinned: true)
             async let clearMotion: Void = CameraMotionEventStore.shared.clearAllAndWait()
             async let remainingTmpBytes: Int64 = Task.detached(priority: .utility) {
                 let fm = FileManager.default
@@ -453,23 +469,67 @@ struct MyScreen: View {
                     }
                 }
                 URLCache.shared.removeAllCachedResponses()
+                struct FavDocStub: Decodable { let id: String }
                 let defaults = UserDefaults.standard
-                for key in defaults.dictionaryRepresentation().keys {
+                let allKeys = Array(defaults.dictionaryRepresentation().keys)
+                let favPrefix = "com.patrol.checkin.kb.favorites.v1."
+                let detailIndexPrefix = "com.patrol.checkin.kb.detailIndex.v1."
+                var favIDsByNS: [String: Set<String>] = [:]
+                var preservedDetailKeys = Set<String>()
+                for key in allKeys where key.hasPrefix(favPrefix) {
+                    let ns = String(key.dropFirst(favPrefix.count))
+                    if let data = defaults.data(forKey: key),
+                       let favDocs = try? JSONDecoder().decode([FavDocStub].self, from: data) {
+                        let ids = Set(favDocs.map(\.id).filter { !$0.isEmpty })
+                        favIDsByNS[ns] = ids
+                        for id in ids {
+                            preservedDetailKeys.insert("com.patrol.checkin.kb.detail.v1.\(ns).\(id)")
+                        }
+                    }
+                }
+                let kbCachePrefixes = [
+                    "com.patrol.checkin.kb.tree.v1.",
+                    "com.patrol.checkin.kb.docs.v1.",
+                    "com.patrol.checkin.kb.detail.v1."
+                ]
+                for key in allKeys {
+                    if key.hasPrefix(detailIndexPrefix) {
+                        let ns = String(key.dropFirst(detailIndexPrefix.count))
+                        let favs = favIDsByNS[ns] ?? []
+                        if favs.isEmpty {
+                            defaults.removeObject(forKey: key)
+                        } else if let existing = defaults.stringArray(forKey: key) {
+                            let kept = existing.filter { favs.contains($0) }
+                            if kept.isEmpty {
+                                defaults.removeObject(forKey: key)
+                            } else {
+                                defaults.set(kept, forKey: key)
+                            }
+                        }
+                        continue
+                    }
+                    if preservedDetailKeys.contains(key) { continue }
                     if key.hasPrefix("com.patrol.checkin.homeSummary.")
                         || key.hasPrefix("com.patrol.checkin.homeReadings.")
                         || key.hasPrefix("com.patrol.checkin.aggregateOverview.")
                         || key.hasPrefix("com.patrol.checkin.userDirectory.v1.")
-                        || key.hasPrefix("com.patrol.checkin.kb.") {
+                        || kbCachePrefixes.contains(where: { key.hasPrefix($0) }) {
                         defaults.removeObject(forKey: key)
                     }
                 }
                 return remaining
             }.value
 
-            _ = await (clearThumbs, clearAttachments, clearMotion)
-            let leftover = await remainingTmpBytes
+            _ = await (clearSWR, clearThumbs, clearAttachments, clearMotion)
+            let tmpLeftover = await remainingTmpBytes
+            let pinnedAttachmentBytes: Int64 = await Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                guard let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return 0 }
+                let attachments = caches.appendingPathComponent(AttachmentMediaCache.diskFolderName, isDirectory: true)
+                return Self.directoryByteSize(attachments)
+            }.value
             clearingCache = false
-            cacheSizeText = Self.formatByteSize(leftover)
+            cacheSizeText = Self.formatByteSize(tmpLeftover + pinnedAttachmentBytes)
             lastCacheScanAt = Date()
             Haptics.success()
             app.show("缓存已清理")
@@ -512,10 +572,11 @@ struct MyScreen: View {
 private struct MyDataAnomalyMenuRow: View {
     @ObservedObject private var anomalyStore = DataAnomalyStore.shared
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let plantID: String?
     let action: () -> Void
 
     var body: some View {
-        let count = anomalyStore.effectiveCount(forMonth: anomalyStore.currentMonthKey)
+        let count = anomalyStore.effectiveCount(forMonth: anomalyStore.currentMonthKey, plantID: plantID)
         Button {
             Haptics.selection()
             action()

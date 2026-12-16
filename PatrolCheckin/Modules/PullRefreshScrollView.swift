@@ -61,7 +61,7 @@ struct PullRefreshScrollView<Content: View>: View {
                         VStack(spacing: 0, content: content)
                             .frame(
                                 maxWidth: .infinity,
-                                minHeight: centerShortContent ? viewport.size.height : nil,
+                                minHeight: max(1, viewport.size.height + 1),
                                 alignment: centerShortContent ? .center : .top
                             )
                     }

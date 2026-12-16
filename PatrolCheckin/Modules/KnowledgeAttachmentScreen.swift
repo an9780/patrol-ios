@@ -89,12 +89,13 @@ struct KnowledgeAttachmentScreen: View {
                             categoryName: "",
                             fileCount: attachments.count
                         )
-                        isFavorite = KnowledgeOfflineCache.toggleFavorite(doc)
-                        if isFavorite {
-                            for att in attachments {
-                                AttachmentMediaCache.shared.pinKey(remoteItem(for: att).cacheKey)
-                            }
+                        if !attachments.isEmpty && KnowledgeOfflineCache.loadDetail(forDocId: documentID) == nil {
+                            KnowledgeOfflineCache.saveDetail(
+                                .init(summary: effectiveSummary, version: effectiveVersion, updatedAt: effectiveUpdated, attachments: attachments),
+                                forDocId: documentID
+                            )
                         }
+                        isFavorite = KnowledgeOfflineCache.toggleFavorite(doc)
                         showOfflineToast(isFavorite ? "已收藏此操作规程并开启防淘汰保护" : "已取消离线收藏")
                     } label: {
                         Image(systemName: isFavorite ? "star.fill" : "star")
@@ -522,9 +523,6 @@ struct KnowledgeAttachmentScreen: View {
         do {
             let url = try await AttachmentMediaCache.shared.fetchFile(for: item, priority: URLSessionTask.highPriority)
             if Task.isCancelled { return }
-            if isFavorite {
-                AttachmentMediaCache.shared.pinKey(item.cacheKey)
-            }
             presentOrShare(url: url)
         } catch {
             if !Task.isCancelled && !(error is CancellationError) {
@@ -560,10 +558,9 @@ struct KnowledgeAttachmentScreen: View {
                 }
             }
             for _ in 0..<concurrency { enqueueNext() }
-            for await (key, success) in group {
+            for await (_, success) in group {
                 if Task.isCancelled { break }
                 if success {
-                    if isFavorite { AttachmentMediaCache.shared.pinKey(key) }
                     ok += 1
                 } else {
                     fail += 1
@@ -574,13 +571,22 @@ struct KnowledgeAttachmentScreen: View {
         }
         if Task.isCancelled { return }
         if !documentID.isEmpty && !isFavorite && ok > 0 {
+            let effSummary = summary.isEmpty ? initialSummary : summary
+            let effVersion = version.isEmpty ? initialVersion : version
+            let effUpdated = updatedAt.isEmpty ? initialUpdatedAt : updatedAt
+            if KnowledgeOfflineCache.loadDetail(forDocId: documentID) == nil {
+                KnowledgeOfflineCache.saveDetail(
+                    .init(summary: effSummary, version: effVersion, updatedAt: effUpdated, attachments: attachments),
+                    forDocId: documentID
+                )
+            }
             let doc = KnowledgeOfflineCache.CachedDoc(
                 id: documentID,
                 title: title,
-                subtitle: summary.isEmpty ? initialSummary : summary,
+                subtitle: effSummary,
                 status: "1",
-                version: version.isEmpty ? initialVersion : version,
-                updatedAt: updatedAt.isEmpty ? initialUpdatedAt : updatedAt,
+                version: effVersion,
+                updatedAt: effUpdated,
                 categoryName: "",
                 fileCount: attachments.count
             )

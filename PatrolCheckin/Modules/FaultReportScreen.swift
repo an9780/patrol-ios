@@ -303,11 +303,22 @@ struct FaultReportScreen: View {
             pendingInitialPhotos = []
             importingPhotoCount = rawList.count
             defer { importingPhotoCount = 0 }
-            let normalized = await Task.detached(priority: .userInitiated) {
-                rawList.map { img in
-                    autoreleasepool {
-                        UploadPhotoDraft(image: img.normalizedUpForEditing(maxSide: 1600))
+            let normalized: [UploadPhotoDraft] = await Task.detached(priority: .userInitiated) {
+                await withTaskGroup(of: (Int, UploadPhotoDraft).self) { group in
+                    for (idx, img) in rawList.enumerated() {
+                        group.addTask {
+                            let draft = autoreleasepool {
+                                UploadPhotoDraft(image: img.normalizedUpForEditing(maxSide: 1600))
+                            }
+                            return (idx, draft)
+                        }
                     }
+                    var ordered: [(Int, UploadPhotoDraft)] = []
+                    ordered.reserveCapacity(rawList.count)
+                    for await pair in group {
+                        ordered.append(pair)
+                    }
+                    return ordered.sorted { $0.0 < $1.0 }.map(\.1)
                 }
             }.value
             guard !Task.isCancelled else { return }
@@ -347,7 +358,7 @@ struct FaultReportScreen: View {
                 }
             }
             loadedSectionsUnit = targetUnit
-            await loadSections()
+            await loadSections(skipDiskLookup: true)
         }
     }
 
@@ -491,17 +502,17 @@ struct FaultReportScreen: View {
                                                 .frame(width: 20, height: 20)
                                                 .background(Color.black.opacity(0.76), in: Circle())
                                                 .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.8))
-                                                .frame(width: 44, height: 44, alignment: .topTrailing)
-                                                .contentShape(Rectangle())
+                                                .frame(width: 28, height: 28, alignment: .center)
+                                                .contentShape(Circle())
                                         }
                                         .buttonStyle(.borderless)
-                                        .offset(x: 6, y: -6)
+                                        .offset(x: 8, y: -8)
                                         .accessibilityLabel("删除附件 \(index + 1)")
                                     }
                                 }
-                                .padding(.top, 6)
+                                .padding(.top, 8)
                                 .padding(.bottom, 2)
-                                .padding(.trailing, 6)
+                                .padding(.trailing, 8)
                             }
                         }
                     }
@@ -533,12 +544,6 @@ struct FaultReportScreen: View {
         .disabled(busy)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             let trimmedDesc = description.trimmingCharacters(in: .whitespacesAndNewlines)
-            let validationHint: String? = {
-                guard !saved else { return nil }
-                if sectionId.isEmpty { return "请先选择工艺段" }
-                if trimmedDesc.isEmpty { return "请填写异常描述" }
-                return nil
-            }()
             let buttonTitle: String = {
                 if let uploadProgressText { return uploadProgressText }
                 if importingPhotoCount > 0 { return "正在导入照片…" }
@@ -550,8 +555,8 @@ struct FaultReportScreen: View {
                 busy: busy || importingPhotoCount > 0,
                 busyTitle: uploadProgressText ?? (importingPhotoCount > 0 ? "正在导入照片…" : "提交中…"),
                 disabled: busy || importingPhotoCount > 0 || (!saved && (trimmedDesc.isEmpty || sectionId.isEmpty)),
-                notice: message ?? validationHint,
-                noticeIsError: message != nil
+                notice: message,
+                noticeIsError: true
             ) {
                 UIApplication.shared.endEditing()
                 if saved && !hasPendingUploadsAfterSave {
@@ -584,7 +589,7 @@ struct FaultReportScreen: View {
         reviewPresentation = PhotoReviewPresentation(mode: .confirmBatch, drafts: batch, initialIndex: 0)
     }
 
-    private func loadSections(quiet: Bool = false) async {
+    private func loadSections(quiet: Bool = false, skipDiskLookup: Bool = false) async {
         let token = UUID()
         let requestedUnit = targetUnit
         sectionLoadToken = token
@@ -598,7 +603,10 @@ struct FaultReportScreen: View {
             }
         }
         do {
-            let items = try await ProcessSectionStore.shared.fetch(unitId: requestedUnit, forceRefresh: !quiet && !sections.isEmpty)
+            let items = try await ProcessSectionStore.shared.fetch(
+                unitId: requestedUnit,
+                forceRefresh: skipDiskLookup || (!quiet && !sections.isEmpty)
+            )
             try Task.checkCancellation()
             guard sectionLoadToken == token, targetUnit == requestedUnit else { return }
             let mapped = items.compactMap { item -> FormOption? in
@@ -640,6 +648,7 @@ struct FaultReportScreen: View {
     private func bumpFaultListIfSaved() {
         guard saved, !hasBumpedListRevision else { return }
         hasBumpedListRevision = true
+        FaultStore.invalidateDiskCache(tabs: [.abnormity], unit: targetUnit)
         app.faultListRevision += 1
     }
 

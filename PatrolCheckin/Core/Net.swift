@@ -229,6 +229,7 @@ final class Net {
     private var lastSpeculativeRefreshAttempt: TimeInterval?
     private var lastAuthRefreshAttempt: TimeInterval?
     private var lastSuccessfulActivityUptime: TimeInterval = 0
+    private var directTaskMaterialUnsupportedBases: Set<String> = []
     var onSessionExpired: (() -> Void)?
 
     init(session: URLSession? = nil, base: String = Net.server) {
@@ -335,6 +336,11 @@ final class Net {
         priority: Float = URLSessionTask.defaultPriority
     ) async throws -> (Data, URLResponse) {
         try Task.checkCancellation()
+        let tracksForeground = priority >= URLSessionTask.defaultPriority
+        if tracksForeground { activeForegroundRequestCount += 1 }
+        defer {
+            if tracksForeground { activeForegroundRequestCount = max(0, activeForegroundRequestCount - 1) }
+        }
         return try await Self.performDataRequest(request, on: bulkTransferSession, priority: priority)
     }
 
@@ -431,8 +437,10 @@ final class Net {
             attachmentEngine.resetConnections()
         }
         if self === Net.shared {
+            directTaskMaterialUnsupportedBases.removeAll()
             AttachmentMediaCache.shared.clearMemoryCache()
             MaintainStore.clearCache()
+            VideoCatalogScreen.clearSessionCaches(clearDisk: false)
             DiskSWRCache.shared.clearMemory()
             DispatchQueue.global(qos: .utility).async {
                 URLCache.shared.removeAllCachedResponses()
@@ -551,6 +559,8 @@ final class Net {
                 request.httpMethod = "PUT"
                 request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
                 request.setValue(token, forHTTPHeaderField: "token")
+                activeForegroundRequestCount += 1
+                defer { activeForegroundRequestCount = max(0, activeForegroundRequestCount - 1) }
                 do {
                     let (_, response) = try await uploadSession.upload(for: request, from: bytes, delegate: NoUploadRedirect())
                     return (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -650,6 +660,8 @@ final class Net {
                 request.httpMethod = "PUT"
                 request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
                 request.setValue(token, forHTTPHeaderField: "token")
+                activeForegroundRequestCount += 1
+                defer { activeForegroundRequestCount = max(0, activeForegroundRequestCount - 1) }
                 do {
                     let (_, response) = try await uploadSession.upload(for: request, from: bytes, delegate: NoUploadRedirect())
                     return (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -977,7 +989,9 @@ final class Net {
             req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             return req
         case .workOrder(let path, let namespace):
-            if preferDirectTaskMaterial && namespace.lowercased() == "taskmaterial",
+            if preferDirectTaskMaterial
+                && namespace.lowercased() == "taskmaterial"
+                && !directTaskMaterialUnsupportedBases.contains(base),
                let direct = try? attachmentRequest(for: .taskMaterial(path: path), preferDirectTaskMaterial: false) {
                 return direct
             }
@@ -1023,6 +1037,11 @@ final class Net {
         }
         let identity = sessionID
         let revision = tokenRevision
+        let tracksForeground = priority >= 0.45
+        if tracksForeground { activeForegroundRequestCount += 1 }
+        defer {
+            if tracksForeground { activeForegroundRequestCount = max(0, activeForegroundRequestCount - 1) }
+        }
 
         func performOnce(_ req: URLRequest) async throws -> (URL?, URLResponse, Bool) {
             if usesCustomSession {
@@ -1057,17 +1076,28 @@ final class Net {
         }
 
         func performDownload(_ req: URLRequest) async throws -> (URL?, URLResponse, Bool) {
+            var activeReq = req
             do {
-                let first = try await performOnce(req)
-                // 对直连 /taskmaterial/ 偶发 404 的工单附件，自动兼容回退至 download.do
-                if case .workOrder = source,
+                let first = try await performOnce(activeReq)
+                // 对直连 /taskmaterial/ 偶发 404 的工单附件，自动兼容回退至 download.do；
+                // 若回退成功返回 200 合法附件，记忆当前服务不支持直连路径，避免后续照片重复浪费一次 404 往返
+                if case .workOrder(_, let ns) = source,
+                   ns.lowercased() == "taskmaterial",
+                   !directTaskMaterialUnsupportedBases.contains(base),
                    let http = first.1 as? HTTPURLResponse, http.statusCode == 404,
                    var fallbackReq = try? attachmentRequest(for: source, preferDirectTaskMaterial: false) {
                     if let staged = first.0, !first.2 {
                         Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: staged) }
                     }
                     fallbackReq.timeoutInterval = req.timeoutInterval
-                    return try await performOnce(fallbackReq)
+                    activeReq = fallbackReq
+                    let fallbackResult = try await performOnce(activeReq)
+                    if let fbHTTP = fallbackResult.1 as? HTTPURLResponse,
+                       fbHTTP.statusCode == 200,
+                       !isDisallowedAttachmentMIME(fbHTTP.mimeType) {
+                        directTaskMaterialUnsupportedBases.insert(base)
+                    }
+                    return fallbackResult
                 }
                 // 对 502/503/504 网关短暂抖动自动快速重试一次
                 if let http = first.1 as? HTTPURLResponse,
@@ -1078,7 +1108,9 @@ final class Net {
                     try await Task.sleep(nanoseconds: 180_000_000)
                     try Task.checkCancellation()
                     guard identity == sessionID else { throw CancellationError() }
-                    return try await performOnce(req)
+                    var retryReq = activeReq
+                    if !token.isEmpty { retryReq.setValue(token, forHTTPHeaderField: "token") }
+                    return try await performOnce(retryReq)
                 }
                 return first
             } catch let api as APIError {
@@ -1093,7 +1125,7 @@ final class Net {
                     try await Task.sleep(nanoseconds: 160_000_000)
                     try Task.checkCancellation()
                     guard identity == sessionID else { throw CancellationError() }
-                    var freshReq = req
+                    var freshReq = activeReq
                     if !token.isEmpty { freshReq.setValue(token, forHTTPHeaderField: "token") }
                     return try await performOnce(freshReq)
                 }
@@ -1238,6 +1270,32 @@ final class Net {
     private func downloadAttachment(_ request: URLRequest, displayName: String) async throws -> URL {
         let identity = sessionID
         let revision = tokenRevision
+        activeForegroundRequestCount += 1
+        defer { activeForegroundRequestCount = max(0, activeForegroundRequestCount - 1) }
+
+        func inspectDownloadedJSONError(at fileURL: URL) async -> (isAuthExpired: Bool, isExplicit: Bool, message: String?) {
+            await Task.detached(priority: .userInitiated) {
+                guard let data = try? Data(contentsOf: fileURL),
+                      let obj = try? JSONSerialization.jsonObject(with: data) else {
+                    return (true, false, nil)
+                }
+                if Self.explicitlyExpired(obj) {
+                    return (true, true, nil)
+                }
+                if Self.isUnexplained10001(Self.dict(obj)) {
+                    return (true, false, nil)
+                }
+                let msg = Self.message(obj, fallback: "")
+                return (false, false, msg.isEmpty ? nil : msg)
+            }.value
+        }
+
+        func moveOffMain(_ tempURL: URL) async throws -> URL {
+            try await Task.detached(priority: .userInitiated) {
+                try Self.moveDownloadedAttachment(tempURL, displayName: displayName)
+            }.value
+        }
+
         let temporary: URL
         let response: URLResponse
         do {
@@ -1246,31 +1304,22 @@ final class Net {
             throw Self.friendlyNetworkError(error)
         }
         if let http = response as? HTTPURLResponse, http.statusCode == 200,
-           http.mimeType != "application/json", http.mimeType != "text/html" {
-            return try Self.moveDownloadedAttachment(temporary, displayName: displayName)
+           !isDisallowedAttachmentMIME(http.mimeType) {
+            return try await moveOffMain(temporary)
         }
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-        let mimeType = (response as? HTTPURLResponse)?.mimeType ?? ""
+        let mimeType = ((response as? HTTPURLResponse)?.mimeType ?? "").lowercased()
         var definitelyExpired = (statusCode == 401)
-        var maybeExpired = statusCode == 401 || statusCode == 302 || statusCode == 303
-            || (statusCode == 200 && mimeType == "text/html")
+        var maybeExpired = statusCode == 401 || statusCode == 403 || statusCode == 302 || statusCode == 303
+            || (statusCode == 200 && (mimeType.contains("html") || mimeType.hasPrefix("text/")))
         var businessErrorMessage: String? = nil
-        if statusCode == 200 && mimeType == "application/json" {
-            if let data = try? Data(contentsOf: temporary),
-               let obj = try? JSONSerialization.jsonObject(with: data) {
-                if Self.explicitlyExpired(obj) {
-                    maybeExpired = true; definitelyExpired = true
-                } else if Self.isUnexplained10001(Self.dict(obj)) {
-                    maybeExpired = true
-                } else {
-                    let msg = Self.message(obj, fallback: "")
-                    if !msg.isEmpty { businessErrorMessage = msg }
-                }
-            } else {
-                maybeExpired = true
-            }
+        if statusCode == 200 && (mimeType.contains("json") || mimeType.hasPrefix("text/")) {
+            let inspected = await inspectDownloadedJSONError(at: temporary)
+            maybeExpired = inspected.isAuthExpired
+            definitelyExpired = definitelyExpired || inspected.isExplicit
+            businessErrorMessage = inspected.message
         }
-        try? FileManager.default.removeItem(at: temporary)
+        Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: temporary) }
         if let businessErrorMessage, !maybeExpired {
             throw APIError.message(businessErrorMessage)
         }
@@ -1299,22 +1348,25 @@ final class Net {
                     throw Self.friendlyNetworkError(error)
                 }
                 if let retryHTTP = retryResp as? HTTPURLResponse, retryHTTP.statusCode == 200,
-                   retryHTTP.mimeType != "application/json", retryHTTP.mimeType != "text/html" {
-                    return try Self.moveDownloadedAttachment(retryTemp, displayName: displayName)
+                   !isDisallowedAttachmentMIME(retryHTTP.mimeType) {
+                    return try await moveOffMain(retryTemp)
                 }
                 let retryCode = (retryResp as? HTTPURLResponse)?.statusCode ?? 0
-                let retryMime = (retryResp as? HTTPURLResponse)?.mimeType ?? ""
+                let retryMime = ((retryResp as? HTTPURLResponse)?.mimeType ?? "").lowercased()
                 var retryExplicit = (retryCode == 401)
-                if retryCode == 200 && retryMime == "application/json",
-                   let data = try? Data(contentsOf: retryTemp),
-                   let obj = try? JSONSerialization.jsonObject(with: data),
-                   Self.explicitlyExpired(obj) {
-                    retryExplicit = true
+                var retryBizMsg: String? = nil
+                if retryCode == 200 && (retryMime.contains("json") || retryMime.hasPrefix("text/")) {
+                    let inspected = await inspectDownloadedJSONError(at: retryTemp)
+                    retryExplicit = retryExplicit || inspected.isExplicit
+                    retryBizMsg = inspected.message
                 }
-                try? FileManager.default.removeItem(at: retryTemp)
+                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: retryTemp) }
                 if retryExplicit {
                     notifySessionExpiredIfNeeded(identity: identity)
                     throw APIError.authenticationRequired
+                }
+                if let retryBizMsg, !retryBizMsg.isEmpty {
+                    throw APIError.message(retryBizMsg)
                 }
             } else if definitelyExpired {
                 notifySessionExpiredIfNeeded(identity: identity)
@@ -1327,7 +1379,7 @@ final class Net {
         throw APIError.message("服务器未返回可下载的附件")
     }
 
-    private static func moveDownloadedAttachment(_ temporary: URL, displayName: String) throws -> URL {
+    nonisolated private static func moveDownloadedAttachment(_ temporary: URL, displayName: String) throws -> URL {
         let name = displayName.split(whereSeparator: { $0 == "/" || $0.asciiValue == 92 }).last.map(String.init)
         let safeName = name.flatMap { $0.isEmpty || $0 == "." || $0 == ".." ? nil : $0 } ?? "附件"
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("PatrolQuickLookTemp", isDirectory: true)
@@ -1488,7 +1540,7 @@ final class Net {
         let identity = sessionID
         let activeSession = customSession ?? (background ? backgroundSession : session)
         let taskPriority: Float = background ? 0.20 : 0.85
-        let tracksForeground = !background && customSession == nil
+        let tracksForeground = !background && (customSession == nil || customSession === uploadSession)
         if tracksForeground { activeForegroundRequestCount += 1 }
         defer {
             if tracksForeground { activeForegroundRequestCount = max(0, activeForegroundRequestCount - 1) }
@@ -1620,7 +1672,12 @@ final class Net {
         }
     }
 
-    private func singleFlightKey(for request: URLRequest, background: Bool) -> String? {
+    private func singleFlightKey(
+        for request: URLRequest,
+        background: Bool,
+        allowSpeculativeRelogin: Bool,
+        retryOnConnectionLost: Bool
+    ) -> String? {
         guard let urlString = request.url?.absoluteString else { return nil }
         // 海康取流接口返回一次性签名令牌，不可合并复用
         if urlString.contains("getCameraPreview.do") || urlString.contains("getCameraBack.do") {
@@ -1634,7 +1691,8 @@ final class Net {
             bodyHash = ""
         }
         let tier = background ? "bg" : "fg"
-        return "\(sessionID.uuidString)|\(tier)|\(method)|\(urlString)|\(bodyHash)"
+        let timeoutMs = Int((request.timeoutInterval * 1000).rounded())
+        return "\(sessionID.uuidString)|\(tier)|r\(allowSpeculativeRelogin ? 1 : 0)|c\(retryOnConnectionLost ? 1 : 0)|t\(timeoutMs)|\(method)|\(urlString)|\(bodyHash)"
     }
 
     private func sendQuery(
@@ -1644,8 +1702,13 @@ final class Net {
         retryOnConnectionLost: Bool = true
     ) async throws -> Any {
         try Task.checkCancellation()
-        // 对完全相同的只读并发查询执行 Single-Flight 合并（区分前后台池防止优先级反转，支持单调用方 0ms 独立取消）
-        if let sfKey = singleFlightKey(for: request, background: background) {
+        // 对完全相同的只读并发查询执行 Single-Flight 合并（区分前后台池、重试/续签/超时策略防止优先级反转，支持单调用方 0ms 独立取消）
+        if let sfKey = singleFlightKey(
+            for: request,
+            background: background,
+            allowSpeculativeRelogin: allowSpeculativeRelogin,
+            retryOnConnectionLost: retryOnConnectionLost
+        ) {
             if let existing = inFlightQueries[sfKey], !existing.isFinished {
                 return try await waitOnSingleFlight(entry: existing, key: sfKey)
             }
@@ -2169,6 +2232,12 @@ private final class AttachmentDownloadEngine: NSObject, URLSessionDownloadDelega
         q.qualityOfService = .userInitiated
         return q
     }()
+    /// 并发磁盘落盘队列：将流式图片下载的原子落盘移出串行 delegateQueue，避免单张大图写盘阻塞其余并发连接的数据包回调
+    private let ioCommitQueue = DispatchQueue(
+        label: "com.patrol.checkin.attachmentCommit",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     private func sessionLocked(createIfNeeded: Bool) -> URLSession? {
         if let existing = _session { return existing }
@@ -2468,12 +2537,23 @@ private final class AttachmentDownloadEngine: NSObject, URLSessionDownloadDelega
         let http = downloadTask.response as? HTTPURLResponse
         let actualSize = (try? location.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
         let expectedLen = http?.expectedContentLength ?? -1
-        let sizeValid = actualSize > 0 && (expectedLen <= 0 || Int64(actualSize) == expectedLen)
+        let encoding = http?.value(forHTTPHeaderField: "Content-Encoding")?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let checkExactLen = expectedLen > 0 && (encoding.isEmpty || encoding == "identity")
+        let sizeValid = actualSize > 0 && (!checkExactLen || Int64(actualSize) == expectedLen)
         let canCommitDirectly: Bool
-        if dest != nil, let http, http.statusCode == 200, sizeValid, !isDisallowedAttachmentMIME(http.mimeType) {
-            canCommitDirectly = true
+        let isTruncatedValidAttachment: Bool
+        if let http, http.statusCode == 200, !isDisallowedAttachmentMIME(http.mimeType) {
+            if sizeValid, dest != nil {
+                canCommitDirectly = true
+                isTruncatedValidAttachment = false
+            } else {
+                canCommitDirectly = false
+                isTruncatedValidAttachment = !sizeValid
+            }
         } else {
             canCommitDirectly = false
+            isTruncatedValidAttachment = false
         }
 
         var movedURL: URL?
@@ -2487,6 +2567,10 @@ private final class AttachmentDownloadEngine: NSObject, URLSessionDownloadDelega
             } catch {
                 moveErr = error
             }
+        } else if isTruncatedValidAttachment {
+            // 严禁将长度残缺的 HTTP 200 附件落盘写入缓存；上抛断连错误触发上层自动重下
+            try? FileManager.default.removeItem(at: location)
+            moveErr = URLError(.networkConnectionLost)
         } else if actualSize > 0 {
             let staged = FileManager.default.temporaryDirectory
                 .appendingPathComponent("att-stage-\(UUID().uuidString)")
@@ -2521,7 +2605,10 @@ private final class AttachmentDownloadEngine: NSObject, URLSessionDownloadDelega
         let http = task.response as? HTTPURLResponse
         let expectedLen = http?.expectedContentLength ?? -1
         let total = entry.totalReceivedBytes
-        let sizeValid = total > 0 && (expectedLen <= 0 || total == expectedLen)
+        let encoding = http?.value(forHTTPHeaderField: "Content-Encoding")?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let checkExactLen = expectedLen > 0 && (encoding.isEmpty || encoding == "identity")
+        let sizeValid = total > 0 && (!checkExactLen || total == expectedLen)
 
         if entry.responseAllowedForDirectCommit, sizeValid, let dest = entry.destinationURL {
             do {
@@ -2546,6 +2633,17 @@ private final class AttachmentDownloadEngine: NSObject, URLSessionDownloadDelega
             return
         }
 
+        if entry.responseAllowedForDirectCommit, !sizeValid {
+            // 严禁把残缺的 HTTP 200 流式附件提交到磁盘缓存，交由上层触发瞬断重试
+            if let spill = entry.spillFileURL {
+                try? FileManager.default.removeItem(at: spill)
+                entry.spillFileURL = nil
+            }
+            entry.buffer.removeAll(keepingCapacity: false)
+            entry.stageError = URLError(.networkConnectionLost)
+            return
+        }
+
         if let spill = entry.spillFileURL {
             try? FileManager.default.removeItem(at: spill)
             entry.spillFileURL = nil
@@ -2560,34 +2658,20 @@ private final class AttachmentDownloadEngine: NSObject, URLSessionDownloadDelega
         }
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let entry = withLock { entries.removeValue(forKey: task.taskIdentifier) }
-        if let entry, entry.isStreaming {
-            if error == nil {
-                finalizeStreamingEntry(entry, task: task)
-            } else {
-                if let handle = entry.spillHandle {
-                    try? handle.close()
-                    entry.spillHandle = nil
-                }
-                if let spill = entry.spillFileURL {
-                    try? FileManager.default.removeItem(at: spill)
-                    entry.spillFileURL = nil
-                }
-                entry.buffer.removeAll(keepingCapacity: false)
-            }
-        }
-        lock.lock()
-        entry?.isCompleted = true
-        entry?.completionError = error
-        let continuation = entry?.continuation
-        entry?.continuation = nil
-        lock.unlock()
-        guard let entry, let continuation else {
-            if let staged = entry?.stagedURL, !(entry?.committedDirectly ?? false) {
+    private func resumeEntry(
+        _ entry: Entry,
+        continuation: CheckedContinuation<(URL?, URLResponse, Bool), Error>,
+        taskResponse: URLResponse?,
+        error: Error?
+    ) {
+        if let stageError = entry.stageError {
+            if let staged = entry.stagedURL, !entry.committedDirectly {
                 try? FileManager.default.removeItem(at: staged)
             }
-            return
+            if error == nil || (error as? URLError)?.code == .cancelled {
+                continuation.resume(throwing: stageError)
+                return
+            }
         }
         if let error {
             if let staged = entry.stagedURL, !entry.committedDirectly {
@@ -2596,15 +2680,11 @@ private final class AttachmentDownloadEngine: NSObject, URLSessionDownloadDelega
             continuation.resume(throwing: error)
             return
         }
-        if let stageError = entry.stageError {
-            continuation.resume(throwing: stageError)
-            return
-        }
-        if let response = task.response {
+        if let response = taskResponse {
             if let staged = entry.stagedURL {
                 continuation.resume(returning: (staged, response, entry.committedDirectly))
-            } else if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-                // 空体 401/302/303/403/404/5xx：透传 HTTPURLResponse 给上层触发鉴权恢复或回退
+            } else if let http = response as? HTTPURLResponse, (http.statusCode != 200 || isDisallowedAttachmentMIME(http.mimeType)) {
+                // 空体 401/302/303/403/404/5xx 或空体 HTML/JSON 鉴权网关：透传 HTTPURLResponse 给上层触发鉴权恢复或回退
                 continuation.resume(returning: (nil, response, false))
             } else {
                 continuation.resume(throwing: APIError.message("附件下载未完成"))
@@ -2612,5 +2692,61 @@ private final class AttachmentDownloadEngine: NSObject, URLSessionDownloadDelega
         } else {
             continuation.resume(throwing: APIError.message("附件下载未完成"))
         }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let entry = withLock { entries.removeValue(forKey: task.taskIdentifier) }
+        let response = task.response
+        lock.lock()
+        entry?.isCompleted = true
+        entry?.completionError = error
+        let continuation = entry?.continuation
+        entry?.continuation = nil
+        lock.unlock()
+
+        guard let entry else { return }
+
+        if entry.isStreaming {
+            // 将流式落盘/清理全部移出串行 delegateQueue，避免大图写入拖慢并发照片下载包接收
+            ioCommitQueue.async { [weak self] in
+                guard let self else {
+                    if let continuation {
+                        continuation.resume(throwing: error ?? CancellationError())
+                    }
+                    return
+                }
+                if error == nil {
+                    self.finalizeStreamingEntry(entry, task: task)
+                } else {
+                    if let handle = entry.spillHandle {
+                        try? handle.close()
+                        entry.spillHandle = nil
+                    }
+                    if let spill = entry.spillFileURL {
+                        try? FileManager.default.removeItem(at: spill)
+                        entry.spillFileURL = nil
+                    }
+                    entry.buffer.removeAll(keepingCapacity: false)
+                }
+                guard let continuation else {
+                    if let staged = entry.stagedURL, !entry.committedDirectly {
+                        try? FileManager.default.removeItem(at: staged)
+                    }
+                    return
+                }
+                self.resumeEntry(entry, continuation: continuation, taskResponse: response, error: error)
+            }
+            return
+        }
+
+        guard let continuation else {
+            if let staged = entry.stagedURL, !entry.committedDirectly {
+                ioCommitQueue.async {
+                    try? FileManager.default.removeItem(at: staged)
+                }
+            }
+            return
+        }
+        resumeEntry(entry, continuation: continuation, taskResponse: response, error: error)
     }
 }

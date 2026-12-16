@@ -98,6 +98,7 @@ struct WorkOrderPartsScreen: View {
     @State private var hasLoaded = false
     @State private var saving = false
     @State private var loadedEquipmentID = ""
+    @State private var loadTrigger = 0
     private enum PartsAlert: Identifiable {
         case confirmSave
         case discardDraft
@@ -114,7 +115,7 @@ struct WorkOrderPartsScreen: View {
     }
 
     private var canSave: Bool {
-        equipment != nil && !saving
+        equipment != nil && !saving && !targetUnit.isEmpty
             && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -156,10 +157,19 @@ struct WorkOrderPartsScreen: View {
                     .disabled(saving)
                 }
                 .listRowBackground(C.surface)
-                if equipment != nil {
+                if let selectedEquipment = equipment {
                     Section("已登记备件") {
-                        if loading && !hasLoaded && parts.isEmpty { ProgressView("正在读取备件") }
-                        if parts.isEmpty && !loading && error == nil { Text("暂无备件").foregroundStyle(.secondary) }
+                        if loading && !hasLoaded && parts.isEmpty {
+                            ProgressView("正在读取备件")
+                        } else if parts.isEmpty && !loading, let err = error {
+                            Text(err).font(.footnote).foregroundStyle(C.dangerRed)
+                            Button("重新读取") {
+                                Task { await load(selectedEquipment.id, forceRefresh: true) }
+                            }
+                            .foregroundStyle(C.barAccent)
+                        } else if parts.isEmpty && !loading {
+                            Text("暂无备件").foregroundStyle(.secondary)
+                        }
                         ForEach(parts) { row in
                             workOrderValue(row.partsName, row.detailText.isEmpty ? "已登记" : row.detailText)
                         }
@@ -243,20 +253,25 @@ struct WorkOrderPartsScreen: View {
                     if let mem = EquipmentPartsCatalogCache.shared.peek(equipmentId: id) {
                         parts = mem.value
                         hasLoaded = true
+                        loading = false
                         loadedEquipmentID = mem.isFresh ? id : ""
                     } else {
                         parts = []
                         hasLoaded = false
+                        loading = true
                         loadedEquipmentID = ""
                     }
+                    loadTrigger &+= 1
                 }
                 error = nil
-                name = ""
-                code = ""
-                specification = ""
+                if !hasDraftInput {
+                    name = ""
+                    code = ""
+                    specification = ""
+                }
             })
         }
-        .task(id: equipment?.id) {
+        .task(id: "\(equipment?.id ?? "")|\(loadTrigger)") {
             if let equipment, (loadedEquipmentID != equipment.id || !hasLoaded || error != nil) {
                 await load(equipment.id)
             }
@@ -307,7 +322,11 @@ struct WorkOrderPartsScreen: View {
     private func save(for selected: FormOption) async {
         let partName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let partCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !saving, equipment?.id == selected.id, !targetUnit.isEmpty, !partName.isEmpty, !partCode.isEmpty else { return }
+        guard !saving, equipment?.id == selected.id, !partName.isEmpty, !partCode.isEmpty else { return }
+        guard !targetUnit.isEmpty else {
+            self.error = "未获取到所属厂区，请先选择具体厂区后再登记备件"
+            return
+        }
         saving = true
         error = nil
         do {
