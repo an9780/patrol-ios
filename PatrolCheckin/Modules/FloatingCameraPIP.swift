@@ -1176,6 +1176,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
         private weak var containerView: PIPVideoHostView?
         private var activeRenderView: UIView?
         private var player: VLCMediaPlayer?
+        private var activeMedia: VLCMedia?
         private var activeQueue: DispatchQueue?
         private var pollWork: DispatchWorkItem?
         private var currentURL: URL?
@@ -1306,10 +1307,11 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                 Task { @MainActor [weak self] in
                     guard let self, self.currentRevision == revision, !flag.isCancelled else {
                         NotificationCenter.default.removeObserver(p)
-                        queue.async { withExtendedLifetime(p) {} }
+                        queue.async { withExtendedLifetime((p, media)) {} }
                         return
                     }
                     self.player = p
+                    self.activeMedia = media
                     p.drawable = renderView
                     p.media = media
                     p.delegate = self
@@ -1497,9 +1499,11 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
             fallbackTimer?.cancel()
             fallbackTimer = nil
             let old = player
+            let oldMedia = activeMedia
             let oldView = activeRenderView
             let queue = activeQueue ?? Self.stopQueue
             player = nil
+            activeMedia = nil
             activeQueue = nil
             activeRenderView = nil
             if let oldView, containerView?.renderView === oldView {
@@ -1518,6 +1522,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
                     old.audio?.isMuted = true
                     old.stop()
                     old.media = nil
+                    withExtendedLifetime(oldMedia) {}
                     DispatchQueue.main.async {
                         old.drawable = nil
                         if let oldView {

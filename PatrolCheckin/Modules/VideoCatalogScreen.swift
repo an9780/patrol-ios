@@ -7459,6 +7459,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
 
         private var activeRevision: UUID?
         private var activePlayer: VLCMediaPlayer?
+        private var activeMedia: VLCMedia?
         private var activeRenderView: UIView?
         private var activeStopFlag: StopFlag?
         private var activeQueue: DispatchQueue?
@@ -7750,7 +7751,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             let container = surface.zoomContainer
             let renderView = VLCVideoAspectHelper.VideoRenderContainerView(frame: container.bounds)
             renderView.backgroundColor = .black
-            renderView.alpha = 0
             renderView.isUserInteractionEnabled = false
             renderView.autoresizingMask = []
             container.addSubview(renderView)
@@ -7788,24 +7788,30 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 let media = VLCMedia(url: session.url)
                 media.addOption(":rtsp-tcp")
                 media.addOption(":no-rtsp-mcast")
-                media.addOption(":network-caching=\(session.isLive ? 500 : 520)")
-                media.addOption(":rtsp-frame-buffer-size=1572864")
-                media.addOption(":clock-jitter=300")
+                media.addOption(":network-caching=\(session.isLive ? 300 : 480)")
+                media.addOption(":rtsp-frame-buffer-size=1048576")
+                media.addOption(":avcodec-fast")
+                if session.isLive {
+                    media.addOption(":drop-late-frames")
+                    media.addOption(":clock-jitter=500")
+                } else {
+                    media.addOption(":clock-jitter=300")
+                }
                 if session.profile == .rtspTCPSoftware {
                     // MobileVLCKit 3.7.5 (libVLC 3.0.21) requires :no-videotoolbox to truly disable VideoToolbox
                     media.addOption(":no-videotoolbox")
                     media.addOption(":avcodec-hw=none")
-                    media.addOption(":avcodec-fast")
                     media.addOption(":avcodec-threads=2")
-                    media.addOption(":avcodec-skiploopfilter=3")
+                    media.addOption(":avcodec-skiploopfilter=1")
                 }
                 Task { @MainActor [weak self] in
                     guard let self, self.activeRevision == revision, !stopFlag.isStopped else {
                         NotificationCenter.default.removeObserver(player)
-                        playerQueue.async { withExtendedLifetime(player) {} }
+                        playerQueue.async { withExtendedLifetime((player, media)) {} }
                         return
                     }
                     self.activePlayer = player
+                    self.activeMedia = media
                     player.drawable = renderView
                     player.media = media
                     player.delegate = self
@@ -7867,8 +7873,8 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             }
             let needTracksCount = (trackCount == 0 && !pictureConfirmed)
             pollWorkItem?.cancel()
-            let item = DispatchWorkItem { [weak self, weak player, weak media] in
-                guard !stopFlag.isStopped, let player, let media else { return }
+            let item = DispatchWorkItem { [weak self] in
+                guard !stopFlag.isStopped else { return }
                 let stats = media.statistics
                 let received = max(Int(stats.readBytes), Int(stats.demuxReadBytes))
                 let decoded = Int(stats.decodedVideo)
@@ -7884,8 +7890,8 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                 let paused = player.state == .paused
                 let actualMuted = player.audio?.isMuted
                 let now = Date()
-                Task { @MainActor [weak self, weak player, weak media] in
-                    guard let self, self.activeRevision == revision, !stopFlag.isStopped, let player, let media else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeRevision == revision, !stopFlag.isStopped else { return }
                     if let actualMuted, actualMuted != self.desiredMuted {
                         self.setMuted(self.desiredMuted)
                     }
@@ -7897,7 +7903,11 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                         self.firstDecodedAt = now
                     }
                     // 硬解模式必须真实出图（displayedPictures > 0），严禁 VideoToolbox 黑屏假就绪绕过软解回退
+                    #if targetEnvironment(simulator)
+                    let allowDecodedFallback = true
+                    #else
                     let allowDecodedFallback = (self.currentSession?.profile == .rtspTCPSoftware)
+                    #endif
                     let pictureReady = displayed || (
                         allowDecodedFallback && hasVideoOutSize && self.decodedFrames >= 2 &&
                         (self.firstDecodedAt.map { now.timeIntervalSince($0) >= 0.25 } ?? false)
@@ -7944,9 +7954,6 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                         CameraVLCLogStore.shared.setCapturing(false)
                         self.containerSurface?.setFillScreen(self.fillScreen, fillPreference: self.fillPreference, isFullscreen: self.isFullscreen, videoSize: self.naturalVideoSize)
                         self.containerSurface?.updateVideoStretchTransform()
-                        if let rv = self.activeRenderView, rv.alpha < 1 {
-                            UIView.animate(withDuration: 0.14) { rv.alpha = 1 }
-                        }
                         self.onPlayback(revision, nil, nil, "", false)
                     }
                     if self.pictureConfirmed, let ctrl = self.controller {
@@ -8109,9 +8116,11 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             activeStopFlag = nil
 
             let stoppingPlayer = activePlayer
+            let stoppingMedia = activeMedia
             let renderView = activeRenderView
             let teardownQueue = activeQueue ?? Self.stopQueue
             activePlayer = nil
+            activeMedia = nil
             activeRenderView = nil
             activeQueue = nil
 
@@ -8130,6 +8139,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
                     stoppingPlayer.audio?.isMuted = true
                     stoppingPlayer.stop()
                     stoppingPlayer.media = nil
+                    withExtendedLifetime(stoppingMedia) {}
                     DispatchQueue.main.async {
                         stoppingPlayer.drawable = nil
                         if let renderView {
@@ -10552,6 +10562,7 @@ private struct QuadSlotVLCView: UIViewRepresentable {
         private var activeRevision: UUID?
         private var activeSoftware = false
         private var activePlayer: VLCMediaPlayer?
+        private var activeMedia: VLCMedia?
         private var activeRenderView: UIView?
         private var activeStopFlag: StopFlag?
         private var activeQueue: DispatchQueue?
@@ -10610,7 +10621,6 @@ private struct QuadSlotVLCView: UIViewRepresentable {
             host.resetZoom(animated: false)
             let renderView = VLCVideoAspectHelper.VideoRenderContainerView(frame: host.zoomContainer.bounds)
             renderView.backgroundColor = .black
-            renderView.alpha = 0
             renderView.isUserInteractionEnabled = false
             host.zoomContainer.addSubview(renderView)
             host.renderView = renderView
@@ -10630,24 +10640,26 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                 let media = VLCMedia(url: url)
                 media.addOption(":rtsp-tcp")
                 media.addOption(":no-rtsp-mcast")
-                // 4 路并发 2K 海康流：1.5MB RTSP 帧缓冲防 I 帧截断，520ms 缓冲 + 300ms 时钟容忍抗 5G 抖动
-                media.addOption(":network-caching=520")
-                media.addOption(":rtsp-frame-buffer-size=1572864")
-                media.addOption(":clock-jitter=300")
+                // 4 路并发 2K 海康流：1MB RTSP 帧缓冲防 I 帧截断，360ms 缓冲 + 丢弃迟到帧兼顾首帧速度与 5G 抗抖动
+                media.addOption(":network-caching=360")
+                media.addOption(":rtsp-frame-buffer-size=1048576")
+                media.addOption(":avcodec-fast")
+                media.addOption(":drop-late-frames")
+                media.addOption(":clock-jitter=500")
                 if softwareDecode {
                     media.addOption(":no-videotoolbox")
                     media.addOption(":avcodec-hw=none")
-                    media.addOption(":avcodec-fast")
-                    media.addOption(":avcodec-skiploopfilter=3")
+                    media.addOption(":avcodec-skiploopfilter=1")
                     media.addOption(":avcodec-threads=2")
                 }
                 Task { @MainActor [weak self] in
                     guard let self, self.activeRevision == revision, !flag.isStopped else {
                         NotificationCenter.default.removeObserver(player)
-                        queue.async { withExtendedLifetime(player) {} }
+                        queue.async { withExtendedLifetime((player, media)) {} }
                         return
                     }
                     self.activePlayer = player
+                    self.activeMedia = media
                     player.drawable = renderView
                     player.media = media
                     player.delegate = self
@@ -10677,8 +10689,8 @@ private struct QuadSlotVLCView: UIViewRepresentable {
         private func schedulePoll(player: VLCMediaPlayer, media: VLCMedia, queue: DispatchQueue, flag: StopFlag, revision: UUID) {
             let interval: DispatchTimeInterval = pictureConfirmed ? .milliseconds(2000) : .milliseconds(150)
             pollWorkItem?.cancel()
-            let item = DispatchWorkItem { [weak self, weak player, weak media] in
-                guard !flag.isStopped, let player, let media else { return }
+            let item = DispatchWorkItem { [weak self] in
+                guard !flag.isStopped else { return }
                 let stats = media.statistics
                 let bytes = max(Int(stats.readBytes), Int(stats.demuxReadBytes))
                 let displayedCount = Int(stats.displayedPictures)
@@ -10689,14 +10701,17 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                 let actualMuted = player.audio?.isMuted
                 let validSize = videoSize.width.isFinite && videoSize.height.isFinite && videoSize.width > 0 && videoSize.height > 0
                 let now = Date()
-                Task { @MainActor [weak self, weak player, weak media] in
-                    guard let self, self.activeRevision == revision, !flag.isStopped, let player, let media else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeRevision == revision, !flag.isStopped else { return }
                     self.receivedBytes = max(self.receivedBytes, bytes)
                     if hasVideoOut && validSize && decoded > 0 && self.firstDecodedAt == nil {
                         self.firstDecodedAt = now
                     }
-                    // 严格要求 displayedPictures > 0 才算真正出图（严禁 decoded>=8 但 displayed==0 时露出黑屏 renderView！）
-                    let ready = displayed
+                    // 硬解模式严格要求 displayedPictures > 0 防止黑屏假就绪；软解回退模式允许稳定解码出图确认
+                    let ready = displayed || (
+                        self.activeSoftware && hasVideoOut && validSize && decoded >= 2 &&
+                        (self.firstDecodedAt.map { now.timeIntervalSince($0) >= 0.25 } ?? false)
+                    )
                     if !self.pictureConfirmed {
                         if self.receivedBytes >= 16_384 && self.firstBytesReceivedAt == nil {
                             self.firstBytesReceivedAt = now
@@ -10742,9 +10757,6 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                         self.stallTicks = 0
                         self.setMuted(self.currentMuted)
                         self.hostView?.applyStretchTransform()
-                        if let rv = self.activeRenderView, rv.alpha < 1 {
-                            UIView.animate(withDuration: 0.15) { rv.alpha = 1 }
-                        }
                         self.onPictureConfirmed?(revision, res, rate)
                         if self.captureThumbIfMissing {
                             self.captureThumb(player: player, queue: queue, flag: flag, revision: revision)
@@ -10789,8 +10801,8 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                 .appendingPathComponent("quad-thumb-\(UUID().uuidString).png")
             let pollQueue = Self.snapshotPollQueue
             thumbWorkItem?.cancel()
-            let item = DispatchWorkItem { [weak self, weak player] in
-                guard !flag.isStopped, let player else { return }
+            let item = DispatchWorkItem { [weak self] in
+                guard !flag.isStopped else { return }
                 player.saveVideoSnapshot(at: tempURL.path, withWidth: 320, andHeight: 180)
                 func pollQuadThumb(_ attempt: Int) {
                     guard !flag.isStopped else {
@@ -10861,9 +10873,11 @@ private struct QuadSlotVLCView: UIViewRepresentable {
             activeStopFlag = nil
 
             let stopping = activePlayer
+            let stoppingMedia = activeMedia
             let renderView = activeRenderView
             let queue = activeQueue ?? Self.stopQueue
             activePlayer = nil
+            activeMedia = nil
             activeRenderView = nil
             activeQueue = nil
             if hostView?.renderView === renderView {
@@ -10881,6 +10895,7 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                     stopping.audio?.isMuted = true
                     stopping.stop()
                     stopping.media = nil
+                    withExtendedLifetime(stoppingMedia) {}
                     DispatchQueue.main.async {
                         stopping.drawable = nil
                         if let renderView {
