@@ -415,7 +415,7 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
         }
     }
 
-    private static let shanghaiCalendar: Calendar = {
+    nonisolated static let shanghaiCalendar: Calendar = {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
         cal.locale = Locale(identifier: "zh_CN")
