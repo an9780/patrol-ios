@@ -6927,20 +6927,20 @@ private struct VideoStageTapModifier: ViewModifier {
     let onDoubleTapAt: (CGPoint?) -> Void
 
     func body(content: Content) -> some View {
-        if !canZoom {
-            // 锁定态或拖拽态跳过双击仲裁，0ms 瞬时响应单击显示/隐藏解锁提示与控制栏
-            content.gesture(
-                TapGesture(count: 1)
-                    .onEnded { onSingleTap() }
-            )
-        } else if #available(iOS 16.0, *) {
+        // 严禁按动态状态 `canZoom` 在 ViewModifier 顶层拆 if/else 分支，否则首次出图、锁屏或开关抽屉时
+        // SwiftUI 会重建整个 CameraStreamPlayer（mounts=2），导致正在播放的 VLC 被销毁重连！
+        if #available(iOS 16.0, *) {
             content.gesture(
                 SpatialTapGesture(count: 2)
                     .exclusively(before: TapGesture(count: 1))
                     .onEnded { result in
                         switch result {
                         case .first(let value):
-                            onDoubleTapAt(value.location)
+                            if canZoom {
+                                onDoubleTapAt(value.location)
+                            } else {
+                                onSingleTap()
+                            }
                         case .second:
                             onSingleTap()
                         }
@@ -6953,7 +6953,11 @@ private struct VideoStageTapModifier: ViewModifier {
                     .onEnded { result in
                         switch result {
                         case .first:
-                            onDoubleTapAt(nil)
+                            if canZoom {
+                                onDoubleTapAt(nil)
+                            } else {
+                                onSingleTap()
+                            }
                         case .second:
                             onSingleTap()
                         }
