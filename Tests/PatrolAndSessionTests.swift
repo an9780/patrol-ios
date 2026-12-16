@@ -2322,7 +2322,7 @@ final class PatrolAndSessionTests: XCTestCase {
         )
         KnowledgeOfflineCache.saveDocs([doc], forTypeId: "cat-1", defaults: defaults)
         KnowledgeOfflineCache.saveDetail(
-            .init(summary: "收藏详情", version: "1.0", updatedAt: "2026-12-16", attachments: [.init(name: "sop.pdf", path: "/kb/sop.pdf")]),
+            .init(summary: "收藏详情", version: "1.0", updatedAt: "2026-12-16", attachments: [.init(id: 1, name: "sop.pdf", path: "/kb/sop.pdf", sizeBytes: 1024)]),
             forDocId: "fav-doc-1",
             defaults: defaults
         )
