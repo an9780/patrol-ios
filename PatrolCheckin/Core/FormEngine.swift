@@ -138,6 +138,107 @@ struct OrgUnit: Identifiable, Hashable, Codable {
         }
         return units.first
     }
+
+    /// 板块/片区分组（按组织架构 DFS 深度自动提取 `[板块]` / `[片区]` 及其下辖全部单厂 ID）
+    struct SectorGroup: Identifiable, Hashable, Sendable {
+        let id: String
+        let name: String
+        let shortName: String
+        let plantIDs: Set<String>
+        let plants: [FormOption]
+    }
+
+    /// 提炼适合胶囊/表格显示的板块简称（如「电白广业环境」→「电白」、「高州环保科技」→「高州」）
+    nonisolated static func shortSectorName(for rawName: String) -> String {
+        let cleaned = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "" }
+        let suffixes = [
+            "广业环境有限公司", "环保科技有限公司", "环境科技有限公司", "水务有限公司", "有限公司",
+            "广业环境", "环保科技", "环境科技", "水务集团", "环保集团", "区域中心", "分公司", "板块", "片区"
+        ]
+        var result = cleaned
+        for s in suffixes where result.hasSuffix(s) && result.count > s.count {
+            result = String(result.dropLast(s.count))
+            break
+        }
+        return result.isEmpty ? cleaned : result
+    }
+
+    /// 从扁平 DFS 组织树中提取所有「板块 / 片区」及其下辖单厂（过滤仅保留允许访问的 `allowedPlantIDs`）。
+    /// - 优先识别 `type == "B"`（板块）或含 `CE`（片区）的非根节点；
+    /// - 若部分单厂未挂在任何板块下且存在其他板块，则归入「其他厂区」以保证统计不漏厂。
+    nonisolated static func extractSectors(
+        from units: [OrgUnit],
+        allowedPlantIDs: Set<String>? = nil
+    ) -> [SectorGroup] {
+        guard !units.isEmpty else { return [] }
+        var sectors: [SectorGroup] = []
+        var assignedPlantIDs = Set<String>()
+
+        func collectDescendantPlants(startingAt idx: Int) -> [FormOption] {
+            let parentDepth = units[idx].depth
+            var out: [FormOption] = []
+            var seen = Set<String>()
+            var j = idx + 1
+            while j < units.count && units[j].depth > parentDepth {
+                let child = units[j]
+                if child.isPlant && !child.id.isEmpty {
+                    let allowed = allowedPlantIDs == nil || allowedPlantIDs?.contains(child.id) == true
+                    if allowed && seen.insert(child.id).inserted {
+                        out.append(FormOption(id: child.id, name: child.name))
+                    }
+                }
+                j += 1
+            }
+            return out
+        }
+
+        // 第一轮：标准「板块(B)」节点
+        let hasExplicitSectorNodes = units.contains { $0.normalizedType == "B" }
+        for idx in units.indices {
+            let u = units[idx]
+            let isSectorCandidate: Bool = {
+                if hasExplicitSectorNodes {
+                    return u.normalizedType == "B"
+                }
+                return u.isAggregate && u.depth > 0 && !u.isGroupCompany
+            }()
+            guard isSectorCandidate else { continue }
+            let plants = collectDescendantPlants(startingAt: idx)
+            guard !plants.isEmpty else { continue }
+            let ids = Set(plants.map(\.id))
+            assignedPlantIDs.formUnion(ids)
+            sectors.append(SectorGroup(
+                id: u.id,
+                name: u.name,
+                shortName: shortSectorName(for: u.name),
+                plantIDs: ids,
+                plants: plants
+            ))
+        }
+
+        // 若已有明确板块，将未归属任何板块的游离单厂汇总为「其他厂区」避免遗漏
+        if !sectors.isEmpty {
+            var remaining: [FormOption] = []
+            var seen = Set<String>()
+            for u in units where u.isPlant && !u.id.isEmpty && !assignedPlantIDs.contains(u.id) {
+                let allowed = allowedPlantIDs == nil || allowedPlantIDs?.contains(u.id) == true
+                if allowed && seen.insert(u.id).inserted {
+                    remaining.append(FormOption(id: u.id, name: u.name))
+                }
+            }
+            if !remaining.isEmpty {
+                sectors.append(SectorGroup(
+                    id: "__other_sector__",
+                    name: "其他厂区",
+                    shortName: "其他",
+                    plantIDs: Set(remaining.map(\.id)),
+                    plants: remaining
+                ))
+            }
+        }
+        return sectors
+    }
 }
 
 @MainActor
@@ -656,6 +757,8 @@ struct FormView: View {
                                 .offset(x: 6, y: -6)
                                 .accessibilityLabel("删除第 \(idx + 1) 张照片")
                             }
+                            .padding(.top, 8)
+                            .padding(.trailing, 6)
                         }
                         Menu {
                             if UIImagePickerController.isSourceTypeAvailable(.camera) {

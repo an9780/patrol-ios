@@ -38,8 +38,9 @@ final class CameraBackgroundTaskGuard: @unchecked Sendable {
         taskID = .invalid
         lock.unlock()
         guard id != .invalid else { return }
+        // Avoid `MainActor.assumeIsolated` which triggers SIGTRAP on iOS 15–16 UIKit/GCD callbacks.
         if Thread.isMainThread {
-            MainActor.assumeIsolated {
+            Task { @MainActor in
                 UIApplication.shared.endBackgroundTask(id)
             }
         } else {
@@ -696,12 +697,16 @@ final class CameraMotionEventStore: ObservableObject {
     }
 
     /// Synchronous read ONLY for explicit user actions (share/report) if thumbnail wasn't warm yet.
+    /// Always downsamples to 320px via ImageIO instead of decoding full-resolution bitmaps into `thumbCache`.
     func imageSync(for event: CameraMotionEvent) -> UIImage? {
         let key = event.imageFileName as NSString
         if let hit = thumbCache.object(forKey: key) { return hit }
         guard let dir = baseDir else { return nil }
         let url = dir.appendingPathComponent(event.imageFileName)
-        if let data = try? Data(contentsOf: url), let img = UIImage(data: data) {
+        let img: UIImage? = autoreleasepool {
+            AttachmentMediaCache.downsampleImage(at: url, maxPixelSize: 320)
+        }
+        if let img {
             thumbCache.setObject(img, forKey: key, cost: Self.imageCost(img))
             return img
         }
@@ -1223,14 +1228,9 @@ final class CameraMP4Recorder: @unchecked Sendable {
         let endBgTaskSync: @Sendable () -> Void = {
             let id = bgToken.take()
             guard id != .invalid else { return }
-            if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    UIApplication.shared.endBackgroundTask(id)
-                }
-            } else {
-                DispatchQueue.main.async {
-                    UIApplication.shared.endBackgroundTask(id)
-                }
+            // Avoid `MainActor.assumeIsolated` which triggers SIGTRAP on iOS 15–16 expiration callbacks.
+            Task { @MainActor in
+                UIApplication.shared.endBackgroundTask(id)
             }
         }
         let endBgTask: @MainActor () -> Void = {

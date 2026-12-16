@@ -1335,6 +1335,7 @@ struct VideoCatalogScreen: View {
                             .accessibilityHidden(true)
                         }
                         .id(camera.id)
+                        .listRowBackground(C.surface)
                         .onAppear {
                             if hasMore && !busy && error == nil && camera.id == visibleRows.last?.id {
                                 Task { await load(first: false) }
@@ -3313,16 +3314,29 @@ struct CameraDetail: View {
                 startPlayback(poster: CameraThumbnailCache.shared.cachedImage(for: activeRow))
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            guard request != nil || session != nil || playing || isSeekingReplay || isRecordingVideo || motionGuardEnabled || tourIntervalSeconds != nil else { return }
+            stopVideoRecording(silent: true, saveManualToPhotos: true)
+            stopMotionGuard()
+            stopAutoTour(silent: true)
+            let wasActivelyPlaying = !controller.isPaused || pausedForClipPreview
+            resumeLiveOnForeground = (isLiveMode && !Self.isCameraUITest && wasActivelyPlaying)
+            resumeReplayAnchor = (mode == .replay && !Self.isCameraUITest && wasActivelyPlaying) ? currentReplayDate : nil
+            UIApplication.shared.isIdleTimerDisabled = false
+            reset()
+        }
         .onChange(of: scenePhase) { phase in
             if phase == .background && (request != nil || session != nil || playing || isSeekingReplay || isRecordingVideo || motionGuardEnabled || isFullscreen || tourIntervalSeconds != nil) {
                 stopVideoRecording(silent: true, saveManualToPhotos: true)
                 stopMotionGuard()
                 stopAutoTour(silent: true)
                 let wasActivelyPlaying = !controller.isPaused || pausedForClipPreview
-                resumeLiveOnForeground = (isLiveMode && !Self.isCameraUITest && wasActivelyPlaying)
-                resumeReplayAnchor = (mode == .replay && !Self.isCameraUITest && wasActivelyPlaying) ? currentReplayDate : nil
+                if wasActivelyPlaying {
+                    resumeLiveOnForeground = (isLiveMode && !Self.isCameraUITest)
+                    resumeReplayAnchor = (mode == .replay && !Self.isCameraUITest) ? currentReplayDate : nil
+                }
                 UIApplication.shared.isIdleTimerDisabled = false
-                exitFullscreenIfNeeded(forDismiss: false)
+                // Defer orientation/fullscreen exit to foreground return instead of mutating UIKit layers during .background.
                 reset()
             } else if phase == .active {
                 if !isFullscreen && AppOrientationDelegate.isAnySceneLandscape {
@@ -4935,19 +4949,52 @@ struct CameraDetail: View {
                     VStack(spacing: 10) {
                         replayTimelineBar(darkBackground: false)
                         replayMotionMarkerBar
-                        HStack(spacing: 6) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                Button { jumpReplay(by: -15) } label: {
+                                    Label("-15s", systemImage: "gobackward.15")
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(C.barAccent)
+                                .controlSize(.small)
+                                Button { togglePlayPause() } label: {
+                                    Label(controller.isPaused ? "继续" : "暂停",
+                                          systemImage: controller.isPaused ? "play.fill" : "pause.fill")
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(C.barAccent)
+                                .controlSize(.small)
+                                Button { jumpReplay(by: 15) } label: {
+                                    Label("+15s", systemImage: "goforward.15")
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(C.barAccent)
+                                .controlSize(.small)
+                                speedMenu(lightText: false)
+                            }
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(12)
+                    .elevatedCard(cornerRadius: 14)
+                }
+            } else if mode == .replay && (replayEnded || error != nil) && start < end {
+                VStack(spacing: 10) {
+                    replayTimelineBar(darkBackground: false)
+                    replayMotionMarkerBar
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
                             Button { jumpReplay(by: -15) } label: {
                                 Label("-15s", systemImage: "gobackward.15")
-                                    .font(.caption.weight(.medium))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(C.barAccent)
-                            .controlSize(.small)
-                            Button { togglePlayPause() } label: {
-                                Label(controller.isPaused ? "继续" : "暂停",
-                                      systemImage: controller.isPaused ? "play.fill" : "pause.fill")
                                     .font(.caption.weight(.medium))
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.85)
@@ -4964,44 +5011,18 @@ struct CameraDetail: View {
                             .buttonStyle(.bordered)
                             .tint(C.barAccent)
                             .controlSize(.small)
-                            Spacer(minLength: 4)
+                            Button { startPlayback(anchor: replayEnded ? start : replayResumeAnchor) } label: {
+                                Label(replayEnded ? "重播本段" : "重试当前点", systemImage: "arrow.counterclockwise")
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(C.bar)
+                            .controlSize(.small)
                             speedMenu(lightText: false)
                         }
-                    }
-                    .padding(12)
-                    .elevatedCard(cornerRadius: 14)
-                }
-            } else if mode == .replay && (replayEnded || error != nil) && start < end {
-                VStack(spacing: 10) {
-                    replayTimelineBar(darkBackground: false)
-                    replayMotionMarkerBar
-                    HStack(spacing: 8) {
-                        Button { jumpReplay(by: -15) } label: {
-                            Label("-15s", systemImage: "gobackward.15")
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(C.barAccent)
-                        .controlSize(.small)
-                        Button { jumpReplay(by: 15) } label: {
-                            Label("+15s", systemImage: "goforward.15")
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(C.barAccent)
-                        .controlSize(.small)
-                        Button { startPlayback(anchor: replayEnded ? start : replayResumeAnchor) } label: {
-                            Label(replayEnded ? "重播本段" : "重试当前点", systemImage: "arrow.counterclockwise")
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(C.bar)
-                        .controlSize(.small)
-                        Spacer(minLength: 4)
-                        speedMenu(lightText: false)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     }
                 }
                 .padding(12)
@@ -5350,18 +5371,21 @@ struct CameraDetail: View {
             defer { isStartingRecording = false }
             guard !isRecordingVideo, playing else { return }
             let recorder = CameraMP4Recorder()
-            recorder.onEncoderFailure = { err in
-                guard self.activeRecorder === recorder else { return }
+            recorder.onEncoderFailure = { [weak recorder] err in
+                guard let recorder, self.activeRecorder === recorder else { return }
+                recorder.onEncoderFailure = nil
                 self.stopVideoRecording(silent: true, saveManualToPhotos: false)
                 self.showBanner("录屏中断：\(err.localizedDescription)")
             }
             do {
                 _ = try await recorder.startAsync(videoSize: videoSize)
             } catch {
+                recorder.onEncoderFailure = nil
                 showBanner(error.localizedDescription)
                 return
             }
             guard playing && !isRecordingVideo else {
+                recorder.onEncoderFailure = nil
                 recorder.finish { _ in }
                 return
             }
@@ -7394,17 +7418,23 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             if scrollView.zoomScale > 1.05 {
                 setZoom(1.0, animated: true)
             } else {
+                guard scrollView.bounds.width > 1,
+                      scrollView.bounds.height > 1,
+                      zoomContainer.bounds.width > 1,
+                      zoomContainer.bounds.height > 1 else { return }
                 let targetScale: CGFloat = 2.5
                 let point: CGPoint
-                if let loc = locationInSurface {
+                if let loc = locationInSurface, loc.x.isFinite, loc.y.isFinite {
                     point = convert(loc, to: zoomContainer)
                 } else {
                     point = CGPoint(x: zoomContainer.bounds.midX, y: zoomContainer.bounds.midY)
                 }
+                guard point.x.isFinite, point.y.isFinite else { return }
                 let size = CGSize(
                     width: scrollView.bounds.width / targetScale,
                     height: scrollView.bounds.height / targetScale
                 )
+                guard size.width > 0.5, size.height > 0.5, size.width.isFinite, size.height.isFinite else { return }
                 let originX = min(max(0, point.x - size.width * 0.5), max(0, zoomContainer.bounds.width - size.width))
                 let originY = min(max(0, point.y - size.height * 0.5), max(0, zoomContainer.bounds.height - size.height))
                 scrollView.zoom(to: CGRect(origin: CGPoint(x: originX, y: originY), size: size), animated: true)
@@ -8246,7 +8276,12 @@ private extension View {
         if #available(iOS 17.0, *) {
             self.contentMargins(.top, 6, for: .scrollContent)
         } else {
-            self
+            self.background(
+                LegacyCompactListTopPaddingBridge(topPadding: 6)
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            )
         }
     }
 }
@@ -8551,6 +8586,7 @@ private struct QuadCameraWallScreen: View {
                     .frame(width: stageW, height: stageH)
                     .position(x: stageCenterX, y: stageCenterY)
                     .opacity(pendingInitialLandscape ? 0 : 1)
+                    .allowsHitTesting(!pendingInitialLandscape && !isRotating && !wallDismissing)
                 }
                 .frame(width: safeGeo.size.width, height: safeGeo.size.height, alignment: .topLeading)
                 .onAppear {
@@ -8676,10 +8712,19 @@ private struct QuadCameraWallScreen: View {
         .onChange(of: expandedSlot) { _ in
             syncQuadAudioSession()
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification).receive(on: DispatchQueue.main)) { _ in
+            // Synchronously tear down all active quad VLC/OpenGL renderers on background entry to prevent
+            // `gpus_ReturnNotPermittedKillClient` crashes on iOS 15–18.
+            playingFlags = [false, false, false, false]
+            UIApplication.shared.isIdleTimerDisabled = false
+            QuadWallStopRegistry.shared.stopAllImmediately()
+            syncQuadAudioSession()
+        }
         .onChange(of: scenePhase) { phase in
             if phase != .active {
                 if phase == .background {
                     playingFlags = [false, false, false, false]
+                    QuadWallStopRegistry.shared.stopAllImmediately()
                 }
                 UIApplication.shared.isIdleTimerDisabled = false
             }
@@ -8705,7 +8750,7 @@ private struct QuadCameraWallScreen: View {
             }
         }
         .sheet(item: Binding<SlotPickerTarget?>(
-            get: { (!latestWindowLandscape && !wallDismissing) ? pickingSlot.map(SlotPickerTarget.init(id:)) : nil },
+            get: { (!latestWindowLandscape && !wallDismissing && !pendingInitialLandscape && !isRotating) ? pickingSlot.map(SlotPickerTarget.init(id:)) : nil },
             set: { if $0 == nil { pickingSlot = nil; pickerQuery = "" } }
         )) { target in
             cameraPickerSheet(for: target.id)
@@ -8771,6 +8816,7 @@ private struct QuadCameraWallScreen: View {
                         scheduleHUDHideIfNeeded()
                     },
                     onPickCamera: {
+                        guard !pendingInitialLandscape && !isRotating && !wallDismissing else { return }
                         Haptics.selection()
                         selectedSlot = index
                         withAnimation(.easeOut(duration: 0.18)) {
@@ -10613,8 +10659,14 @@ private struct QuadSlotVLCView: UIViewRepresentable {
         var onMetricsUpdated: ((UUID, String, String) -> Void)?
         var onFailure: ((UUID, String, Int) -> Void)?
 
-        fileprivate func attachHost(_ host: QuadVideoHostView) { hostView = host }
-        fileprivate func detachHost() { hostView = nil }
+        fileprivate func attachHost(_ host: QuadVideoHostView) {
+            hostView = host
+            QuadWallStopRegistry.shared.register(self)
+        }
+        fileprivate func detachHost() {
+            hostView = nil
+            QuadWallStopRegistry.shared.unregister(self)
+        }
 
         private var activeURL: URL?
         private var activeRevision: UUID?
@@ -10692,23 +10744,27 @@ private struct QuadSlotVLCView: UIViewRepresentable {
             let queue = DispatchQueue(label: "com.patrol.checkin.quad-wall.slot.\(revision.uuidString.prefix(8))", qos: .userInitiated)
             activeQueue = queue
 
+            let isLowRAMDevice = ProcessInfo.processInfo.physicalMemory <= 4_300_000_000
+            let useSoftwareDecode = softwareDecode && (!isLowRAMDevice || QuadWallStopRegistry.shared.activeSoftwareSlotCount(excluding: self) < 1)
+            activeSoftware = useSoftwareDecode
+
             Self.setupQueue.async { [weak self] in
                 guard !flag.isStopped else { return }
                 let player = VLCMediaPlayer()
                 let media = VLCMedia(url: url)
                 media.addOption(":rtsp-tcp")
                 media.addOption(":no-rtsp-mcast")
-                // 4 路并发 2K 海康流：1MB RTSP 帧缓冲防 I 帧截断，360ms 缓冲 + 丢弃迟到帧兼顾首帧速度与 5G 抗抖动
+                // 4 路并发 2K 海康流：低内存旧机（2-4GB RAM）自动收窄 RTSP 缓冲与软解线程防 Jetsam 闪退
                 media.addOption(":network-caching=360")
-                media.addOption(":rtsp-frame-buffer-size=1048576")
+                media.addOption(isLowRAMDevice ? ":rtsp-frame-buffer-size=524288" : ":rtsp-frame-buffer-size=1048576")
                 media.addOption(":avcodec-fast")
                 media.addOption(":drop-late-frames")
                 media.addOption(":clock-jitter=500")
-                if softwareDecode {
+                if useSoftwareDecode {
                     media.addOption(":no-videotoolbox")
                     media.addOption(":avcodec-hw=none")
                     media.addOption(":avcodec-skiploopfilter=1")
-                    media.addOption(":avcodec-threads=2")
+                    media.addOption(isLowRAMDevice ? ":avcodec-threads=1" : ":avcodec-threads=2")
                 }
                 Task { @MainActor [weak self] in
                     guard let self, self.activeRevision == revision, !flag.isStopped else {
@@ -11003,6 +11059,39 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                     }
                 }
             }
+        }
+
+        var isActivelySoftwareDecoding: Bool {
+            activePlayer != nil && activeSoftware
+        }
+    }
+}
+
+/// Synchronously tracks live `QuadSlotVLCView.Coordinator` instances so `didEnterBackgroundNotification`
+/// can immediately tear down all 4 OpenGL/VLC renderers without waiting on multi-hop SwiftUI passes,
+/// and caps concurrent FFmpeg software decoders on 2–4GB RAM devices.
+@MainActor
+private final class QuadWallStopRegistry {
+    static let shared = QuadWallStopRegistry()
+    private let coordinators = NSHashTable<QuadSlotVLCView.Coordinator>.weakObjects()
+
+    func register(_ coordinator: QuadSlotVLCView.Coordinator) {
+        if !coordinators.contains(coordinator) {
+            coordinators.add(coordinator)
+        }
+    }
+
+    func unregister(_ coordinator: QuadSlotVLCView.Coordinator) {
+        coordinators.remove(coordinator)
+    }
+
+    func activeSoftwareSlotCount(excluding current: QuadSlotVLCView.Coordinator) -> Int {
+        coordinators.allObjects.filter { $0 !== current && $0.isActivelySoftwareDecoding }.count
+    }
+
+    func stopAllImmediately() {
+        for coordinator in coordinators.allObjects {
+            coordinator.stopActive()
         }
     }
 }

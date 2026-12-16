@@ -286,6 +286,7 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
         guard result == nil else { throw APIError.message("正在获取现场定位") }
         bestCandidateFix = nil
         sawOutOfChinaFix = false
+        hasRequestedTempFullAccuracy = false
         isLocating = false
         activeTimeoutSeconds = max(3, timeoutSeconds)
         return try await withTaskCancellationHandler {
@@ -317,12 +318,28 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
             && (3.86...53.55).contains(coordinate.latitude)
     }
 
+    private var hasRequestedTempFullAccuracy = false
+
     private func startIfAuthorized() {
         guard result != nil, !isLocating else { return }
         switch manager.authorizationStatus {
         case .authorizedWhenInUse, .authorizedAlways:
             if manager.accuracyAuthorization == .reducedAccuracy {
                 if requirePreciseAccuracy {
+                    if !hasRequestedTempFullAccuracy {
+                        hasRequestedTempFullAccuracy = true
+                        manager.requestTemporaryFullAccuracyAuthorization(withPurposeKey: "PatrolCheckIn") { [weak self] _ in
+                            Task { @MainActor [weak self] in
+                                guard let self, self.result != nil else { return }
+                                if self.manager.accuracyAuthorization == .fullAccuracy {
+                                    self.startIfAuthorized()
+                                } else {
+                                    self.finish(.failure(APIError.message("当前仅开启了「大致位置」，请在系统设置 → 隐私与安全性 → 定位服务 → 运营管理 中开启「精确位置」后重试")))
+                                }
+                            }
+                        }
+                        return
+                    }
                     finish(.failure(APIError.message("当前仅开启了「大致位置」，请在系统设置 → 隐私与安全性 → 定位服务 → 运营管理 中开启「精确位置」后重试")))
                     return
                 }
@@ -421,6 +438,7 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
         self.result = nil
         bestCandidateFix = nil
         sawOutOfChinaFix = false
+        hasRequestedTempFullAccuracy = false
         isLocating = false
         timeout?.cancel()
         timeout = nil

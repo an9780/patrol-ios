@@ -983,6 +983,7 @@ struct WorkOrderFlowSection: View {
 
 struct HistoryDetailScreen: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @EnvironmentObject private var app: AppState
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @StateObject private var mediaPresenter = WorkOrderMediaPresenter()
@@ -1012,21 +1013,33 @@ struct HistoryDetailScreen: View {
 
     private func ratingRow(_ title: String, score: Int) -> some View {
         let clamped = max(0, min(5, score))
-        return HStack(spacing: 8) {
-            Text(title)
-                .fixedSize(horizontal: true, vertical: false)
-            Spacer(minLength: 6)
-            HStack(spacing: 2.5) {
-                ForEach(1...5, id: \.self) { star in
-                    Image(systemName: star <= clamped ? "star.fill" : "star")
-                        .font(.caption)
-                        .foregroundStyle(star <= clamped ? C.warnOrange : C.sub.opacity(0.35))
-                        .accessibilityHidden(true)
+        let stars = HStack(spacing: 2.5) {
+            ForEach(1...5, id: \.self) { star in
+                Image(systemName: star <= clamped ? "star.fill" : "star")
+                    .font(.caption)
+                    .foregroundStyle(star <= clamped ? C.warnOrange : C.sub.opacity(0.35))
+                    .accessibilityHidden(true)
+            }
+            Text("\(score)分")
+                .font(.caption.weight(.medium).monospacedDigit())
+                .foregroundStyle(C.sub)
+                .padding(.leading, 3)
+        }
+        return Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title)
+                        .fixedSize(horizontal: false, vertical: true)
+                    stars
                 }
-                Text("\(score)分")
-                    .font(.caption.weight(.medium).monospacedDigit())
-                    .foregroundStyle(C.sub)
-                    .padding(.leading, 3)
+            } else {
+                HStack(spacing: 8) {
+                    Text(title)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 6)
+                    stars
+                }
             }
         }
         .accessibilityElement(children: .combine)

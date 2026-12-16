@@ -316,9 +316,20 @@ struct PipelineMapScreen: View {
     @State private var inFlightRecordPlanID = ""
     @State private var loadingPlans = false
     @State private var loadingRecords = false
-    @State private var editingNetwork = false
-    @State private var editingSingleAsset: PipelineEditableAsset?
-    @State private var showReport = false
+    private enum MapRoute: Identifiable {
+        case editNetwork
+        case editAsset(PipelineEditableAsset)
+        case report
+        var id: String {
+            switch self {
+            case .editNetwork: return "edit-network"
+            case .editAsset(let asset): return "edit-asset-\(asset.id)"
+            case .report: return "report"
+            }
+        }
+    }
+
+    @State private var activeRoute: MapRoute?
     @State private var showRemarks = false
     private struct PhotoReviewBatch: Identifiable {
         let id = UUID()
@@ -592,32 +603,40 @@ struct PipelineMapScreen: View {
                 locationTracker.stop()
             }
         }
-        .push(isPresented: $editingNetwork) {
-            if let map {
-                PipelineEditorScreen(
-                    plant: activePlant,
-                    assets: map.lines.compactMap(\.editable) + map.points.compactMap(\.editable),
-                    onSaved: {},
-                    onAssetPatched: { assetID, merged, geometryChanged in
-                        patchMapAsset(assetID: assetID, merged: merged, geometryChanged: geometryChanged)
-                    }
-                )
-                .environmentObject(app)
+        .onChange(of: verticalSizeClass) { nextSize in
+            if nextSize == .compact && panelExpanded {
+                panelExpanded = false
             }
         }
-        .push(item: $editingSingleAsset) { asset in
-            PipelineAssetForm(plant: activePlant, asset: asset, onSaved: {}, onAttributesSaved: { merged, geometryChanged in
-                patchMapAsset(assetID: asset.id, merged: merged, geometryChanged: geometryChanged)
-            })
-            .environmentObject(app)
-        }
-        .push(isPresented: $showReport) {
-            FaultReportScreen(patrolRecordID: planID).environmentObject(app)
+        .push(item: $activeRoute) { route in
+            switch route {
+            case .editNetwork:
+                if let map {
+                    PipelineEditorScreen(
+                        plant: activePlant,
+                        assets: map.lines.compactMap(\.editable) + map.points.compactMap(\.editable),
+                        onSaved: {},
+                        onAssetPatched: { assetID, merged, geometryChanged in
+                            patchMapAsset(assetID: assetID, merged: merged, geometryChanged: geometryChanged)
+                        }
+                    )
+                    .environmentObject(app)
+                }
+            case .editAsset(let asset):
+                PipelineAssetForm(plant: activePlant, asset: asset, onSaved: {}, onAttributesSaved: { merged, geometryChanged in
+                    patchMapAsset(assetID: asset.id, merged: merged, geometryChanged: geometryChanged)
+                })
+                .environmentObject(app)
+            case .report:
+                FaultReportScreen(patrolRecordID: planID).environmentObject(app)
+            }
         }
         .background {
             Color.clear.fullScreenCover(isPresented: $showCamera, onDismiss: {
                 photoSheetDismissed = true
-                presentPendingPhotoReviewIfReady()
+                DispatchQueue.main.async {
+                    presentPendingPhotoReviewIfReady()
+                }
             }) {
                 SingleCameraDraftPicker(
                     quality: 0.72,
@@ -633,7 +652,9 @@ struct PipelineMapScreen: View {
         .background {
             Color.clear.sheet(isPresented: $showLibrary, onDismiss: {
                 photoSheetDismissed = true
-                presentPendingPhotoReviewIfReady()
+                DispatchQueue.main.async {
+                    presentPendingPhotoReviewIfReady()
+                }
             }) {
                 OrderedPhotoLibraryPicker(
                     selectionLimit: 18,
@@ -1194,7 +1215,7 @@ struct PipelineMapScreen: View {
 
     private func calloutEditButton(editable: PipelineEditableAsset, fullWidth: Bool = false) -> some View {
         Button {
-            editingSingleAsset = editable
+            activeRoute = .editAsset(editable)
         } label: {
             Label("编辑资料", systemImage: "pencil")
                 .font(.caption.weight(.semibold))
@@ -1367,16 +1388,16 @@ struct PipelineMapScreen: View {
 
     @ViewBuilder
     private func adaptiveMapBottomPanel<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        if #available(iOS 26.0, *) {
-            let panelBody = VStack(spacing: 3) {
-                if !locationOnly { panelGrabber }
-                content()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, locationOnly ? 10 : 5)
-            .padding(.bottom, 9)
+        let panelBody = VStack(spacing: 3) {
+            if !locationOnly { panelGrabber }
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, locationOnly ? 10 : 5)
+        .padding(.bottom, 9)
 
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
             Group {
                 if isImageryMap {
                     panelBody
@@ -1401,31 +1422,30 @@ struct PipelineMapScreen: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 6)
         } else {
-            VStack(spacing: 3) {
-                if !locationOnly { panelGrabber }
-                content()
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            // iOS 15–18: Crisp floating frosted rounded card matching iOS 26 geometry & landscape safe areas.
+            Group {
+                if isImageryMap {
+                    panelBody
+                        .environment(\.colorScheme, .dark)
+                        .liquidGlassMedia(
+                            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+                            tint: Self.imageryGlassTint,
+                            interactive: false,
+                            fallbackFill: Self.imageryGlassFallback
+                        )
+                } else {
+                    panelBody
+                        .liquidGlassChrome(
+                            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+                            tint: nil,
+                            interactive: false,
+                            clear: false,
+                            shadowOpacity: 0.14
+                        )
+                }
             }
-            .environment(\.colorScheme, isImageryMap ? .dark : colorScheme)
-            .padding(.horizontal, 12)
-            .padding(.top, locationOnly ? 10 : 5)
-            .padding(.bottom, 10)
-            .background {
-                Color.clear
-                    .legacyFrostedChromeSurface(
-                        in: RoundCorners(corners: [.topLeft, .topRight], radius: 18),
-                        tintOpacity: isImageryMap ? 0.72 : (colorScheme == .dark ? 0.46 : 0.36)
-                    )
-                    .environment(\.colorScheme, isImageryMap ? .dark : colorScheme)
-                    .overlay(alignment: .top) {
-                        if isImageryMap || colorScheme == .dark {
-                            RoundCorners(corners: [.topLeft, .topRight], radius: 18)
-                                .stroke(Color.white.opacity(0.18), lineWidth: 0.6)
-                        }
-                    }
-                    .shadow(color: colorScheme == .dark ? .clear : .black.opacity(0.10), radius: 10, y: -2)
-                    .ignoresSafeArea(edges: .bottom)
-            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 6)
         }
     }
 
@@ -1491,7 +1511,7 @@ struct PipelineMapScreen: View {
 
                 if let map, map.lines.contains(where: { $0.editable != nil }) || map.points.contains(where: { $0.editable != nil }) {
                     Button {
-                        editingNetwork = true
+                        activeRoute = .editNetwork
                     } label: {
                         Image(systemName: "slider.horizontal.3")
                             .font(.system(size: 13, weight: .medium))
@@ -1693,7 +1713,7 @@ struct PipelineMapScreen: View {
                         let hasRemarks = hasCurrentPlanRemarks
                         let submitDisabled = isBusyWithSubmission || plan.isSubmitted || loadingRecords || records.isEmpty
                         Rectangle().fill(panelDividerColor).frame(height: 0.5)
-                        if dynamicTypeSize.isAccessibilitySize {
+                        if dynamicTypeSize >= .xLarge {
                             VStack(spacing: 6) {
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 6) {
@@ -1717,7 +1737,7 @@ struct PipelineMapScreen: View {
 
     @ViewBuilder
     private func pipelineToolButtons(plan: Shift, hasRemarks: Bool) -> some View {
-        Button { showReport = true } label: {
+        Button { activeRoute = .report } label: {
             compactToolButton("异常", systemImage: "exclamationmark.triangle")
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
@@ -3490,10 +3510,16 @@ private struct PipelineMap: UIViewRepresentable {
 
         func fitAll(in map: MKMapView, data: PipelineMapData, animated: Bool, retryAttempt: Int = 0) {
             // 防止 MKMapView 尚未完成首次布局（bounds == .zero）时调用 setVisibleMapRect 触发 edgePadding 溢出导致退回全省大视角
-            if (map.bounds.width < 100 || map.bounds.height < 100) && retryAttempt < 8 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self, weak map] in
-                    guard let self, let map, self.lastID == data.id else { return }
-                    self.fitAll(in: map, data: data, animated: animated, retryAttempt: retryAttempt + 1)
+            if (map.bounds.width < 100 || map.bounds.height < 100) {
+                if retryAttempt < 8 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self, weak map] in
+                        guard let self, let map, self.lastID == data.id else { return }
+                        self.fitAll(in: map, data: data, animated: animated, retryAttempt: retryAttempt + 1)
+                    }
+                    return
+                }
+                if let center = data.displayCenter, PipelineGeometry.isValidNonZeroCoordinate(center) {
+                    map.setRegion(MKCoordinateRegion(center: center, latitudinalMeters: 1200, longitudinalMeters: 1200), animated: animated)
                 }
                 return
             }

@@ -165,12 +165,22 @@ struct ScheduleListScreen: View {
     @State private var keyword = ""
     @State private var appliedKeyword = ""
     @Environment(\.dismiss) private var dismiss
-    @State private var creating = false
+    private enum Route: Identifiable {
+        case create
+        case detail(SelectedScheduleRow)
+        var id: String {
+            switch self {
+            case .create: return "create"
+            case .detail(let row): return "detail-\(row.id)"
+            }
+        }
+    }
+
+    @State private var activeRoute: Route?
     @State private var lastLoadedKey = ""
     @State private var lastLoadedContextKey = ""
     @State private var ignoredDispatchRevision = -1
     @State private var isVisible = false
-    @State private var selectedRow: SelectedScheduleRow?
     @State private var deletingID: String?
     @State private var activeAlert: ActiveAlert?
     @State private var searchTask: Task<Void, Never>?
@@ -246,7 +256,7 @@ struct ScheduleListScreen: View {
             }
             Button {
                 Haptics.selection()
-                creating = true
+                activeRoute = .create
             } label: {
                 HeaderGlassPill {
                     Text("新增")
@@ -395,28 +405,30 @@ struct ScheduleListScreen: View {
             isVisible = false
             searchTask?.cancel()
         }
-        .push(isPresented: $creating) {
-            ScheduleCreateScreen().environmentObject(app)
-        }
-        .push(item: $selectedRow) { item in
-            DispatchDetailScreen(
-                orderId: item.id,
-                previewContents: Net.str(item.raw, "contents"),
-                previewOrder: item.raw,
-                previewStatus: item.status,
-                onDeleted: {
-                    ignoredDispatchRevision = app.dispatchRevision
-                    if reduceMotion {
-                        store.removeRow(id: item.id)
-                    } else {
-                        withAnimation(.easeOut(duration: 0.2)) {
+        .push(item: $activeRoute) { route in
+            switch route {
+            case .create:
+                ScheduleCreateScreen().environmentObject(app)
+            case .detail(let item):
+                DispatchDetailScreen(
+                    orderId: item.id,
+                    previewContents: Net.str(item.raw, "contents"),
+                    previewOrder: item.raw,
+                    previewStatus: item.status,
+                    onDeleted: {
+                        ignoredDispatchRevision = app.dispatchRevision
+                        if reduceMotion {
                             store.removeRow(id: item.id)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                store.removeRow(id: item.id)
+                            }
                         }
                     }
-                }
-            )
-            .environmentObject(app)
-            .hideTabBar()
+                )
+                .environmentObject(app)
+                .hideTabBar()
+            }
         }
         .alert(item: $activeAlert) { alert in
             switch alert {
@@ -488,7 +500,7 @@ struct ScheduleListScreen: View {
         return VStack(alignment: .leading, spacing: 8) {
             Button {
                 guard !rowID.isEmpty else { return }
-                selectedRow = SelectedScheduleRow(id: rowID, raw: d, status: rowStatus)
+                activeRoute = .detail(SelectedScheduleRow(id: rowID, raw: d, status: rowStatus))
             } label: {
                 VStack(alignment: .leading, spacing: 8) {
                     // 1. 顶部一行对称排布：左侧图标 + 调度类型，右侧直接放置等级标签（消除空荡的右半边与孤立的第二行）
@@ -533,7 +545,7 @@ struct ScheduleListScreen: View {
             HStack(alignment: .center, spacing: 8) {
                 Button {
                     guard !rowID.isEmpty, !isDeleting else { return }
-                    selectedRow = SelectedScheduleRow(id: rowID, raw: d, status: rowStatus)
+                    activeRoute = .detail(SelectedScheduleRow(id: rowID, raw: d, status: rowStatus))
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         if !resolvedCompany.isEmpty {

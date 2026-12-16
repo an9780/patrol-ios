@@ -360,6 +360,12 @@ final class FloatingCameraPIPManager: ObservableObject {
     func handleSceneDeactivated(enteredBackground: Bool) {
         isSceneActive = false
         if enteredBackground {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            // Synchronously tear down VLC / OpenGL renderer on background entry so iOS 15–18 never triggers
+            // `gpus_ReturnNotPermittedKillClient` before SwiftUI's deferred updateUIView pass runs.
+            stopCurrentPlayerHandler?()
+            isPlaying = false
             CameraAudioSessionCoordinator.shared.unregister(token: audioToken)
         } else if activeStream != nil {
             // 通知中心/控制中心/来电横幅等 .inactive 期间降级为静音环境会话，绝不霸占 .playback 打断其他音频
@@ -497,6 +503,11 @@ final class FloatingCameraPIPManager: ObservableObject {
             guard let nextURL = resolvedURL else {
                 self.isPlaying = false
                 self.statusText = "视频流已断开"
+                return
+            }
+            // Never mount a brand-new VLC/OpenGL player while the app is inactive or backgrounded.
+            guard self.isSceneActive && UIApplication.shared.applicationState == .active else {
+                self.isPlaying = false
                 return
             }
             self.activeStream = ActiveStream(
@@ -713,6 +724,10 @@ struct FloatingCameraPIPOverlay: View {
                     pinchScale = 1.0
                     isDragging = false
                 }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                    wasBackgrounded = true
+                    manager.handleSceneDeactivated(enteredBackground: true)
+                }
                 .onChange(of: scenePhase) { phase in
                     if phase != .active {
                         isDragging = false
@@ -745,7 +760,7 @@ struct FloatingCameraPIPOverlay: View {
         let btnSize: CGFloat = compact ? 26 : 30
         let hitSize: CGFloat = compact ? 36 : 44
         let cornerRadius: CGFloat = {
-            if #available(iOS 26.0, *) { return 18 }
+            if AppDesignSystem.usesLiquidGlass { return 18 }
             return 16
         }()
         let expectedRevision = stream.revision
@@ -1494,6 +1509,7 @@ private struct FloatingPIPVLCView: UIViewRepresentable {
 
         private func teardownPlayerOnly() {
             stopFlag.markCancelled()
+            currentActive = false
             pollWork?.cancel()
             pollWork = nil
             fallbackTimer?.cancel()

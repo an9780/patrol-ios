@@ -517,8 +517,12 @@ struct FaultAuditScreen: View {
     @State private var pendingBatchReview: [UploadPhotoDraft]?
     @State private var reviewPresentation: PhotoReviewPresentation?
     @State private var uploadedCount = 0
-    @State private var choosingParts = false
-    @State private var choosingRepairItems = false
+    private enum HandleRoute: String, Identifiable {
+        case parts, repairItems
+        var id: Self { self }
+    }
+
+    @State private var activeHandleRoute: HandleRoute?
     @State private var flow: [WorkOrderFlowEntry] = []
     @State private var flowError: String?
     @State private var loadedOrderID = ""
@@ -653,7 +657,7 @@ struct FaultAuditScreen: View {
                     workflowForm.disabled(busy)
                     if isMine && node == .commonHandle {
                         Section("关联登记") {
-                            Button { choosingParts = true } label: {
+                            Button { activeHandleRoute = .parts } label: {
                                 HStack {
                                     Label("设备备件", systemImage: "wrench.and.screwdriver")
                                         .foregroundStyle(.primary)
@@ -664,7 +668,7 @@ struct FaultAuditScreen: View {
                                 }
                             }
                             if !recordID.isEmpty {
-                                Button { choosingRepairItems = true } label: {
+                                Button { activeHandleRoute = .repairItems } label: {
                                     HStack {
                                         let repairItemIcon: String = {
                                         if #available(iOS 16.0, *) { return "checklist" }
@@ -808,11 +812,13 @@ struct FaultAuditScreen: View {
                 )
             }
         }
-        .push(isPresented: $choosingParts) {
-            WorkOrderPartsScreen(unitOverride: orderUnitID)
-        }
-        .push(isPresented: $choosingRepairItems) {
-            WorkOrderRepairItemsScreen(recordID: recordID)
+        .push(item: $activeHandleRoute) { route in
+            switch route {
+            case .parts:
+                WorkOrderPartsScreen(unitOverride: orderUnitID)
+            case .repairItems:
+                WorkOrderRepairItemsScreen(recordID: recordID)
+            }
         }
         .background {
             Color.clear.fileImporter(isPresented: $importingAttachments, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
@@ -2158,8 +2164,18 @@ struct MaintainDetailScreen: View {
     @State private var loading = true
     @State private var hasLoaded = false
     @State private var error: String?
-    @State private var showEntryForm = false
-    @State private var editingEntry: EntrySnapshot?
+    private enum MaintainRoute: Identifiable {
+        case fill
+        case result(EntrySnapshot)
+        var id: String {
+            switch self {
+            case .fill: return "fill"
+            case .result(let snap): return "result-\(snap.id)"
+            }
+        }
+    }
+
+    @State private var activeRoute: MaintainRoute?
     @State private var statusFilter = 0 // 0 全部, 1 待保养, 2 已完成
     @State private var searchText = ""
     @State private var loadedOrderID = ""
@@ -2463,7 +2479,7 @@ struct MaintainDetailScreen: View {
             .dismissKeyboardOnDrag()
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 workOrderSubmit("新增保养明细", busy: false) {
-                    showEntryForm = true
+                    activeRoute = .fill
                 }
             }
         }
@@ -2486,25 +2502,27 @@ struct MaintainDetailScreen: View {
             loadedOrderID = order.id
             await load()
         }
-        .push(isPresented: $showEntryForm) {
-            MaintainFillScreen(maintenanceId: order.id) {
-                MaintainDetailCache.shared.invalidate(orderID: order.id)
-                MaintainStore.invalidateUnitCache(app.unit)
-                app.maintainRevision += 1
-                Task { await load(forceRefresh: true) }
-            }
-        }
-        .push(item: $editingEntry) { snap in
-            MaintainResultScreen(
-                maintenanceID: order.id,
-                entryID: snap.id,
-                equipmentName: snap.device,
-                checklist: snap.requirements
-            ) {
-                MaintainDetailCache.shared.invalidate(orderID: order.id)
-                MaintainStore.invalidateUnitCache(app.unit)
-                app.maintainRevision += 1
-                Task { await load(forceRefresh: true) }
+        .push(item: $activeRoute) { route in
+            switch route {
+            case .fill:
+                MaintainFillScreen(maintenanceId: order.id) {
+                    MaintainDetailCache.shared.invalidate(orderID: order.id)
+                    MaintainStore.invalidateUnitCache(app.unit)
+                    app.maintainRevision += 1
+                    Task { await load(forceRefresh: true) }
+                }
+            case .result(let snap):
+                MaintainResultScreen(
+                    maintenanceID: order.id,
+                    entryID: snap.id,
+                    equipmentName: snap.device,
+                    checklist: snap.requirements
+                ) {
+                    MaintainDetailCache.shared.invalidate(orderID: order.id)
+                    MaintainStore.invalidateUnitCache(app.unit)
+                    app.maintainRevision += 1
+                    Task { await load(forceRefresh: true) }
+                }
             }
         }
     }
@@ -2686,7 +2704,7 @@ struct MaintainDetailScreen: View {
                 HStack {
                     Spacer()
                     Button {
-                        editingEntry = snap
+                        activeRoute = .result(snap)
                     } label: {
                         Label("填写保养结果", systemImage: "square.and.pencil")
                             .font(.system(size: 13.5, weight: .semibold))
@@ -3099,7 +3117,7 @@ private struct LabeledContentRow<Content: View>: View {
             HStack(spacing: 8) {
                 Text(title)
                     .layoutPriority(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .lineLimit(2)
                 Spacer(minLength: 8)
                 content().multilineTextAlignment(.trailing)
             }
@@ -3125,7 +3143,7 @@ private struct WorkOrderValueRow: View {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Text(name)
                         .layoutPriority(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                        .lineLimit(2)
                     Spacer(minLength: 4)
                     Text(value.isEmpty ? "—" : value)
                         .foregroundStyle(.secondary)

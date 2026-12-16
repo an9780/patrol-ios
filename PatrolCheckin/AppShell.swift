@@ -262,7 +262,21 @@ final class AppState: ObservableObject {
     }
 
     func pushRoot(_ destination: RootDestination) {
-        if tabRouter.rootDestination?.id == destination.id { return }
+        if FloatingCameraPIPManager.shared.returnTarget != nil {
+            FloatingCameraPIPManager.shared.returnTarget = nil
+        }
+        if let existing = tabRouter.rootDestination {
+            if existing.id == destination.id { return }
+            // Avoid swapping a parent view under active pushed child views: pop cleanly to root first,
+            // then push the new destination on the next runloop beat.
+            tabRouter.rootDestination = nil
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard let self, self.loggedIn, self.tabRouter.rootDestination == nil else { return }
+                self.tabRouter.rootDestination = destination
+            }
+            return
+        }
         tabRouter.rootDestination = destination
     }
 
@@ -394,6 +408,14 @@ final class AppState: ObservableObject {
             isMultiPlantLeader: isMultiPlantLeader
         )
     }
+
+    #if DEBUG
+    func applyDemoOrgUnitsForPreview(_ units: [OrgUnit], activeUnitID: String) {
+        orgUnits = units
+        plants = units.filter(\.isPlant).map { FormOption(id: $0.id, name: $0.name) }
+        unit = activeUnitID
+    }
+    #endif
 
     private func resetSession(sendServerLogout: Bool, expiredMessage: String?) {
         let previousUserID = Net.shared.userid
@@ -811,6 +833,22 @@ final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
         AttachmentMediaCache.shared.clearMemoryCache()
         VideoCatalogScreen.clearMemoryCaches()
         CameraMotionEventStore.shared.clearMemoryCache()
+        DiskSWRCache.shared.clearMemory()
+        PipelineMapScreen.clearCache()
+        PointHistoryScreen.clearMemoryCaches()
+        PointHistoryScreen.clearCompareOptionsCache()
+        HomePlantReadings.clearMemoryCache()
+        PatrolStore.clearCache()
+        AlarmStore.clearMemoryCache()
+        DispatchStore.clearDetailCache()
+        MaintainStore.clearCache()
+        EquipmentCardScreen.clearCache()
+        EquipmentSearchScreen.clearClassCache()
+        KnowledgeOfflineCache.clearMemory()
+        FaultAuditDetailCache.shared.clear()
+        WorkOrderAttachmentListCache.shared.clear()
+        MaintainDetailCache.shared.clear()
+        ScheduleAuditScreen.clearAuditDetailCache()
         DispatchQueue.global(qos: .utility).async {
             URLCache.shared.removeAllCachedResponses()
         }
@@ -1131,33 +1169,54 @@ struct PatrolCheckinApp: App {
         // 卸载后重装时清空本机残留的系统钥匙串登录态，覆盖更新则保留已有登录
         AppInstallGuard.purgeKeychainIfFreshInstall()
         // iOS 15 lacks `.scrollDismissesKeyboard(.interactively)` and `.scrollContentBackground(.hidden)`.
-        // Configure UIKit appearances once at launch, keeping `UITextView.keyboardDismissMode = .none` so
-        // scrolling inside multi-line TextEditors never dismisses the keyboard!
+        // Avoid mutating global `UITableView.appearance().backgroundColor` (which leaks into system UIKit pickers);
+        // per-view `.hideScrollBackground()` (`LegacyScrollBackgroundClearer`) clears SwiftUI List/Form tables safely.
         if #unavailable(iOS 16.0) {
             UIScrollView.appearance().keyboardDismissMode = .onDrag
             UITextView.appearance().keyboardDismissMode = .none
             UITextView.appearance().backgroundColor = .clear
-            UITableView.appearance().backgroundColor = .clear
         }
-        // Preserve classic docked frosted UITabBar on iOS 15–25; leave UITabBar completely untouched
-        // on iOS 26/27 so Apple's native 120Hz draggable Liquid Glass magnifying lens runs pure.
-        if #unavailable(iOS 26.0) {
+        // Polished classic docked frosted UITabBar on iOS 15–25 (and `--legacy-ios-ui-preview` debug mode);
+        // leave UITabBar completely untouched on real iOS 26/27 so Apple's native Liquid Glass lens runs pure.
+        if !AppDesignSystem.usesLiquidGlass {
             let tabAppearance = UITabBarAppearance()
             tabAppearance.configureWithDefaultBackground()
-            let fontAttrs: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 10, weight: .medium)]
-            for layout in [tabAppearance.stackedLayoutAppearance, tabAppearance.inlineLayoutAppearance, tabAppearance.compactInlineLayoutAppearance] {
-                layout.normal.titleTextAttributes = fontAttrs
-                layout.selected.titleTextAttributes = fontAttrs
+            tabAppearance.backgroundEffect = UIBlurEffect(style: .systemChromeMaterial)
+            tabAppearance.shadowColor = UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor.white.withAlphaComponent(0.10)
+                    : UIColor.black.withAlphaComponent(0.08)
             }
-            tabAppearance.stackedLayoutAppearance.normal.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -2)
-            tabAppearance.stackedLayoutAppearance.selected.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -2)
-            UITabBar.appearance().standardAppearance = tabAppearance
-            UITabBar.appearance().scrollEdgeAppearance = tabAppearance
-            UITabBar.appearance().tintColor = UIColor { traits in
+            let selectedColor = UIColor { traits in
                 traits.userInterfaceStyle == .dark
                     ? UIColor(red: 0x60/255, green: 0xA5/255, blue: 0xFA/255, alpha: 1)
                     : UIColor(red: 0x27/255, green: 0x48/255, blue: 0xF1/255, alpha: 1)
             }
+            let normalColor = UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor.white.withAlphaComponent(0.56)
+                    : UIColor(red: 0x64/255, green: 0x6A/255, blue: 0x74/255, alpha: 1)
+            }
+            let normalAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 10.5, weight: .medium),
+                .foregroundColor: normalColor
+            ]
+            let selectedAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 10.5, weight: .semibold),
+                .foregroundColor: selectedColor
+            ]
+            for layout in [tabAppearance.stackedLayoutAppearance, tabAppearance.inlineLayoutAppearance, tabAppearance.compactInlineLayoutAppearance] {
+                layout.normal.iconColor = normalColor
+                layout.normal.titleTextAttributes = normalAttrs
+                layout.selected.iconColor = selectedColor
+                layout.selected.titleTextAttributes = selectedAttrs
+            }
+            tabAppearance.stackedLayoutAppearance.normal.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -1.5)
+            tabAppearance.stackedLayoutAppearance.selected.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -1.5)
+            UITabBar.appearance().standardAppearance = tabAppearance
+            UITabBar.appearance().scrollEdgeAppearance = tabAppearance
+            UITabBar.appearance().tintColor = selectedColor
+            UITabBar.appearance().unselectedItemTintColor = normalColor
         }
     }
 
@@ -1347,9 +1406,25 @@ struct RootView: View {
 
     private func openDataAnomalyFromDeepLink() {
         AppOrientationDelegate.returnToPortrait()
+        FloatingCameraPIPManager.shared.returnTarget = nil
+        // Dismiss any active presented UIKit modal/fullScreenCover before navigating to dataAnomaly.
+        for scene in UIApplication.shared.connectedScenes {
+            guard let ws = scene as? UIWindowScene else { continue }
+            for window in ws.windows where window.isKeyWindow {
+                if let root = window.rootViewController, root.presentedViewController != nil {
+                    root.dismiss(animated: false)
+                }
+            }
+        }
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            // Allow LoginView->MainTabView fade (0.24s) & iOS 15 NavigationView mount to settle cleanly.
+            try? await Task.sleep(nanoseconds: 280_000_000)
             guard app.loggedIn else { return }
+            if app.tabRouter.rootDestination?.id == RootDestination.dataAnomaly.id {
+                app.tabRouter.rootDestination = nil
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard app.loggedIn else { return }
+            }
             app.pushRoot(.dataAnomaly)
         }
     }
@@ -1377,7 +1452,7 @@ private struct ToastOverlay: View {
 
     private var toastBottomPadding: CGFloat {
         if verticalSizeClass == .compact { return loggedIn ? 54 : 18 }
-        if #available(iOS 26.0, *) {
+        if AppDesignSystem.usesLiquidGlass {
             return loggedIn ? 94 : 42
         } else {
             return loggedIn ? 76 : 36
@@ -1388,7 +1463,7 @@ private struct ToastOverlay: View {
     private func toastBanner(_ item: ToastCenter.Item) -> some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         let usesDarkSurface: Bool = {
-            if #available(iOS 26.0, *) { return !loggedIn }
+            if AppDesignSystem.usesLiquidGlass { return !loggedIn }
             return true
         }()
         let row = HStack(alignment: .center, spacing: 8) {
@@ -1404,7 +1479,7 @@ private struct ToastOverlay: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
 
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
             if loggedIn {
                 row
                     .foregroundStyle(.primary)
@@ -1443,7 +1518,7 @@ struct LoginView: View {
     private enum LoginField: Hashable { case account, password }
     @FocusState private var focusedField: LoginField?
     private enum LoginPreview: String, Identifiable {
-        case patrol, schedule
+        case patrol, schedule, anomaly
         var id: Self { self }
     }
     @State private var preview: LoginPreview?
@@ -1507,36 +1582,42 @@ struct LoginView: View {
                     }
                     .frame(maxWidth: 360)
                     .padding(.horizontal, 24)
-                    .padding(.vertical, isCompactHeight ? 14 : 20)
-                    .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+                    .padding(.vertical, isCompactHeight ? 10 : 16)
+                    .frame(maxWidth: .infinity, minHeight: max(0, geometry.size.height - (isCompactHeight ? 46 : 54)))
                 }
                 .dismissKeyboardOnDrag()
                 .onChange(of: focusedField) { field in
-                    if field != nil {
+                    guard let field else { return }
+                    let targetID = field == .password ? "login-submit-anchor" : "login-account-anchor"
+                    let anchor: UnitPoint = field == .password ? .bottom : .center
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                         if reduceMotion {
-                            proxy.scrollTo("login-form-anchor", anchor: .center)
+                            proxy.scrollTo(targetID, anchor: anchor)
                         } else {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo("login-form-anchor", anchor: .center)
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                proxy.scrollTo(targetID, anchor: anchor)
                             }
                         }
                     }
                 }
             }
         }
-        .keyboardDoneToolbar()
-        .overlay(alignment: .topTrailing) {
-            HeaderGlassCircleButton(
-                systemName: "gearshape",
-                accessibilityLabel: "设置",
-                fontSize: 16,
-                forceVividBackdrop: true
-            ) {
-                showSettings = true
+        .safeAreaInset(edge: .top, spacing: 0) {
+            HStack {
+                Spacer()
+                HeaderGlassCircleButton(
+                    systemName: "gearshape",
+                    accessibilityLabel: "设置",
+                    fontSize: 16,
+                    forceVividBackdrop: true
+                ) {
+                    showSettings = true
+                }
             }
-            .padding(.top, isCompactHeight ? 2 : 8)
+            .padding(.top, isCompactHeight ? 2 : 4)
             .padding(.trailing, 12)
         }
+        .keyboardDoneToolbar()
         .background {
             ZStack {
                 LinearGradient(colors: [Color(hex: 0x114EA8), Color(hex: 0x1F6FD3), Color(hex: 0x2748F1)],
@@ -1576,6 +1657,13 @@ struct LoginView: View {
                                            "adjustmentLevel": "2", "stdt": app.date, "eddt": app.date],
                             previewOnly: true
                         ).environmentObject(app)
+                    } else if selection == .anomaly {
+                        #if DEBUG
+                        anomalyDemoPreview
+                            .environment(\.colorScheme, .light)
+                        #else
+                        patrolPreview
+                        #endif
                     } else {
                         patrolPreview
                     }
@@ -1620,6 +1708,12 @@ struct LoginView: View {
                         .listRowBackground(C.surface)
                         Button("调度审核预览") {
                             requestedPreview = .schedule
+                            showSettings = false
+                        }
+                        .listRowBackground(C.surface)
+                        Button("数据异常报表预览") {
+                            seedAnomalyDemoFixture()
+                            requestedPreview = .anomaly
                             showSettings = false
                         }
                         .listRowBackground(C.surface)
@@ -1671,6 +1765,123 @@ struct LoginView: View {
         }
     }
 
+    #if DEBUG
+    private var anomalyDemoPreview: some View {
+        StackNavigation {
+            DataAnomalyScreen()
+                .environmentObject(app)
+        }
+    }
+
+    private func seedAnomalyDemoFixture() {
+        let units: [OrgUnit] = [
+            OrgUnit(id: "co-demo", name: "粤西区域中心", type: "C", depth: 0, hasChildren: true),
+            OrgUnit(id: "sec-db", name: "电白广业环境", type: "B", depth: 1, hasChildren: true),
+            OrgUnit(id: "p-xd", name: "霞洞镇", type: "W", depth: 2, hasChildren: false),
+            OrgUnit(id: "p-nh", name: "那霍镇", type: "W", depth: 2, hasChildren: false),
+            OrgUnit(id: "p-al", name: "安乐厂", type: "W", depth: 2, hasChildren: false),
+            OrgUnit(id: "p-lt", name: "林头镇", type: "W", depth: 2, hasChildren: false),
+            OrgUnit(id: "sec-gz", name: "高州环保科技", type: "B", depth: 1, hasChildren: true),
+            OrgUnit(id: "p-cp", name: "长坡石龙圩", type: "W", depth: 2, hasChildren: false),
+            OrgUnit(id: "p-da", name: "东岸大潮圩", type: "W", depth: 2, hasChildren: false),
+            OrgUnit(id: "p-gz", name: "根子镇", type: "W", depth: 2, hasChildren: false)
+        ]
+        app.applyDemoOrgUnitsForPreview(units, activeUnitID: "co-demo")
+
+        let store = DataAnomalyStore.shared
+        let plantIDs = Set(app.plants.map(\.id))
+        store.bindAccountSession(
+            server: "https://preview.local",
+            userID: "leader-ui-audit",
+            authorizedPlantIDs: plantIDs,
+            isMultiPlantLeader: true,
+            loadSynchronously: true
+        )
+        store.config.autoScanEnabled = false
+        store.config.alarmAlertEnabled = false
+        store.config.flatlineHours = 6
+        _ = store.clearAllRecords(plantIDs: nil)
+
+        let cal = DataAnomalyRecord.shanghaiCalendar
+        let curComps = cal.dateComponents([.year, .month], from: Date())
+        let yr = curComps.year ?? 2026
+        let curMonth = curComps.month ?? 12
+
+        func makeDate(month: Int, day: Int, hour: Int, minute: Int) -> Date {
+            var c = DateComponents()
+            c.timeZone = TimeZone(identifier: "Asia/Shanghai")
+            c.year = yr
+            c.month = max(1, min(12, month))
+            c.day = max(1, min(28, day))
+            c.hour = hour
+            c.minute = minute
+            return cal.date(from: c) ?? Date()
+        }
+
+        func addSample(
+            id: String, plantID: String, plantName: String,
+            pointName: String, kind: DataAnomalyRecord.Kind,
+            month: Int, day: Int, hour: Int, durMin: Int,
+            obs: String, threshold: String, recVal: String,
+            recovered: Bool = true,
+            hourlyAvg: Double? = nil, hourlyCompliant: Bool? = nil, hourlyDetail: String = ""
+        ) {
+            let s = makeDate(month: month, day: day, hour: hour, minute: 15)
+            let e = s.addingTimeInterval(Double(durMin) * 60)
+            let rec = DataAnomalyRecord(
+                id: id, dedupKey: id, kind: kind, source: .autoScan, status: .pending,
+                plantID: plantID, plantName: plantName, pointID: "pt-\(id)", pointName: pointName,
+                unitText: pointName.contains("PH") ? "" : "mg/L",
+                startedAt: s, endedAt: e,
+                recoveredAt: recovered ? e : nil,
+                recoveredValue: recovered ? recVal : "",
+                peakNumeric: kind == .exceedance ? 18.5 : 1.54,
+                violatedUpper: !pointName.contains("PH"),
+                hourlyAverage: hourlyAvg,
+                hourlyAverageCompliant: hourlyCompliant,
+                hourlyAverageDetail: hourlyDetail,
+                detectedAt: s, durationMinutes: durMin, sampleCount: 6,
+                observedValue: obs, thresholdText: threshold, reason: "", operatorName: "演示"
+            )
+            _ = store.upsert(rec, persistImmediately: false)
+        }
+
+        // 当月数据（含超标、>=6h 同值、出水 pH 小时均值超标 + 出水 pH 瞬时回零小时均值达标免报）
+        addSample(id: "demo-1", plantID: "p-xd", plantName: "霞洞镇", pointName: "出水 TN", kind: .exceedance,
+                  month: curMonth, day: 15, hour: 16, durMin: 120, obs: "峰值 18.42 mg/L", threshold: "一级A ≤15", recVal: "11.2 mg/L")
+        addSample(id: "demo-2", plantID: "p-xd", plantName: "霞洞镇", pointName: "出水 TP", kind: .exceedance,
+                  month: curMonth, day: 12, hour: 19, durMin: 95, obs: "峰值 0.64 mg/L", threshold: "一级A ≤0.5", recVal: "0.31 mg/L")
+        addSample(id: "demo-3", plantID: "p-xd", plantName: "霞洞镇", pointName: "出水氨氮", kind: .flatline,
+                  month: curMonth, day: 11, hour: 2, durMin: 480, obs: "1.54 mg/L", threshold: "连续 ≥6 小时同值无变化", recVal: "1.48 mg/L")
+        addSample(id: "demo-4", plantID: "p-xd", plantName: "霞洞镇", pointName: "出水 PH", kind: .exceedance,
+                  month: curMonth, day: 6, hour: 15, durMin: 22, obs: "谷值 0", threshold: "国标 pH 6~9", recVal: "6.95",
+                  hourlyAvg: 5.44, hourlyCompliant: false, hourlyDetail: "15时均值 5.44(超标) · 16时均值 6.18(正常)")
+        addSample(id: "demo-5", plantID: "p-xd", plantName: "霞洞镇", pointName: "出水 PH", kind: .exceedance,
+                  month: curMonth, day: 8, hour: 10, durMin: 5, obs: "谷值 0", threshold: "国标 pH 6~9", recVal: "6.92",
+                  hourlyAvg: 6.68, hourlyCompliant: true, hourlyDetail: "10时均值 6.68（正常，免报）")
+        addSample(id: "demo-6", plantID: "p-nh", plantName: "那霍镇", pointName: "出水 TP", kind: .exceedance,
+                  month: curMonth, day: 14, hour: 14, durMin: 75, obs: "峰值 0.58 mg/L", threshold: "一级A ≤0.5", recVal: "0.28 mg/L")
+        addSample(id: "demo-7", plantID: "p-al", plantName: "安乐厂", pointName: "进水氨氮", kind: .flatline,
+                  month: curMonth, day: 13, hour: 8, durMin: 540, obs: "22.6 mg/L", threshold: "连续 ≥6 小时同值无变化", recVal: "24.1 mg/L")
+        addSample(id: "demo-8", plantID: "p-cp", plantName: "长坡石龙圩", pointName: "出水 COD", kind: .exceedance,
+                  month: curMonth, day: 10, hour: 11, durMin: 60, obs: "峰值 46.8 mg/L", threshold: "一级A ≤40", recVal: "22.4 mg/L")
+        addSample(id: "demo-9", plantID: "p-da", plantName: "东岸大潮圩", pointName: "出水 TN", kind: .exceedance,
+                  month: curMonth, day: 9, hour: 18, durMin: 110, obs: "峰值 16.9 mg/L", threshold: "一级A ≤15", recVal: "13.1 mg/L")
+
+        // 历史月份数据（确保 1月–12月全年柱图都有清晰数据分布）
+        if curMonth > 1 {
+            addSample(id: "demo-m1", plantID: "p-xd", plantName: "霞洞镇", pointName: "出水 TP", kind: .exceedance,
+                      month: 1, day: 15, hour: 9, durMin: 80, obs: "峰值 0.55 mg/L", threshold: "一级A ≤0.5", recVal: "0.33 mg/L")
+            addSample(id: "demo-m3", plantID: "p-nh", plantName: "那霍镇", pointName: "出水 COD", kind: .exceedance,
+                      month: min(3, curMonth - 1), day: 12, hour: 13, durMin: 90, obs: "峰值 44.2 mg/L", threshold: "一级A ≤40", recVal: "26.0 mg/L")
+            addSample(id: "demo-m6", plantID: "p-cp", plantName: "长坡石龙圩", pointName: "出水 TN", kind: .exceedance,
+                      month: min(6, curMonth - 1), day: 18, hour: 16, durMin: 120, obs: "峰值 17.5 mg/L", threshold: "一级A ≤15", recVal: "12.8 mg/L")
+            addSample(id: "demo-m9", plantID: "p-xd", plantName: "霞洞镇", pointName: "出水 TP", kind: .exceedance,
+                      month: min(9, curMonth - 1), day: 20, hour: 20, durMin: 65, obs: "峰值 0.61 mg/L", threshold: "一级A ≤0.5", recVal: "0.29 mg/L")
+        }
+    }
+    #endif
+
     private var loginForm: some View {
         let canLogin = !app.busy && !app.user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
         return VStack(spacing: 12) {
@@ -1695,9 +1906,11 @@ struct LoginView: View {
                     .textContentType(.username)
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
+                    .tint(.white)
                     .submitLabel(.next)
                     .focused($focusedField, equals: .account)
                     .onSubmit { focusedField = .password }
+                    .id("login-account-anchor")
                 if !app.recentAccounts.isEmpty {
                     Menu {
                         ForEach(app.recentAccounts, id: \.self) { account in
@@ -1756,11 +1969,12 @@ struct LoginView: View {
                     }
                 }
                 .textContentType(.password)
+                .tint(.white)
                 .submitLabel(.go)
                 .focused($focusedField, equals: .password)
                 .onSubmit {
                     guard canLogin else { return }
-                    focusedField = nil
+                    UIApplication.shared.endEditing()
                     Task { await app.login(password: password) }
                 }
 
@@ -1797,7 +2011,7 @@ struct LoginView: View {
             }
 
             Button {
-                focusedField = nil
+                UIApplication.shared.endEditing()
                 Task { await app.login(password: password) }
             } label: {
                 let activeFill = canLogin || app.busy
@@ -1808,13 +2022,18 @@ struct LoginView: View {
                 .frame(maxWidth: .infinity, minHeight: 50)
                 .background {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(activeFill ? Color(hex: 0xEEF4FF) : .white.opacity(0.24))
-                        .shadow(color: activeFill ? .black.opacity(0.14) : .clear, radius: 10, y: 4)
+                        .fill(activeFill ? Color(hex: 0xF5F8FF) : Color.white.opacity(0.28))
+                        .shadow(color: activeFill ? .black.opacity(0.16) : .clear, radius: 10, y: 4)
                 }
-                .foregroundColor(activeFill ? Color(hex: 0x154DB8) : .white)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.white.opacity(activeFill ? 0.55 : 0.34), lineWidth: 0.75)
+                }
+                .foregroundColor(activeFill ? Color(hex: 0x154DB8) : .white.opacity(0.92))
             }
             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
             .disabled(!canLogin)
+            .id("login-submit-anchor")
         }
         .foregroundColor(.white)
         .disabled(app.busy)
@@ -1961,7 +2180,7 @@ struct MainTabView: View {
 
     @ViewBuilder
     private func tabLabel(_ title: String, systemName: String, tag: Int) -> some View {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
             // Vector SF Symbols scale crisply under iOS 26/27 Liquid Glass lens & auto-switch to active `.fill` variants.
             Label {
                 Text(title)
@@ -2461,31 +2680,45 @@ private struct RetainedNavigationLink<Item, Destination: View>: View {
     @Binding var item: Item?
     let destination: (Item) -> Destination
     @State private var lastItem: Item?
+    @State private var pushToken = UUID()
     @State private var clearWork: DispatchWorkItem?
 
     private var isActive: Bool { item != nil }
 
     var body: some View {
-        NavigationLink(isActive: Binding(get: { isActive }, set: { active in
-            if !active, let selected = item { lastItem = selected; item = nil }
-        })) {
-            ZStack {
-                if let selected = item ?? lastItem {
-                    destination(selected)
-                        .hideTabBar()
-                        .hideSystemNavBar()
-                        .onDisappear {
-                            if item == nil { lastItem = nil }
-                        }
+        ZStack {
+            // Hidden dummy NavigationLink works around the iOS 15.0–15.4 SwiftUI auto-pop bug
+            // when a NavigationView contains 2 dynamic NavigationLinks.
+            NavigationLink(destination: EmptyView()) { EmptyView() }
+                .isDetailLink(false)
+                .accessibilityHidden(true)
+
+            NavigationLink(isActive: Binding(get: { isActive }, set: { active in
+                // Never mutate @State synchronously inside NavigationLink's writeback transaction on iOS 15;
+                // retention and cleanup are driven solely via `onChange(of: isActive)`.
+                if !active, item != nil { item = nil }
+            })) {
+                ZStack {
+                    if let selected = item ?? lastItem {
+                        destination(selected)
+                            .id(pushToken)
+                            .hideTabBar()
+                            .hideSystemNavBar()
+                            .onDisappear {
+                                if item == nil { lastItem = nil }
+                            }
+                    }
                 }
-            }
-            .hideTabBar()
-            .hideSystemNavBar()
-        } label: { EmptyView() }
-        .isDetailLink(false)
-        .accessibilityHidden(true)
+                .hideTabBar()
+                .hideSystemNavBar()
+            } label: { EmptyView() }
+            .isDetailLink(false)
+            .accessibilityHidden(true)
+        }
         .onAppear {
-            if let current = item { lastItem = current }
+            if let current = item {
+                lastItem = current
+            }
         }
         .onDisappear {
             clearWork?.cancel()
@@ -2495,6 +2728,7 @@ private struct RetainedNavigationLink<Item, Destination: View>: View {
             clearWork?.cancel()
             clearWork = nil
             if active {
+                pushToken = UUID()
                 lastItem = item
             } else {
                 let work = DispatchWorkItem { @MainActor in
@@ -2511,25 +2745,33 @@ private struct RetainedBoolNavigationLink<Destination: View>: View {
     @Binding var isPresented: Bool
     let destination: () -> Destination
     @State private var retained = false
+    @State private var pushToken = UUID()
     @State private var clearWork: DispatchWorkItem?
 
     var body: some View {
-        NavigationLink(isActive: $isPresented) {
-            ZStack {
-                if isPresented || retained {
-                    destination()
-                        .hideTabBar()
-                        .hideSystemNavBar()
-                        .onDisappear {
-                            if !isPresented { retained = false }
-                        }
+        ZStack {
+            NavigationLink(destination: EmptyView()) { EmptyView() }
+                .isDetailLink(false)
+                .accessibilityHidden(true)
+
+            NavigationLink(isActive: $isPresented) {
+                ZStack {
+                    if isPresented || retained {
+                        destination()
+                            .id(pushToken)
+                            .hideTabBar()
+                            .hideSystemNavBar()
+                            .onDisappear {
+                                if !isPresented { retained = false }
+                            }
+                    }
                 }
-            }
-            .hideTabBar()
-            .hideSystemNavBar()
-        } label: { EmptyView() }
-        .isDetailLink(false)
-        .accessibilityHidden(true)
+                .hideTabBar()
+                .hideSystemNavBar()
+            } label: { EmptyView() }
+            .isDetailLink(false)
+            .accessibilityHidden(true)
+        }
         .onAppear {
             if isPresented { retained = true }
         }
@@ -2541,6 +2783,7 @@ private struct RetainedBoolNavigationLink<Destination: View>: View {
             clearWork?.cancel()
             clearWork = nil
             if active {
+                pushToken = UUID()
                 retained = true
             } else {
                 let work = DispatchWorkItem { @MainActor in
@@ -2622,7 +2865,7 @@ struct BlueHeader: View {
     var back: (() -> Void)? = nil
 
     static var standardHeight: CGFloat {
-        if #available(iOS 26.0, *) { return 46 }
+        if AppDesignSystem.usesLiquidGlass { return 46 }
         return 44
     }
 

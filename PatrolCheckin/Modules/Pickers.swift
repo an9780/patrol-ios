@@ -112,7 +112,11 @@ struct UserPickerScreen: View {
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
-                            .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .background(C.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(C.cardHairline, lineWidth: 0.6)
+                            )
                             .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
                             .listRowSeparator(.hidden)
                             .listRowBackground(C.bg)

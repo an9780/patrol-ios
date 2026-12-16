@@ -146,7 +146,7 @@ struct KnowledgeAttachmentScreen: View {
                 } else if !loading && !hasLoaded && attachments.isEmpty && effectiveSummary.isEmpty {
                     EmptyHint(
                         text: "未能完成文档加载",
-                        systemImage: "doc.questionmark",
+                        systemImage: "doc.text.magnifyingglass",
                         actionTitle: "重新加载",
                         action: { Task { await load() } }
                     )
@@ -523,6 +523,7 @@ struct KnowledgeAttachmentScreen: View {
         do {
             let url = try await AttachmentMediaCache.shared.fetchFile(for: item, priority: URLSessionTask.highPriority)
             if Task.isCancelled { return }
+            guard gallerySession == nil && previewDoc == nil && shareDoc == nil else { return }
             presentOrShare(url: url)
         } catch {
             if !Task.isCancelled && !(error is CancellationError) {

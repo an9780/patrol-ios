@@ -7,6 +7,24 @@ import UIKit
 // - iOS 15 – 25: Authentic classic Apple iOS 15–18 design language (docked frosted bars, frameless bar buttons,
 //   crisp rounded search inputs, classic gray-track segmented controls, subtle hairline borders, tactile press).
 
+/// Central iOS generation switch:
+/// - Release builds compile purely to `#available(iOS 26.0, *)` with zero overhead.
+/// - Debug UI tests can pass `--legacy-ios-ui-preview` to force the exact iOS 15–18 `#else`
+///   rendering paths on an iOS 26 simulator so legacy chrome can be visually inspected pixel-for-pixel.
+enum AppDesignSystem {
+    #if DEBUG
+    static let forceLegacyChrome: Bool = ProcessInfo.processInfo.arguments.contains("--legacy-ios-ui-preview")
+    #endif
+
+    static var usesLiquidGlass: Bool {
+        #if DEBUG
+        if forceLegacyChrome { return false }
+        #endif
+        if #available(iOS 26.0, *) { return true }
+        return false
+    }
+}
+
 /// Coordinates adjacent Liquid Glass controls on iOS 26+ so their edges fluidly blend and share one lensing pass.
 /// Zero-overhead pass-through container on iOS 15–25.
 struct AdaptiveGlassContainer<Content: View>: View {
@@ -14,7 +32,7 @@ struct AdaptiveGlassContainer<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
             GlassEffectContainer(spacing: spacing) {
                 content()
             }
@@ -33,7 +51,7 @@ struct AdaptivePressButtonStyle: ButtonStyle {
     var pressedScale: CGFloat = 0.96
 
     func makeBody(configuration: Configuration) -> some View {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
             configuration.label
         } else {
             let pressed = configuration.isPressed && isEnabled
@@ -47,7 +65,7 @@ struct AdaptivePressButtonStyle: ButtonStyle {
 
 /// Hardware-accelerated elevated content card:
 /// - Light Mode: crisp surface + primitive path shadow + subtle hairline border.
-/// - Dark Mode: skips invisible black drop-shadows completely (zero GPU shadow pass!) and relies on crisp rim hairline (WeChat-grade OLED smoothness).
+/// - Dark Mode: skips invisible black drop-shadows on flat list cards while keeping subtle depth on floating modal cards (`shadowRadius >= 16`).
 private struct ElevatedCardModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     let fill: Color
@@ -63,7 +81,13 @@ private struct ElevatedCardModifier: ViewModifier {
         content
             .background {
                 if colorScheme == .dark {
-                    shape.fill(fill)
+                    if shadowRadius >= 16 {
+                        shape
+                            .fill(fill)
+                            .shadow(color: Color.black.opacity(min(0.45, shadowOpacity * 1.8)), radius: shadowRadius, x: 0, y: shadowY)
+                    } else {
+                        shape.fill(fill)
+                    }
                 } else {
                     shape
                         .fill(fill)
@@ -105,7 +129,7 @@ private struct LiquidGlassChromeModifier<S: InsettableShape>: ViewModifier {
 
     func body(content: Content) -> some View {
         let isDark = colorScheme == .dark
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
             let base: Glass = {
                 if reduceTransparency {
                     return Glass.regular.tint(isDark ? Color(white: 0.16) : Color(white: 0.96))
@@ -117,7 +141,7 @@ private struct LiquidGlassChromeModifier<S: InsettableShape>: ViewModifier {
             content
                 .glassEffect(configured, in: shape)
         } else {
-            let resolvedSurface: Color = isDark ? Color(hex: 0x191919) : .white
+            let resolvedSurface: Color = isDark ? Color(hex: 0x1E1F24) : .white
             content
                 .background {
                     Group {
@@ -125,7 +149,7 @@ private struct LiquidGlassChromeModifier<S: InsettableShape>: ViewModifier {
                             ZStack {
                                 shape.fill(resolvedSurface)
                                 if let tint {
-                                    shape.fill(tint.opacity(0.24))
+                                    shape.fill(tint.opacity(0.28))
                                 }
                             }
                         } else {
@@ -135,78 +159,99 @@ private struct LiquidGlassChromeModifier<S: InsettableShape>: ViewModifier {
                                 } else {
                                     shape.fill(.regularMaterial)
                                 }
-                                shape.fill(resolvedSurface.opacity(clear ? 0.14 : (isDark ? 0.42 : 0.34)))
+                                shape.fill(resolvedSurface.opacity(clear ? 0.10 : (isDark ? 0.24 : 0.18)))
                                 if let tint {
-                                    shape.fill(tint.opacity(0.24))
+                                    shape.fill(tint.opacity(0.32))
                                 }
                             }
                         }
                     }
-                    .shadow(color: isDark ? .clear : Color.black.opacity(shadowOpacity), radius: 10, x: 0, y: 4)
+                    .shadow(
+                        color: Color.black.opacity(isDark ? min(0.34, shadowOpacity * 2.2) : shadowOpacity),
+                        radius: isDark ? 12 : 10,
+                        x: 0,
+                        y: 4
+                    )
                 }
                 .overlay {
-                    shape.strokeBorder(isDark ? Color.white.opacity(0.13) : C.controlBorder, lineWidth: isDark ? 0.7 : 0.6)
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: isDark
+                                ? [Color.white.opacity(0.20), Color.white.opacity(0.08)]
+                                : [Color.white.opacity(0.75), Color.black.opacity(0.08)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.75
+                    )
                 }
         }
     }
 }
 
-/// Search field surface: Crisp capsule on iOS 26/27; classic 12pt rounded field on iOS 15–25.
+/// Search field surface: Crisp capsule across iOS 15–27 with refined hairline border & Light Mode lift.
 /// Adapts seamlessly to Light & Dark Mode with zero live backdrop shader overhead.
 private struct AdaptiveSearchFieldModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
             content
                 .background(C.surface, in: Capsule())
                 .overlay(Capsule().strokeBorder(C.controlBorder, lineWidth: 0.7))
         } else {
+            let shape = Capsule()
             content
-                .background(
-                    C.surface,
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(C.controlBorder, lineWidth: 0.7)
-                )
+                .background {
+                    if colorScheme == .dark {
+                        shape.fill(C.surface)
+                    } else {
+                        shape
+                            .fill(C.surface)
+                            .shadow(color: Color.black.opacity(0.035), radius: 4, x: 0, y: 1.5)
+                    }
+                }
+                .overlay {
+                    shape.strokeBorder(C.cardHairline, lineWidth: 0.75)
+                }
         }
     }
 }
 
 /// Input/Picker button chrome (DateRangeBar, Alarm/Monitoring dropdowns):
-/// Lightweight adaptive surface (zero backdrop refraction pass inside content areas).
+/// Lightweight adaptive surface honoring caller shape across iOS 15–27 with crisp Light/Dark borders.
 private struct AdaptiveInputControlModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     let shape: S
     let legacyCornerRadius: CGFloat
 
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
             content
                 .background(C.surface, in: shape)
                 .overlay(shape.strokeBorder(C.controlBorder, lineWidth: 0.7))
         } else {
-            let rounded = RoundedRectangle(cornerRadius: legacyCornerRadius, style: .continuous)
             content
                 .background {
                     if colorScheme == .dark {
-                        rounded.fill(C.surface)
+                        shape.fill(C.surface)
                     } else {
-                        rounded
+                        shape
                             .fill(C.surface)
-                            .shadow(color: Color.black.opacity(0.03), radius: 2, x: 0, y: 1)
+                            .shadow(color: Color.black.opacity(0.035), radius: 3.5, x: 0, y: 1.5)
                     }
                 }
                 .overlay {
-                    rounded.strokeBorder(C.controlBorder, lineWidth: 0.7)
+                    shape.strokeBorder(C.cardHairline, lineWidth: 0.75)
                 }
+                .contentShape(shape)
         }
     }
 }
 
 /// Media overlay controls (live camera HUDs):
 /// iOS 26/27 uses Apple's dark frosted `.regular` Liquid Glass (clean diffusion without harsh wavy distortion over high-contrast CCTV lines);
-/// iOS 15–25 uses authentic dark frosted AVPlayer glass.
+/// iOS 15–25 uses authentic dark frosted AVPlayer glass with proper Reduce Transparency opaque compositing.
 private struct LiquidGlassMediaModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -216,7 +261,7 @@ private struct LiquidGlassMediaModifier<S: InsettableShape>: ViewModifier {
     let fallbackFill: Color?
 
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
             let base: Glass = reduceTransparency ? Glass.regular.tint(Color(white: 0.14)) : .regular
             let resolvedTint: Color = tint ?? Color.black.opacity(0.55)
             let tinted: Glass = reduceTransparency ? base : base.tint(resolvedTint)
@@ -225,14 +270,16 @@ private struct LiquidGlassMediaModifier<S: InsettableShape>: ViewModifier {
                 .glassEffect(configured, in: shape)
                 .environment(\.colorScheme, .dark)
         } else {
-            let resolvedFill = fallbackFill ?? Color.black.opacity(0.68)
+            let resolvedFill = fallbackFill ?? Color.black.opacity(0.56)
             content
                 .background {
                     if reduceTransparency {
                         ZStack {
-                            shape.fill(fallbackFill ?? Color(white: 0.14))
-                            if fallbackFill == nil, let tint {
-                                shape.fill(tint.opacity(0.24))
+                            shape.fill(Color(white: 0.13))
+                            if let fallbackFill {
+                                shape.fill(fallbackFill)
+                            } else if let tint {
+                                shape.fill(tint.opacity(0.32))
                             }
                         }
                     } else {
@@ -241,7 +288,7 @@ private struct LiquidGlassMediaModifier<S: InsettableShape>: ViewModifier {
                                 .environment(\.colorScheme, .dark)
                             shape.fill(resolvedFill)
                             if fallbackFill == nil, let tint {
-                                shape.fill(tint.opacity(0.32))
+                                shape.fill(tint.opacity(0.28))
                             }
                         }
                     }
@@ -250,13 +297,13 @@ private struct LiquidGlassMediaModifier<S: InsettableShape>: ViewModifier {
                     shape.strokeBorder(
                         LinearGradient(
                             colors: [
-                                Color.white.opacity(reduceTransparency ? 0.30 : 0.24),
+                                Color.white.opacity(reduceTransparency ? 0.34 : 0.26),
                                 Color.white.opacity(0.08)
                             ],
                             startPoint: .top,
                             endPoint: .bottom
                         ),
-                        lineWidth: 0.7
+                        lineWidth: 0.75
                     )
                 }
                 .environment(\.colorScheme, .dark)
@@ -361,8 +408,7 @@ private struct LiquidGlassChipModifier: ViewModifier {
 }
 
 /// Header pill button:
-/// - iOS 26/27: Optical Liquid Glass capsule.
-/// - iOS 15–25: Classic frameless native iOS bar button text by default, or subtle translucent pill for dropdown switchers.
+/// Unified crisp translucent specular glass capsule across ALL iOS versions (15–27) with zero flicker.
 struct HeaderGlassPill<Content: View>: View {
     @Environment(\.isEnabled) private var isEnabled
     var interactive: Bool = true
@@ -370,27 +416,16 @@ struct HeaderGlassPill<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        Group {
-            if #available(iOS 26.0, *) {
-                content()
-                    .liquidGlassVividHeader(in: Capsule(), interactive: interactive && isEnabled, fillOpacity: 0.16)
-            } else if subtlePillOnLegacy {
-                content()
-                    .liquidGlassVividHeader(in: Capsule(), interactive: false, fillOpacity: 0.16)
-            } else {
-                content()
-                    .environment(\.colorScheme, .dark)
-            }
-        }
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
-        .opacity(isEnabled ? 1.0 : 0.44)
+        content()
+            .liquidGlassVividHeader(in: Capsule(), interactive: interactive && isEnabled, fillOpacity: 0.16)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .opacity(isEnabled ? 1.0 : 0.44)
     }
 }
 
 /// Header back/icon button:
-/// - iOS 26/27: 36pt circular optical Liquid Glass lens inside a 44×44 touch target.
-/// - iOS 15–25: Crisp frameless native iOS chevron/icon button (44×44 touch target, tactile press).
+/// Unified 36pt circular translucent specular glass button inside a 44×44 touch target across ALL iOS versions (15–27).
 struct HeaderGlassCircleButton: View {
     @Environment(\.isEnabled) private var isEnabled
     let systemName: String
@@ -402,26 +437,18 @@ struct HeaderGlassCircleButton: View {
 
     var body: some View {
         Button(action: action) {
-            if #available(iOS 26.0, *) {
-                Image(systemName: systemName)
-                    .font(.system(size: fontSize, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .liquidGlassVividHeader(
-                        in: Circle(),
-                        interactive: isEnabled,
-                        fillOpacity: 0.16,
-                        forceVividBackdrop: forceVividBackdrop
-                    )
-                    .frame(width: hitWidth, height: 44)
-                    .contentShape(Rectangle())
-            } else {
-                Image(systemName: systemName)
-                    .font(.system(size: fontSize + 1.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: hitWidth, height: 44)
-                    .contentShape(Rectangle())
-            }
+            Image(systemName: systemName)
+                .font(.system(size: fontSize, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 36, height: 36)
+                .liquidGlassVividHeader(
+                    in: Circle(),
+                    interactive: isEnabled,
+                    fillOpacity: 0.16,
+                    forceVividBackdrop: forceVividBackdrop
+                )
+                .frame(width: hitWidth, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.90))
         .opacity(isEnabled ? 1.0 : 0.42)
@@ -573,7 +600,7 @@ extension View {
     /// Applies Apple's iOS 26+ soft scroll-edge transition so scrolling content flows smoothly behind floating glass chrome.
     @ViewBuilder
     func softScrollEdges(_ edges: Edge.Set = .vertical) -> some View {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
             scrollEdgeEffectStyle(.soft, for: edges)
         } else {
             self
@@ -618,7 +645,7 @@ extension View {
     /// Applies Apple's native `.glass` / `.glassProminent` button style on iOS 26/27 and bordered fallback on iOS 15–25.
     @ViewBuilder
     func adaptiveGlassButton(prominent: Bool = false, tint: Color? = nil) -> some View {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
             if prominent {
                 if let tint {
                     buttonStyle(.glassProminent).tint(tint)
@@ -694,7 +721,7 @@ struct AdaptiveSubmitButton: View {
 
     var body: some View {
         Button(action: action) {
-            if #available(iOS 26.0, *) {
+            if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
                 let isDark = colorScheme == .dark
                 let fg: Color = {
                     if isDark {
@@ -745,7 +772,7 @@ struct AdaptiveSubmitButton: View {
                 let resolvedHeight = legacyHeight ?? (height >= 44 ? max(44, height - 2) : max(36, height - 2))
                 let labelColor: Color = (effectiveEnabled || busy)
                     ? .white
-                    : (colorScheme == .dark ? Color.white.opacity(0.46) : C.sub)
+                    : (colorScheme == .dark ? Color.white.opacity(0.56) : Color(hex: 0x4B5563))
 
                 HStack(spacing: 8) {
                     if busy {
@@ -789,20 +816,24 @@ struct AdaptiveSubmitButton: View {
             startPoint: .top,
             endPoint: .bottom
         )
+        // Opaque high-contrast disabled/busy fills prevent scrolled content bleed-through over frosted iOS 15–18 footers.
         let disabledFill: Color = colorScheme == .dark
-            ? Color.white.opacity(0.11)
-            : Color(uiColor: .systemFill)
+            ? Color(hex: 0x2C2C2E)
+            : Color(hex: 0xE5E7EB)
+        let busyFill: Color = colorScheme == .dark
+            ? Color(hex: 0x1E3A8A)
+            : tint.opacity(0.92)
 
         if legacyCapsule {
             if busy {
-                Capsule().fill(tint.opacity(0.84))
+                Capsule().fill(busyFill)
             } else if effectiveEnabled {
                 if colorScheme == .dark {
                     Capsule().fill(activeFill)
                 } else {
                     Capsule()
                         .fill(activeFill)
-                        .shadow(color: tint.opacity(0.22), radius: 5, x: 0, y: 2)
+                        .shadow(color: tint.opacity(0.24), radius: 6, x: 0, y: 2.5)
                 }
             } else {
                 Capsule().fill(disabledFill)
@@ -810,14 +841,14 @@ struct AdaptiveSubmitButton: View {
         } else {
             let shape = RoundedRectangle(cornerRadius: legacyCornerRadius, style: .continuous)
             if busy {
-                shape.fill(tint.opacity(0.84))
+                shape.fill(busyFill)
             } else if effectiveEnabled {
                 if colorScheme == .dark {
                     shape.fill(activeFill)
                 } else {
                     shape
                         .fill(activeFill)
-                        .shadow(color: tint.opacity(0.22), radius: 6, x: 0, y: 3)
+                        .shadow(color: tint.opacity(0.24), radius: 6, x: 0, y: 3)
                 }
             } else {
                 shape.fill(disabledFill)
@@ -914,12 +945,10 @@ final class KeyboardVisibilityObserver: NSObject, ObservableObject {
         let userInfo = note.userInfo
         let endFrame = userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
         let duration = userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                self.handleKeyboard(endFrame: endFrame, duration: duration, defaultVisible: defaultVisible)
-            }
-        } else {
-            DispatchQueue.main.async { [weak self] in
+        // Always hop asynchronously to MainActor instead of calling `MainActor.assumeIsolated`,
+        // which triggers EXC_BREAKPOINT (SIGTRAP) on iOS 15–16 UIKit NotificationCenter callbacks.
+        DispatchQueue.main.async { [weak self] in
+            Task { @MainActor [weak self] in
                 self?.handleKeyboard(endFrame: endFrame, duration: duration, defaultVisible: defaultVisible)
             }
         }
@@ -996,7 +1025,7 @@ struct WorkOrderSubmitBar: View {
     }
 
     var body: some View {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
             AdaptiveGlassContainer(spacing: isCompactBar ? 6 : 8) {
                 VStack(spacing: isCompactBar ? 6 : 8) {
                     if shouldShowNoticeBanner {
@@ -1096,7 +1125,16 @@ struct WorkOrderSubmitBar: View {
                                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
                             }
                         }
-                        .padding(.horizontal, 4)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, isCompactBar ? 6 : 8)
+                        .background(
+                            (noticeIsError ? C.dangerRed.opacity(colorScheme == .dark ? 0.18 : 0.08) : C.cardBg),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(noticeIsError ? C.dangerRed.opacity(0.26) : C.cardHairline, lineWidth: 0.6)
+                        )
                     }
 
                     AdaptiveSubmitButton(
@@ -1118,7 +1156,7 @@ struct WorkOrderSubmitBar: View {
                 } else {
                     ZStack {
                         Rectangle().fill(.regularMaterial)
-                        Rectangle().fill(C.surface.opacity(colorScheme == .dark ? 0.68 : 0.50))
+                        Rectangle().fill(C.surface.opacity(colorScheme == .dark ? 0.30 : 0.24))
                     }
                     .ignoresSafeArea(edges: .bottom)
                 }
@@ -1419,12 +1457,36 @@ private struct LegacyNavBarHider: UIViewControllerRepresentable {
 }
 
 /// iOS 15 UIKit bridge: clears default opaque `UITableView` / `UICollectionView` / `UITextView` backgrounds
-/// when SwiftUI's iOS 16+ `.scrollContentBackground(.hidden)` is unavailable.
+/// when SwiftUI's iOS 16+ `.scrollContentBackground(.hidden)` is unavailable (recursively traverses PlatformViewHost subtrees).
 private struct LegacyScrollBackgroundClearer: UIViewRepresentable {
     final class ProbeView: UIView {
         override func didMoveToWindow() {
             super.didMoveToWindow()
             clearNearestScrollBackground()
+        }
+
+        private static func clearRecursive(in root: UIView, maxDepth: Int) -> Bool {
+            if let table = root as? UITableView {
+                table.backgroundColor = .clear
+                table.backgroundView = nil
+                return true
+            }
+            if let collection = root as? UICollectionView {
+                collection.backgroundColor = .clear
+                collection.backgroundView = nil
+                return true
+            }
+            if let textView = root as? UITextView {
+                textView.backgroundColor = .clear
+                return true
+            }
+            guard maxDepth > 0 else { return false }
+            for sub in root.subviews {
+                if clearRecursive(in: sub, maxDepth: maxDepth - 1) {
+                    return true
+                }
+            }
+            return false
         }
 
         func clearNearestScrollBackground() {
@@ -1434,30 +1496,8 @@ private struct LegacyScrollBackgroundClearer: UIViewRepresentable {
                 var ancestor: UIView? = self.superview
                 var depth = 0
                 while let view = ancestor, depth < 6 {
-                    if let table = view as? UITableView {
-                        table.backgroundColor = .clear
-                        table.backgroundView = nil
+                    if Self.clearRecursive(in: view, maxDepth: 4) {
                         return
-                    }
-                    if let collection = view as? UICollectionView {
-                        collection.backgroundColor = .clear
-                        collection.backgroundView = nil
-                        return
-                    }
-                    if let textView = view as? UITextView {
-                        textView.backgroundColor = .clear
-                        return
-                    }
-                    for sub in view.subviews {
-                        if let table = sub as? UITableView {
-                            table.backgroundColor = .clear
-                            table.backgroundView = nil
-                            return
-                        }
-                        if let textView = sub as? UITextView {
-                            textView.backgroundColor = .clear
-                            return
-                        }
                     }
                     ancestor = view.superview
                     depth += 1
@@ -1475,6 +1515,124 @@ private struct LegacyScrollBackgroundClearer: UIViewRepresentable {
 
     func updateUIView(_ uiView: ProbeView, context: Context) {
         uiView.clearNearestScrollBackground()
+    }
+}
+
+/// iOS 15.0+ UIKit bridge configuring `UISheetPresentationController` detents & grabber on sheets
+/// when SwiftUI's iOS 16+ `.presentationDetents` is unavailable (eliminating full-screen blank voids on iOS 15).
+struct LegacySheetDetentConfigurator: UIViewControllerRepresentable {
+    var prefersMedium: Bool = true
+    var prefersGrabberVisible: Bool = true
+    var cornerRadius: CGFloat = 20
+
+    final class ConfigVC: UIViewController {
+        var prefersMedium = true
+        var prefersGrabberVisible = true
+        var cornerRadius: CGFloat = 20
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            applySheetConfig()
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            applySheetConfig()
+        }
+
+        func applySheetConfig() {
+            var cursor: UIViewController? = self
+            while let vc = cursor {
+                if let sheet = vc.sheetPresentationController {
+                    sheet.detents = prefersMedium ? [.medium(), .large()] : [.large()]
+                    sheet.selectedDetentIdentifier = prefersMedium ? .medium : .large
+                    sheet.prefersGrabberVisible = prefersGrabberVisible
+                    sheet.preferredCornerRadius = cornerRadius
+                    sheet.prefersEdgeAttachedInCompactHeight = true
+                    return
+                }
+                cursor = vc.parent
+            }
+        }
+    }
+
+    func makeUIViewController(context: Context) -> ConfigVC {
+        let vc = ConfigVC()
+        vc.prefersMedium = prefersMedium
+        vc.prefersGrabberVisible = prefersGrabberVisible
+        vc.cornerRadius = cornerRadius
+        vc.view.backgroundColor = .clear
+        vc.view.isUserInteractionEnabled = false
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: ConfigVC, context: Context) {
+        uiViewController.prefersMedium = prefersMedium
+        uiViewController.prefersGrabberVisible = prefersGrabberVisible
+        uiViewController.cornerRadius = cornerRadius
+        uiViewController.applySheetConfig()
+    }
+}
+
+/// Collapses excessive ~35pt default grouped List top inset on iOS 15–16 (where `.contentMargins(.top, ...)` is unavailable).
+struct LegacyCompactListTopPaddingBridge: UIViewRepresentable {
+    var topPadding: CGFloat = 6
+
+    final class ProbeView: UIView {
+        var topPadding: CGFloat = 6
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            adjustNearestList()
+        }
+
+        private func walk(_ view: UIView, depth: Int) -> Bool {
+            if let table = view as? UITableView {
+                table.sectionHeaderTopPadding = 0
+                if table.tableHeaderView == nil || (table.tableHeaderView?.frame.height ?? 0) > topPadding + 1 {
+                    table.tableHeaderView = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: max(1, topPadding)))
+                }
+                return true
+            }
+            if let collection = view as? UICollectionView {
+                if collection.contentInset.top == 0 {
+                    collection.contentInset.top = -(max(0, 26 - topPadding))
+                }
+                return true
+            }
+            guard depth > 0 else { return false }
+            for sub in view.subviews {
+                if walk(sub, depth: depth - 1) { return true }
+            }
+            return false
+        }
+
+        func adjustNearestList() {
+            guard window != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window != nil else { return }
+                var ancestor: UIView? = self.superview
+                var depth = 0
+                while let view = ancestor, depth < 6 {
+                    if self.walk(view, depth: 4) { return }
+                    ancestor = view.superview
+                    depth += 1
+                }
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> ProbeView {
+        let v = ProbeView()
+        v.topPadding = topPadding
+        v.backgroundColor = .clear
+        v.isUserInteractionEnabled = false
+        return v
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        uiView.topPadding = topPadding
+        uiView.adjustNearestList()
     }
 }
 
@@ -1617,13 +1775,13 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
             host.modalTransitionStyle = .crossDissolve
             host.modalPresentationCapturesStatusBarAppearance = true
             host.view.backgroundColor = .clear
-            host.onDidDismiss = {
+            host.onDidDismiss = { [weak host] in
                 if coord.presentedID == expectedID {
                     coord.presentedID = nil
                     coord.pendingPresentationID = nil
                     coord.presentedController = nil
                 }
-                if coord.dismissingController === host {
+                if let host, coord.dismissingController === host {
                     coord.dismissingController = nil
                 }
                 coord.isDismissing = (coord.dismissingController != nil)
@@ -1639,10 +1797,23 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
             coord.pendingPresentationID = expectedID
             coord.presentedController = host
             Task { @MainActor in
-                guard coord.presentedID == expectedID, coord.presentedController === host else { return }
+                guard coord.presentedID == expectedID, coord.presentedController === host else {
+                    host.onDidDismiss = nil
+                    return
+                }
+                var attachRetries = 0
+                while uiViewController.viewIfLoaded?.window == nil && attachRetries < 3 {
+                    attachRetries += 1
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    guard coord.presentedID == expectedID, coord.presentedController === host else {
+                        host.onDidDismiss = nil
+                        return
+                    }
+                }
                 let rootAnchor = uiViewController.viewIfLoaded?.window?.rootViewController ?? uiViewController
                 let presenter = Self.topPresenter(from: rootAnchor)
                 guard presenter.viewIfLoaded?.window != nil else {
+                    host.onDidDismiss = nil
                     if coord.presentedID == expectedID {
                         coord.presentedID = nil
                         coord.pendingPresentationID = nil
@@ -1654,12 +1825,44 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
                     return
                 }
                 let attemptPresent: @MainActor () -> Void = {
-                    guard coord.presentedID == expectedID, coord.presentedController === host else { return }
+                    guard coord.presentedID == expectedID, coord.presentedController === host else {
+                        host.onDidDismiss = nil
+                        return
+                    }
                     let liveAnchor = uiViewController.viewIfLoaded?.window?.rootViewController ?? uiViewController
                     let livePresenter = Self.topPresenter(from: liveAnchor)
+                    if let dismissingModal = livePresenter.presentedViewController, dismissingModal.isBeingDismissed {
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 180_000_000)
+                            guard coord.presentedID == expectedID, coord.presentedController === host else {
+                                host.onDidDismiss = nil
+                                return
+                            }
+                            let settledAnchor = uiViewController.viewIfLoaded?.window?.rootViewController ?? uiViewController
+                            let settledPresenter = Self.topPresenter(from: settledAnchor)
+                            guard settledPresenter.viewIfLoaded?.window != nil,
+                                  settledPresenter.presentedViewController == nil,
+                                  !settledPresenter.isBeingDismissed else {
+                                host.onDidDismiss = nil
+                                if coord.presentedID == expectedID {
+                                    coord.presentedID = nil
+                                    coord.pendingPresentationID = nil
+                                    coord.presentedController = nil
+                                }
+                                if itemBinding.wrappedValue?.id == expectedID {
+                                    itemBinding.wrappedValue = nil
+                                }
+                                return
+                            }
+                            coord.pendingPresentationID = nil
+                            settledPresenter.present(host, animated: true)
+                        }
+                        return
+                    }
                     guard livePresenter.viewIfLoaded?.window != nil,
                           livePresenter.presentedViewController == nil,
                           !livePresenter.isBeingDismissed else {
+                        host.onDidDismiss = nil
                         if coord.presentedID == expectedID {
                             coord.presentedID = nil
                             coord.pendingPresentationID = nil
@@ -1922,7 +2125,8 @@ struct LegacyFrostedChromeSurfaceModifier<S: Shape>: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
-        let resolvedSurface: Color = colorScheme == .dark ? Color(hex: 0x191919) : .white
+        let resolvedSurface: Color = colorScheme == .dark ? Color(hex: 0x1E1F24) : .white
+        let effectiveWash = min(tintOpacity, colorScheme == .dark ? 0.34 : 0.28)
         content
             .background {
                 if reduceTransparency {
@@ -1930,7 +2134,7 @@ struct LegacyFrostedChromeSurfaceModifier<S: Shape>: ViewModifier {
                 } else {
                     ZStack {
                         shape.fill(.regularMaterial)
-                        shape.fill(resolvedSurface.opacity(tintOpacity))
+                        shape.fill(resolvedSurface.opacity(effectiveWash))
                     }
                 }
             }

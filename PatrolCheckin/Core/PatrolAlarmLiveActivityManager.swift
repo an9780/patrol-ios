@@ -11,8 +11,8 @@ final class PatrolAlarmLiveActivityManager: NSObject {
 
     private var demoDismissTask: Task<Void, Never>?
     private var recoveryDismissTask: Task<Void, Never>?
-    private var demoBgTaskID: UIBackgroundTaskIdentifier = .invalid
-    private var recoveryBgTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var demoBgTaskToken: BgTaskToken?
+    private var recoveryBgTaskToken: BgTaskToken?
     private var isDemoRunning = false
     private var operationTask: Task<Void, Never>?
     private var syncGeneration: UInt64 = 0
@@ -77,7 +77,7 @@ final class PatrolAlarmLiveActivityManager: NSObject {
         if isDemoRunning,
            let fallback = activeDemoFallbackStateBox as? PatrolAlarmActivityAttributes.ContentState {
             let bgRemain = UIApplication.shared.backgroundTimeRemaining
-            let hasEnoughBgBudget = (demoBgTaskID != .invalid) && (!bgRemain.isFinite || bgRemain >= 18)
+            let hasEnoughBgBudget = (demoBgTaskToken?.isActive == true) && (!bgRemain.isFinite || bgRemain >= 18)
             if !hasEnoughBgBudget {
                 let gen = syncGeneration
                 demoDismissTask?.cancel()
@@ -145,17 +145,13 @@ final class PatrolAlarmLiveActivityManager: NSObject {
     }
 
     private func endDemoBackgroundTask() {
-        if demoBgTaskID != .invalid {
-            UIApplication.shared.endBackgroundTask(demoBgTaskID)
-            demoBgTaskID = .invalid
-        }
+        demoBgTaskToken?.claimAndEnd()
+        demoBgTaskToken = nil
     }
 
     private func endRecoveryBackgroundTask() {
-        if recoveryBgTaskID != .invalid {
-            UIApplication.shared.endBackgroundTask(recoveryBgTaskID)
-            recoveryBgTaskID = .invalid
-        }
+        recoveryBgTaskToken?.claimAndEnd()
+        recoveryBgTaskToken = nil
     }
 
     /// 将当前未恢复的超标/同值异常同步到灵动岛；全部恢复后先在灵动岛与锁屏共同展示绿色「已恢复」18 秒再自动收起
@@ -198,38 +194,30 @@ final class PatrolAlarmLiveActivityManager: NSObject {
                 recoveringUntil = dismissAt
                 activeRecoveryStateBox = state
 
-                // 申请短时后台保活；若临近系统过期则交接给 ActivityKit 定时退场并立即释放后台任务，避免 0x8badf00d
+                // 申请短时后台保活；到期回调必须在返回前同步 endBackgroundTask，杜绝 0x8badf00d 看门狗闪退与重复 end
                 let bgToken = BgTaskToken()
-                bgToken.id = UIApplication.shared.beginBackgroundTask(withName: "PatrolAlarmLiveActivityRecovery") { [weak self, bgToken] in
+                bgToken.set(UIApplication.shared.beginBackgroundTask(withName: "PatrolAlarmLiveActivityRecovery") { [weak self, bgToken] in
+                    bgToken.claimAndEnd()
                     Task { @MainActor [weak self, bgToken] in
-                        let expiredID = bgToken.id
-                        guard let self else {
-                            if expiredID != .invalid { UIApplication.shared.endBackgroundTask(expiredID) }
-                            return
-                        }
-                        if self.syncGeneration == gen {
-                            self.recoveryDismissTask?.cancel()
-                            self.recoveryDismissTask = nil
-                            self.recoveringUntil = nil
-                            self.activeRecoveryStateBox = nil
-                            self.enqueueOperation { [weak self] in
-                                let content = ActivityContent(state: state, staleDate: dismissAt)
-                                let acts = Activity<PatrolAlarmActivityAttributes>.activities.filter { $0.activityState != .dismissed }
-                                for act in acts {
-                                    await act.end(content, dismissalPolicy: .after(dismissAt))
-                                }
-                                if expiredID != .invalid {
-                                    if self?.recoveryBgTaskID == expiredID { self?.recoveryBgTaskID = .invalid }
-                                    UIApplication.shared.endBackgroundTask(expiredID)
-                                }
+                        guard let self else { return }
+                        if self.recoveryBgTaskToken === bgToken { self.recoveryBgTaskToken = nil }
+                        guard self.syncGeneration == gen else { return }
+                        self.recoveryDismissTask?.cancel()
+                        self.recoveryDismissTask = nil
+                        self.recoveringUntil = nil
+                        self.activeRecoveryStateBox = nil
+                        self.enqueueOperation { [weak self] in
+                            guard let self, self.syncGeneration == gen else { return }
+                            let content = ActivityContent(state: state, staleDate: dismissAt)
+                            let acts = Activity<PatrolAlarmActivityAttributes>.activities.filter { $0.activityState != .dismissed }
+                            for act in acts {
+                                guard self.syncGeneration == gen else { return }
+                                await act.end(content, dismissalPolicy: .after(dismissAt))
                             }
-                        } else if expiredID != .invalid {
-                            if self.recoveryBgTaskID == expiredID { self.recoveryBgTaskID = .invalid }
-                            UIApplication.shared.endBackgroundTask(expiredID)
                         }
                     }
-                }
-                recoveryBgTaskID = bgToken.id
+                })
+                recoveryBgTaskToken = bgToken
 
                 // 先 update 保持灵动岛与锁屏同时显示绿色「已恢复」，18 秒后再 immediate 退场
                 enqueueOperation { [weak self] in
@@ -239,6 +227,7 @@ final class PatrolAlarmLiveActivityManager: NSObject {
                     let ended = all.filter { $0.activityState == .ended }
                     for old in ended {
                         await old.end(nil, dismissalPolicy: .immediate)
+                        guard self.syncGeneration == gen else { return }
                     }
                     guard !live.isEmpty else {
                         self.recoveryDismissTask?.cancel()
@@ -251,8 +240,10 @@ final class PatrolAlarmLiveActivityManager: NSObject {
                     let content = ActivityContent(state: state, staleDate: dismissAt)
                     if let first = live.first {
                         await first.update(content)
+                        guard self.syncGeneration == gen else { return }
                         for extra in live.dropFirst() {
                             await extra.end(nil, dismissalPolicy: .immediate)
+                            guard self.syncGeneration == gen else { return }
                         }
                     }
                 }
@@ -266,6 +257,7 @@ final class PatrolAlarmLiveActivityManager: NSObject {
                         let acts = Activity<PatrolAlarmActivityAttributes>.activities.filter { $0.activityState != .dismissed }
                         for act in acts {
                             await act.end(content, dismissalPolicy: .immediate)
+                            guard self.syncGeneration == gen else { return }
                         }
                         self.recoveringUntil = nil
                         self.activeRecoveryStateBox = nil
@@ -306,6 +298,7 @@ final class PatrolAlarmLiveActivityManager: NSObject {
             let all = Activity<PatrolAlarmActivityAttributes>.activities
             for ended in all where ended.activityState == .ended {
                 await ended.end(nil, dismissalPolicy: .immediate)
+                guard self.syncGeneration == gen else { return }
             }
             let liveActivities = all.filter { $0.activityState == .active || $0.activityState == .stale }
             let opNow = Date()
@@ -313,6 +306,7 @@ final class PatrolAlarmLiveActivityManager: NSObject {
             if let first = liveActivities.first {
                 for extra in liveActivities.dropFirst() {
                     await extra.end(nil, dismissalPolicy: .immediate)
+                    guard self.syncGeneration == gen else { return }
                 }
                 let current = first.content.state
                 let isIdentical = (current == state)
@@ -330,7 +324,8 @@ final class PatrolAlarmLiveActivityManager: NSObject {
                 self.lastDetailUpdateAt = opNow
                 await first.update(ActivityContent(state: state, staleDate: opNow.addingTimeInterval(3600)))
             } else {
-                guard ActivityAuthorizationInfo().areActivitiesEnabled,
+                guard self.syncGeneration == gen,
+                      ActivityAuthorizationInfo().areActivitiesEnabled,
                       UIApplication.shared.applicationState == .active else { return }
                 let attrs = PatrolAlarmActivityAttributes(title: "运营管理数据报警")
                 let content = ActivityContent(state: state, staleDate: opNow.addingTimeInterval(3600))
@@ -393,51 +388,44 @@ final class PatrolAlarmLiveActivityManager: NSObject {
 
         activeDemoFallbackStateBox = recState
 
-        // 申请后台任务保活；若到期前未完成则先异步收尾并释放后台任务，避免演示胶囊残留锁屏
+        // 申请后台任务保活；到期回调必须在返回前同步 endBackgroundTask，杜绝 0x8badf00d 看门狗闪退
         let bgToken = BgTaskToken()
-        bgToken.id = UIApplication.shared.beginBackgroundTask(withName: "PatrolAlarmLiveActivityDemo") { [weak self, bgToken] in
+        bgToken.set(UIApplication.shared.beginBackgroundTask(withName: "PatrolAlarmLiveActivityDemo") { [weak self, bgToken] in
+            bgToken.claimAndEnd()
             Task { @MainActor [weak self, bgToken] in
-                let expiredID = bgToken.id
-                guard let self else {
-                    if expiredID != .invalid { UIApplication.shared.endBackgroundTask(expiredID) }
-                    return
-                }
-                if self.syncGeneration == gen && self.isDemoRunning {
-                    self.demoDismissTask?.cancel()
-                    self.demoDismissTask = nil
-                    self.isDemoRunning = false
-                    self.activeDemoFallbackStateBox = nil
-                    self.enqueueOperation { [weak self] in
-                        if let self {
-                            await self.finishDemoAndRestoreRealAlarmsIfNeeded(fallbackState: recState)
-                        }
-                        if expiredID != .invalid {
-                            if self?.demoBgTaskID == expiredID { self?.demoBgTaskID = .invalid }
-                            UIApplication.shared.endBackgroundTask(expiredID)
-                        }
-                    }
-                } else if expiredID != .invalid {
-                    if self.demoBgTaskID == expiredID { self.demoBgTaskID = .invalid }
-                    UIApplication.shared.endBackgroundTask(expiredID)
+                guard let self else { return }
+                if self.demoBgTaskToken === bgToken { self.demoBgTaskToken = nil }
+                guard self.syncGeneration == gen, self.isDemoRunning else { return }
+                self.demoDismissTask?.cancel()
+                self.demoDismissTask = nil
+                self.isDemoRunning = false
+                self.activeDemoFallbackStateBox = nil
+                self.enqueueOperation { [weak self] in
+                    guard let self, self.syncGeneration == gen else { return }
+                    await self.finishDemoAndRestoreRealAlarmsIfNeeded(fallbackState: recState)
                 }
             }
-        }
-        demoBgTaskID = bgToken.id
+        })
+        demoBgTaskToken = bgToken
 
         enqueueOperation { [weak self] in
             guard let self, self.syncGeneration == gen, self.isDemoRunning else { return }
             let all = Activity<PatrolAlarmActivityAttributes>.activities
             for ended in all where ended.activityState == .ended {
                 await ended.end(nil, dismissalPolicy: .immediate)
+                guard self.syncGeneration == gen, self.isDemoRunning else { return }
             }
             let live = all.filter { $0.activityState == .active || $0.activityState == .stale }
             let stale = Date().addingTimeInterval(60)
             if let first = live.first {
                 await first.update(ActivityContent(state: alarmState, staleDate: stale))
+                guard self.syncGeneration == gen, self.isDemoRunning else { return }
                 for extra in live.dropFirst() {
                     await extra.end(nil, dismissalPolicy: .immediate)
+                    guard self.syncGeneration == gen, self.isDemoRunning else { return }
                 }
             } else {
+                guard self.syncGeneration == gen, self.isDemoRunning else { return }
                 let attrs = PatrolAlarmActivityAttributes(title: "运营管理数据报警")
                 if (try? Activity<PatrolAlarmActivityAttributes>.request(
                     attributes: attrs,
@@ -466,6 +454,7 @@ final class PatrolAlarmLiveActivityManager: NSObject {
                 let content = ActivityContent(state: recState, staleDate: dismissAt)
                 for act in live {
                     await act.update(content)
+                    guard self.syncGeneration == gen, self.isDemoRunning else { return }
                 }
             }
             try? await Task.sleep(nanoseconds: 6_000_000_000)
@@ -476,6 +465,7 @@ final class PatrolAlarmLiveActivityManager: NSObject {
             self.enqueueOperation { [weak self] in
                 guard let self, self.syncGeneration == gen else { return }
                 await self.finishDemoAndRestoreRealAlarmsIfNeeded(fallbackState: recState)
+                guard self.syncGeneration == gen else { return }
                 self.endDemoBackgroundTask()
             }
         }
@@ -512,7 +502,37 @@ final class PatrolAlarmLiveActivityManager: NSObject {
     #endif
 
     private final class BgTaskToken: @unchecked Sendable {
-        var id: UIBackgroundTaskIdentifier = .invalid
+        private let lock = NSLock()
+        private var id: UIBackgroundTaskIdentifier = .invalid
+
+        var isActive: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return id != .invalid
+        }
+
+        func set(_ newID: UIBackgroundTaskIdentifier) {
+            lock.lock()
+            id = newID
+            lock.unlock()
+        }
+
+        /// Thread-safe one-shot endBackgroundTask — safe to invoke synchronously inside expiration handlers
+        /// without risking 0x8badf00d watchdog kills or double-end mismatches.
+        func claimAndEnd() {
+            lock.lock()
+            let current = id
+            id = .invalid
+            lock.unlock()
+            guard current != .invalid else { return }
+            if Thread.isMainThread {
+                UIApplication.shared.endBackgroundTask(current)
+            } else {
+                DispatchQueue.main.async {
+                    UIApplication.shared.endBackgroundTask(current)
+                }
+            }
+        }
     }
 
     func endAllImmediately() {

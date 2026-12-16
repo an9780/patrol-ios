@@ -97,8 +97,18 @@ struct FaultReportScreen: View {
     @State private var photos: [UploadPhotoDraft] = []
     @State private var busy = false
     @State private var message: String?
-    @State private var showSectionPicker = false
-    @State private var showEquPicker = false
+    private enum PickerRoute: Identifiable {
+        case section
+        case equipment
+        var id: String {
+            switch self {
+            case .section: return "section"
+            case .equipment: return "equipment"
+            }
+        }
+    }
+
+    @State private var activePickerRoute: PickerRoute?
     @State private var activeAlert: ReportAlert?
     @State private var hasBumpedListRevision = false
 
@@ -190,34 +200,36 @@ struct FaultReportScreen: View {
         .onDisappear {
             bumpFaultListIfSaved()
         }
-        .push(isPresented: $showSectionPicker) {
-            OptionPicker(title: "选择工艺段", options: sections, selectedID: sectionId) { o in
-                guard sectionId != o.id else { return }
-                sectionId = o.id
-                clearEquipment()
-            }
-        }
-        .push(isPresented: $showEquPicker) {
-            EquipmentSearchScreen(
-                unitOverride: targetUnit,
-                sectionId: sectionId,
-                sectionName: sections.first { $0.id == sectionId }?.name ?? "",
-                onSelect: { row in
-                    equipmentId = Net.str(row, "id")
-                    equipmentName = Net.str(row, "equipmentname")
-                    equipmentCode = Net.str(row, "equipmentcardid")
-                    if sectionId.isEmpty {
-                        let eqSecId = Net.str(Net.dict(row["processSection"]), "id")
-                        let eqSecName = Net.str(Net.dict(row["processSection"]), "name")
-                        if !eqSecId.isEmpty, sections.contains(where: { $0.id == eqSecId }) {
-                            sectionId = eqSecId
-                        } else if !eqSecName.isEmpty, let matched = sections.first(where: { $0.name == eqSecName }) {
-                            sectionId = matched.id
+        .push(item: $activePickerRoute) { route in
+            switch route {
+            case .section:
+                OptionPicker(title: "选择工艺段", options: sections, selectedID: sectionId) { o in
+                    guard sectionId != o.id else { return }
+                    sectionId = o.id
+                    clearEquipment()
+                }
+            case .equipment:
+                EquipmentSearchScreen(
+                    unitOverride: targetUnit,
+                    sectionId: sectionId,
+                    sectionName: sections.first { $0.id == sectionId }?.name ?? "",
+                    onSelect: { row in
+                        equipmentId = Net.str(row, "id")
+                        equipmentName = Net.str(row, "equipmentname")
+                        equipmentCode = Net.str(row, "equipmentcardid")
+                        if sectionId.isEmpty {
+                            let eqSecId = Net.str(Net.dict(row["processSection"]), "id")
+                            let eqSecName = Net.str(Net.dict(row["processSection"]), "name")
+                            if !eqSecId.isEmpty, sections.contains(where: { $0.id == eqSecId }) {
+                                sectionId = eqSecId
+                            } else if !eqSecName.isEmpty, let matched = sections.first(where: { $0.name == eqSecName }) {
+                                sectionId = matched.id
+                            }
                         }
                     }
-                }
-            )
-            .environmentObject(app)
+                )
+                .environmentObject(app)
+            }
         }
         .background {
             Color.clear
@@ -367,7 +379,7 @@ struct FaultReportScreen: View {
             Section("上报信息") {
                 workOrderValue("所属厂区", targetUnitName)
                 workOrderValue("上报人", app.currentUserName)
-                Button { showSectionPicker = true } label: {
+                Button { activePickerRoute = .section } label: {
                     let chosenName = sections.first { $0.id == sectionId }?.name
                     HStack(spacing: 6) {
                         Text("工艺段")
@@ -415,7 +427,7 @@ struct FaultReportScreen: View {
             .disabled(busy || saved)
             .listRowBackground(C.surface)
             Section("故障设备") {
-                Button { showEquPicker = true } label: {
+                Button { activePickerRoute = .equipment } label: {
                     Label(equipmentId.isEmpty ? "选择故障设备" : "更换故障设备",
                           systemImage: "wrench.and.screwdriver")
                 }

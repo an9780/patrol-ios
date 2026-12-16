@@ -400,21 +400,13 @@ struct FaultScreen: View {
                     Label("新增调度单", systemImage: "doc.badge.plus")
                 }
             } label: {
-                if #available(iOS 26.0, *) {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 15.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .liquidGlassVividHeader(in: Circle(), interactive: true, fillOpacity: 0.16)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                } else {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .liquidGlassVividHeader(in: Circle(), interactive: true, fillOpacity: 0.16)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("新增或上报")
         } else {

@@ -4,6 +4,7 @@ struct WorkOrderRepairItemsScreen: View {
     let recordID: String
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var devices: [Device] = []
     @State private var selectedID = ""
     @State private var faults: [Fault] = []
@@ -128,54 +129,68 @@ struct WorkOrderRepairItemsScreen: View {
                     .listRowBackground(C.surface)
                     Section("更换备件") {
                         ForEach($parts) { $part in
-                            HStack(spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(part.name)
-                                        .foregroundStyle(C.text)
-                                    if !part.detail.isEmpty {
-                                        Text(part.detail)
-                                            .font(.caption2)
-                                            .foregroundStyle(C.sub)
-                                            .lineLimit(1)
+                            let qty = NumericInputParser.parseNonNegativeInt(part.quantity) ?? 0
+                            let partInfo = VStack(alignment: .leading, spacing: 2) {
+                                Text(part.name)
+                                    .foregroundStyle(C.text)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if !part.detail.isEmpty {
+                                    Text(part.detail)
+                                        .font(.caption2)
+                                        .foregroundStyle(C.sub)
+                                        .lineLimit(dynamicTypeSize >= .xxLarge ? 2 : 1)
+                                }
+                            }
+                            let stepper = HStack(spacing: 2) {
+                                Button {
+                                    Haptics.selection()
+                                    let next = max(0, qty - 1)
+                                    part.quantity = next == 0 ? "" : String(next)
+                                } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                        .font(.system(size: 22))
+                                        .foregroundStyle(qty > 0 ? C.barAccent : C.mutedIcon.opacity(0.45))
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(qty == 0)
+                                .accessibilityLabel("减少 \(part.name) 数量")
+
+                                TextField("0", text: $part.quantity)
+                                    .keyboardType(.numberPad)
+                                    .multilineTextAlignment(.center)
+                                    .monospacedDigit()
+                                    .frame(minWidth: 44, maxWidth: 58)
+                                    .accessibilityLabel("\(part.name) 数量")
+
+                                Button {
+                                    Haptics.selection()
+                                    part.quantity = String(min(9999, qty + 1))
+                                } label: {
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.system(size: 22))
+                                        .foregroundStyle(C.barAccent)
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("增加 \(part.name) 数量")
+                            }
+                            if dynamicTypeSize >= .xxLarge {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    partInfo
+                                    HStack {
+                                        Spacer(minLength: 0)
+                                        stepper
                                     }
                                 }
-                                Spacer(minLength: 6)
-                                let qty = NumericInputParser.parseNonNegativeInt(part.quantity) ?? 0
-                                HStack(spacing: 2) {
-                                    Button {
-                                        Haptics.selection()
-                                        let next = max(0, qty - 1)
-                                        part.quantity = next == 0 ? "" : String(next)
-                                    } label: {
-                                        Image(systemName: "minus.circle.fill")
-                                            .font(.system(size: 22))
-                                            .foregroundStyle(qty > 0 ? C.barAccent : C.mutedIcon.opacity(0.45))
-                                            .frame(width: 44, height: 44)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .disabled(qty == 0)
-                                    .accessibilityLabel("减少 \(part.name) 数量")
-
-                                    TextField("0", text: $part.quantity)
-                                        .keyboardType(.numberPad)
-                                        .multilineTextAlignment(.center)
-                                        .monospacedDigit()
-                                        .frame(width: 44)
-                                        .accessibilityLabel("\(part.name) 数量")
-
-                                    Button {
-                                        Haptics.selection()
-                                        part.quantity = String(min(9999, qty + 1))
-                                    } label: {
-                                        Image(systemName: "plus.circle.fill")
-                                            .font(.system(size: 22))
-                                            .foregroundStyle(C.barAccent)
-                                            .frame(width: 44, height: 44)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .accessibilityLabel("增加 \(part.name) 数量")
+                                .padding(.vertical, 2)
+                            } else {
+                                HStack(spacing: 8) {
+                                    partInfo
+                                    Spacer(minLength: 6)
+                                    stepper
                                 }
                             }
                         }

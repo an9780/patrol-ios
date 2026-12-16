@@ -87,6 +87,12 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
     var recoveredValue: String
     var peakNumeric: Double?
     var violatedUpper: Bool
+    /// 出水 pH 专属：受影响自然小时中最差的小时均值（如 5.44 或 6.68）
+    var hourlyAverage: Double?
+    /// 出水 pH 专属：所有受影响自然小时均值是否均在 6~9 达标范围内（true = 瞬时异常但小时均值正常免报，false = 小时均值超标需汇报，nil = 非 pH 或当前小时监测中）
+    var hourlyAverageCompliant: Bool?
+    /// 出水 pH 专属：自然小时均值明细说明（如「15时均值 5.44（超标）· 16时均值 6.18（达标）」）
+    var hourlyAverageDetail: String
     var detectedAt: Date
     var durationMinutes: Int
     var sampleCount: Int
@@ -114,6 +120,9 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
         recoveredValue: String = "",
         peakNumeric: Double? = nil,
         violatedUpper: Bool = true,
+        hourlyAverage: Double? = nil,
+        hourlyAverageCompliant: Bool? = nil,
+        hourlyAverageDetail: String = "",
         detectedAt: Date,
         durationMinutes: Int,
         sampleCount: Int,
@@ -139,6 +148,9 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
         self.recoveredValue = recoveredValue
         self.peakNumeric = (peakNumeric?.isFinite == true) ? peakNumeric : nil
         self.violatedUpper = violatedUpper
+        self.hourlyAverage = (hourlyAverage?.isFinite == true) ? hourlyAverage : nil
+        self.hourlyAverageCompliant = hourlyAverageCompliant
+        self.hourlyAverageDetail = hourlyAverageDetail
         self.detectedAt = detectedAt
         self.durationMinutes = max(0, durationMinutes)
         self.sampleCount = max(1, sampleCount)
@@ -153,6 +165,7 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
         case id, dedupKey, kind, source, status
         case plantID, plantName, pointID, pointName, unitText
         case startedAt, endedAt, recoveredAt, recoveredValue, peakNumeric, violatedUpper
+        case hourlyAverage, hourlyAverageCompliant, hourlyAverageDetail
         case detectedAt, durationMinutes, sampleCount
         case observedValue, thresholdText, reason, operatorName
     }
@@ -179,6 +192,10 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
         let rawPeak = try c.decodeIfPresent(Double.self, forKey: .peakNumeric)
         peakNumeric = (rawPeak?.isFinite == true) ? rawPeak : nil
         violatedUpper = try c.decodeIfPresent(Bool.self, forKey: .violatedUpper) ?? true
+        let rawHourlyAvg = try c.decodeIfPresent(Double.self, forKey: .hourlyAverage)
+        hourlyAverage = (rawHourlyAvg?.isFinite == true) ? rawHourlyAvg : nil
+        hourlyAverageCompliant = try c.decodeIfPresent(Bool.self, forKey: .hourlyAverageCompliant)
+        hourlyAverageDetail = try c.decodeIfPresent(String.self, forKey: .hourlyAverageDetail) ?? ""
         detectedAt = try c.decodeIfPresent(Date.self, forKey: .detectedAt) ?? decodedStart
         durationMinutes = max(0, try c.decodeIfPresent(Int.self, forKey: .durationMinutes) ?? 0)
         sampleCount = max(1, try c.decodeIfPresent(Int.self, forKey: .sampleCount) ?? 1)
@@ -189,8 +206,13 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
         monthKey = Self.monthKey(for: decodedStart)
     }
 
+    /// 出水 pH 瞬时跌落/飙高但自然小时均值达标（6~9 内）且未被人工强行确认：向操作员透明展示均值，但不计入正式异常报告份数与领导排名
+    var isPHHourlyExempt: Bool {
+        kind == .exceedance && status != .confirmed && hourlyAverageCompliant == true
+    }
+
     var isEffectiveReport: Bool {
-        status != .falsePositive
+        status != .falsePositive && !isPHHourlyExempt
     }
 
     var isRecovered: Bool {
@@ -356,6 +378,9 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
         if !observedValue.isEmpty {
             extras.append(kind == .flatline ? "恒定\(observedValue)" : observedValue)
         }
+        if !hourlyAverageDetail.isEmpty {
+            extras.append(hourlyAverageDetail)
+        }
         if !recoveredValue.isEmpty {
             extras.append("恢复值：\(recoveredValue)")
         }
@@ -445,7 +470,7 @@ struct DataAnomalyConfig: Codable, Equatable, Sendable {
     var autoScanEnabled: Bool = true
     var alarmAlertEnabled: Bool = true
     var liveActivityEnabled: Bool = true
-    var flatlineHours: Int = 3
+    var flatlineHours: Int = 6
     /// 已停用（保留字段仅用于兼容旧版 config_v1.json 解码，不再抓取平台报警日志）
     var syncServerAlarms: Bool = false
     var inflowOutflowOnly: Bool = true
@@ -460,7 +485,7 @@ struct DataAnomalyConfig: Codable, Equatable, Sendable {
         autoScanEnabled: Bool = true,
         alarmAlertEnabled: Bool = true,
         liveActivityEnabled: Bool = true,
-        flatlineHours: Int = 3,
+        flatlineHours: Int = 6,
         syncServerAlarms: Bool = false,
         inflowOutflowOnly: Bool = true,
         ignoreZeroFlowFlatline: Bool = true,
@@ -489,7 +514,7 @@ struct DataAnomalyConfig: Codable, Equatable, Sendable {
         autoScanEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoScanEnabled) ?? true
         alarmAlertEnabled = try c.decodeIfPresent(Bool.self, forKey: .alarmAlertEnabled) ?? true
         liveActivityEnabled = try c.decodeIfPresent(Bool.self, forKey: .liveActivityEnabled) ?? true
-        flatlineHours = try c.decodeIfPresent(Int.self, forKey: .flatlineHours) ?? 3
+        flatlineHours = try c.decodeIfPresent(Int.self, forKey: .flatlineHours) ?? 6
         syncServerAlarms = false
         inflowOutflowOnly = try c.decodeIfPresent(Bool.self, forKey: .inflowOutflowOnly) ?? true
         ignoreZeroFlowFlatline = try c.decodeIfPresent(Bool.self, forKey: .ignoreZeroFlowFlatline) ?? true
@@ -718,7 +743,7 @@ enum DataAnomalyDetector {
     /// 检测历史序列中连续 N 小时以上数值不变（同值卡死）的异常区间，并识别何时恢复变化
     nonisolated static func detectFlatlineEpisodes(
         samples: [HistorySample],
-        minDurationHours: Double = 3.0,
+        minDurationHours: Double = 6.0,
         epsilon: Double = 1e-4,
         maxSampleGapSeconds: TimeInterval = 4 * 3600,
         ignoreZeroValues: Bool = false
@@ -855,6 +880,163 @@ enum DataAnomalyDetector {
         return episodes
     }
 
+    struct PHHourlySlot: Equatable, Sendable {
+        let hourStart: Date
+        let hourNumber: Int
+        let average: Double
+        let violated: Bool
+    }
+
+    struct PHHourlyEvaluation: Equatable, Sendable {
+        let worstAverage: Double
+        /// `true` = 所有受影响自然小时均值均达标（6~9内）可免报；`false` = 至少一个小时均值超标需汇报；`nil` = 当前小时未结束且暂未超标
+        let isCompliant: Bool?
+        let detailText: String
+        let slots: [PHHourlySlot]
+    }
+
+    /// 计算出水 pH 异常跨越的所有自然小时（按 Asia/Shanghai 整点如 15:00–16:00）时间加权平均值。
+    /// - 既适配等间隔 SCADA（每 1/5/10 分钟采样），也适配变化上报 SCADA（仅在数值跳变时落库），确保几分钟 pH=0 瞬时回零能准确算出 1 小时真实均值。
+    nonisolated static func evaluatePHHourlyAverages(
+        samples: [HistorySample],
+        startedAt: Date,
+        endedAt: Date,
+        isRecovered: Bool,
+        violatedUpper: Bool,
+        limit: SCADALimitRange,
+        now: Date = Date()
+    ) -> PHHourlyEvaluation? {
+        let sorted = cleanSortedSamples(samples)
+        guard !sorted.isEmpty else { return nil }
+        let cal = DataAnomalyRecord.shanghaiCalendar
+
+        func floorToHour(_ date: Date) -> Date {
+            let comps = cal.dateComponents([.year, .month, .day, .hour], from: date)
+            return cal.date(from: comps) ?? date
+        }
+
+        let firstHourStart = floorToHour(startedAt)
+        // 若在整点（如 16:00:00）恰好恢复正常，该恢复点属于上一小时闭合，不误计下一小时
+        let effectiveEndForHour = (isRecovered && endedAt > startedAt) ? endedAt.addingTimeInterval(-1) : endedAt
+        let lastHourStart = max(firstHourStart, floorToHour(effectiveEndForHour))
+        let seriesLastTime = sorted.last?.time ?? endedAt
+
+        var slots: [PHHourlySlot] = []
+        var cursor = firstHourStart
+        var guardCount = 0
+        while cursor <= lastHourStart && guardCount < 48 {
+            guardCount += 1
+            let hStart = cursor
+            let hEnd = hStart.addingTimeInterval(3600)
+            let evalEnd: Date = (hEnd <= seriesLastTime) ? hEnd : min(hEnd, max(seriesLastTime, endedAt))
+
+            let prevSample = sorted.last(where: { $0.time < hStart && hStart.timeIntervalSince($0.time) <= 4 * 3600 })
+            let inHour = sorted.filter { $0.time >= hStart && $0.time <= evalEnd }
+
+            var pts: [(t: TimeInterval, v: Double)] = []
+            if let prev = prevSample {
+                pts.append((hStart.timeIntervalSince1970, prev.value))
+            }
+            for s in inHour {
+                let ts = s.time.timeIntervalSince1970
+                if let last = pts.last, abs(ts - last.t) < 0.5 {
+                    pts[pts.count - 1] = (ts, s.value)
+                } else {
+                    pts.append((ts, s.value))
+                }
+            }
+
+            if !pts.isEmpty {
+                let avg: Double
+                if pts.count == 1 {
+                    avg = pts[0].v
+                } else {
+                    var weightedSum = 0.0
+                    var totalDur = 0.0
+                    for i in 0..<(pts.count - 1) {
+                        let dt = max(0, pts[i + 1].t - pts[i].t)
+                        weightedSum += pts[i].v * dt
+                        totalDur += dt
+                    }
+                    let tailDt = max(0, min(3600, evalEnd.timeIntervalSince1970 - pts[pts.count - 1].t))
+                    if tailDt > 0 {
+                        weightedSum += pts[pts.count - 1].v * tailDt
+                        totalDur += tailDt
+                    }
+                    if totalDur > 0 {
+                        avg = weightedSum / totalDur
+                    } else {
+                        avg = pts.reduce(0.0) { $0 + $1.v } / Double(pts.count)
+                    }
+                }
+                if avg.isFinite {
+                    let hrNum = cal.component(.hour, from: hStart)
+                    slots.append(PHHourlySlot(
+                        hourStart: hStart,
+                        hourNumber: hrNum,
+                        average: avg,
+                        violated: limit.isExceeded(by: avg)
+                    ))
+                }
+            }
+            cursor = hEnd
+        }
+
+        guard !slots.isEmpty else { return nil }
+        let anyViolated = slots.contains { $0.violated }
+        let lastHourEnd = lastHourStart.addingTimeInterval(3600)
+        let isOngoingUnfinishedHour = !isRecovered && lastHourEnd > now
+        let isCompliant: Bool? = {
+            if anyViolated { return false }
+            if isOngoingUnfinishedHour { return nil }
+            return true
+        }()
+
+        let worstSlot: PHHourlySlot = {
+            let candidates = anyViolated ? slots.filter(\.violated) : slots
+            if violatedUpper {
+                return candidates.max(by: { $0.average < $1.average }) ?? slots[0]
+            }
+            return candidates.min(by: { $0.average < $1.average }) ?? slots[0]
+        }()
+
+        let detailText: String = {
+            if slots.count == 1, let only = slots.first {
+                let hrStr = String(format: "%02d时", only.hourNumber)
+                let valStr = String(format: "%.2f", only.average)
+                if only.violated {
+                    let dir = (limit.lower != nil && only.average < (limit.lower ?? 6.0))
+                        ? "<\(SCADALimitRange.fmt(limit.lower ?? 6.0))"
+                        : ">\(SCADALimitRange.fmt(limit.upper ?? 9.0))"
+                    return "\(hrStr)均值 \(valStr)（\(dir) 超标需汇报）"
+                }
+                if isCompliant == nil {
+                    return "\(hrStr)当前均值 \(valStr)（监测中）"
+                }
+                return "\(hrStr)均值 \(valStr)（正常，免报）"
+            }
+            if slots.count <= 3 {
+                return slots.map { s in
+                    let hrStr = String(format: "%02d时", s.hourNumber)
+                    let valStr = String(format: "%.2f", s.average)
+                    let tag = s.violated ? "超标" : "正常"
+                    return "\(hrStr)均值 \(valStr)(\(tag))"
+                }.joined(separator: " · ")
+            }
+            let worstHr = String(format: "%02d时", worstSlot.hourNumber)
+            let worstVal = String(format: "%.2f", worstSlot.average)
+            let suffix = anyViolated ? "超标需汇报" : (isCompliant == nil ? "监测中" : "均正常免报")
+            return "跨\(slots.count)小时，最差\(worstHr)均值 \(worstVal)（\(suffix)）"
+        }()
+
+        return PHHourlyEvaluation(
+            worstAverage: worstSlot.average,
+            isCompliant: isCompliant,
+            detailText: detailText,
+            slots: slots
+        )
+    }
+
     /// 统一分析单条测点历史曲线，按时间顺序输出带精确发生时间、峰值与恢复时间的异常报告记录
     nonisolated static func analyzeSeries(
         samples: [HistorySample],
@@ -876,48 +1058,51 @@ enum DataAnomalyDetector {
         if isCumulativeFlowName(pointName) || (isFlowPoint(pointName) && isCumulativeVolumeUnit(unitText)) {
             return []
         }
+        let isPHPoint = SCADALimitPresets.isPHName(pointName)
         let ptKey = pointID.isEmpty ? normalizedPointName(pointName) : pointID
         var out: [DataAnomalyRecord] = []
 
-        // 1. 同值卡死检测（瞬时流量测点夜间停泵 0.0 默认跳过，水质分析仪 0.0 仍判定为断流/4mA 故障）
-        let flatlines = detectFlatlineEpisodes(
-            samples: samples,
-            minDurationHours: flatlineHours,
-            ignoreZeroValues: ignoreZeroFlowFlatline && isFlowPoint(pointName)
-        )
-        for ep in flatlines {
-            let slot = minuteBucket(ep.startedAt)
-            let dedup = "flatline|\(plantID)|\(ptKey)|\(slot)"
-            let obs = formatValue(ep.value, unit: unitText)
-            let recValStr = ep.recoveredValue.map { formatValue($0, unit: unitText) } ?? ""
-            out.append(DataAnomalyRecord(
-                id: UUID().uuidString,
-                dedupKey: dedup,
-                kind: .flatline,
-                source: source,
-                status: .pending,
-                plantID: plantID,
-                plantName: plantName,
-                pointID: pointID,
-                pointName: pointName,
-                unitText: unitText,
-                startedAt: ep.startedAt,
-                endedAt: ep.endedAt,
-                recoveredAt: ep.recoveredAt,
-                recoveredValue: recValStr,
-                peakNumeric: ep.value,
-                violatedUpper: true,
-                detectedAt: now,
-                durationMinutes: ep.durationMinutes,
-                sampleCount: ep.sampleCount,
-                observedValue: obs,
-                thresholdText: "连续 ≥\(DataAnomalyRecord.safeClampedInt(flatlineHours, min: 1, max: 168)) 小时同值无变化",
-                reason: "",
-                operatorName: operatorName
-            ))
+        // 1. 同值卡死检测（出水 pH 按规则不查同值；瞬时流量测点夜间停泵 0.0 默认跳过，水质分析仪 0.0 仍判定为断流/4mA 故障）
+        if !isPHPoint {
+            let flatlines = detectFlatlineEpisodes(
+                samples: samples,
+                minDurationHours: flatlineHours,
+                ignoreZeroValues: ignoreZeroFlowFlatline && isFlowPoint(pointName)
+            )
+            for ep in flatlines {
+                let slot = minuteBucket(ep.startedAt)
+                let dedup = "flatline|\(plantID)|\(ptKey)|\(slot)"
+                let obs = formatValue(ep.value, unit: unitText)
+                let recValStr = ep.recoveredValue.map { formatValue($0, unit: unitText) } ?? ""
+                out.append(DataAnomalyRecord(
+                    id: UUID().uuidString,
+                    dedupKey: dedup,
+                    kind: .flatline,
+                    source: source,
+                    status: .pending,
+                    plantID: plantID,
+                    plantName: plantName,
+                    pointID: pointID,
+                    pointName: pointName,
+                    unitText: unitText,
+                    startedAt: ep.startedAt,
+                    endedAt: ep.endedAt,
+                    recoveredAt: ep.recoveredAt,
+                    recoveredValue: recValStr,
+                    peakNumeric: ep.value,
+                    violatedUpper: true,
+                    detectedAt: now,
+                    durationMinutes: ep.durationMinutes,
+                    sampleCount: ep.sampleCount,
+                    observedValue: obs,
+                    thresholdText: "连续 ≥\(DataAnomalyRecord.safeClampedInt(flatlineHours, min: 1, max: 168)) 小时同值无变化",
+                    reason: "",
+                    operatorName: operatorName
+                ))
+            }
         }
 
-        // 2. 一级A / 自定义警戒线 / 出水瞬时流量自定义上限超标检测
+        // 2. 一级A / 自定义警戒线 / 出水瞬时流量自定义上限超标检测（出水 pH 额外自动抓取并核算自然小时均值）
         if let limit = effectiveStandardLimit(
             for: pointName,
             customLimit: customLimit,
@@ -932,6 +1117,17 @@ enum DataAnomalyDetector {
                 let peakPrefix = ep.violatedUpper ? "峰值 " : "谷值 "
                 let obs = peakPrefix + formatValue(ep.peakValue, unit: unitText)
                 let recValStr = ep.recoveredValue.map { formatValue($0, unit: unitText) } ?? ""
+                let phEval: PHHourlyEvaluation? = isPHPoint
+                    ? evaluatePHHourlyAverages(
+                        samples: samples,
+                        startedAt: ep.startedAt,
+                        endedAt: ep.endedAt,
+                        isRecovered: ep.recoveredAt != nil,
+                        violatedUpper: ep.violatedUpper,
+                        limit: limit,
+                        now: now
+                    )
+                    : nil
                 out.append(DataAnomalyRecord(
                     id: UUID().uuidString,
                     dedupKey: dedup,
@@ -949,6 +1145,9 @@ enum DataAnomalyDetector {
                     recoveredValue: recValStr,
                     peakNumeric: ep.peakValue,
                     violatedUpper: ep.violatedUpper,
+                    hourlyAverage: phEval?.worstAverage,
+                    hourlyAverageCompliant: phEval?.isCompliant,
+                    hourlyAverageDetail: phEval?.detailText ?? "",
                     detectedAt: now,
                     durationMinutes: ep.durationMinutes,
                     sampleCount: ep.sampleCount,
@@ -1024,11 +1223,70 @@ final class DataAnomalyStore: ObservableObject {
     struct PlantRankItem: Equatable, Identifiable {
         let plantID: String
         let plantName: String
+        let sectorName: String
         let total: Int
         let exceedanceCount: Int
         let flatlineCount: Int
+        let manualCount: Int
+        let ongoingCount: Int
+        let totalDurationMinutes: Int
+        let topPointName: String
+        let topPointCount: Int
+        let shareRatio: Double
 
         var id: String { plantID.isEmpty ? plantName : plantID }
+    }
+
+    struct SectorRankItem: Equatable, Identifiable {
+        let id: String
+        let name: String
+        let shortName: String
+        let totalPlants: Int
+        let affectedPlants: Int
+        let totalReports: Int
+        let exceedanceCount: Int
+        let flatlineCount: Int
+        let ongoingCount: Int
+        let shareRatio: Double
+        let avgPerPlant: Double
+        let topPlantName: String
+        let topPlantCount: Int
+        let topPointName: String
+    }
+
+    struct MetricRankItem: Equatable, Identifiable {
+        let name: String
+        let total: Int
+        let exceedanceCount: Int
+        let flatlineCount: Int
+        let shareRatio: Double
+
+        var id: String { name }
+    }
+
+    struct ZeroAnomalyPlant: Equatable, Identifiable {
+        let id: String
+        let name: String
+        let sectorShortName: String
+    }
+
+    struct RankingAnalytics: Equatable {
+        let effectiveTotal: Int
+        let previousPeriodTotal: Int?
+        let exceedanceCount: Int
+        let flatlineCount: Int
+        let manualCount: Int
+        let ongoingCount: Int
+        let pendingCount: Int
+        let confirmedCount: Int
+        let phExemptCount: Int
+        let totalPlantsInScope: Int
+        let affectedPlantCount: Int
+        let zeroAnomalyPlants: [ZeroAnomalyPlant]
+        let sectorBreakdown: [SectorRankItem]
+        let plantRanking: [PlantRankItem]
+        let metricBreakdown: [MetricRankItem]
+        let monthlyLeaders: [YearlyMonthItem]
     }
 
     struct YearlyMonthItem: Equatable, Identifiable {
@@ -1054,6 +1312,7 @@ final class DataAnomalyStore: ObservableObject {
         let pendingCount: Int
         let confirmedCount: Int
         let falsePositiveCount: Int
+        let phExemptCount: Int
         let topPoints: [(name: String, count: Int)]
         let plantBreakdown: [(plantName: String, count: Int)]
         let plantRanking: [PlantRankItem]
@@ -1068,6 +1327,7 @@ final class DataAnomalyStore: ObservableObject {
                 && lhs.pendingCount == rhs.pendingCount
                 && lhs.confirmedCount == rhs.confirmedCount
                 && lhs.falsePositiveCount == rhs.falsePositiveCount
+                && lhs.phExemptCount == rhs.phExemptCount
                 && lhs.plantRanking == rhs.plantRanking
         }
     }
@@ -1082,6 +1342,7 @@ final class DataAnomalyStore: ObservableObject {
         let pendingCount: Int
         let confirmedCount: Int
         let falsePositiveCount: Int
+        let phExemptCount: Int
         let topPoints: [(name: String, count: Int)]
         let plantRanking: [PlantRankItem]
         let monthlyItems: [YearlyMonthItem]
@@ -1096,6 +1357,7 @@ final class DataAnomalyStore: ObservableObject {
                 && lhs.pendingCount == rhs.pendingCount
                 && lhs.confirmedCount == rhs.confirmedCount
                 && lhs.falsePositiveCount == rhs.falsePositiveCount
+                && lhs.phExemptCount == rhs.phExemptCount
                 && lhs.plantRanking == rhs.plantRanking
                 && lhs.monthlyItems == rhs.monthlyItems
         }
@@ -1218,6 +1480,9 @@ final class DataAnomalyStore: ObservableObject {
             }
             if kind == .exceedance && DataAnomalyDetector.isCumulativeVolumeUnit(unitText) {
                 return "累计体积读数（\(unitText)）不参与超标统计"
+            }
+            if kind == .flatline && SCADALimitPresets.isPHName(pointName) {
+                return "出水 pH 按规则不统计数据同值"
             }
             if !lower.contains("mlss")
                 && (pointName.contains("悬浮物") || SCADALimitPresets.containsASCIIWord("ss", in: lower)) {
@@ -1680,6 +1945,16 @@ final class DataAnomalyStore: ObservableObject {
         return true
     }
 
+    private func matchesPlantScope(_ r: DataAnomalyRecord, plantIDs: Set<String>?) -> Bool {
+        if let allowed = authorizedPlantIDs, !allowed.contains(r.plantID) {
+            return false
+        }
+        if let plantIDs {
+            return plantIDs.contains(r.plantID)
+        }
+        return true
+    }
+
     private static func isStaleHistoricalCurveImport(_ r: DataAnomalyRecord) -> Bool {
         r.source == .curveImport && r.detectedAt.timeIntervalSince(r.effectiveEndDate) > 2 * 3600
     }
@@ -1704,23 +1979,35 @@ final class DataAnomalyStore: ObservableObject {
     }
 
     func effectiveCount(forMonth monthKey: String, plantID: String? = nil) -> Int {
+        effectiveCount(forMonth: monthKey, plantIDs: plantID.map { [$0] })
+    }
+
+    func effectiveCount(forMonth monthKey: String, plantIDs: Set<String>?) -> Int {
         records.reduce(into: 0) { acc, r in
-            guard r.monthKey == monthKey, r.isEffectiveReport, matchesPlantScope(r, plantID: plantID) else { return }
+            guard r.monthKey == monthKey, r.isEffectiveReport, matchesPlantScope(r, plantIDs: plantIDs) else { return }
             acc += 1
         }
     }
 
     func records(forYear year: Int, plantID: String? = nil) -> [DataAnomalyRecord] {
+        records(forYear: year, plantIDs: plantID.map { [$0] })
+    }
+
+    func records(forYear year: Int, plantIDs: Set<String>?) -> [DataAnomalyRecord] {
         let prefix = "\(year)-"
         return records.filter { r in
-            r.monthKey.hasPrefix(prefix) && matchesPlantScope(r, plantID: plantID)
+            r.monthKey.hasPrefix(prefix) && matchesPlantScope(r, plantIDs: plantIDs)
         }
     }
 
     func effectiveCount(forYear year: Int, plantID: String? = nil) -> Int {
+        effectiveCount(forYear: year, plantIDs: plantID.map { [$0] })
+    }
+
+    func effectiveCount(forYear year: Int, plantIDs: Set<String>?) -> Int {
         let prefix = "\(year)-"
         return records.reduce(into: 0) { acc, r in
-            guard r.monthKey.hasPrefix(prefix), r.isEffectiveReport, matchesPlantScope(r, plantID: plantID) else { return }
+            guard r.monthKey.hasPrefix(prefix), r.isEffectiveReport, matchesPlantScope(r, plantIDs: plantIDs) else { return }
             acc += 1
         }
     }
@@ -1740,11 +2027,15 @@ final class DataAnomalyStore: ObservableObject {
 
     /// 跨月查询当前仍未恢复的异常（防止月底 23:00 发生、次月 1 日未恢复的异常在点开报告页时消失）
     func allOngoingRecords(plantID: String? = nil) -> [DataAnomalyRecord] {
+        allOngoingRecords(plantIDs: plantID.map { [$0] })
+    }
+
+    func allOngoingRecords(plantIDs: Set<String>?) -> [DataAnomalyRecord] {
         records.filter { r in
             r.isEffectiveReport
                 && !r.isRecovered
                 && r.kind != .manual
-                && matchesPlantScope(r, plantID: plantID)
+                && matchesPlantScope(r, plantIDs: plantIDs)
                 && !Self.isStaleHistoricalCurveImport(r)
         }
     }
@@ -1769,20 +2060,32 @@ final class DataAnomalyStore: ObservableObject {
     }
 
     func records(forMonth monthKey: String, plantID: String? = nil) -> [DataAnomalyRecord] {
+        records(forMonth: monthKey, plantIDs: plantID.map { [$0] })
+    }
+
+    func records(forMonth monthKey: String, plantIDs: Set<String>?) -> [DataAnomalyRecord] {
         records.filter { r in
-            r.monthKey == monthKey && matchesPlantScope(r, plantID: plantID)
+            r.monthKey == monthKey && matchesPlantScope(r, plantIDs: plantIDs)
         }
     }
 
-    private static func buildPlantRanking(from effectiveRecords: [DataAnomalyRecord]) -> [PlantRankItem] {
+    private static func buildPlantRanking(
+        from effectiveRecords: [DataAnomalyRecord],
+        sectorByPlantID: [String: String] = [:]
+    ) -> [PlantRankItem] {
         struct Acc {
             var plantID: String
             var plantName: String
             var total: Int = 0
             var exceedance: Int = 0
             var flatline: Int = 0
+            var manual: Int = 0
+            var ongoing: Int = 0
+            var totalDurationMinutes: Int = 0
+            var pointCounts: [String: Int] = [:]
         }
         var map: [String: Acc] = [:]
+        let grandTotal = max(1, effectiveRecords.count)
         for r in effectiveRecords {
             let pid = r.plantID.trimmingCharacters(in: .whitespacesAndNewlines)
             let pName = (r.plantName.isEmpty || r.plantName == "正在加载…") ? (pid.isEmpty ? "当前厂区" : pid) : r.plantName
@@ -1792,29 +2095,63 @@ final class DataAnomalyStore: ObservableObject {
                 entry.plantName = pName
             }
             entry.total += 1
-            if r.kind == .exceedance { entry.exceedance += 1 }
-            else if r.kind == .flatline { entry.flatline += 1 }
+            switch r.kind {
+            case .exceedance: entry.exceedance += 1
+            case .flatline: entry.flatline += 1
+            case .manual: entry.manual += 1
+            }
+            if !r.isRecovered && r.kind != .manual && !Self.isStaleHistoricalCurveImport(r) {
+                entry.ongoing += 1
+            }
+            let spanMin: Int = {
+                if let recAt = r.recoveredAt {
+                    return max(r.durationMinutes, DataAnomalyRecord.safeMinutes(from: r.startedAt, to: recAt))
+                }
+                return r.durationMinutes
+            }()
+            entry.totalDurationMinutes += max(0, spanMin)
+            let ptLabel = r.pointName.isEmpty ? "未命名测点" : r.pointName
+            entry.pointCounts[ptLabel, default: 0] += 1
             map[key] = entry
         }
         return map.values
             .sorted { a, b in
                 if a.total != b.total { return a.total > b.total }
                 if a.exceedance != b.exceedance { return a.exceedance > b.exceedance }
+                if a.ongoing != b.ongoing { return a.ongoing > b.ongoing }
                 return a.plantName < b.plantName
             }
-            .map {
-                PlantRankItem(
-                    plantID: $0.plantID,
-                    plantName: $0.plantName,
-                    total: $0.total,
-                    exceedanceCount: $0.exceedance,
-                    flatlineCount: $0.flatline
+            .map { acc in
+                let topPt = acc.pointCounts.max { lhs, rhs in
+                    lhs.value != rhs.value ? lhs.value < rhs.value : lhs.key > rhs.key
+                }
+                return PlantRankItem(
+                    plantID: acc.plantID,
+                    plantName: acc.plantName,
+                    sectorName: sectorByPlantID[acc.plantID] ?? "",
+                    total: acc.total,
+                    exceedanceCount: acc.exceedance,
+                    flatlineCount: acc.flatline,
+                    manualCount: acc.manual,
+                    ongoingCount: acc.ongoing,
+                    totalDurationMinutes: acc.totalDurationMinutes,
+                    topPointName: topPt?.key ?? "",
+                    topPointCount: topPt?.value ?? 0,
+                    shareRatio: Double(acc.total) / Double(grandTotal)
                 )
             }
     }
 
     func monthlySummary(monthKey: String, plantID: String? = nil) -> MonthlySummary {
-        let filtered = records(forMonth: monthKey, plantID: plantID)
+        monthlySummary(monthKey: monthKey, plantIDs: plantID.map { [$0] }, sectorByPlantID: [:])
+    }
+
+    func monthlySummary(
+        monthKey: String,
+        plantIDs: Set<String>?,
+        sectorByPlantID: [String: String] = [:]
+    ) -> MonthlySummary {
+        let filtered = records(forMonth: monthKey, plantIDs: plantIDs)
         var effectiveTotal = 0
         var ongoingCount = 0
         var flatlineCount = 0
@@ -1823,10 +2160,15 @@ final class DataAnomalyStore: ObservableObject {
         var pendingCount = 0
         var confirmedCount = 0
         var falsePositiveCount = 0
+        var phExemptCount = 0
         var pointCounts: [String: Int] = [:]
         var effectiveRecords: [DataAnomalyRecord] = []
 
         for r in filtered {
+            if r.isPHHourlyExempt {
+                phExemptCount += 1
+                continue
+            }
             switch r.status {
             case .pending: pendingCount += 1
             case .confirmed: confirmedCount += 1
@@ -1847,9 +2189,9 @@ final class DataAnomalyStore: ObservableObject {
 
         let topPoints = pointCounts
             .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
-            .prefix(4)
+            .prefix(8)
             .map { (name: $0.key, count: $0.value) }
-        let plantRanking = Self.buildPlantRanking(from: effectiveRecords)
+        let plantRanking = Self.buildPlantRanking(from: effectiveRecords, sectorByPlantID: sectorByPlantID)
         let plantBreakdown = plantRanking.map { (plantName: $0.plantName, count: $0.total) }
 
         return MonthlySummary(
@@ -1862,6 +2204,7 @@ final class DataAnomalyStore: ObservableObject {
             pendingCount: pendingCount,
             confirmedCount: confirmedCount,
             falsePositiveCount: falsePositiveCount,
+            phExemptCount: phExemptCount,
             topPoints: topPoints,
             plantBreakdown: plantBreakdown,
             plantRanking: plantRanking
@@ -1869,7 +2212,15 @@ final class DataAnomalyStore: ObservableObject {
     }
 
     func yearlySummary(year: Int, plantID: String? = nil) -> YearlySummary {
-        let filtered = records(forYear: year, plantID: plantID)
+        yearlySummary(year: year, plantIDs: plantID.map { [$0] }, sectorByPlantID: [:])
+    }
+
+    func yearlySummary(
+        year: Int,
+        plantIDs: Set<String>?,
+        sectorByPlantID: [String: String] = [:]
+    ) -> YearlySummary {
+        let filtered = records(forYear: year, plantIDs: plantIDs)
         var effectiveTotal = 0
         var ongoingCount = 0
         var flatlineCount = 0
@@ -1878,11 +2229,16 @@ final class DataAnomalyStore: ObservableObject {
         var pendingCount = 0
         var confirmedCount = 0
         var falsePositiveCount = 0
+        var phExemptCount = 0
         var pointCounts: [String: Int] = [:]
         var effectiveRecords: [DataAnomalyRecord] = []
         var effectiveByMonth: [Int: [DataAnomalyRecord]] = [:]
 
         for r in filtered {
+            if r.isPHHourlyExempt {
+                phExemptCount += 1
+                continue
+            }
             switch r.status {
             case .pending: pendingCount += 1
             case .confirmed: confirmedCount += 1
@@ -1907,9 +2263,9 @@ final class DataAnomalyStore: ObservableObject {
 
         let topPoints = pointCounts
             .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
-            .prefix(4)
+            .prefix(8)
             .map { (name: $0.key, count: $0.value) }
-        let plantRanking = Self.buildPlantRanking(from: effectiveRecords)
+        let plantRanking = Self.buildPlantRanking(from: effectiveRecords, sectorByPlantID: sectorByPlantID)
 
         let maxMonth: Int = {
             if year < currentYear { return 12 }
@@ -1921,7 +2277,7 @@ final class DataAnomalyStore: ObservableObject {
             let list = effectiveByMonth[m] ?? []
             let exc = list.reduce(0) { $0 + ($1.kind == .exceedance ? 1 : 0) }
             let flt = list.reduce(0) { $0 + ($1.kind == .flatline ? 1 : 0) }
-            let topPlant = Self.buildPlantRanking(from: list).first
+            let topPlant = Self.buildPlantRanking(from: list, sectorByPlantID: sectorByPlantID).first
             return YearlyMonthItem(
                 month: m,
                 monthKey: mk,
@@ -1944,9 +2300,177 @@ final class DataAnomalyStore: ObservableObject {
             pendingCount: pendingCount,
             confirmedCount: confirmedCount,
             falsePositiveCount: falsePositiveCount,
+            phExemptCount: phExemptCount,
             topPoints: topPoints,
             plantRanking: plantRanking,
             monthlyItems: monthlyItems
+        )
+    }
+
+    /// 领导多厂/分板块深度排名统计分析（支持「全部厂区」及任意「板块」单月/全年对比、高频指标、厂均异常与零异常达标厂区）
+    func rankingAnalytics(
+        isYearly: Bool,
+        monthKey: String,
+        year: Int,
+        scopePlantIDs: Set<String>?,
+        allPlantsInScope: [(id: String, name: String)],
+        sectors: [OrgUnit.SectorGroup]
+    ) -> RankingAnalytics {
+        var sectorShortByPlant: [String: String] = [:]
+        for sec in sectors {
+            for pid in sec.plantIDs {
+                sectorShortByPlant[pid] = sec.shortName
+            }
+        }
+
+        let periodRecs = isYearly
+            ? records(forYear: year, plantIDs: scopePlantIDs)
+            : records(forMonth: monthKey, plantIDs: scopePlantIDs)
+
+        let prevTotal: Int? = {
+            if isYearly {
+                let prevYear = year - 1
+                let count = effectiveCount(forYear: prevYear, plantIDs: scopePlantIDs)
+                return count > 0 ? count : nil
+            }
+            let parts = monthKey.split(separator: "-")
+            guard parts.count == 2, let y = Int(parts[0]), let m = Int(parts[1]) else { return nil }
+            let prevY = m == 1 ? y - 1 : y
+            let prevM = m == 1 ? 12 : m - 1
+            let prevKey = String(format: "%04d-%02d", prevY, prevM)
+            let count = effectiveCount(forMonth: prevKey, plantIDs: scopePlantIDs)
+            return count > 0 ? count : nil
+        }()
+
+        var effectiveRecords: [DataAnomalyRecord] = []
+        var exceedanceCount = 0
+        var flatlineCount = 0
+        var manualCount = 0
+        var ongoingCount = 0
+        var pendingCount = 0
+        var confirmedCount = 0
+        var phExemptCount = 0
+        var metricMap: [String: (total: Int, exc: Int, flt: Int)] = [:]
+
+        for r in periodRecs {
+            if r.isPHHourlyExempt {
+                phExemptCount += 1
+                continue
+            }
+            if r.status == .pending { pendingCount += 1 }
+            else if r.status == .confirmed { confirmedCount += 1 }
+            guard r.isEffectiveReport else { continue }
+            effectiveRecords.append(r)
+            switch r.kind {
+            case .exceedance: exceedanceCount += 1
+            case .flatline: flatlineCount += 1
+            case .manual: manualCount += 1
+            }
+            if !r.isRecovered && r.kind != .manual && !Self.isStaleHistoricalCurveImport(r) {
+                ongoingCount += 1
+            }
+            let mName = r.pointName.isEmpty ? "未命名测点" : r.pointName
+            var cur = metricMap[mName] ?? (0, 0, 0)
+            cur.total += 1
+            if r.kind == .exceedance { cur.exc += 1 }
+            else if r.kind == .flatline { cur.flt += 1 }
+            metricMap[mName] = cur
+        }
+
+        let effectiveTotal = effectiveRecords.count
+        let plantRanking = Self.buildPlantRanking(from: effectiveRecords, sectorByPlantID: sectorShortByPlant)
+        let affectedIDs = Set(plantRanking.map(\.plantID).filter { !$0.isEmpty })
+        let affectedNames = Set(plantRanking.map(\.plantName))
+
+        let scopedPlants: [(id: String, name: String)] = {
+            if let scopePlantIDs {
+                return allPlantsInScope.filter { scopePlantIDs.contains($0.id) }
+            }
+            return allPlantsInScope
+        }()
+        let totalPlantsInScope = max(scopedPlants.count, plantRanking.count)
+        let zeroPlants: [ZeroAnomalyPlant] = scopedPlants
+            .filter { !affectedIDs.contains($0.id) && !affectedNames.contains($0.name) }
+            .sorted { $0.name < $1.name }
+            .map { ZeroAnomalyPlant(id: $0.id, name: $0.name, sectorShortName: sectorShortByPlant[$0.id] ?? "") }
+
+        let metricBreakdown: [MetricRankItem] = metricMap
+            .sorted { $0.value.total != $1.value.total ? $0.value.total > $1.value.total : $0.key < $1.key }
+            .prefix(6)
+            .map { k, v in
+                MetricRankItem(
+                    name: k,
+                    total: v.total,
+                    exceedanceCount: v.exc,
+                    flatlineCount: v.flt,
+                    shareRatio: effectiveTotal > 0 ? Double(v.total) / Double(effectiveTotal) : 0
+                )
+            }
+
+        // 各板块对比（仅查看全部厂区且存在 >=2 个板块时有意义）
+        let sectorBreakdown: [SectorRankItem] = {
+            guard scopePlantIDs == nil, sectors.count >= 2 else { return [] }
+            let totalAll = max(1, effectiveTotal)
+            return sectors.map { sec in
+                let secRecs = effectiveRecords.filter { sec.plantIDs.contains($0.plantID) }
+                let exc = secRecs.reduce(0) { $0 + ($1.kind == .exceedance ? 1 : 0) }
+                let flt = secRecs.reduce(0) { $0 + ($1.kind == .flatline ? 1 : 0) }
+                let ong = secRecs.reduce(0) { $0 + ((!$1.isRecovered && $1.kind != .manual && !Self.isStaleHistoricalCurveImport($1)) ? 1 : 0) }
+                let secPlantRanks = Self.buildPlantRanking(from: secRecs, sectorByPlantID: sectorShortByPlant)
+                let topPlant = secPlantRanks.first
+                var ptCounts: [String: Int] = [:]
+                for r in secRecs {
+                    let pt = r.pointName.isEmpty ? "未命名测点" : r.pointName
+                    ptCounts[pt, default: 0] += 1
+                }
+                let topPt = ptCounts.max { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key }?.key ?? ""
+                let plantCount = max(1, sec.plantIDs.count)
+                return SectorRankItem(
+                    id: sec.id,
+                    name: sec.name,
+                    shortName: sec.shortName,
+                    totalPlants: sec.plantIDs.count,
+                    affectedPlants: secPlantRanks.count,
+                    totalReports: secRecs.count,
+                    exceedanceCount: exc,
+                    flatlineCount: flt,
+                    ongoingCount: ong,
+                    shareRatio: effectiveTotal > 0 ? Double(secRecs.count) / Double(totalAll) : 0,
+                    avgPerPlant: Double(secRecs.count) / Double(plantCount),
+                    topPlantName: topPlant?.plantName ?? "",
+                    topPlantCount: topPlant?.total ?? 0,
+                    topPointName: topPt
+                )
+            }
+            .sorted { a, b in
+                if a.totalReports != b.totalReports { return a.totalReports > b.totalReports }
+                return a.totalPlants > b.totalPlants
+            }
+        }()
+
+        let monthlyLeaders: [YearlyMonthItem] = isYearly
+            ? yearlySummary(year: year, plantIDs: scopePlantIDs, sectorByPlantID: sectorShortByPlant)
+                .monthlyItems
+                .filter { $0.total > 0 && ($0.topPlantName?.isEmpty == false) }
+            : []
+
+        return RankingAnalytics(
+            effectiveTotal: effectiveTotal,
+            previousPeriodTotal: prevTotal,
+            exceedanceCount: exceedanceCount,
+            flatlineCount: flatlineCount,
+            manualCount: manualCount,
+            ongoingCount: ongoingCount,
+            pendingCount: pendingCount,
+            confirmedCount: confirmedCount,
+            phExemptCount: phExemptCount,
+            totalPlantsInScope: totalPlantsInScope,
+            affectedPlantCount: plantRanking.count,
+            zeroAnomalyPlants: zeroPlants,
+            sectorBreakdown: sectorBreakdown,
+            plantRanking: plantRanking,
+            metricBreakdown: metricBreakdown,
+            monthlyLeaders: monthlyLeaders
         )
     }
 
@@ -2125,6 +2649,18 @@ final class DataAnomalyStore: ObservableObject {
             if existing.reason.isEmpty && !incoming.reason.isEmpty {
                 existing.reason = incoming.reason
             }
+            // 出水 pH 自然小时均值同步：权威曲线扫描结果优先更新已有记录的小时均值与达标免报判定
+            if let inAvg = incoming.hourlyAverage, inAvg.isFinite,
+               (existing.hourlyAverage == nil || incomingIsAuthoritativeCurve) {
+                existing.hourlyAverage = inAvg
+                existing.hourlyAverageCompliant = incoming.hourlyAverageCompliant
+                if !incoming.hourlyAverageDetail.isEmpty {
+                    existing.hourlyAverageDetail = incoming.hourlyAverageDetail
+                }
+                if existing.isPHHourlyExempt {
+                    alertedRecordIDs.remove(existing.id)
+                }
+            }
 
             if existing == prev { return (.unchanged, existing, false) }
             records[idx] = existing
@@ -2215,6 +2751,100 @@ final class DataAnomalyStore: ObservableObject {
             persistRecords()
             syncLiveActivity()
         }
+    }
+
+    // MARK: - 数据清理（严格遵循当前账号授权厂区隔离边界，绝不越权误删他厂）
+
+    func countFlatlineShorterThan(hours: Int, plantIDs: Set<String>? = nil) -> Int {
+        let minMinutes = max(1, hours) * 60
+        return records.reduce(into: 0) { acc, r in
+            guard r.kind == .flatline, r.source != .manual,
+                  matchesPlantScope(r, plantIDs: plantIDs),
+                  r.durationMinutes < minMinutes else { return }
+            acc += 1
+        }
+    }
+
+    @discardableResult
+    func purgeFlatlineShorterThan(hours: Int, plantIDs: Set<String>? = nil) -> Int {
+        let minMinutes = max(1, hours) * 60
+        var removedIDs: [String] = []
+        records.removeAll { r in
+            let shouldDrop = r.kind == .flatline
+                && r.source != .manual
+                && matchesPlantScope(r, plantIDs: plantIDs)
+                && r.durationMinutes < minMinutes
+            if shouldDrop { removedIDs.append(r.id) }
+            return shouldDrop
+        }
+        if !removedIDs.isEmpty {
+            alertedRecordIDs.subtract(removedIDs)
+            persistRecords()
+            syncLiveActivity()
+        }
+        return removedIDs.count
+    }
+
+    func countRecords(forMonth monthKey: String, plantIDs: Set<String>? = nil) -> Int {
+        records.reduce(into: 0) { acc, r in
+            guard r.monthKey == monthKey, matchesPlantScope(r, plantIDs: plantIDs) else { return }
+            acc += 1
+        }
+    }
+
+    @discardableResult
+    func clearRecords(forMonth monthKey: String, plantIDs: Set<String>? = nil) -> Int {
+        var removedIDs: [String] = []
+        records.removeAll { r in
+            let shouldDrop = r.monthKey == monthKey && matchesPlantScope(r, plantIDs: plantIDs)
+            if shouldDrop { removedIDs.append(r.id) }
+            return shouldDrop
+        }
+        if !removedIDs.isEmpty {
+            alertedRecordIDs.subtract(removedIDs)
+            persistRecords()
+            syncLiveActivity()
+        }
+        return removedIDs.count
+    }
+
+    func countRecords(plantIDs: Set<String>? = nil) -> Int {
+        records.reduce(into: 0) { acc, r in
+            guard matchesPlantScope(r, plantIDs: plantIDs) else { return }
+            acc += 1
+        }
+    }
+
+    @discardableResult
+    func clearAllRecords(plantIDs: Set<String>? = nil) -> Int {
+        var removedIDs: [String] = []
+        var clearedPlants = Set<String>()
+        records.removeAll { r in
+            let shouldDrop = matchesPlantScope(r, plantIDs: plantIDs)
+            if shouldDrop {
+                removedIDs.append(r.id)
+                if !r.plantID.isEmpty { clearedPlants.insert(r.plantID) }
+            }
+            return shouldDrop
+        }
+        if !removedIDs.isEmpty {
+            alertedRecordIDs.subtract(removedIDs)
+            if let plantIDs {
+                for pid in plantIDs {
+                    lastAutoScanByPlant.removeValue(forKey: pid)
+                    liveFlatlineAnchors = liveFlatlineAnchors.filter { !$0.key.hasPrefix("\(pid)|") }
+                }
+            } else {
+                for pid in clearedPlants {
+                    lastAutoScanByPlant.removeValue(forKey: pid)
+                }
+                liveFlatlineAnchors.removeAll()
+            }
+            persistRecords()
+            persistConfig()
+            syncLiveActivity()
+        }
+        return removedIDs.count
     }
 
     /// 退出账号或会话切换时：先将当前账号延迟修改安全刷盘，再彻底卸载内存档案并清空权限，确保切换至其他厂区账号时零泄漏、各自档案永久保留
@@ -2417,7 +3047,9 @@ final class DataAnomalyStore: ObservableObject {
                 continue
             }
 
+            let isPHPoint = SCADALimitPresets.isPHName(item.name)
             // A. 超标实时建档 / 峰值更新 / 恢复盖戳
+            // 注：出水 pH 须按 1 小时均值判定是否真超标，瞬时实时读数不直接触发误报建档，仅对已有未恢复记录执行恢复盖戳
             let custom = limitStore.limit(forPointID: item.pointID, name: item.name)
             var standard = DataAnomalyDetector.effectiveStandardLimit(
                 for: item.name,
@@ -2439,93 +3071,95 @@ final class DataAnomalyStore: ObservableObject {
             }
             if let standard {
                 if standard.isExceeded(by: numeric) {
-                    let isUpper = (standard.upper != nil && numeric > (standard.upper ?? .infinity))
-                    if let openIdx = openExceedIndices.first(where: { idx in
-                        let r = records[idx]
-                        return r.recoveredAt == nil
-                            && samePoint(pointID: item.pointID, pointName: item.name, record: r)
-                            && (r.peakNumeric == nil || r.violatedUpper == isUpper)
-                            && now.timeIntervalSince(r.startedAt) >= -300
-                    }) {
-                        var existing = records[openIdx]
-                        let prev = existing
-                        let shouldUpdatePeak: Bool = {
-                            guard let prevPeak = existing.peakNumeric else { return true }
-                            return isUpper ? (numeric > prevPeak) : (numeric < prevPeak)
-                        }()
-                        let heartbeatDue = now.timeIntervalSince(existing.endedAt) >= 300
-                        if existing.pointID.isEmpty && !item.pointID.isEmpty {
-                            existing.pointID = item.pointID
-                            urgentPersist = true
-                        }
-                        if existing.plantName.isEmpty && !safePlantName.isEmpty {
-                            existing.plantName = safePlantName
-                        }
-                        if shouldUpdatePeak {
-                            existing.peakNumeric = numeric
-                            existing.violatedUpper = isUpper
-                            existing.observedValue = (isUpper ? "峰值 " : "谷值 ") + resolveFormatted()
-                            existing.endedAt = max(existing.endedAt, now)
-                            existing.durationMinutes = max(existing.durationMinutes, max(0, Int((existing.endedAt.timeIntervalSince(existing.startedAt) / 60.0).rounded())))
-                            existing.sampleCount += 1
-                            urgentPersist = true
-                        } else if heartbeatDue {
-                            existing.endedAt = max(existing.endedAt, now)
-                            existing.durationMinutes = max(existing.durationMinutes, max(0, Int((existing.endedAt.timeIntervalSince(existing.startedAt) / 60.0).rounded())))
-                            existing.sampleCount += 1
-                        }
-                        if existing != prev {
-                            records[openIdx] = existing
-                            changed = true
-                        }
-                    } else {
-                        let polarity = isUpper ? "hi" : "lo"
-                        let dedup = "exceed|\(plantID)|\(ptKey)|\(polarity)|\(DataAnomalyDetector.minuteBucket(now))"
-                        let rec = DataAnomalyRecord(
-                            id: UUID().uuidString,
-                            dedupKey: dedup,
-                            kind: .exceedance,
-                            source: .passiveLive,
-                            status: .pending,
-                            plantID: plantID,
-                            plantName: safePlantName,
-                            pointID: item.pointID,
-                            pointName: item.name,
-                            unitText: resolveUnit(),
-                            startedAt: now,
-                            endedAt: now,
-                            recoveredAt: nil,
-                            recoveredValue: "",
-                            peakNumeric: numeric,
-                            violatedUpper: isUpper,
-                            detectedAt: now,
-                            durationMinutes: 0,
-                            sampleCount: 1,
-                            observedValue: (isUpper ? "峰值 " : "谷值 ") + resolveFormatted(),
-                            thresholdText: standard.badgeText,
-                            reason: "",
-                            operatorName: operatorName
-                        )
-                        let res = upsertReturningRecord(rec, persistImmediately: false)
-                        if res.outcome != .unchanged {
-                            changed = true
-                            urgentPersist = true
-                            if res.reordered {
-                                needsSort = true
-                                openExceedIndices = records.indices.filter {
-                                    let r = records[$0]
-                                    return r.kind == .exceedance && r.source != .manual && r.recoveredAt == nil
-                                        && r.plantID == plantID
-                                }
-                                openFlatlineIndices = records.indices.filter {
-                                    let r = records[$0]
-                                    return r.kind == .flatline && r.source != .manual && r.recoveredAt == nil
-                                        && r.plantID == plantID
+                    if !isPHPoint {
+                        let isUpper = (standard.upper != nil && numeric > (standard.upper ?? .infinity))
+                        if let openIdx = openExceedIndices.first(where: { idx in
+                            let r = records[idx]
+                            return r.recoveredAt == nil
+                                && samePoint(pointID: item.pointID, pointName: item.name, record: r)
+                                && (r.peakNumeric == nil || r.violatedUpper == isUpper)
+                                && now.timeIntervalSince(r.startedAt) >= -300
+                        }) {
+                            var existing = records[openIdx]
+                            let prev = existing
+                            let shouldUpdatePeak: Bool = {
+                                guard let prevPeak = existing.peakNumeric else { return true }
+                                return isUpper ? (numeric > prevPeak) : (numeric < prevPeak)
+                            }()
+                            let heartbeatDue = now.timeIntervalSince(existing.endedAt) >= 300
+                            if existing.pointID.isEmpty && !item.pointID.isEmpty {
+                                existing.pointID = item.pointID
+                                urgentPersist = true
+                            }
+                            if existing.plantName.isEmpty && !safePlantName.isEmpty {
+                                existing.plantName = safePlantName
+                            }
+                            if shouldUpdatePeak {
+                                existing.peakNumeric = numeric
+                                existing.violatedUpper = isUpper
+                                existing.observedValue = (isUpper ? "峰值 " : "谷值 ") + resolveFormatted()
+                                existing.endedAt = max(existing.endedAt, now)
+                                existing.durationMinutes = max(existing.durationMinutes, max(0, Int((existing.endedAt.timeIntervalSince(existing.startedAt) / 60.0).rounded())))
+                                existing.sampleCount += 1
+                                urgentPersist = true
+                            } else if heartbeatDue {
+                                existing.endedAt = max(existing.endedAt, now)
+                                existing.durationMinutes = max(existing.durationMinutes, max(0, Int((existing.endedAt.timeIntervalSince(existing.startedAt) / 60.0).rounded())))
+                                existing.sampleCount += 1
+                            }
+                            if existing != prev {
+                                records[openIdx] = existing
+                                changed = true
+                            }
+                        } else {
+                            let polarity = isUpper ? "hi" : "lo"
+                            let dedup = "exceed|\(plantID)|\(ptKey)|\(polarity)|\(DataAnomalyDetector.minuteBucket(now))"
+                            let rec = DataAnomalyRecord(
+                                id: UUID().uuidString,
+                                dedupKey: dedup,
+                                kind: .exceedance,
+                                source: .passiveLive,
+                                status: .pending,
+                                plantID: plantID,
+                                plantName: safePlantName,
+                                pointID: item.pointID,
+                                pointName: item.name,
+                                unitText: resolveUnit(),
+                                startedAt: now,
+                                endedAt: now,
+                                recoveredAt: nil,
+                                recoveredValue: "",
+                                peakNumeric: numeric,
+                                violatedUpper: isUpper,
+                                detectedAt: now,
+                                durationMinutes: 0,
+                                sampleCount: 1,
+                                observedValue: (isUpper ? "峰值 " : "谷值 ") + resolveFormatted(),
+                                thresholdText: standard.badgeText,
+                                reason: "",
+                                operatorName: operatorName
+                            )
+                            let res = upsertReturningRecord(rec, persistImmediately: false)
+                            if res.outcome != .unchanged {
+                                changed = true
+                                urgentPersist = true
+                                if res.reordered {
+                                    needsSort = true
+                                    openExceedIndices = records.indices.filter {
+                                        let r = records[$0]
+                                        return r.kind == .exceedance && r.source != .manual && r.recoveredAt == nil
+                                            && r.plantID == plantID
+                                    }
+                                    openFlatlineIndices = records.indices.filter {
+                                        let r = records[$0]
+                                        return r.kind == .flatline && r.source != .manual && r.recoveredAt == nil
+                                            && r.plantID == plantID
+                                    }
                                 }
                             }
-                        }
-                        if res.record.isEffectiveReport && !res.record.isRecovered {
-                            newlyTriggeredOngoing.append(res.record)
+                            if res.record.isEffectiveReport && !res.record.isRecovered {
+                                newlyTriggeredOngoing.append(res.record)
+                            }
                         }
                     }
                 } else {
@@ -2589,9 +3223,9 @@ final class DataAnomalyStore: ObservableObject {
                 }
             }
 
-            // B2. 连续监测同值锚点（35 分钟内连续读到同一数值且持续达到 flatlineHours -> 立即记录并报警；进水仅统计 COD 与氨氮）
+            // B2. 连续监测同值锚点（35 分钟内连续读到同一数值且持续达到 flatlineHours -> 立即记录并报警；进水仅统计 COD 与氨氮；出水 pH 不查同值）
             let isExcludedInflow = DataAnomalyDetector.isInflowPoint(item.name) && !DataAnomalyDetector.isInflowOutflowMonitoredPoint(item.name, unitText: unitForFlowCheck)
-            if !isExcludedInflow && (!onlyInOut || DataAnomalyDetector.isInflowOutflowMonitoredPoint(item.name, unitText: unitForFlowCheck)) {
+            if !isPHPoint && !isExcludedInflow && (!onlyInOut || DataAnomalyDetector.isInflowOutflowMonitoredPoint(item.name, unitText: unitForFlowCheck)) {
                 let anchorKey = "\(plantID)|\(ptKey)"
                 let ignoreZero = skipZeroFlow && DataAnomalyDetector.isFlowPoint(item.name) && abs(numeric) <= 1e-4
                 if ignoreZero {
@@ -2788,8 +3422,8 @@ final class DataAnomalyStore: ObservableObject {
         if scanState.scanProgressFraction != 0 { scanState.scanProgressFraction = 0 }
     }
 
-    /// 扫描指定厂区进出水历史数据（同值卡死 + 一级A/警戒线/瞬时流量上限超标 + 精确恢复时刻）
-    /// 支持通过 `customWindow` 扫描任意区间（如本月异常/整月历史月报）。
+    /// 扫描指定厂区/板块进出水历史数据（同值卡死 + 一级A/警戒线/瞬时流量上限超标 + 出水 pH 自然小时均值核验 + 精确恢复时刻）
+    /// 支持通过 `customWindow` 扫描任意区间（如本月异常/整月历史月报），支持通过 `targetPlantIDs` 定向扫描单个板块。
     func scanPlant(
         plantID: String,
         plantName: String,
@@ -2798,6 +3432,7 @@ final class DataAnomalyStore: ObservableObject {
         isAggregate: Bool,
         lookbackHours: Double = 24,
         customWindow: DateInterval? = nil,
+        targetPlantIDs: Set<String>? = nil,
         silentBackground: Bool = false
     ) async -> ScanOutcome {
         if scanInFlight {
@@ -2808,7 +3443,7 @@ final class DataAnomalyStore: ObservableObject {
                 return ScanOutcome(scannedPoints: 0, insertedCount: 0, updatedCount: 0, alarmImportedCount: 0, errorMessage: nil, isCancelled: true)
             }
         }
-        guard !plantID.isEmpty else {
+        guard !plantID.isEmpty || (targetPlantIDs?.isEmpty == false) else {
             return ScanOutcome(scannedPoints: 0, insertedCount: 0, updatedCount: 0, alarmImportedCount: 0, errorMessage: "请先选择具体厂区")
         }
 
@@ -2858,6 +3493,15 @@ final class DataAnomalyStore: ObservableObject {
             // 1. 拉取厂区实际进出水实时测点清单（严格按当前账号授权厂区过滤，绝不越权扫描他厂）
             let allowedPlants = authorizedPlantIDs
             let plantsToScan: [(id: String, name: String)] = {
+                if let targetPlantIDs, !targetPlantIDs.isEmpty {
+                    let leaf = orgUnits.filter(\.isPlant).map { ($0.id, $0.name) }
+                    var seen = Set<String>()
+                    var out: [(id: String, name: String)] = []
+                    for item in leaf where targetPlantIDs.contains(item.0) && (allowedPlants == nil || allowedPlants?.contains(item.0) == true) {
+                        if seen.insert(item.0).inserted { out.append(item) }
+                    }
+                    if !out.isEmpty { return out }
+                }
                 if !isAggregate {
                     if let allowedPlants, !allowedPlants.contains(plantID) { return [] }
                     return [(plantID, safePlantName)]
@@ -2967,10 +3611,14 @@ final class DataAnomalyStore: ObservableObject {
                                 if shouldPace {
                                     try await Task.sleep(nanoseconds: 250_000_000)
                                 }
+                                // 出水 pH 起始多拉 1 小时历史数据，确保窗口首小时也能精准计算自然整点小时均值
+                                let fetchWindow: DateInterval = SCADALimitPresets.isPHName(pt.name)
+                                    ? DateInterval(start: window.start.addingTimeInterval(-3600), end: window.end)
+                                    : window
                                 let list = try await PointHistoryScreen.fetchSeries(
                                     pointID: pt.id,
                                     bizIDs: bizIDs,
-                                    window: window,
+                                    window: fetchWindow,
                                     background: silentBackground
                                 )
                                 let detected = DataAnomalyDetector.analyzeSeries(
@@ -3090,9 +3738,262 @@ final class DataAnomalyStore: ObservableObject {
         }
     }
 
+    /// 逐月回溯全年（1月–当月或12月）进出水历史曲线：
+    /// - 一次拉取所有目标厂区测点清单，倒序从最近月份逐月回溯至 1 月；
+    /// - 每月窗口前后各留 6 小时重叠缓冲，确保跨月连续同值与跨整点 pH 小时均值完整无遗漏；
+    /// - 每扫完一个月立即落盘保存，支持随时点击「停止」而不丢失已扫描月份成果。
+    func scanPlantYear(
+        year: Int,
+        plantID: String,
+        plantName: String,
+        operatorName: String,
+        orgUnits: [OrgUnit],
+        isAggregate: Bool,
+        targetPlantIDs: Set<String>? = nil
+    ) async -> ScanOutcome {
+        if scanInFlight {
+            if !scanState.isScanning {
+                cancelScan()
+            } else {
+                return ScanOutcome(scannedPoints: 0, insertedCount: 0, updatedCount: 0, alarmImportedCount: 0, errorMessage: nil, isCancelled: true)
+            }
+        }
+        guard !plantID.isEmpty || (targetPlantIDs?.isEmpty == false) else {
+            return ScanOutcome(scannedPoints: 0, insertedCount: 0, updatedCount: 0, alarmImportedCount: 0, errorMessage: "请先选择具体厂区")
+        }
+
+        let token = UUID()
+        activeScanToken = token
+        scanInFlight = true
+        scanState.isScanning = true
+        scanState.scanProgressText = "正在读取 \(String(year)) 年全年巡检测点…"
+        scanState.scanProgressFraction = 0.04
+
+        let safePlantName = plantName == "正在加载…" ? "" : plantName
+        let scanEpoch = sessionEpoch
+
+        let task = Task<ScanOutcome, Never> { @MainActor in
+            defer {
+                if activeScanToken == token {
+                    scanInFlight = false
+                    if scanState.isScanning { scanState.isScanning = false }
+                    if !scanState.scanProgressText.isEmpty { scanState.scanProgressText = "" }
+                    if scanState.scanProgressFraction != 0 { scanState.scanProgressFraction = 0 }
+                    activeScanTask = nil
+                }
+            }
+
+            let now = Date()
+            let cal = DataAnomalyRecord.shanghaiCalendar
+            let curYear = cal.component(.year, from: now)
+            let curMonth = cal.component(.month, from: now)
+            let maxMonth = year < curYear ? 12 : max(1, min(12, curMonth))
+            let monthsToScan = Array((1...maxMonth).reversed())
+
+            let flatlineHours = Double(max(1, config.flatlineHours))
+            let onlyInOut = config.inflowOutflowOnly
+            let skipZeroFlow = config.ignoreZeroFlowFlatline
+            let allowedPlants = authorizedPlantIDs
+
+            let plantsToScan: [(id: String, name: String)] = {
+                if let targetPlantIDs, !targetPlantIDs.isEmpty {
+                    let leaf = orgUnits.filter(\.isPlant).map { ($0.id, $0.name) }
+                    var seen = Set<String>()
+                    var out: [(id: String, name: String)] = []
+                    for item in leaf where targetPlantIDs.contains(item.0) && (allowedPlants == nil || allowedPlants?.contains(item.0) == true) {
+                        if seen.insert(item.0).inserted { out.append(item) }
+                    }
+                    if !out.isEmpty { return out }
+                }
+                if !isAggregate {
+                    if let allowedPlants, !allowedPlants.contains(plantID) { return [] }
+                    return [(plantID, safePlantName)]
+                }
+                let leaf = orgUnits.filter(\.isPlant).map { ($0.id, $0.name) }
+                let filtered = leaf.filter { allowedPlants == nil || allowedPlants?.contains($0.0) == true }
+                if !filtered.isEmpty { return filtered }
+                if !plantID.isEmpty, allowedPlants == nil || allowedPlants?.contains(plantID) == true {
+                    return [(plantID, safePlantName)]
+                }
+                return []
+            }()
+
+            if plantsToScan.isEmpty {
+                return ScanOutcome(scannedPoints: 0, insertedCount: 0, updatedCount: 0, alarmImportedCount: 0, errorMessage: "未找到可扫描的授权厂区")
+            }
+
+            var targetPoints: [(plantID: String, plantName: String, id: String, name: String, unit: String, customLimit: SCADALimitRange?)] = []
+            var firstError: String?
+            for (pIdx, plant) in plantsToScan.enumerated() {
+                if Task.isCancelled || activeScanToken != token { break }
+                if plantsToScan.count > 1 {
+                    scanState.scanProgressText = "正在读取测点（\(pIdx + 1)/\(plantsToScan.count)）· \(plant.name)"
+                }
+                do {
+                    let grouped = try await HomePlantReadings.fetchOrCached(unit: plant.id, maxAge: 180, background: false)
+                    var candidates: [HomePlantReadings.Reading] = grouped[.quality] ?? []
+                    candidates.append(contentsOf: grouped[.flow] ?? [])
+                    candidates.append(contentsOf: grouped[.instrument] ?? [])
+                    var seenIDs = Set<String>()
+                    for row in candidates where !row.digital && !row.pointId.isEmpty {
+                        guard seenIDs.insert(row.pointId).inserted else { continue }
+                        if DataAnomalyDetector.isCumulativeFlowName(row.name) { continue }
+                        let unitStr = PlantReadingValue.splitNumberAndUnit(PlantReadingValue.displayValue(row.value)).unit
+                        if DataAnomalyDetector.isFlowPoint(row.name) && DataAnomalyDetector.isCumulativeVolumeUnit(unitStr) { continue }
+                        if onlyInOut && !DataAnomalyDetector.isInflowOutflowMonitoredPoint(row.name, unitText: unitStr) { continue }
+                        if DataAnomalyDetector.isInflowPoint(row.name) && !DataAnomalyDetector.isInflowOutflowMonitoredPoint(row.name, unitText: unitStr) { continue }
+                        let custom = limitStore.limit(forPointID: row.pointId, name: row.name)
+                        targetPoints.append((plant.id, plant.name, row.pointId, row.name, unitStr, custom))
+                    }
+                } catch {
+                    if !(error is CancellationError) && firstError == nil {
+                        firstError = error.localizedDescription
+                    }
+                }
+            }
+
+            if Task.isCancelled || activeScanToken != token {
+                return ScanOutcome(scannedPoints: 0, insertedCount: 0, updatedCount: 0, alarmImportedCount: 0, errorMessage: nil, isCancelled: true)
+            }
+            guard !targetPoints.isEmpty else {
+                return ScanOutcome(scannedPoints: 0, insertedCount: 0, updatedCount: 0, alarmImportedCount: 0, errorMessage: firstError ?? "未发现可扫描的进出水测点")
+            }
+
+            let defaultBizID = Net.shared.bizid
+            let totalJobs = max(1, monthsToScan.count * targetPoints.count)
+            var completedJobs = 0
+            var totalInserted = 0
+            var totalUpdated = 0
+            var totalScannedPoints = 0
+            let yearPrefix = "\(year)-"
+
+            for (mIdx, monthNum) in monthsToScan.enumerated() {
+                if Task.isCancelled || activeScanToken != token || sessionEpoch != scanEpoch { break }
+                let mk = String(format: "%04d-%02d", year, monthNum)
+                let baseWin = DataAnomalyScanRange.monthWindow(forMonthKey: mk, now: now)
+                // 前后各留 6 小时缓冲，确保跨月连续同值与跨整点 pH 小时均值核算精准
+                let paddedStart = baseWin.start.addingTimeInterval(-6 * 3600)
+                let paddedEnd = min(now, baseWin.end.addingTimeInterval(6 * 3600))
+                let monthWindow = DateInterval(start: paddedStart, end: max(paddedStart.addingTimeInterval(3600), paddedEnd))
+
+                var monthInserted = 0
+                var monthUpdated = 0
+                let concurrency = min(2, targetPoints.count)
+                var nextIdx = 0
+
+                await withTaskGroup(of: (String, Result<[DataAnomalyRecord], Error>).self) { group in
+                    @MainActor func enqueueNext() {
+                        guard !Task.isCancelled, activeScanToken == token, nextIdx < targetPoints.count else { return }
+                        let pt = targetPoints[nextIdx]
+                        nextIdx += 1
+                        let bizIDs: [String] = (pt.plantID == defaultBizID || defaultBizID.isEmpty)
+                            ? [pt.plantID]
+                            : [pt.plantID, defaultBizID]
+                        let plantFlowUpper = config.effectiveOutflowFlowUpperLimit(forPlantID: pt.plantID)
+                        group.addTask(priority: .userInitiated) {
+                            do {
+                                let list = try await PointHistoryScreen.fetchSeries(
+                                    pointID: pt.id,
+                                    bizIDs: bizIDs,
+                                    window: monthWindow,
+                                    background: false
+                                )
+                                let detected = DataAnomalyDetector.analyzeSeries(
+                                    samples: list,
+                                    pointID: pt.id,
+                                    pointName: pt.name,
+                                    unitText: pt.unit,
+                                    plantID: pt.plantID,
+                                    plantName: pt.plantName,
+                                    customLimit: pt.customLimit,
+                                    flatlineHours: flatlineHours,
+                                    source: .autoScan,
+                                    operatorName: operatorName,
+                                    now: now,
+                                    ignoreZeroFlowFlatline: skipZeroFlow,
+                                    outflowFlowUpperLimit: plantFlowUpper
+                                )
+                                return (pt.name, .success(detected))
+                            } catch {
+                                return (pt.name, .failure(error))
+                            }
+                        }
+                    }
+
+                    for _ in 0..<concurrency { enqueueNext() }
+
+                    for await (ptName, res) in group {
+                        if Task.isCancelled || activeScanToken != token || sessionEpoch != scanEpoch {
+                            group.cancelAll()
+                            break
+                        }
+                        completedJobs += 1
+                        scanState.scanProgressFraction = min(0.98, 0.05 + 0.93 * (Double(completedJobs) / Double(totalJobs)))
+                        scanState.scanProgressText = "正在扫描 \(String(year))年\(monthNum)月（\(mIdx + 1)/\(monthsToScan.count)月）· \(ptName)"
+
+                        switch res {
+                        case .success(let detected):
+                            totalScannedPoints += 1
+                            for rec in detected.reversed() where rec.monthKey.hasPrefix(yearPrefix) {
+                                let up = upsertReturningRecord(rec, persistImmediately: false)
+                                switch up.outcome {
+                                case .inserted: monthInserted += 1
+                                case .updated: monthUpdated += 1
+                                case .unchanged: break
+                                }
+                            }
+                        case .failure(let err):
+                            if firstError == nil && !(err is CancellationError) {
+                                firstError = err.localizedDescription
+                            }
+                        }
+                        enqueueNext()
+                    }
+                }
+
+                totalInserted += monthInserted
+                totalUpdated += monthUpdated
+                if (monthInserted > 0 || monthUpdated > 0) && sessionEpoch == scanEpoch {
+                    persistRecords()
+                }
+            }
+
+            if !Task.isCancelled && activeScanToken == token && sessionEpoch == scanEpoch {
+                syncLiveActivity(activePlantID: nil)
+                let finishedAt = Date()
+                scanState.lastScanAt = finishedAt
+                for plant in plantsToScan {
+                    lastAutoScanByPlant[plant.id] = finishedAt
+                }
+                persistConfig()
+            }
+
+            let wasStopped = Task.isCancelled || activeScanToken != token
+            return ScanOutcome(
+                scannedPoints: totalScannedPoints,
+                insertedCount: totalInserted,
+                updatedCount: totalUpdated,
+                alarmImportedCount: 0,
+                errorMessage: totalScannedPoints == 0 ? firstError : nil,
+                isCancelled: wasStopped
+            )
+        }
+
+        activeScanTask = task
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
     /// 格式化发给领导的精简汇报清单（逐条「12月12日19时出水总磷超标，21时恢复正常」，按时间正序）
     func formatLeaderBriefListText(monthKey: String, plantID: String?, plantLabel: String) -> String {
-        let items = records(forMonth: monthKey, plantID: plantID)
+        formatLeaderBriefListText(monthKey: monthKey, plantIDs: plantID.map { [$0] }, plantLabel: plantLabel)
+    }
+
+    func formatLeaderBriefListText(monthKey: String, plantIDs: Set<String>?, plantLabel: String) -> String {
+        let items = records(forMonth: monthKey, plantIDs: plantIDs)
             .filter(\.isEffectiveReport)
             .sorted { $0.startedAt < $1.startedAt }
         if items.isEmpty {
@@ -3100,7 +4001,7 @@ final class DataAnomalyStore: ObservableObject {
             return "\(DataAnomalyRecord.monthTitle(for: monthKey))\(plantPart) 无数据超标或同值异常"
         }
         let distinctPlants = Set(items.compactMap { $0.plantName.isEmpty ? nil : $0.plantName })
-        let showPlantPrefix = (plantID == nil && distinctPlants.count > 1)
+        let showPlantPrefix = ((plantIDs == nil || (plantIDs?.count ?? 0) > 1) && distinctPlants.count > 1)
         if items.count == 1, let only = items.first {
             let prefix = (showPlantPrefix && !only.plantName.isEmpty) ? "[\(only.plantName)] " : ""
             return "\(prefix)\(only.leaderBriefText)"
@@ -3113,22 +4014,28 @@ final class DataAnomalyStore: ObservableObject {
 
     /// 格式化单月异常报告纯文字汇总（含异常时间、恢复时间与恢复值，可直接复制发微信群/留档）
     func formatMonthlyReportText(monthKey: String, plantID: String?, plantLabel: String) -> String {
-        let summary = monthlySummary(monthKey: monthKey, plantID: plantID)
-        let items = records(forMonth: monthKey, plantID: plantID).filter(\.isEffectiveReport)
+        formatMonthlyReportText(monthKey: monthKey, plantIDs: plantID.map { [$0] }, plantLabel: plantLabel)
+    }
+
+    func formatMonthlyReportText(monthKey: String, plantIDs: Set<String>?, plantLabel: String) -> String {
+        let summary = monthlySummary(monthKey: monthKey, plantIDs: plantIDs)
+        let items = records(forMonth: monthKey, plantIDs: plantIDs).filter(\.isEffectiveReport)
         let title = DataAnomalyRecord.monthTitle(for: monthKey)
+        let showPlantPrefix = (plantIDs == nil || (plantIDs?.count ?? 0) > 1)
         var lines: [String] = []
         lines.append("【\(title) \(plantLabel) 数据异常统计报告】")
         lines.append("有效异常报告总计：\(summary.effectiveTotal) 份（数据同值 \(summary.flatlineCount) 份｜数据超标 \(summary.exceedanceCount) 份\(summary.manualCount > 0 ? "｜手工补录 \(summary.manualCount) 份" : "")）")
         let ongoingPart = summary.ongoingCount > 0 ? "｜未恢复 \(summary.ongoingCount) 份" : ""
-        lines.append("处理进度：已确认 \(summary.confirmedCount) 份｜待核实 \(summary.pendingCount) 份\(ongoingPart)\(summary.falsePositiveCount > 0 ? "（另已排除误报 \(summary.falsePositiveCount) 份）" : "")")
+        let phPart = summary.phExemptCount > 0 ? "｜pH均值达标免报 \(summary.phExemptCount) 条" : ""
+        lines.append("处理进度：已确认 \(summary.confirmedCount) 份｜待核实 \(summary.pendingCount) 份\(ongoingPart)\(phPart)\(summary.falsePositiveCount > 0 ? "（另已排除误报 \(summary.falsePositiveCount) 份）" : "")")
         if !summary.topPoints.isEmpty {
-            let topLine = summary.topPoints.prefix(3).map { "\($0.name)（\($0.count)次）" }.joined(separator: "、")
+            let topLine = summary.topPoints.prefix(4).map { "\($0.name)（\($0.count)次）" }.joined(separator: "、")
             lines.append("高频异常测点：\(topLine)")
         }
         if !items.isEmpty {
             lines.append("—— 异常与恢复明细（共 \(items.count) 份）——")
             for (idx, r) in items.enumerated() {
-                let plantPrefix = plantID == nil && !r.plantName.isEmpty ? "[\(r.plantName)] " : ""
+                let plantPrefix = showPlantPrefix && !r.plantName.isEmpty ? "[\(r.plantName)] " : ""
                 lines.append("\(idx + 1). \(plantPrefix)\(r.leaderDetailText)")
             }
         }
@@ -3137,7 +4044,11 @@ final class DataAnomalyStore: ObservableObject {
 
     /// 格式化年度异常报告精简汇报清单（供领导/本厂一键发微信）
     func formatYearlyLeaderBriefText(year: Int, plantID: String?, plantLabel: String) -> String {
-        let items = records(forYear: year, plantID: plantID)
+        formatYearlyLeaderBriefText(year: year, plantIDs: plantID.map { [$0] }, plantLabel: plantLabel)
+    }
+
+    func formatYearlyLeaderBriefText(year: Int, plantIDs: Set<String>?, plantLabel: String) -> String {
+        let items = records(forYear: year, plantIDs: plantIDs)
             .filter(\.isEffectiveReport)
             .sorted { $0.startedAt < $1.startedAt }
         if items.isEmpty {
@@ -3145,7 +4056,7 @@ final class DataAnomalyStore: ObservableObject {
             return "\(year)年\(plantPart) 无数据超标或同值异常"
         }
         let distinctPlants = Set(items.compactMap { $0.plantName.isEmpty ? nil : $0.plantName })
-        let showPlantPrefix = (plantID == nil && distinctPlants.count > 1)
+        let showPlantPrefix = ((plantIDs == nil || (plantIDs?.count ?? 0) > 1) && distinctPlants.count > 1)
         return items.enumerated().map { idx, r in
             let prefix = (showPlantPrefix && !r.plantName.isEmpty) ? "[\(r.plantName)] " : ""
             return "\(idx + 1). \(prefix)\(r.leaderBriefText)"
@@ -3154,16 +4065,22 @@ final class DataAnomalyStore: ObservableObject {
 
     /// 格式化年度异常报告纯文字汇总（领导权限自动带各厂排名与各月榜首厂区）
     func formatYearlyReportText(year: Int, plantID: String?, plantLabel: String, includePlantRanking: Bool) -> String {
-        let summary = yearlySummary(year: year, plantID: plantID)
-        let items = records(forYear: year, plantID: plantID)
+        formatYearlyReportText(year: year, plantIDs: plantID.map { [$0] }, plantLabel: plantLabel, includePlantRanking: includePlantRanking)
+    }
+
+    func formatYearlyReportText(year: Int, plantIDs: Set<String>?, plantLabel: String, includePlantRanking: Bool) -> String {
+        let summary = yearlySummary(year: year, plantIDs: plantIDs)
+        let items = records(forYear: year, plantIDs: plantIDs)
             .filter(\.isEffectiveReport)
             .sorted { $0.startedAt < $1.startedAt }
+        let isMultiPlantScope = (plantIDs == nil || (plantIDs?.count ?? 0) > 1)
         var lines: [String] = []
         lines.append("【\(year)年 \(plantLabel) 数据异常年度统计报告】")
         lines.append("全年有效报告总计：\(summary.effectiveTotal) 份（数据超标 \(summary.exceedanceCount) 份｜数据同值 \(summary.flatlineCount) 份\(summary.manualCount > 0 ? "｜手工补录 \(summary.manualCount) 份" : "")）")
         let ongoingPart = summary.ongoingCount > 0 ? "｜未恢复 \(summary.ongoingCount) 份" : ""
-        lines.append("处理进度：已确认 \(summary.confirmedCount) 份｜待核实 \(summary.pendingCount) 份\(ongoingPart)\(summary.falsePositiveCount > 0 ? "（另已排除误报 \(summary.falsePositiveCount) 份）" : "")")
-        if includePlantRanking && plantID == nil && !summary.plantRanking.isEmpty {
+        let phPart = summary.phExemptCount > 0 ? "｜pH均值达标免报 \(summary.phExemptCount) 条" : ""
+        lines.append("处理进度：已确认 \(summary.confirmedCount) 份｜待核实 \(summary.pendingCount) 份\(ongoingPart)\(phPart)\(summary.falsePositiveCount > 0 ? "（另已排除误报 \(summary.falsePositiveCount) 份）" : "")")
+        if includePlantRanking && isMultiPlantScope && !summary.plantRanking.isEmpty {
             lines.append("—— \(year)年各厂异常排名 ——")
             for (idx, p) in summary.plantRanking.enumerated() {
                 lines.append("第\(idx + 1)名 \(p.plantName)：\(p.total) 份（超标 \(p.exceedanceCount)｜同值 \(p.flatlineCount)）")
@@ -3173,7 +4090,7 @@ final class DataAnomalyStore: ObservableObject {
         if !activeMonths.isEmpty {
             lines.append("—— 各月统计 ——")
             for m in activeMonths {
-                if includePlantRanking && plantID == nil, let topName = m.topPlantName, m.topPlantCount > 0 {
+                if includePlantRanking && isMultiPlantScope, let topName = m.topPlantName, m.topPlantCount > 0 {
                     lines.append("\(m.month)月：共 \(m.total) 份（最多：\(topName) \(m.topPlantCount) 份）")
                 } else {
                     lines.append("\(m.month)月：\(m.total) 份（超标 \(m.exceedanceCount)｜同值 \(m.flatlineCount)）")
@@ -3181,15 +4098,48 @@ final class DataAnomalyStore: ObservableObject {
             }
         }
         if !summary.topPoints.isEmpty {
-            let topLine = summary.topPoints.prefix(3).map { "\($0.name)（\($0.count)次）" }.joined(separator: "、")
+            let topLine = summary.topPoints.prefix(4).map { "\($0.name)（\($0.count)次）" }.joined(separator: "、")
             lines.append("全年高频异常测点：\(topLine)")
         }
         if !items.isEmpty {
             lines.append("—— 全年明细（共 \(items.count) 份）——")
             for (idx, r) in items.enumerated() {
-                let plantPrefix = plantID == nil && !r.plantName.isEmpty ? "[\(r.plantName)] " : ""
+                let plantPrefix = isMultiPlantScope && !r.plantName.isEmpty ? "[\(r.plantName)] " : ""
                 lines.append("\(idx + 1). \(plantPrefix)\(r.leaderDetailText)")
             }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// 格式化排名统计分析报告（支持全厂与分板块导出发微信群）
+    func formatRankingReportText(periodTitle: String, scopeLabel: String, analytics: RankingAnalytics) -> String {
+        var lines: [String] = []
+        lines.append("【\(periodTitle) \(scopeLabel) 异常排名统计】")
+        lines.append("有效异常总计：\(analytics.effectiveTotal) 份（超标 \(analytics.exceedanceCount) 份｜同值 \(analytics.flatlineCount) 份\(analytics.ongoingCount > 0 ? "｜未恢复 \(analytics.ongoingCount) 份" : "")）")
+        lines.append("涉异常厂区：\(analytics.affectedPlantCount)/\(analytics.totalPlantsInScope) 座（零异常达标 \(analytics.zeroAnomalyPlants.count) 座）")
+        if !analytics.sectorBreakdown.isEmpty {
+            lines.append("—— 各板块对比 ——")
+            for sec in analytics.sectorBreakdown {
+                let pct = Int((sec.shareRatio * 100).rounded())
+                let topPart = sec.topPlantName.isEmpty ? "" : "，最多：\(sec.topPlantName)(\(sec.topPlantCount)份)"
+                lines.append("\(sec.name)：\(sec.totalReports) 份（占\(pct)%｜超标\(sec.exceedanceCount)｜同值\(sec.flatlineCount)｜涉\(sec.affectedPlants)/\(sec.totalPlants)厂\(topPart)）")
+            }
+        }
+        if !analytics.metricBreakdown.isEmpty {
+            let topMetrics = analytics.metricBreakdown.prefix(5).map { "\($0.name)(\($0.total)份)" }.joined(separator: "、")
+            lines.append("高发异常指标：\(topMetrics)")
+        }
+        if !analytics.plantRanking.isEmpty {
+            lines.append("—— 各厂异常排行 ——")
+            for (idx, p) in analytics.plantRanking.enumerated() {
+                let secTag = p.sectorName.isEmpty ? "" : "[\(p.sectorName)]"
+                let cause = p.topPointName.isEmpty ? "" : "｜主因:\(p.topPointName)(\(p.topPointCount))"
+                lines.append("第\(idx + 1)名 \(secTag)\(p.plantName)：\(p.total) 份（超标\(p.exceedanceCount)｜同值\(p.flatlineCount)\(cause)）")
+            }
+        }
+        if !analytics.zeroAnomalyPlants.isEmpty {
+            let names = analytics.zeroAnomalyPlants.map(\.name).joined(separator: "、")
+            lines.append("零异常达标厂区（\(analytics.zeroAnomalyPlants.count)座）：\(names)")
         }
         return lines.joined(separator: "\n")
     }
@@ -3393,20 +4343,44 @@ struct DataAnomalyScreen: View {
     @ObservedObject private var store = DataAnomalyStore.shared
 
     @Namespace private var sheetTransitionNS
+    @Namespace private var periodTabNS
+    @Namespace private var rankingModeNS
     @State private var reportPeriod: ReportPeriod = .month
     @State private var selectedMonthKey: String = DataAnomalyRecord.monthKey(for: Date())
-    @State private var plantFilterID: String = "" // "" = 全部厂区
+    @State private var scopeSelection: ScopeSelection = .all
     @State private var filterTag: FilterTag = .all
+    @State private var pointNameFilter: String? = nil
     @State private var selectedScanRange: DataAnomalyScanRange = .hours72
+    @State private var rankingIsYearly: Bool = false
+    @State private var rankingSectorID: String? = nil // nil = 全部厂区
+    @State private var rankingSort: RankingSort = .total
     @State private var showAllRankedPlants: Bool = false
+    @State private var showZeroAnomalyPlants: Bool = false
+    @State private var showPHExemptSection: Bool = false
     @State private var activeSheet: ActiveSheet?
     @State private var pendingEditAction: (() -> Void)?
     @State private var pendingDelete: DataAnomalyRecord?
+    @State private var confirmLargeYearScan: Bool = false
     @State private var selectedPointHistory: HistoryTarget?
 
-    private enum ReportPeriod: String, CaseIterable, Identifiable {
-        case month = "月报"
+    private enum ReportPeriod: String, Identifiable {
+        case month = "本月报告"
         case year = "今年报告"
+        case ranking = "排名统计"
+        var id: String { rawValue }
+    }
+
+    private enum ScopeSelection: Equatable {
+        case all
+        case sector(String)
+        case plant(String)
+    }
+
+    private enum RankingSort: String, CaseIterable, Identifiable {
+        case total = "总份数"
+        case exceedance = "按超标"
+        case flatline = "按同值"
+        case ongoing = "未恢复"
         var id: String { rawValue }
     }
 
@@ -3420,6 +4394,7 @@ struct DataAnomalyScreen: View {
         case ongoing = "未恢复"
         case exceedance = "数据超标"
         case flatline = "数据同值"
+        case phExempt = "pH免报"
         case pending = "待核实"
         case excluded = "已排除"
         var id: String { rawValue }
@@ -3429,13 +4404,11 @@ struct DataAnomalyScreen: View {
         case addManual
         case settings
         case edit(DataAnomalyRecord)
-        case share(String)
         var id: String {
             switch self {
             case .addManual: return "add"
             case .settings: return "settings"
             case .edit(let r): return "edit-\(r.id)"
-            case .share: return "share"
             }
         }
     }
@@ -3454,6 +4427,30 @@ struct DataAnomalyScreen: View {
         app.isMultiPlantLeader || store.isMultiPlantLeader || plantFilterOptions.count > 1
     }
 
+    private var availablePeriods: [ReportPeriod] {
+        canViewMultiplePlants ? [.month, .year, .ranking] : [.month, .year]
+    }
+
+    private var activePeriod: ReportPeriod {
+        if reportPeriod == .ranking && !canViewMultiplePlants { return .month }
+        return reportPeriod
+    }
+
+    private var sectors: [OrgUnit.SectorGroup] {
+        guard canViewMultiplePlants else { return [] }
+        return OrgUnit.extractSectors(from: app.orgUnits, allowedPlantIDs: store.authorizedPlantIDs)
+    }
+
+    private var sectorShortByPlantID: [String: String] {
+        var map: [String: String] = [:]
+        for sec in sectors {
+            for pid in sec.plantIDs {
+                map[pid] = sec.shortName
+            }
+        }
+        return map
+    }
+
     private var singleAuthorizedPlantID: String? {
         if let firstPlant = app.plants.first(where: { !$0.id.isEmpty })?.id {
             return firstPlant
@@ -3467,25 +4464,91 @@ struct DataAnomalyScreen: View {
         return app.unit.isEmpty ? nil : app.unit
     }
 
-    private var effectivePlantFilter: String? {
+    /// 当前「本月报告 / 今年报告」生效的厂区集合（nil 表示全部授权厂区）
+    private var effectiveScopePlantIDs: Set<String>? {
+        if !canViewMultiplePlants {
+            return singleAuthorizedPlantID.map { [$0] }
+        }
+        switch scopeSelection {
+        case .all:
+            return nil
+        case .sector(let sid):
+            if let sec = sectors.first(where: { $0.id == sid }), !sec.plantIDs.isEmpty {
+                return sec.plantIDs
+            }
+            return nil
+        case .plant(let pid):
+            if !pid.isEmpty && plantFilterOptions.contains(where: { $0.id == pid }) {
+                return [pid]
+            }
+            return nil
+        }
+    }
+
+    private var singleSelectedPlantID: String? {
         if !canViewMultiplePlants {
             return singleAuthorizedPlantID
         }
-        if plantFilterID.isEmpty { return nil }
-        if plantFilterOptions.contains(where: { $0.id == plantFilterID }) {
-            return plantFilterID
+        if case .plant(let pid) = scopeSelection, !pid.isEmpty,
+           plantFilterOptions.contains(where: { $0.id == pid }) {
+            return pid
         }
         return nil
     }
 
-    private var activePlantFilterLabel: String {
-        if canViewMultiplePlants && effectivePlantFilter == nil { return "全部厂区" }
-        let targetID = effectivePlantFilter ?? singleAuthorizedPlantID ?? ""
-        if !targetID.isEmpty {
-            if let org = app.orgUnits.first(where: { $0.id == targetID }), !org.name.isEmpty { return org.name }
-            if let p = app.plants.first(where: { $0.id == targetID }), !p.name.isEmpty { return p.name }
-            if let saved = store.availablePlants.first(where: { $0.id == targetID }), !saved.name.isEmpty { return saved.name }
-            if app.unit == targetID && app.unitName != "正在加载…" && !app.unitName.isEmpty { return app.unitName }
+    private var activeSectorSelected: OrgUnit.SectorGroup? {
+        if case .sector(let sid) = scopeSelection {
+            return sectors.first(where: { $0.id == sid })
+        }
+        return nil
+    }
+
+    private var activeScopeLabel: String {
+        if !canViewMultiplePlants {
+            return plantDisplayName(for: singleAuthorizedPlantID ?? "")
+        }
+        switch scopeSelection {
+        case .all:
+            return "全部厂区"
+        case .sector(let sid):
+            if let sec = sectors.first(where: { $0.id == sid }) {
+                return sec.shortName.isEmpty ? sec.name : "\(sec.shortName)板块"
+            }
+            return "全部厂区"
+        case .plant(let pid):
+            if plantFilterOptions.contains(where: { $0.id == pid }) {
+                return plantDisplayName(for: pid)
+            }
+            return "全部厂区"
+        }
+    }
+
+    private var activeScopeFullName: String {
+        if !canViewMultiplePlants {
+            return plantDisplayName(for: singleAuthorizedPlantID ?? "")
+        }
+        switch scopeSelection {
+        case .all:
+            return plantFilterOptions.count > 1 ? "全部厂区（\(plantFilterOptions.count) 厂）" : "全部厂区"
+        case .sector(let sid):
+            if let sec = sectors.first(where: { $0.id == sid }) {
+                return "\(sec.name)（\(sec.plantIDs.count) 厂）"
+            }
+            return "全部厂区"
+        case .plant(let pid):
+            if plantFilterOptions.contains(where: { $0.id == pid }) {
+                return plantDisplayName(for: pid)
+            }
+            return "全部厂区"
+        }
+    }
+
+    private func plantDisplayName(for id: String) -> String {
+        if !id.isEmpty {
+            if let org = app.orgUnits.first(where: { $0.id == id }), !org.name.isEmpty { return org.name }
+            if let p = app.plants.first(where: { $0.id == id }), !p.name.isEmpty { return p.name }
+            if let saved = store.availablePlants.first(where: { $0.id == id }), !saved.name.isEmpty { return saved.name }
+            if app.unit == id && app.unitName != "正在加载…" && !app.unitName.isEmpty { return app.unitName }
         }
         return "本厂"
     }
@@ -3495,30 +4558,47 @@ struct DataAnomalyScreen: View {
     }
 
     private var periodRecords: [DataAnomalyRecord] {
-        switch reportPeriod {
+        switch activePeriod {
         case .month:
-            return store.records(forMonth: selectedMonthKey, plantID: effectivePlantFilter)
+            return store.records(forMonth: selectedMonthKey, plantIDs: effectiveScopePlantIDs)
         case .year:
-            return store.records(forYear: selectedYear, plantID: effectivePlantFilter)
+            return store.records(forYear: selectedYear, plantIDs: effectiveScopePlantIDs)
+        case .ranking:
+            return []
         }
     }
 
+    private func matchesPointFilter(_ record: DataAnomalyRecord) -> Bool {
+        guard let target = pointNameFilter, !target.isEmpty else { return true }
+        let label = record.pointName.isEmpty ? "未命名测点" : record.pointName
+        if label == target { return true }
+        return DataAnomalyDetector.normalizedPointName(label) == DataAnomalyDetector.normalizedPointName(target)
+    }
+
+    private var phExemptRecords: [DataAnomalyRecord] {
+        periodRecords.filter { $0.isPHHourlyExempt && matchesPointFilter($0) }
+    }
+
     private var visibleRecords: [DataAnomalyRecord] {
-        let base = periodRecords
+        let base: [DataAnomalyRecord]
         switch filterTag {
         case .all:
-            return base.filter(\.isEffectiveReport)
+            base = periodRecords.filter(\.isEffectiveReport)
         case .ongoing:
-            return store.allOngoingRecords(plantID: effectivePlantFilter)
+            base = store.allOngoingRecords(plantIDs: effectiveScopePlantIDs)
         case .flatline:
-            return base.filter { $0.isEffectiveReport && $0.kind == .flatline }
+            base = periodRecords.filter { $0.isEffectiveReport && $0.kind == .flatline }
         case .exceedance:
-            return base.filter { $0.isEffectiveReport && $0.kind == .exceedance }
+            base = periodRecords.filter { $0.isEffectiveReport && $0.kind == .exceedance }
+        case .phExempt:
+            base = periodRecords.filter(\.isPHHourlyExempt)
         case .pending:
-            return base.filter { $0.status == .pending }
+            base = periodRecords.filter { $0.status == .pending && !$0.isPHHourlyExempt }
         case .excluded:
-            return base.filter { $0.status == .falsePositive }
+            base = periodRecords.filter { $0.status == .falsePositive }
         }
+        guard pointNameFilter != nil else { return base }
+        return base.filter(matchesPointFilter)
     }
 
     private var plantFilterOptions: [(id: String, name: String)] {
@@ -3535,10 +4615,88 @@ struct DataAnomalyScreen: View {
         return map.map { (id: $0.key, name: $0.value) }.sorted { $0.name < $1.name }
     }
 
+    private func togglePointFilter(_ name: String, scrollProxy: ScrollViewProxy) {
+        Haptics.selection()
+        let next: String? = (pointNameFilter == name) ? nil : name
+        let apply = {
+            pointNameFilter = next
+            if next != nil && (filterTag == .excluded || filterTag == .phExempt) {
+                filterTag = .all
+            }
+        }
+        if reduceMotion {
+            apply()
+        } else {
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.86), apply)
+        }
+        if next != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                if reduceMotion {
+                    scrollProxy.scrollTo("anomaly-records-anchor", anchor: .top)
+                } else {
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
+                        scrollProxy.scrollTo("anomaly-records-anchor", anchor: .top)
+                    }
+                }
+            }
+        }
+    }
+
+    private func jumpFromRankingToPlant(_ plantID: String, scrollProxy: ScrollViewProxy) {
+        guard !plantID.isEmpty else { return }
+        Haptics.selection()
+        let targetPeriod: ReportPeriod = rankingIsYearly ? .year : .month
+        let apply = {
+            scopeSelection = .plant(plantID)
+            pointNameFilter = nil
+            filterTag = .all
+            reportPeriod = targetPeriod
+        }
+        if reduceMotion {
+            apply()
+        } else {
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.86), apply)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            scrollProxy.scrollTo("anomaly-top-anchor", anchor: .top)
+        }
+    }
+
+    private func jumpFromRankingToMetric(_ metricName: String, scrollProxy: ScrollViewProxy) {
+        Haptics.selection()
+        let targetPeriod: ReportPeriod = rankingIsYearly ? .year : .month
+        let targetScope: ScopeSelection = {
+            if let secID = rankingSectorID { return .sector(secID) }
+            return .all
+        }()
+        let apply = {
+            scopeSelection = targetScope
+            pointNameFilter = metricName
+            filterTag = .all
+            reportPeriod = targetPeriod
+        }
+        if reduceMotion {
+            apply()
+        } else {
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.86), apply)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            if reduceMotion {
+                scrollProxy.scrollTo("anomaly-records-anchor", anchor: .top)
+            } else {
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
+                    scrollProxy.scrollTo("anomaly-records-anchor", anchor: .top)
+                }
+            }
+        }
+    }
+
     var body: some View {
-        let summary = store.monthlySummary(monthKey: selectedMonthKey, plantID: effectivePlantFilter)
-        let yearSummary = store.yearlySummary(year: selectedYear, plantID: effectivePlantFilter)
+        let sectorMap = sectorShortByPlantID
+        let summary = store.monthlySummary(monthKey: selectedMonthKey, plantIDs: effectiveScopePlantIDs, sectorByPlantID: sectorMap)
+        let yearSummary = store.yearlySummary(year: selectedYear, plantIDs: effectiveScopePlantIDs, sectorByPlantID: sectorMap)
         let displayed = visibleRecords
+        let phExemptList = phExemptRecords
 
         VStack(spacing: 0) {
             BlueHeader(
@@ -3566,112 +4724,122 @@ struct DataAnomalyScreen: View {
                 }
             )
 
-            ScrollView {
-                VStack(spacing: 12) {
-                    // 0. 月报 / 今年报告 顶部分段切换
-                    reportPeriodSwitcher(yearTotal: yearSummary.effectiveTotal)
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(spacing: 12) {
+                        Color.clear
+                            .frame(height: 0)
+                            .id("anomaly-top-anchor")
 
-                    // 1. 月份或年份切换 & 厂区筛选
-                    monthAndPlantBar
+                        // 0. 顶部分段切换：本月报告 | 今年报告 (N) | 排名统计（高权限领导专属）
+                        reportPeriodSwitcher(yearTotal: yearSummary.effectiveTotal)
 
-                    // 2. 月度或年度异常报告统计总卡
-                    if reportPeriod == .month {
-                        monthlySummaryCard(summary: summary, yearTotal: yearSummary.effectiveTotal)
+                        if activePeriod == .ranking {
+                            rankingTabContent(scrollProxy: scrollProxy)
+                        } else {
+                            // 1. 月份或年份切换 & 板块/厂区筛选
+                            monthAndPlantBar
 
-                        // 2b. 领导多厂权限：当月各厂异常排名榜（切月份自动更新，一眼看本月哪个厂报告最多）
-                        if canViewMultiplePlants && effectivePlantFilter == nil && !summary.plantRanking.isEmpty {
-                            plantRankingCard(
-                                title: "\(DataAnomalyRecord.monthTitle(for: selectedMonthKey)) 各厂异常排名",
-                                items: summary.plantRanking,
-                                monthlyLeaders: []
-                            )
-                        }
+                            // 2. 月度或年度异常报告统计总卡
+                            if activePeriod == .month {
+                                monthlySummaryCard(summary: summary, scrollProxy: scrollProxy)
 
-                        // 3. 自动记录状态与多时段一键巡检条（独立观察 scanState，支持 24h / 72h / 7天 / 本月整月巡检）
-                        DataAnomalyScanControlCard(
-                            store: store,
-                            scanTargetID: effectivePlantFilter ?? app.unit,
-                            scanTargetName: {
-                                if canViewMultiplePlants && effectivePlantFilter == nil {
-                                    return plantFilterOptions.count > 1 ? "全部厂区（\(plantFilterOptions.count) 厂）" : "全部厂区"
+                                // 3. 自动记录状态与多时段一键巡检条（支持 24h / 72h / 7天 / 本月整月巡检，支持板块定向巡检）
+                                DataAnomalyScanControlCard(
+                                    store: store,
+                                    scanTargetID: singleSelectedPlantID ?? activeSectorSelected?.id ?? (canViewMultiplePlants ? (plantFilterOptions.first?.id ?? app.unit) : app.unit),
+                                    scanTargetName: activeScopeFullName,
+                                    selectedMonthKey: selectedMonthKey,
+                                    currentMonthKey: store.currentMonthKey,
+                                    selectedRange: $selectedScanRange,
+                                    onRunScan: { Task { await runScan(range: selectedScanRange) } }
+                                )
+                            } else {
+                                yearlySummaryCard(summary: yearSummary, scrollProxy: scrollProxy)
+
+                                // 3b. 一键扫描全年卡片（逐月回溯，扫完一月即落盘，随时可停止）
+                                DataAnomalyYearlyScanCard(
+                                    store: store,
+                                    year: selectedYear,
+                                    currentYear: store.currentYear,
+                                    targetName: activeScopeFullName,
+                                    disabled: plantFilterOptions.isEmpty && app.unit.isEmpty,
+                                    onScanYear: { triggerYearScanWithGuard() }
+                                )
+                            }
+
+                            // 4. 类型/恢复状态快筛胶囊 + 测点精准筛选提示条
+                            VStack(spacing: 8) {
+                                filterChipsStrip(
+                                    effectiveTotal: activePeriod == .month ? summary.effectiveTotal : yearSummary.effectiveTotal,
+                                    exceedanceCount: activePeriod == .month ? summary.exceedanceCount : yearSummary.exceedanceCount,
+                                    flatlineCount: activePeriod == .month ? summary.flatlineCount : yearSummary.flatlineCount,
+                                    phExemptCount: activePeriod == .month ? summary.phExemptCount : yearSummary.phExemptCount,
+                                    pendingCount: activePeriod == .month ? summary.pendingCount : yearSummary.pendingCount,
+                                    falsePositiveCount: activePeriod == .month ? summary.falsePositiveCount : yearSummary.falsePositiveCount
+                                )
+
+                                if let activePoint = pointNameFilter {
+                                    activePointFilterBar(pointName: activePoint, matchCount: displayed.count)
                                 }
-                                let rawName = activePlantFilterLabel
-                                return (rawName.isEmpty || rawName == "正在加载…") ? "本厂" : rawName
-                            }(),
-                            selectedMonthKey: selectedMonthKey,
-                            currentMonthKey: store.currentMonthKey,
-                            selectedRange: $selectedScanRange,
-                            onRunScan: { Task { await runScan(range: selectedScanRange) } }
-                        )
-                    } else {
-                        yearlySummaryCard(summary: yearSummary)
+                            }
+                            .id("anomaly-records-anchor")
 
-                        // 领导多厂权限：全年各厂异常排名 + 每月最多厂区速览
-                        if canViewMultiplePlants && effectivePlantFilter == nil && !yearSummary.plantRanking.isEmpty {
-                            plantRankingCard(
-                                title: "\(selectedYear)年 各厂异常排名",
-                                items: yearSummary.plantRanking,
-                                monthlyLeaders: yearSummary.monthlyItems.filter { $0.total > 0 && ($0.topPlantName?.isEmpty == false) }
-                            )
-                        }
-                    }
+                            // 5. 异常与恢复报告明细列表
+                            if displayed.isEmpty {
+                                let hasOnlyPHExempt = (filterTag == .all && !phExemptList.isEmpty)
+                                if !hasOnlyPHExempt {
+                                    EmptyHint(
+                                        text: emptyHintText,
+                                        systemImage: filterTag == .excluded || filterTag == .ongoing || filterTag == .phExempt ? "checkmark.circle" : "waveform.path.ecg",
+                                        actionTitle: emptyActionTitle,
+                                        action: emptyActionClosure
+                                    )
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 26)
+                                    .elevatedCard(cornerRadius: 14, shadowRadius: 4)
+                                }
+                            } else {
+                                LazyVStack(spacing: 10) {
+                                    ForEach(displayed) { record in
+                                        recordCard(record)
+                                            .adaptiveZoomTransitionSource(id: "anomaly-edit-\(record.id)", in: sheetTransitionNS)
+                                            .transition(.asymmetric(
+                                                insertion: .opacity.combined(with: .scale(scale: 0.97, anchor: .top)),
+                                                removal: .opacity
+                                            ))
+                                    }
+                                }
+                                .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: filterTag)
+                                .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: pointNameFilter)
+                                .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: selectedMonthKey)
+                                .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: reportPeriod)
+                            }
 
-                    // 4. 类型/恢复状态快筛胶囊
-                    filterChipsStrip(
-                        effectiveTotal: reportPeriod == .month ? summary.effectiveTotal : yearSummary.effectiveTotal,
-                        exceedanceCount: reportPeriod == .month ? summary.exceedanceCount : yearSummary.exceedanceCount,
-                        flatlineCount: reportPeriod == .month ? summary.flatlineCount : yearSummary.flatlineCount,
-                        pendingCount: reportPeriod == .month ? summary.pendingCount : yearSummary.pendingCount,
-                        falsePositiveCount: reportPeriod == .month ? summary.falsePositiveCount : yearSummary.falsePositiveCount
-                    )
-
-                    // 5. 异常与恢复报告明细列表
-                    if displayed.isEmpty {
-                        EmptyHint(
-                            text: emptyHintText,
-                            systemImage: filterTag == .excluded || filterTag == .ongoing ? "checkmark.circle" : "waveform.path.ecg",
-                            actionTitle: reportPeriod == .month && filterTag == .all && !app.unit.isEmpty ? "巡检\(selectedScanRange.chipTitle(selectedMonthKey: selectedMonthKey, currentMonthKey: store.currentMonthKey))" : nil,
-                            action: reportPeriod == .month && filterTag == .all && !app.unit.isEmpty ? {
-                                guard !store.scanState.isScanning else { return }
-                                Task { await runScan(range: selectedScanRange) }
-                            } : nil
-                        )
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 26)
-                        .elevatedCard(cornerRadius: 14, shadowRadius: 4)
-                    } else {
-                        LazyVStack(spacing: 10) {
-                            ForEach(displayed) { record in
-                                recordCard(record)
-                                    .adaptiveZoomTransitionSource(id: "anomaly-edit-\(record.id)", in: sheetTransitionNS)
-                                    .transition(.asymmetric(
-                                        insertion: .opacity.combined(with: .scale(scale: 0.97, anchor: .top)),
-                                        removal: .opacity
-                                    ))
+                            // 5b. 出水 pH 瞬时异常但自然小时均值达标（6~9）免报透明核验区
+                            if filterTag == .all && !phExemptList.isEmpty {
+                                phExemptInlineSection(records: phExemptList, autoExpanded: displayed.isEmpty || phExemptList.count <= 3)
                             }
                         }
-                        .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: filterTag)
-                        .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: selectedMonthKey)
-                        .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: reportPeriod)
-                    }
 
-                    // 永久存档说明脚注
-                    HStack(spacing: 5) {
-                        Image(systemName: "lock.fill")
-                            .font(.caption2)
-                        Text(canViewMultiplePlants
-                             ? "各账号与厂区独立分档永久保存（高权限账号可汇总查看所辖全部厂区）；退出/切换账号或清理缓存均不丢失。"
-                             : "按当前账号与本厂独立永久保存（他厂账号完全隔离不可见）；退出/切换账号或清理缓存均不丢失。")
-                            .font(.caption2)
+                        // 永久存档说明脚注
+                        HStack(spacing: 5) {
+                            Image(systemName: "lock.fill")
+                                .font(.caption2)
+                            Text(canViewMultiplePlants
+                                 ? "各账号与厂区独立分档永久保存（高权限账号可按板块或全部厂区汇总排名）；退出/切换账号或清理缓存均不丢失。"
+                                 : "按当前账号与本厂独立永久保存（他厂账号完全隔离不可见）；退出/切换账号或清理缓存均不丢失。")
+                                .font(.caption2)
+                        }
+                        .foregroundStyle(C.sub)
+                        .padding(.top, 2)
+                        .padding(.bottom, 16)
                     }
-                    .foregroundStyle(C.sub)
-                    .padding(.top, 2)
-                    .padding(.bottom, 16)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
                 }
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
+                .softScrollEdges(.bottom)
             }
-            .softScrollEdges(.bottom)
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
@@ -3709,38 +4877,41 @@ struct DataAnomalyScreen: View {
         }) { sheet in
             switch sheet {
             case .addManual:
+                let defaultPID = singleSelectedPlantID ?? activeSectorSelected?.plants.first?.id ?? singleAuthorizedPlantID ?? (app.isAggregateUnit ? (app.plants.first?.id ?? "") : app.unit)
                 AddManualAnomalySheet(
-                    defaultPlantID: effectivePlantFilter ?? singleAuthorizedPlantID ?? (app.isAggregateUnit ? (app.plants.first?.id ?? "") : app.unit),
-                    defaultPlantName: {
-                        if let pid = effectivePlantFilter ?? singleAuthorizedPlantID,
-                           let hit = plantFilterOptions.first(where: { $0.id == pid })?.name, !hit.isEmpty {
-                            return hit
-                        }
-                        return app.isAggregateUnit ? (app.plants.first?.name ?? "") : (app.unitName == "正在加载…" ? "" : app.unitName)
-                    }(),
+                    defaultPlantID: defaultPID,
+                    defaultPlantName: plantDisplayName(for: defaultPID),
                     plantOptions: plantFilterOptions,
                     operatorName: app.currentUserName
                 )
                 .environmentObject(app)
                 .adaptiveZoomSheetTransition(sourceID: "anomaly-add", in: sheetTransitionNS)
             case .settings:
+                let activeRankingSec = (activePeriod == .ranking)
+                    ? rankingSectorID.flatMap { id in sectors.first(where: { $0.id == id }) }
+                    : nil
+                let settingsScopePlantIDs: Set<String>? = activeRankingSec?.plantIDs ?? effectiveScopePlantIDs
+                let settingsScopeLabel: String = activeRankingSec?.name ?? activeScopeLabel
                 let settingsPlantID: String = {
                     if !canViewMultiplePlants {
-                        return effectivePlantFilter ?? singleAuthorizedPlantID ?? app.unit
+                        return singleSelectedPlantID ?? singleAuthorizedPlantID ?? app.unit
                     }
-                    return effectivePlantFilter ?? ""
+                    if activePeriod == .ranking { return "" }
+                    return singleSelectedPlantID ?? ""
                 }()
                 let settingsPlantName: String = {
-                    if !canViewMultiplePlants {
-                        return activePlantFilterLabel
-                    }
-                    if effectivePlantFilter != nil { return activePlantFilterLabel }
-                    return "全部厂区"
+                    if !canViewMultiplePlants { return activeScopeLabel }
+                    if activePeriod != .ranking, singleSelectedPlantID != nil { return activeScopeLabel }
+                    return settingsScopeLabel
                 }()
                 DataAnomalySettingsSheet(
                     store: store,
                     plantID: settingsPlantID,
-                    plantName: settingsPlantName
+                    plantName: settingsPlantName,
+                    selectedMonthKey: selectedMonthKey,
+                    scopePlantIDs: settingsScopePlantIDs,
+                    scopeLabel: settingsScopeLabel,
+                    canViewMultiplePlants: canViewMultiplePlants
                 )
                 .environmentObject(app)
                 .adaptiveZoomSheetTransition(sourceID: "anomaly-settings", in: sheetTransitionNS)
@@ -3765,8 +4936,6 @@ struct DataAnomalyScreen: View {
                     }
                 }
                 .adaptiveZoomSheetTransition(sourceID: "anomaly-edit-\(record.id)", in: sheetTransitionNS)
-            case .share(let text):
-                AnomalyShareSheet(items: [text])
             }
         }
         .alert(item: $pendingDelete) { target in
@@ -3781,20 +4950,83 @@ struct DataAnomalyScreen: View {
                 secondaryButton: .cancel(Text("取消"))
             )
         }
+        .background {
+            Color.clear.alert("确认扫描全年多厂数据？", isPresented: $confirmLargeYearScan) {
+                Button("开始扫描") {
+                    Task { await runYearScan() }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("当前范围「\(activeScopeFullName)」包含较多厂区，将逐月回溯 \(String(selectedYear)) 年进出水曲线；每扫完一个月自动保存，过程中可随时点击「停止」。")
+            }
+        }
+    }
+
+    private func triggerYearScanWithGuard() {
+        guard !store.scanState.isScanning else { return }
+        let targetCount: Int = {
+            if singleSelectedPlantID != nil { return 1 }
+            if let sec = activeSectorSelected { return sec.plantIDs.count }
+            return plantFilterOptions.count
+        }()
+        if targetCount >= 8 {
+            confirmLargeYearScan = true
+        } else {
+            Task { await runYearScan() }
+        }
+    }
+
+    private var emptyActionTitle: String? {
+        guard pointNameFilter == nil else { return "清除测点筛选" }
+        guard filterTag == .all && !app.unit.isEmpty else { return nil }
+        if activePeriod == .month {
+            return "巡检\(selectedScanRange.chipTitle(selectedMonthKey: selectedMonthKey, currentMonthKey: store.currentMonthKey))"
+        }
+        if activePeriod == .year {
+            return "扫描 \(String(selectedYear)) 年全年"
+        }
+        return nil
+    }
+
+    private var emptyActionClosure: (() -> Void)? {
+        if pointNameFilter != nil {
+            return {
+                Haptics.selection()
+                pointNameFilter = nil
+            }
+        }
+        guard filterTag == .all && !app.unit.isEmpty else { return nil }
+        if activePeriod == .month {
+            return {
+                guard !store.scanState.isScanning else { return }
+                Task { await runScan(range: selectedScanRange) }
+            }
+        }
+        if activePeriod == .year {
+            return {
+                triggerYearScanWithGuard()
+            }
+        }
+        return nil
     }
 
     private var emptyHintText: String {
-        let scopePrefix = reportPeriod == .month ? "本月" : "\(selectedYear)年"
+        let scopePrefix = activePeriod == .month ? "本月" : "\(String(selectedYear))年"
+        if let activePoint = pointNameFilter {
+            return "\(scopePrefix)「\(activePoint)」在当前筛选条件下暂无异常记录"
+        }
         switch filterTag {
         case .all:
-            let fullScope = reportPeriod == .month ? DataAnomalyRecord.monthTitle(for: selectedMonthKey) : "\(selectedYear)年"
-            return "\(fullScope) 暂无有效数据异常报告；超标/同值会自动记录，也可在任意测点历史曲线导入"
+            let fullScope = activePeriod == .month ? DataAnomalyRecord.monthTitle(for: selectedMonthKey) : "\(String(selectedYear))年"
+            return "\(fullScope) 暂无有效数据异常报告；超标/同值会自动记录，也可点击上方扫描或从历史曲线导入"
         case .ongoing:
             return "当前没有未恢复的数据异常"
         case .flatline:
             return "\(scopePrefix)暂无「数据同值（恒值）」异常记录"
         case .exceedance:
             return "\(scopePrefix)暂无「数据超标」异常记录"
+        case .phExempt:
+            return "\(scopePrefix)暂无小时均值达标免报的出水 pH 波动记录"
         case .pending:
             return "\(scopePrefix)暂无待核实的异常报告"
         case .excluded:
@@ -3802,246 +5034,358 @@ struct DataAnomalyScreen: View {
         }
     }
 
-    // MARK: - 0. 月报 / 今年报告 分段切换
+    // MARK: - 0. 本月报告 / 今年报告 / 排名统计 分段切换（iOS 26/27 原生液态玻璃 + iOS 15–18 经典胶囊轨道）
 
     private func reportPeriodSwitcher(yearTotal: Int) -> some View {
-        let yearTabTitle = selectedYear == store.currentYear
-            ? "今年报告（\(yearTotal)）"
-            : "\(selectedYear)年报告（\(yearTotal)）"
-        return HStack(spacing: 4) {
-            ForEach(ReportPeriod.allCases) { period in
-                let selected = reportPeriod == period
-                let labelText = period == .month ? "按月查看" : yearTabTitle
-                Button {
-                    guard reportPeriod != period else { return }
-                    Haptics.selection()
-                    if reduceMotion {
-                        reportPeriod = period
-                    } else {
-                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                            reportPeriod = period
-                        }
-                    }
-                } label: {
-                    Text(labelText)
-                        .font(.footnote.weight(selected ? .semibold : .medium).monospacedDigit())
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .foregroundStyle(selected ? .white : C.bodyText)
-                        .frame(maxWidth: .infinity, minHeight: 34)
-                        .background(
-                            selected ? C.bar : Color.clear,
-                            in: Capsule()
-                        )
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? [.isSelected] : [])
+        let periods = availablePeriods
+        let yearTabTitle: String = {
+            if selectedYear == store.currentYear {
+                return periods.count >= 3 ? "今年报告(\(yearTotal))" : "今年报告（\(yearTotal)）"
             }
-        }
-        .padding(4)
-        .background(C.surface, in: Capsule())
-        .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.6))
-    }
-
-    // MARK: - 1. 月份/年份与厂区条
-
-    private var monthAndPlantBar: some View {
-        let timeStepper = Group {
-            if reportPeriod == .month {
-                HStack(spacing: 2) {
+            return "\(String(selectedYear))年(\(yearTotal))"
+        }()
+        return AdaptiveGlassContainer(spacing: 4) {
+            HStack(spacing: 4) {
+                ForEach(periods) { period in
+                    let selected = activePeriod == period
+                    let labelText: String = {
+                        switch period {
+                        case .month: return "本月报告"
+                        case .year: return yearTabTitle
+                        case .ranking: return "排名统计"
+                        }
+                    }()
                     Button {
+                        guard activePeriod != period else { return }
                         Haptics.selection()
-                        stepMonth(by: -1)
+                        if reduceMotion {
+                            reportPeriod = period
+                        } else {
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                                reportPeriod = period
+                            }
+                        }
                     } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(C.barAccent)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("上一个月")
-
-                    Menu {
-                        ForEach(store.availableMonthKeys, id: \.self) { mk in
-                            Button {
-                                Haptics.selection()
-                                if reduceMotion {
-                                    selectedMonthKey = mk
-                                } else {
-                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                                        selectedMonthKey = mk
+                        Text(labelText)
+                            .font(.footnote.weight(selected ? .semibold : .medium).monospacedDigit())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.80)
+                            .foregroundStyle(selected ? .white : C.bodyText)
+                            .padding(.horizontal, 6)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .background {
+                                if selected {
+                                    if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
+                                        Capsule()
+                                            .fill(C.bar.opacity(0.88))
+                                            .glassEffect(.regular.tint(C.bar).interactive(), in: Capsule())
+                                            .matchedGeometryEffect(id: "anomalyPeriodThumb", in: periodTabNS)
+                                    } else {
+                                        Capsule()
+                                            .fill(C.bar)
+                                            .shadow(color: C.bar.opacity(colorScheme == .dark ? 0.25 : 0.22), radius: 4, x: 0, y: 1.5)
+                                            .matchedGeometryEffect(id: "anomalyPeriodThumb", in: periodTabNS)
                                     }
                                 }
-                            } label: {
-                                let c = store.effectiveCount(forMonth: mk, plantID: effectivePlantFilter)
-                                let text = "\(DataAnomalyRecord.monthTitle(for: mk))（\(c) 份）"
-                                if mk == selectedMonthKey { Label(text, systemImage: "checkmark") }
-                                else { Text(text) }
                             }
-                        }
-                    } label: {
-                        Text(DataAnomalyRecord.monthTitle(for: selectedMonthKey))
-                            .font(.subheadline.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(C.text)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                            .frame(minWidth: 86, minHeight: 44)
-                            .contentShape(Rectangle())
+                            .contentShape(Capsule())
                     }
-
-                    let isCurrentMonth = selectedMonthKey >= store.currentMonthKey
-                    Button {
-                        guard !isCurrentMonth else { return }
-                        Haptics.selection()
-                        stepMonth(by: 1)
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(isCurrentMonth ? C.sub.opacity(0.35) : C.barAccent)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isCurrentMonth)
-                    .accessibilityLabel("下一个月")
-                }
-            } else {
-                HStack(spacing: 2) {
-                    Button {
-                        Haptics.selection()
-                        stepYear(by: -1)
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(C.barAccent)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("上一年")
-
-                    Menu {
-                        ForEach(store.availableYears, id: \.self) { yr in
-                            Button {
-                                Haptics.selection()
-                                selectYear(yr)
-                            } label: {
-                                let c = store.effectiveCount(forYear: yr, plantID: effectivePlantFilter)
-                                let text = "\(yr)年（\(c) 份）"
-                                if yr == selectedYear { Label(text, systemImage: "checkmark") }
-                                else { Text(text) }
-                            }
-                        }
-                    } label: {
-                        Text("\(selectedYear)年")
-                            .font(.subheadline.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(C.text)
-                            .lineLimit(1)
-                            .frame(minWidth: 74, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-
-                    let isCurrentYear = selectedYear >= store.currentYear
-                    Button {
-                        guard !isCurrentYear else { return }
-                        Haptics.selection()
-                        stepYear(by: 1)
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(isCurrentYear ? C.sub.opacity(0.35) : C.barAccent)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isCurrentYear)
-                    .accessibilityLabel("下一年")
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.97))
+                    .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
             }
+            .padding(4)
+            .modifier(AnomalySegmentedTrackModifier())
         }
-        .padding(.horizontal, 2)
-        .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+    }
 
-        let plantControl = Group {
+    // MARK: - 1. 一体化时间步进 + 板块/厂区控制栏（消除中间留白断层；iOS 26/27 原生液态玻璃胶囊，iOS 15–18 经典精致卡片栏）
+
+    private var monthAndPlantBar: some View {
+        let isYearMode = (activePeriod == .year)
+        let showJumpCurrent: Bool = isYearMode
+            ? (selectedYear < store.currentYear)
+            : (selectedMonthKey < store.currentMonthKey)
+
+        let timeSection = HStack(spacing: 0) {
+            periodTimeStepperContent(isYearly: isYearMode, countPlantIDs: effectiveScopePlantIDs)
+            if showJumpCurrent {
+                Button {
+                    Haptics.selection()
+                    let apply = {
+                        selectedMonthKey = store.currentMonthKey
+                    }
+                    if reduceMotion { apply() }
+                    else { withAnimation(.spring(response: 0.30, dampingFraction: 0.86), apply) }
+                } label: {
+                    Text(isYearMode ? "今年" : "本月")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(C.barAccent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
+                        .background(C.barAccent.opacity(colorScheme == .dark ? 0.20 : 0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 4)
+            }
+        }
+
+        let plantSection = Group {
             if canViewMultiplePlants {
                 Menu {
                     Button {
                         Haptics.selection()
-                        if reduceMotion {
-                            plantFilterID = ""
-                        } else {
-                            withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                                plantFilterID = ""
-                            }
-                        }
+                        selectScope(.all)
                     } label: {
                         let allTitle = plantFilterOptions.count > 1 ? "全部厂区（\(plantFilterOptions.count) 厂）" : "全部厂区"
-                        if effectivePlantFilter == nil { Label(allTitle, systemImage: "checkmark") }
+                        if scopeSelection == .all { Label(allTitle, systemImage: "checkmark") }
                         else { Text(allTitle) }
                     }
-                    ForEach(plantFilterOptions, id: \.id) { opt in
-                        Button {
-                            Haptics.selection()
-                            if reduceMotion {
-                                plantFilterID = opt.id
-                            } else {
-                                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                                    plantFilterID = opt.id
+
+                    if !sectors.isEmpty {
+                        Section("按板块查看") {
+                            ForEach(sectors) { sec in
+                                Button {
+                                    Haptics.selection()
+                                    selectScope(.sector(sec.id))
+                                } label: {
+                                    let title = "\(sec.name)（\(sec.plantIDs.count) 厂）"
+                                    if scopeSelection == .sector(sec.id) { Label(title, systemImage: "checkmark") }
+                                    else { Text(title) }
                                 }
                             }
-                        } label: {
-                            if effectivePlantFilter == opt.id { Label(opt.name, systemImage: "checkmark") }
-                            else { Text(opt.name) }
+                        }
+
+                        ForEach(sectors) { sec in
+                            Section(sec.name) {
+                                ForEach(sec.plants) { p in
+                                    Button {
+                                        Haptics.selection()
+                                        selectScope(.plant(p.id))
+                                    } label: {
+                                        if scopeSelection == .plant(p.id) { Label(p.name, systemImage: "checkmark") }
+                                        else { Text(p.name) }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        ForEach(plantFilterOptions, id: \.id) { opt in
+                            Button {
+                                Haptics.selection()
+                                selectScope(.plant(opt.id))
+                            } label: {
+                                if scopeSelection == .plant(opt.id) { Label(opt.name, systemImage: "checkmark") }
+                                else { Text(opt.name) }
+                            }
                         }
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "building.2")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(activePlantFilterLabel)
-                            .font(.caption.weight(.medium))
+                    HStack(spacing: 5) {
+                        Image(systemName: activeSectorSelected != nil ? "square.grid.2x2.fill" : "building.2.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(C.barAccent)
+                        Text(activeScopeLabel)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(C.text)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(C.sub)
                     }
-                    .foregroundStyle(C.barAccent)
-                    .padding(.horizontal, 11)
-                    .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : 138, minHeight: 44)
-                    .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
-                    .contentShape(Capsule())
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 42)
+                    .contentShape(Rectangle())
                 }
             } else {
-                // 普通单厂账号仅展示本厂标识，不提供「全部厂区」切换项，明确本厂独立存档边界
-                HStack(spacing: 4) {
-                    Image(systemName: "building")
+                // 普通单厂账号：紧凑显示本厂专属归属徽章
+                HStack(spacing: 5) {
+                    Image(systemName: "building.2.fill")
                         .font(.system(size: 11, weight: .semibold))
-                    Text(activePlantFilterLabel)
-                        .font(.caption.weight(.medium))
+                        .foregroundStyle(C.barAccent.opacity(0.85))
+                    Text(activeScopeLabel)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(C.bodyText)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
-                .foregroundStyle(C.sub)
-                .padding(.horizontal, 11)
-                .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : 138, minHeight: 44)
-                .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
-                .accessibilityLabel("当前厂区：\(activePlantFilterLabel)")
+                .padding(.horizontal, 12)
+                .frame(minHeight: 42)
+                .accessibilityLabel("当前厂区：\(activeScopeLabel)")
             }
         }
 
         return Group {
             if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 8) {
-                    timeStepper
-                    plantControl
+                VStack(alignment: .leading, spacing: 6) {
+                    timeSection
+                    Divider()
+                    plantSection
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .modifier(AnomalyToolbarContainerModifier(isAccessibilityStack: true))
             } else {
-                HStack(spacing: 8) {
-                    timeStepper
-                    Spacer(minLength: 4)
-                    plantControl
+                HStack(spacing: 0) {
+                    timeSection
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Rectangle()
+                        .fill(C.cardHairline)
+                        .frame(width: 0.7, height: 22)
+                        .padding(.horizontal, 2)
+                    plantSection
+                        .frame(minWidth: 96, maxWidth: 162, alignment: .trailing)
                 }
+                .padding(.horizontal, 4)
+                .frame(minHeight: 44)
+                .modifier(AnomalyToolbarContainerModifier(isAccessibilityStack: false))
             }
+        }
+    }
+
+    @ViewBuilder
+    private func periodTimeStepperContent(isYearly: Bool, countPlantIDs: Set<String>?, compact: Bool = false) -> some View {
+        let arrowW: CGFloat = compact ? 30 : 32
+        if !isYearly {
+            HStack(spacing: 0) {
+                Button {
+                    Haptics.selection()
+                    stepMonth(by: -1)
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(C.barAccent)
+                        .frame(width: arrowW, height: 42)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("上一个月")
+
+                Menu {
+                    ForEach(store.availableMonthKeys, id: \.self) { mk in
+                        Button {
+                            Haptics.selection()
+                            if reduceMotion {
+                                selectedMonthKey = mk
+                            } else {
+                                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                    selectedMonthKey = mk
+                                }
+                            }
+                        } label: {
+                            let c = store.effectiveCount(forMonth: mk, plantIDs: countPlantIDs)
+                            let text = "\(DataAnomalyRecord.monthTitle(for: mk))（\(c) 份）"
+                            if mk == selectedMonthKey { Label(text, systemImage: "checkmark") }
+                            else { Text(text) }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: compact ? 2 : 3) {
+                        Text(DataAnomalyRecord.monthTitle(for: selectedMonthKey))
+                            .font((compact ? Font.footnote : Font.subheadline).weight(.semibold).monospacedDigit())
+                            .foregroundStyle(C.text)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
+                        if !compact {
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(C.sub.opacity(0.75))
+                        }
+                    }
+                    .padding(.horizontal, compact ? 2 : 4)
+                    .frame(minHeight: 42)
+                    .contentShape(Rectangle())
+                }
+
+                let isCurrentMonth = selectedMonthKey >= store.currentMonthKey
+                Button {
+                    guard !isCurrentMonth else { return }
+                    Haptics.selection()
+                    stepMonth(by: 1)
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isCurrentMonth ? C.sub.opacity(0.30) : C.barAccent)
+                        .frame(width: arrowW, height: 42)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isCurrentMonth)
+                .accessibilityLabel("下一个月")
+            }
+        } else {
+            HStack(spacing: 0) {
+                Button {
+                    Haptics.selection()
+                    stepYear(by: -1)
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(C.barAccent)
+                        .frame(width: arrowW, height: 42)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("上一年")
+
+                Menu {
+                    ForEach(store.availableYears, id: \.self) { yr in
+                        Button {
+                            Haptics.selection()
+                            selectYear(yr)
+                        } label: {
+                            let c = store.effectiveCount(forYear: yr, plantIDs: countPlantIDs)
+                            let text = "\(String(yr))年（\(c) 份）"
+                            if yr == selectedYear { Label(text, systemImage: "checkmark") }
+                            else { Text(text) }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: compact ? 2 : 3) {
+                        Text("\(String(selectedYear))年")
+                            .font((compact ? Font.footnote : Font.subheadline).weight(.semibold).monospacedDigit())
+                            .foregroundStyle(C.text)
+                            .lineLimit(1)
+                        if !compact {
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(C.sub.opacity(0.75))
+                        }
+                    }
+                    .padding(.horizontal, compact ? 4 : 6)
+                    .frame(minHeight: 42)
+                    .contentShape(Rectangle())
+                }
+
+                let isCurrentYear = selectedYear >= store.currentYear
+                Button {
+                    guard !isCurrentYear else { return }
+                    Haptics.selection()
+                    stepYear(by: 1)
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isCurrentYear ? C.sub.opacity(0.30) : C.barAccent)
+                        .frame(width: arrowW, height: 42)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isCurrentYear)
+                .accessibilityLabel("下一年")
+            }
+        }
+    }
+
+    private func selectScope(_ next: ScopeSelection) {
+        let apply = {
+            scopeSelection = next
+            pointNameFilter = nil
+        }
+        if reduceMotion {
+            apply()
+        } else {
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.86), apply)
         }
     }
 
@@ -4087,9 +5431,152 @@ struct DataAnomalyScreen: View {
         }
     }
 
-    // MARK: - 2. 月度统计总卡（清爽视觉层次 + 异常占比条 + 375pt 窄屏防溢出版式）
+    // MARK: - 2. 月度统计总卡（清爽视觉层次 + 异常占比条 + 高频测点一键直达对应数据）
 
-    private func monthlySummaryCard(summary: DataAnomalyStore.MonthlySummary, yearTotal: Int) -> some View {
+    @ViewBuilder
+    private func summaryHeroCountRow(total: Int, unitSuffix: String, ongoingCount: Int) -> some View {
+        let countLabel = HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text("\(total)")
+                .font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit())
+                .foregroundStyle(total > 0 ? C.text : C.sub)
+                .adaptiveNumericTransition()
+                .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.84), value: total)
+            Text(unitSuffix)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(C.sub)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        let statusBadge = Group {
+            if ongoingCount > 0 {
+                Text("\(ongoingCount) 份未恢复")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(C.dangerRedSolid, in: Capsule())
+            } else if total > 0 {
+                Text("全部已恢复")
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(C.okGreen)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(C.okGreen.opacity(colorScheme == .dark ? 0.20 : 0.12), in: Capsule())
+            }
+        }
+        if dynamicTypeSize >= .xLarge {
+            VStack(alignment: .leading, spacing: 6) {
+                countLabel
+                statusBadge
+            }
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                countLabel
+                statusBadge
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private func clickableTopPointsStrip(
+        title: String,
+        topPoints: [(name: String, count: Int)],
+        scrollProxy: ScrollViewProxy
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(C.sub)
+                Spacer(minLength: 4)
+                Text(pointNameFilter != nil ? "已选「\(pointNameFilter ?? "")」· 再点取消" : "点击指标直达明细")
+                    .font(.caption2)
+                    .foregroundStyle(pointNameFilter != nil ? C.barAccent : C.sub.opacity(0.75))
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(topPoints, id: \.name) { pt in
+                        let isSelected = (pointNameFilter == pt.name)
+                        Button {
+                            togglePointFilter(pt.name, scrollProxy: scrollProxy)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("\(pt.name) · \(pt.count)次")
+                                    .font(.caption2.weight(isSelected ? .semibold : .medium).monospacedDigit())
+                                if isSelected {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                            }
+                            .foregroundStyle(isSelected ? .white : C.bodyText)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(
+                                isSelected ? C.bar : C.cardBg,
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule().strokeBorder(isSelected ? Color.clear : C.cardHairline, lineWidth: 0.6)
+                            )
+                            .frame(minHeight: 32)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                        .accessibilityHint("筛选并定位到\(pt.name)异常数据")
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+        }
+    }
+
+    private func activePointFilterBar(pointName: String, matchCount: Int) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "line.3.horizontal.decrease.circle.fill")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(C.barAccent)
+            Text("已定位指标：\(pointName)（\(matchCount) 份）")
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(C.text)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button {
+                Haptics.selection()
+                if reduceMotion {
+                    pointNameFilter = nil
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        pointNameFilter = nil
+                    }
+                }
+            } label: {
+                Text("查看全部")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(C.barAccent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(C.barAccent.opacity(colorScheme == .dark ? 0.20 : 0.12), in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(C.barAccent.opacity(colorScheme == .dark ? 0.14 : 0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(C.barAccent.opacity(0.24), lineWidth: 0.8)
+        )
+    }
+
+    private func monthlySummaryCard(
+        summary: DataAnomalyStore.MonthlySummary,
+        scrollProxy: ScrollViewProxy
+    ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -4097,12 +5584,10 @@ struct DataAnomalyScreen: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(C.text)
                         .lineLimit(1)
-                    if effectivePlantFilter != nil {
-                        Text(activePlantFilterLabel)
-                            .font(.caption2)
-                            .foregroundStyle(C.sub)
-                            .lineLimit(1)
-                    }
+                    Text(activeScopeFullName)
+                        .font(.caption2)
+                        .foregroundStyle(C.sub)
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 4)
                 HStack(spacing: 6) {
@@ -4110,8 +5595,8 @@ struct DataAnomalyScreen: View {
                         Button {
                             let text = store.formatLeaderBriefListText(
                                 monthKey: selectedMonthKey,
-                                plantID: effectivePlantFilter,
-                                plantLabel: activePlantFilterLabel
+                                plantIDs: effectiveScopePlantIDs,
+                                plantLabel: activeScopeLabel
                             )
                             UIPasteboard.general.string = text
                             Haptics.success()
@@ -4122,8 +5607,8 @@ struct DataAnomalyScreen: View {
                         Button {
                             let text = store.formatMonthlyReportText(
                                 monthKey: selectedMonthKey,
-                                plantID: effectivePlantFilter,
-                                plantLabel: activePlantFilterLabel
+                                plantIDs: effectiveScopePlantIDs,
+                                plantLabel: activeScopeLabel
                             )
                             UIPasteboard.general.string = text
                             Haptics.success()
@@ -4148,22 +5633,22 @@ struct DataAnomalyScreen: View {
                         Button {
                             let text = store.formatLeaderBriefListText(
                                 monthKey: selectedMonthKey,
-                                plantID: effectivePlantFilter,
-                                plantLabel: activePlantFilterLabel
+                                plantIDs: effectiveScopePlantIDs,
+                                plantLabel: activeScopeLabel
                             )
                             Haptics.selection()
-                            activeSheet = .share(text)
+                            AnomalySharePresenter.present(items: [text])
                         } label: {
                             Label("分享发领导简报", systemImage: "paperplane")
                         }
                         Button {
                             let text = store.formatMonthlyReportText(
                                 monthKey: selectedMonthKey,
-                                plantID: effectivePlantFilter,
-                                plantLabel: activePlantFilterLabel
+                                plantIDs: effectiveScopePlantIDs,
+                                plantLabel: activeScopeLabel
                             )
                             Haptics.selection()
-                            activeSheet = .share(text)
+                            AnomalySharePresenter.present(items: [text])
                         } label: {
                             Label("分享完整月度统计", systemImage: "doc.text")
                         }
@@ -4181,38 +5666,7 @@ struct DataAnomalyScreen: View {
                 }
             }
 
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("\(summary.effectiveTotal)")
-                    .font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(summary.effectiveTotal > 0 ? C.text : C.sub)
-                    .adaptiveNumericTransition()
-                    .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.84), value: summary.effectiveTotal)
-                Text("份有效报告")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(C.sub)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                if summary.ongoingCount > 0 {
-                    Text("\(summary.ongoingCount) 份未恢复")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(C.dangerRedSolid, in: Capsule())
-                } else if summary.effectiveTotal > 0 {
-                    Text("全部已恢复")
-                        .font(.caption2.weight(.semibold))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(C.okGreen)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(C.okGreen.opacity(colorScheme == .dark ? 0.20 : 0.12), in: Capsule())
-                }
-                Spacer(minLength: 0)
-            }
+            summaryHeroCountRow(total: summary.effectiveTotal, unitSuffix: "份有效报告", ongoingCount: summary.ongoingCount)
 
             if summary.effectiveTotal > 0 {
                 summaryCompositionBar(
@@ -4250,76 +5704,28 @@ struct DataAnomalyScreen: View {
 
             if !summary.topPoints.isEmpty {
                 Divider()
-                HStack(alignment: .center, spacing: 6) {
-                    Text("高频测点")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(C.sub)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(summary.topPoints, id: \.name) { pt in
-                                Text("\(pt.name) · \(pt.count)次")
-                                    .font(.caption2.weight(.medium).monospacedDigit())
-                                    .foregroundStyle(C.bodyText)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3.5)
-                                    .background(C.cardBg, in: Capsule())
-                            }
-                        }
-                    }
-                }
+                clickableTopPointsStrip(title: "高频测点", topPoints: summary.topPoints, scrollProxy: scrollProxy)
             }
-
-            Divider()
-            Button {
-                Haptics.selection()
-                if reduceMotion {
-                    reportPeriod = .year
-                } else {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                        reportPeriod = .year
-                    }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "calendar")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(C.barAccent)
-                    Text("\(selectedYear)年\(canViewMultiplePlants && effectivePlantFilter == nil ? "全厂" : "本厂")累计")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(C.sub)
-                    Text("\(yearTotal) 份")
-                        .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(yearTotal > 0 ? C.text : C.sub)
-                    Spacer(minLength: 4)
-                    HStack(spacing: 2) {
-                        Text("查看全年报告")
-                            .font(.caption.weight(.semibold))
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                    }
-                    .foregroundStyle(C.barAccent)
-                }
-                .padding(.vertical, 2)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
         }
         .padding(14)
         .elevatedCard(cornerRadius: 16, shadowRadius: 5)
     }
 
-    // MARK: - 2a. 年度统计总卡（全年报告总量 + 各月分布）
+    // MARK: - 2a. 年度统计总卡（修复 2,026 逗号 + 1-12月全量不裁切柱图 + 全年高频可点筛选）
 
-    private func yearlySummaryCard(summary: DataAnomalyStore.YearlySummary) -> some View {
+    private func yearlySummaryCard(
+        summary: DataAnomalyStore.YearlySummary,
+        scrollProxy: ScrollViewProxy
+    ) -> some View {
         let maxMonthCount = max(1, summary.monthlyItems.map(\.total).max() ?? 1)
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(summary.year)年 异常年报")
+                    Text("\(String(summary.year))年 异常年报")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(C.text)
                         .lineLimit(1)
-                    Text(activePlantFilterLabel)
+                    Text(activeScopeFullName)
                         .font(.caption2)
                         .foregroundStyle(C.sub)
                         .lineLimit(1)
@@ -4330,8 +5736,8 @@ struct DataAnomalyScreen: View {
                         Button {
                             let text = store.formatYearlyLeaderBriefText(
                                 year: summary.year,
-                                plantID: effectivePlantFilter,
-                                plantLabel: activePlantFilterLabel
+                                plantIDs: effectiveScopePlantIDs,
+                                plantLabel: activeScopeLabel
                             )
                             UIPasteboard.general.string = text
                             Haptics.success()
@@ -4342,8 +5748,8 @@ struct DataAnomalyScreen: View {
                         Button {
                             let text = store.formatYearlyReportText(
                                 year: summary.year,
-                                plantID: effectivePlantFilter,
-                                plantLabel: activePlantFilterLabel,
+                                plantIDs: effectiveScopePlantIDs,
+                                plantLabel: activeScopeLabel,
                                 includePlantRanking: canViewMultiplePlants
                             )
                             UIPasteboard.general.string = text
@@ -4369,23 +5775,23 @@ struct DataAnomalyScreen: View {
                         Button {
                             let text = store.formatYearlyLeaderBriefText(
                                 year: summary.year,
-                                plantID: effectivePlantFilter,
-                                plantLabel: activePlantFilterLabel
+                                plantIDs: effectiveScopePlantIDs,
+                                plantLabel: activeScopeLabel
                             )
                             Haptics.selection()
-                            activeSheet = .share(text)
+                            AnomalySharePresenter.present(items: [text])
                         } label: {
                             Label("分享全年汇报清单", systemImage: "paperplane")
                         }
                         Button {
                             let text = store.formatYearlyReportText(
                                 year: summary.year,
-                                plantID: effectivePlantFilter,
-                                plantLabel: activePlantFilterLabel,
+                                plantIDs: effectiveScopePlantIDs,
+                                plantLabel: activeScopeLabel,
                                 includePlantRanking: canViewMultiplePlants
                             )
                             Haptics.selection()
-                            activeSheet = .share(text)
+                            AnomalySharePresenter.present(items: [text])
                         } label: {
                             Label("分享完整年度统计", systemImage: "doc.text")
                         }
@@ -4403,38 +5809,7 @@ struct DataAnomalyScreen: View {
                 }
             }
 
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("\(summary.effectiveTotal)")
-                    .font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(summary.effectiveTotal > 0 ? C.text : C.sub)
-                    .adaptiveNumericTransition()
-                    .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.84), value: summary.effectiveTotal)
-                Text("份全年有效报告")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(C.sub)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                if summary.ongoingCount > 0 {
-                    Text("\(summary.ongoingCount) 份未恢复")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(C.dangerRedSolid, in: Capsule())
-                } else if summary.effectiveTotal > 0 {
-                    Text("全部已恢复")
-                        .font(.caption2.weight(.semibold))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(C.okGreen)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(C.okGreen.opacity(colorScheme == .dark ? 0.20 : 0.12), in: Capsule())
-                }
-                Spacer(minLength: 0)
-            }
+            summaryHeroCountRow(total: summary.effectiveTotal, unitSuffix: "份全年有效报告", ongoingCount: summary.ongoingCount)
 
             if summary.effectiveTotal > 0 {
                 summaryCompositionBar(
@@ -4470,7 +5845,7 @@ struct DataAnomalyScreen: View {
                 HStack(spacing: 8) { tiles }
             }
 
-            // 1–12月各月报告迷你柱图（点击有数据月份直达该月月报）
+            // 1–12月各月报告迷你柱图（窄屏/常规屏均完整展示全部 1月–12月，彻底解决首尾裁切）
             if !summary.monthlyItems.isEmpty {
                 Divider()
                 VStack(alignment: .leading, spacing: 8) {
@@ -4483,70 +5858,405 @@ struct DataAnomalyScreen: View {
                             .font(.caption2)
                             .foregroundStyle(C.sub.opacity(0.75))
                     }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(alignment: .bottom, spacing: 8) {
-                            ForEach(summary.monthlyItems) { item in
-                                let ratio = item.total > 0 ? max(0.18, CGFloat(item.total) / CGFloat(maxMonthCount)) : 0.0
-                                Button {
-                                    Haptics.selection()
-                                    if reduceMotion {
+                    let barContent = HStack(alignment: .bottom, spacing: dynamicTypeSize.isAccessibilitySize ? 8 : 2) {
+                        ForEach(summary.monthlyItems) { item in
+                            let ratio = item.total > 0 ? max(0.18, CGFloat(item.total) / CGFloat(maxMonthCount)) : 0.0
+                            Button {
+                                Haptics.selection()
+                                if reduceMotion {
+                                    selectedMonthKey = item.monthKey
+                                    reportPeriod = .month
+                                } else {
+                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                                         selectedMonthKey = item.monthKey
                                         reportPeriod = .month
-                                    } else {
-                                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                                            selectedMonthKey = item.monthKey
-                                            reportPeriod = .month
-                                        }
                                     }
-                                } label: {
-                                    VStack(spacing: 4) {
-                                        Text(item.total > 0 ? "\(item.total)" : "0")
-                                            .font(.system(size: 10, weight: item.total > 0 ? .bold : .regular, design: .rounded).monospacedDigit())
-                                            .foregroundStyle(item.total > 0 ? C.text : C.sub.opacity(0.55))
-                                        ZStack(alignment: .bottom) {
-                                            Capsule()
-                                                .fill(C.cardBg)
-                                                .frame(width: 14, height: 34)
-                                            if item.total > 0 {
-                                                Capsule()
-                                                    .fill(item.exceedanceCount > 0 ? C.dangerRed.opacity(0.85) : C.barAccent)
-                                                    .frame(width: 14, height: max(6, 34 * ratio))
-                                            }
-                                        }
-                                        Text("\(item.month)月")
-                                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                                            .foregroundStyle(item.total > 0 ? C.bodyText : C.sub.opacity(0.65))
-                                    }
-                                    .frame(minWidth: 28, minHeight: 62)
-                                    .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("\(item.month)月，\(item.total)份异常报告")
+                            } label: {
+                                VStack(spacing: 4) {
+                                    Text(item.total > 0 ? "\(item.total)" : "0")
+                                        .font(.system(size: 9.5, weight: item.total > 0 ? .bold : .regular, design: .rounded).monospacedDigit())
+                                        .foregroundStyle(item.total > 0 ? C.text : C.sub.opacity(0.55))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.70)
+                                    ZStack(alignment: .bottom) {
+                                        Capsule()
+                                            .fill(C.cardBg)
+                                            .frame(width: dynamicTypeSize.isAccessibilitySize ? 14 : 11, height: 34)
+                                        if item.total > 0 {
+                                            Capsule()
+                                                .fill(item.exceedanceCount > 0 ? C.dangerRed.opacity(0.85) : C.barAccent)
+                                                .frame(width: dynamicTypeSize.isAccessibilitySize ? 14 : 11, height: max(6, 34 * ratio))
+                                        }
+                                    }
+                                    Text("\(item.month)月")
+                                        .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(item.total > 0 ? C.bodyText : C.sub.opacity(0.65))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.72)
+                                }
+                                .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? nil : .infinity, minHeight: 62)
+                                .frame(minWidth: dynamicTypeSize.isAccessibilitySize ? 30 : 0)
+                                .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(item.month)月，\(item.total)份异常报告")
                         }
-                        .padding(.horizontal, 2)
+                    }
+                    if dynamicTypeSize.isAccessibilitySize {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            barContent.padding(.horizontal, 2)
+                        }
+                    } else {
+                        barContent
                     }
                 }
             }
 
             if !summary.topPoints.isEmpty {
                 Divider()
-                HStack(alignment: .center, spacing: 6) {
-                    Text("全年高频")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(C.sub)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(summary.topPoints, id: \.name) { pt in
-                                Text("\(pt.name) · \(pt.count)次")
-                                    .font(.caption2.weight(.medium).monospacedDigit())
-                                    .foregroundStyle(C.bodyText)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3.5)
-                                    .background(C.cardBg, in: Capsule())
-                            }
+                clickableTopPointsStrip(title: "全年高频", topPoints: summary.topPoints, scrollProxy: scrollProxy)
+            }
+        }
+        .padding(14)
+        .elevatedCard(cornerRadius: 16, shadowRadius: 5)
+    }
+
+    // MARK: - 2b. 独立「排名统计」深度分析页（支持全部厂区 & 按板块切换 + 板块对比 + 高发指标 + 排行榜 + 达标厂区）
+
+    private func rankingTabContent(scrollProxy: ScrollViewProxy) -> some View {
+        let activeRankingSector = rankingSectorID.flatMap { id in sectors.first(where: { $0.id == id }) }
+        let rankingScopePlantIDs: Set<String>? = activeRankingSector?.plantIDs
+        let rankingScopeLabel: String = activeRankingSector?.name ?? "全部厂区"
+        let periodTitle = rankingIsYearly ? "\(String(selectedYear))年" : DataAnomalyRecord.monthTitle(for: selectedMonthKey)
+
+        let analytics = store.rankingAnalytics(
+            isYearly: rankingIsYearly,
+            monthKey: selectedMonthKey,
+            year: selectedYear,
+            scopePlantIDs: rankingScopePlantIDs,
+            allPlantsInScope: plantFilterOptions,
+            sectors: sectors
+        )
+
+        let sortedPlants: [DataAnomalyStore.PlantRankItem] = {
+            switch rankingSort {
+            case .total:
+                return analytics.plantRanking
+            case .exceedance:
+                return analytics.plantRanking.sorted {
+                    if $0.exceedanceCount != $1.exceedanceCount { return $0.exceedanceCount > $1.exceedanceCount }
+                    return $0.total > $1.total
+                }
+            case .flatline:
+                return analytics.plantRanking.sorted {
+                    if $0.flatlineCount != $1.flatlineCount { return $0.flatlineCount > $1.flatlineCount }
+                    return $0.total > $1.total
+                }
+            case .ongoing:
+                return analytics.plantRanking.sorted {
+                    if $0.ongoingCount != $1.ongoingCount { return $0.ongoingCount > $1.ongoingCount }
+                    return $0.total > $1.total
+                }
+            }
+        }()
+
+        return VStack(spacing: 12) {
+            // 1. 当月/全年切换 + 时间步进 + 复制/分享排名报告
+            rankingControlBar(periodTitle: periodTitle, scopeLabel: rankingScopeLabel, scopePlantIDs: rankingScopePlantIDs, analytics: analytics)
+
+            // 2. 板块快切胶囊（全部厂区 | 电白广业环境 | 高州环保科技 ...）
+            if !sectors.isEmpty {
+                rankingSectorChipsStrip
+            }
+
+            // 3. 总览 KPI 卡片（总份数 + 环比/月均 + 4 格核心指标）
+            rankingOverviewCard(periodTitle: periodTitle, scopeLabel: rankingScopeLabel, analytics: analytics)
+
+            // 4. 各板块异常对比卡（仅查看全部厂区且有 >=2 板块时显示，点击板块即进入该板块统计）
+            if !analytics.sectorBreakdown.isEmpty {
+                sectorComparisonCard(items: analytics.sectorBreakdown)
+            }
+
+            // 5. 高发异常指标分布（点击任意指标直达明细列表）
+            if !analytics.metricBreakdown.isEmpty {
+                metricDistributionCard(items: analytics.metricBreakdown, scrollProxy: scrollProxy)
+            }
+
+            // 6. 各厂异常排行榜（含排序切换、红橙堆叠进度条、板块标签、主因指标与累计时长）
+            detailedPlantRankingCard(
+                title: "\(periodTitle) \(rankingScopeLabel) 各厂异常排行",
+                items: sortedPlants,
+                showSectorTag: activeRankingSector == nil && !sectors.isEmpty,
+                monthlyLeaders: analytics.monthlyLeaders,
+                scrollProxy: scrollProxy
+            )
+
+            // 7. 零异常达标厂区正向清单（可折叠）
+            if !analytics.zeroAnomalyPlants.isEmpty {
+                zeroAnomalyPlantsCard(plants: analytics.zeroAnomalyPlants, showSectorTag: activeRankingSector == nil && !sectors.isEmpty)
+            }
+        }
+    }
+
+    private func rankingControlBar(
+        periodTitle: String,
+        scopeLabel: String,
+        scopePlantIDs: Set<String>?,
+        analytics: DataAnomalyStore.RankingAnalytics
+    ) -> some View {
+        let modeToggle = HStack(spacing: 2) {
+            ForEach([false, true], id: \.self) { isYr in
+                let sel = rankingIsYearly == isYr
+                Button {
+                    guard rankingIsYearly != isYr else { return }
+                    Haptics.selection()
+                    if reduceMotion {
+                        rankingIsYearly = isYr
+                    } else {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            rankingIsYearly = isYr
                         }
                     }
+                } label: {
+                    Text(isYr ? "全年" : "当月")
+                        .font(.caption.weight(sel ? .semibold : .medium))
+                        .foregroundStyle(sel ? .white : C.bodyText)
+                        .padding(.horizontal, 9)
+                        .frame(minHeight: 32)
+                        .background {
+                            if sel {
+                                Capsule()
+                                    .fill(C.bar)
+                                    .matchedGeometryEffect(id: "rankingModeThumb", in: rankingModeNS)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(C.cardBg, in: Capsule())
+
+        let exportMenu = Menu {
+            Button {
+                let text = store.formatRankingReportText(periodTitle: periodTitle, scopeLabel: scopeLabel, analytics: analytics)
+                UIPasteboard.general.string = text
+                Haptics.success()
+                app.show("已复制排名统计报告，可直接发微信")
+            } label: {
+                Label("复制排名统计", systemImage: "doc.on.doc")
+            }
+            Button {
+                let text = store.formatRankingReportText(periodTitle: periodTitle, scopeLabel: scopeLabel, analytics: analytics)
+                Haptics.selection()
+                AnomalySharePresenter.present(items: [text])
+            } label: {
+                Label("分享排名统计", systemImage: "square.and.arrow.up")
+            }
+        } label: {
+            Image(systemName: "square.and.arrow.up")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(C.barAccent)
+                .frame(width: 34, height: 34)
+                .background(C.barAccent.opacity(colorScheme == .dark ? 0.20 : 0.12), in: Circle())
+                .frame(minWidth: 40, minHeight: 42)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("导出排名统计")
+
+        return Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        modeToggle
+                        Spacer(minLength: 4)
+                        exportMenu
+                    }
+                    Divider()
+                    periodTimeStepperContent(isYearly: rankingIsYearly, countPlantIDs: scopePlantIDs)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .modifier(AnomalyToolbarContainerModifier(isAccessibilityStack: true))
+            } else {
+                HStack(spacing: 4) {
+                    modeToggle
+                    Rectangle()
+                        .fill(C.cardHairline)
+                        .frame(width: 0.7, height: 22)
+                        .padding(.horizontal, 2)
+                    periodTimeStepperContent(isYearly: rankingIsYearly, countPlantIDs: scopePlantIDs, compact: true)
+                    Spacer(minLength: 2)
+                    exportMenu
+                }
+                .padding(.horizontal, 6)
+                .frame(minHeight: 44)
+                .modifier(AnomalyToolbarContainerModifier(isAccessibilityStack: false))
+            }
+        }
+    }
+
+    private var rankingSectorChipsStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            AdaptiveGlassContainer(spacing: 7) {
+                HStack(spacing: 7) {
+                    let allSelected = (rankingSectorID == nil)
+                    Button {
+                        Haptics.selection()
+                        if reduceMotion { rankingSectorID = nil }
+                        else { withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { rankingSectorID = nil } }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("全部厂区")
+                                .font(.caption.weight(allSelected ? .semibold : .medium))
+                            Text("\(plantFilterOptions.count)")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(allSelected ? Color.white.opacity(0.24) : C.barAccent.opacity(0.12), in: Capsule())
+                        }
+                        .foregroundStyle(allSelected ? .white : C.text)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .frame(minHeight: 36)
+                        .liquidGlassChip(selected: allSelected, tint: C.bar)
+                        .frame(minHeight: 42)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.96))
+
+                    ForEach(sectors) { sec in
+                        let sel = (rankingSectorID == sec.id)
+                        Button {
+                            Haptics.selection()
+                            if reduceMotion { rankingSectorID = sec.id }
+                            else { withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { rankingSectorID = sec.id } }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(sec.shortName.isEmpty ? sec.name : sec.shortName)
+                                    .font(.caption.weight(sel ? .semibold : .medium))
+                                Text("\(sec.plantIDs.count)厂")
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(sel ? Color.white.opacity(0.24) : C.barAccent.opacity(0.12), in: Capsule())
+                            }
+                            .foregroundStyle(sel ? .white : C.text)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .frame(minHeight: 36)
+                            .liquidGlassChip(selected: sel, tint: C.bar)
+                            .frame(minHeight: 42)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.96))
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    private func rankingOverviewCard(
+        periodTitle: String,
+        scopeLabel: String,
+        analytics: DataAnomalyStore.RankingAnalytics
+    ) -> some View {
+        let total = max(1, analytics.effectiveTotal)
+        let excPct = analytics.effectiveTotal > 0 ? Int((Double(analytics.exceedanceCount) / Double(total) * 100).rounded()) : 0
+        let fltPct = analytics.effectiveTotal > 0 ? Int((Double(analytics.flatlineCount) / Double(total) * 100).rounded()) : 0
+        let affectPct = analytics.totalPlantsInScope > 0
+            ? Int((Double(analytics.affectedPlantCount) / Double(analytics.totalPlantsInScope) * 100).rounded())
+            : 0
+        let avgPerPlant = analytics.totalPlantsInScope > 0
+            ? String(format: "%.1f", Double(analytics.effectiveTotal) / Double(analytics.totalPlantsInScope))
+            : "0.0"
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(periodTitle) 异常综合分析")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(C.text)
+                    Text("\(scopeLabel) · 管辖 \(analytics.totalPlantsInScope) 座厂区 · 厂均 \(avgPerPlant) 份")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(C.sub)
+                }
+                Spacer(minLength: 4)
+                if let prev = analytics.previousPeriodTotal {
+                    let delta = analytics.effectiveTotal - prev
+                    let isUp = delta > 0
+                    let deltaText = delta == 0 ? "持平" : (isUp ? "较上期 +\(delta)" : "较上期 \(delta)")
+                    Text(deltaText)
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(isUp ? C.dangerRed : C.okGreen)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background((isUp ? C.dangerRed : C.okGreen).opacity(colorScheme == .dark ? 0.20 : 0.12), in: Capsule())
+                }
+            }
+
+            summaryHeroCountRow(total: analytics.effectiveTotal, unitSuffix: "份有效异常", ongoingCount: analytics.ongoingCount)
+
+            if analytics.effectiveTotal > 0 {
+                summaryCompositionBar(
+                    exceedanceCount: analytics.exceedanceCount,
+                    flatlineCount: analytics.flatlineCount,
+                    manualCount: analytics.manualCount
+                )
+            }
+
+            let row1 = Group {
+                summaryMetricTile(
+                    title: "数据超标（占 \(excPct)%）",
+                    value: "\(analytics.exceedanceCount) 份",
+                    dotColor: C.dangerRed,
+                    accent: analytics.exceedanceCount > 0 ? C.dangerRed : C.sub
+                )
+                summaryMetricTile(
+                    title: "数据同值（占 \(fltPct)%）",
+                    value: "\(analytics.flatlineCount) 份",
+                    dotColor: C.warnOrange,
+                    accent: analytics.flatlineCount > 0 ? C.warnOrange : C.sub
+                )
+            }
+            let row2 = Group {
+                summaryMetricTile(
+                    title: "涉异常厂区（\(affectPct)%）",
+                    value: "\(analytics.affectedPlantCount) / \(analytics.totalPlantsInScope) 厂",
+                    dotColor: C.barAccent,
+                    accent: C.text
+                )
+                summaryMetricTile(
+                    title: "零异常达标厂区",
+                    value: "\(analytics.zeroAnomalyPlants.count) 厂",
+                    dotColor: C.okGreen,
+                    accent: analytics.zeroAnomalyPlants.count > 0 ? C.okGreen : C.sub
+                )
+            }
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(spacing: 8) {
+                    row1
+                    row2
+                }
+            } else {
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) { row1 }
+                    HStack(spacing: 8) { row2 }
+                }
+            }
+
+            if analytics.phExemptCount > 0 {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.caption2)
+                        .foregroundStyle(C.okGreen)
+                    Text("已自动剔除 \(analytics.phExemptCount) 条瞬时跌落但自然小时均值达标（6~9）的出水 pH 波动，不计入排名")
+                        .font(.caption2)
+                        .foregroundStyle(C.sub)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -4554,15 +6264,196 @@ struct DataAnomalyScreen: View {
         .elevatedCard(cornerRadius: 16, shadowRadius: 5)
     }
 
-    // MARK: - 2b. 领导权限专属：各厂异常排名榜（月度/年度复用）
+    private func sectorComparisonCard(items: [DataAnomalyStore.SectorRankItem]) -> some View {
+        let maxCount = max(1, items.map(\.totalReports).max() ?? 1)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "square.grid.2x2.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(C.barAccent)
+                Text("各板块异常对比")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(C.text)
+                Spacer(minLength: 4)
+                Text("点击板块进入明细")
+                    .font(.caption2)
+                    .foregroundStyle(C.sub)
+            }
 
-    private func plantRankingCard(
-        title: String,
-        items: [DataAnomalyStore.PlantRankItem],
-        monthlyLeaders: [DataAnomalyStore.YearlyMonthItem]
+            VStack(spacing: 10) {
+                ForEach(items) { sec in
+                    let pct = Int((sec.shareRatio * 100).rounded())
+                    let totalRatio = sec.totalReports > 0 ? max(0.06, CGFloat(sec.totalReports) / CGFloat(maxCount)) : 0
+                    let excFrac = sec.totalReports > 0 ? CGFloat(sec.exceedanceCount) / CGFloat(sec.totalReports) : 0
+                    Button {
+                        Haptics.selection()
+                        if reduceMotion { rankingSectorID = sec.id }
+                        else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { rankingSectorID = sec.id } }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(alignment: .center, spacing: 6) {
+                                Text(sec.name)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(C.text)
+                                    .lineLimit(1)
+                                Text("涉 \(sec.affectedPlants)/\(sec.totalPlants) 厂")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(C.barAccent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(C.barAccent.opacity(colorScheme == .dark ? 0.18 : 0.10), in: Capsule())
+                                Spacer(minLength: 4)
+                                Text("\(sec.totalReports) 份")
+                                    .font(.footnote.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(sec.totalReports > 0 ? C.text : C.sub)
+                                Text("\(pct)%")
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(C.sub)
+                                    .frame(minWidth: 30, alignment: .trailing)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(C.sub.opacity(0.7))
+                            }
+
+                            GeometryReader { geo in
+                                let fullW = geo.size.width * totalRatio
+                                let excW = fullW * excFrac
+                                let fltW = max(0, fullW - excW)
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(C.cardBg)
+                                    if sec.totalReports > 0 {
+                                        HStack(spacing: 1) {
+                                            if excW > 0 {
+                                                Rectangle().fill(C.dangerRed.opacity(0.88)).frame(width: excW)
+                                            }
+                                            if fltW > 0 {
+                                                Rectangle().fill(C.warnOrange.opacity(0.88)).frame(width: fltW)
+                                            }
+                                        }
+                                        .frame(width: max(6, fullW), alignment: .leading)
+                                        .clipShape(Capsule())
+                                    }
+                                }
+                            }
+                            .frame(height: 6)
+
+                            HStack(spacing: 8) {
+                                Text("超标 \(sec.exceedanceCount) · 同值 \(sec.flatlineCount) · 厂均 \(String(format: "%.1f", sec.avgPerPlant))")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(C.sub)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if !sec.topPlantName.isEmpty {
+                                    Text("最多：\(sec.topPlantName) \(sec.topPlantCount)份")
+                                        .font(.caption2.weight(.medium).monospacedDigit())
+                                        .foregroundStyle(C.bodyText)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .background(C.cardBg.opacity(colorScheme == .dark ? 0.55 : 0.7), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(14)
+        .elevatedCard(cornerRadius: 16, shadowRadius: 5)
+    }
+
+    private func metricDistributionCard(
+        items: [DataAnomalyStore.MetricRankItem],
+        scrollProxy: ScrollViewProxy
     ) -> some View {
         let maxCount = max(1, items.first?.total ?? 1)
-        let displayedItems = showAllRankedPlants ? items : Array(items.prefix(5))
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "waveform.path.ecg")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(C.dangerRed)
+                Text("高发异常指标分布")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(C.text)
+                Spacer(minLength: 4)
+                Text("点击指标直达明细")
+                    .font(.caption2)
+                    .foregroundStyle(C.sub)
+            }
+
+            VStack(spacing: 8) {
+                ForEach(items) { item in
+                    let pct = Int((item.shareRatio * 100).rounded())
+                    let ratio = max(0.06, CGFloat(item.total) / CGFloat(maxCount))
+                    let excFrac = item.total > 0 ? CGFloat(item.exceedanceCount) / CGFloat(item.total) : 0
+                    Button {
+                        jumpFromRankingToMetric(item.name, scrollProxy: scrollProxy)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(item.name)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(C.text)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text("超标 \(item.exceedanceCount) · 同值 \(item.flatlineCount)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(C.sub)
+                                    .lineLimit(1)
+                                Text("\(item.total) 份")
+                                    .font(.footnote.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(C.text)
+                                    .frame(minWidth: 38, alignment: .trailing)
+                                Text("\(pct)%")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(C.sub)
+                                    .frame(minWidth: 28, alignment: .trailing)
+                            }
+                            GeometryReader { geo in
+                                let fullW = geo.size.width * ratio
+                                let excW = fullW * excFrac
+                                let fltW = max(0, fullW - excW)
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(C.cardBg)
+                                    HStack(spacing: 1) {
+                                        if excW > 0 { Rectangle().fill(C.dangerRed.opacity(0.85)).frame(width: excW) }
+                                        if fltW > 0 { Rectangle().fill(C.warnOrange.opacity(0.85)).frame(width: fltW) }
+                                    }
+                                    .frame(width: max(6, fullW), alignment: .leading)
+                                    .clipShape(Capsule())
+                                }
+                            }
+                            .frame(height: 5)
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(14)
+        .elevatedCard(cornerRadius: 16, shadowRadius: 5)
+    }
+
+    private func detailedPlantRankingCard(
+        title: String,
+        items: [DataAnomalyStore.PlantRankItem],
+        showSectorTag: Bool,
+        monthlyLeaders: [DataAnomalyStore.YearlyMonthItem],
+        scrollProxy: ScrollViewProxy
+    ) -> some View {
+        let maxMetric: Int = {
+            switch rankingSort {
+            case .total: return max(1, items.map(\.total).max() ?? 1)
+            case .exceedance: return max(1, items.map(\.exceedanceCount).max() ?? 1)
+            case .flatline: return max(1, items.map(\.flatlineCount).max() ?? 1)
+            case .ongoing: return max(1, items.map(\.ongoingCount).max() ?? 1)
+            }
+        }()
+        let displayedItems = showAllRankedPlants ? items : Array(items.prefix(10))
+
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "chart.bar.fill")
@@ -4571,108 +6462,184 @@ struct DataAnomalyScreen: View {
                 Text(title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(C.text)
+                    .lineLimit(1)
                 Spacer(minLength: 4)
-                Text("共 \(items.count) 个厂区")
+                Text("\(items.count) 厂")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(C.sub)
             }
 
-            VStack(spacing: 8) {
-                ForEach(Array(displayedItems.enumerated()), id: \.element.id) { idx, entry in
-                    let rank = idx + 1
-                    let badgeBg: Color = {
-                        switch rank {
-                        case 1: return C.dangerRedSolid
-                        case 2: return C.warnOrange
-                        case 3: return C.barAccent
-                        default: return C.sub.opacity(0.22)
+            // 排序维度切换（总份数 / 按超标 / 按同值 / 未恢复）
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(RankingSort.allCases) { mode in
+                        let sel = (rankingSort == mode)
+                        Button {
+                            Haptics.selection()
+                            if reduceMotion { rankingSort = mode }
+                            else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { rankingSort = mode } }
+                        } label: {
+                            Text(mode.rawValue)
+                                .font(.caption2.weight(sel ? .semibold : .medium))
+                                .foregroundStyle(sel ? .white : C.bodyText)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(sel ? C.bar : C.cardBg, in: Capsule())
                         }
-                    }()
-                    let badgeFg: Color = rank <= 3 ? .white : C.sub
-                    let barColor: Color = rank == 1 ? C.dangerRed : (rank == 2 ? C.warnOrange : C.barAccent)
-                    let ratio = max(0.06, CGFloat(entry.total) / CGFloat(maxCount))
-                    Button {
-                        let targetID = entry.plantID.isEmpty
-                            ? (plantFilterOptions.first(where: { $0.name == entry.plantName })?.id ?? "")
-                            : entry.plantID
-                        guard !targetID.isEmpty else { return }
-                        Haptics.selection()
-                        if reduceMotion {
-                            plantFilterID = targetID
-                        } else {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
-                                plantFilterID = targetID
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if items.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(C.okGreen)
+                    Text("当前范围与时段内暂无异常报告，全部厂区达标")
+                        .font(.footnote)
+                        .foregroundStyle(C.sub)
+                }
+                .padding(.vertical, 12)
+            } else {
+                VStack(spacing: 9) {
+                    ForEach(Array(displayedItems.enumerated()), id: \.element.id) { idx, entry in
+                        let rank = idx + 1
+                        let badgeBg: Color = {
+                            switch rank {
+                            case 1: return C.dangerRedSolid
+                            case 2: return C.warnOrangeSolid
+                            case 3: return C.bar
+                            default: return C.sub.opacity(0.22)
                             }
-                        }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack(spacing: 8) {
-                                Text("\(rank)")
-                                    .font(.system(size: 11, weight: .bold, design: .rounded).monospacedDigit())
-                                    .foregroundStyle(badgeFg)
-                                    .frame(width: 20, height: 20)
-                                    .background(badgeBg, in: Circle())
-                                Text(entry.plantName)
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(C.text)
-                                    .lineLimit(1)
-                                Spacer(minLength: 4)
-                                Text("超标 \(entry.exceedanceCount) · 同值 \(entry.flatlineCount)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(C.sub)
-                                    .lineLimit(1)
-                                Text("\(entry.total) 份")
-                                    .font(.footnote.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(rank == 1 ? C.dangerRed : C.text)
-                                    .frame(minWidth: 38, alignment: .trailing)
+                        }()
+                        let badgeFg: Color = rank <= 3 ? .white : C.sub
+                        let activeVal: Int = {
+                            switch rankingSort {
+                            case .total: return entry.total
+                            case .exceedance: return entry.exceedanceCount
+                            case .flatline: return entry.flatlineCount
+                            case .ongoing: return entry.ongoingCount
                             }
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule()
-                                        .fill(C.cardBg)
-                                    Capsule()
-                                        .fill(barColor.opacity(colorScheme == .dark ? 0.85 : 0.78))
-                                        .frame(width: max(6, geo.size.width * ratio))
+                        }()
+                        let ratio = activeVal > 0 ? max(0.06, CGFloat(activeVal) / CGFloat(maxMetric)) : 0
+                        let excFrac = entry.total > 0 ? CGFloat(entry.exceedanceCount) / CGFloat(entry.total) : 0
+                        let pct = Int((entry.shareRatio * 100).rounded())
+
+                        Button {
+                            let targetID = entry.plantID.isEmpty
+                                ? (plantFilterOptions.first(where: { $0.name == entry.plantName })?.id ?? "")
+                                : entry.plantID
+                            jumpFromRankingToPlant(targetID, scrollProxy: scrollProxy)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 7) {
+                                    Text("\(rank)")
+                                        .font(.system(size: 11, weight: .bold, design: .rounded).monospacedDigit())
+                                        .foregroundStyle(badgeFg)
+                                        .frame(width: 20, height: 20)
+                                        .background(badgeBg, in: Circle())
+                                    Text(entry.plantName)
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(C.text)
+                                        .lineLimit(1)
+                                    if showSectorTag && !entry.sectorName.isEmpty {
+                                        Text(entry.sectorName)
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(C.barAccent)
+                                            .padding(.horizontal, 5.5)
+                                            .padding(.vertical, 1.5)
+                                            .background(C.barAccent.opacity(colorScheme == .dark ? 0.20 : 0.11), in: Capsule())
+                                            .lineLimit(1)
+                                    }
+                                    if entry.ongoingCount > 0 {
+                                        Text("未恢复\(entry.ongoingCount)")
+                                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 5.5)
+                                            .padding(.vertical, 1.5)
+                                            .background(C.dangerRedSolid, in: Capsule())
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 4)
+                                    Text("\(entry.total) 份")
+                                        .font(.footnote.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(rank == 1 ? C.dangerRed : C.text)
+                                    Text("\(pct)%")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(C.sub)
+                                        .frame(minWidth: 28, alignment: .trailing)
                                 }
+
+                                GeometryReader { geo in
+                                    let fullW = geo.size.width * ratio
+                                    let excW = rankingSort == .flatline ? 0 : (rankingSort == .exceedance ? fullW : fullW * excFrac)
+                                    let fltW = rankingSort == .exceedance ? 0 : max(0, fullW - excW)
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(C.cardBg)
+                                        if activeVal > 0 {
+                                            HStack(spacing: 1) {
+                                                if excW > 0 { Rectangle().fill(C.dangerRed.opacity(0.86)).frame(width: excW) }
+                                                if fltW > 0 { Rectangle().fill(C.warnOrange.opacity(0.86)).frame(width: fltW) }
+                                            }
+                                            .frame(width: max(6, fullW), alignment: .leading)
+                                            .clipShape(Capsule())
+                                        }
+                                    }
+                                }
+                                .frame(height: 5.5)
+                                .padding(.leading, 27)
+
+                                HStack(spacing: 6) {
+                                    Text("超标 \(entry.exceedanceCount) · 同值 \(entry.flatlineCount)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(C.sub)
+                                    if !entry.topPointName.isEmpty {
+                                        Text("· 主因 \(entry.topPointName)(\(entry.topPointCount))")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(C.bodyText)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 2)
+                                    if entry.totalDurationMinutes >= 60 {
+                                        Text("累计 \(DataAnomalyRecord.compactDurationCN(minutes: entry.totalDurationMinutes))")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(C.sub)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .padding(.leading, 27)
                             }
-                            .frame(height: 5)
-                            .padding(.leading, 28)
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.vertical, 2)
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if items.count > 10 {
+                    Button {
+                        Haptics.selection()
+                        if reduceMotion { showAllRankedPlants.toggle() }
+                        else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { showAllRankedPlants.toggle() } }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(showAllRankedPlants ? "收起排名" : "展开全部 \(items.count) 个厂区")
+                                .font(.caption.weight(.medium))
+                            Image(systemName: showAllRankedPlants ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(C.barAccent)
+                        .frame(maxWidth: .infinity, minHeight: 34)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
             }
 
-            if items.count > 5 {
-                Button {
-                    Haptics.selection()
-                    if reduceMotion {
-                        showAllRankedPlants.toggle()
-                    } else {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                            showAllRankedPlants.toggle()
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(showAllRankedPlants ? "收起排名" : "展开全部 \(items.count) 个厂区")
-                            .font(.caption.weight(.medium))
-                        Image(systemName: showAllRankedPlants ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                    }
-                    .foregroundStyle(C.barAccent)
-                    .frame(maxWidth: .infinity, minHeight: 32)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-
             if !monthlyLeaders.isEmpty {
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("各月最多厂区")
+                    Text("各月异常最多厂区")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(C.sub)
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -4682,11 +6649,11 @@ struct DataAnomalyScreen: View {
                                     Haptics.selection()
                                     if reduceMotion {
                                         selectedMonthKey = m.monthKey
-                                        reportPeriod = .month
+                                        rankingIsYearly = false
                                     } else {
                                         withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                                             selectedMonthKey = m.monthKey
-                                            reportPeriod = .month
+                                            rankingIsYearly = false
                                         }
                                     }
                                 } label: {
@@ -4694,7 +6661,7 @@ struct DataAnomalyScreen: View {
                                         .font(.caption2.weight(.medium).monospacedDigit())
                                         .foregroundStyle(C.barAccent)
                                         .padding(.horizontal, 9)
-                                        .padding(.vertical, 4)
+                                        .padding(.vertical, 4.5)
                                         .background(C.barAccent.opacity(colorScheme == .dark ? 0.18 : 0.10), in: Capsule())
                                 }
                                 .buttonStyle(.plain)
@@ -4706,6 +6673,119 @@ struct DataAnomalyScreen: View {
         }
         .padding(14)
         .elevatedCard(cornerRadius: 16, shadowRadius: 5)
+    }
+
+    private func zeroAnomalyPlantsCard(plants: [DataAnomalyStore.ZeroAnomalyPlant], showSectorTag: Bool) -> some View {
+        let previewLimit = 8
+        let visible = (showZeroAnomalyPlants || plants.count <= previewLimit) ? plants : Array(plants.prefix(previewLimit))
+        let cols = [GridItem(.adaptive(minimum: 100), spacing: 6)]
+
+        return VStack(alignment: .leading, spacing: 9) {
+            Button {
+                Haptics.selection()
+                if reduceMotion { showZeroAnomalyPlants.toggle() }
+                else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { showZeroAnomalyPlants.toggle() } }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(C.okGreen)
+                    Text("本周期零异常达标厂区")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(C.text)
+                    Text("\(plants.count) 座")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(C.okGreen)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(C.okGreen.opacity(colorScheme == .dark ? 0.20 : 0.12), in: Capsule())
+                    Spacer(minLength: 4)
+                    if plants.count > previewLimit {
+                        Image(systemName: showZeroAnomalyPlants ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(C.sub)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            LazyVGrid(columns: cols, alignment: .leading, spacing: 6) {
+                ForEach(visible) { p in
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(C.okGreen)
+                            .frame(width: 5, height: 5)
+                        Text(showSectorTag && !p.sectorShortName.isEmpty ? "\(p.name)·\(p.sectorShortName)" : p.name)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(C.bodyText)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(C.cardBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+
+            if plants.count > previewLimit && !showZeroAnomalyPlants {
+                Text("还有 \(plants.count - previewLimit) 座零异常厂区，点击上方展开查看")
+                    .font(.caption2)
+                    .foregroundStyle(C.sub)
+            }
+        }
+        .padding(14)
+        .elevatedCard(cornerRadius: 16, shadowRadius: 4)
+    }
+
+    private func phExemptInlineSection(records: [DataAnomalyRecord], autoExpanded: Bool) -> some View {
+        let isExpanded = autoExpanded || showPHExemptSection
+        return VStack(alignment: .leading, spacing: 10) {
+            Button {
+                Haptics.selection()
+                if reduceMotion { showPHExemptSection.toggle() }
+                else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { showPHExemptSection.toggle() } }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(C.okGreen)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("出水 pH 瞬时波动核验（\(records.count) 条小时均值达标·免报）")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(C.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("瞬时跌落已抓取并自动核对 1 小时均值（6~9 正常），不计入有效异常份数，无需向领导汇报")
+                            .font(.caption2)
+                            .foregroundStyle(C.sub)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    if !autoExpanded {
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(C.sub)
+                    }
+                }
+                .padding(12)
+                .background(C.okGreen.opacity(colorScheme == .dark ? 0.14 : 0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(C.okGreen.opacity(0.28), lineWidth: 0.8)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                LazyVStack(spacing: 10) {
+                    ForEach(records) { rec in
+                        recordCard(rec)
+                            .adaptiveZoomTransitionSource(id: "anomaly-edit-\(rec.id)", in: sheetTransitionNS)
+                    }
+                }
+            }
+        }
     }
 
     private func summaryCompositionBar(exceedanceCount: Int, flatlineCount: Int, manualCount: Int) -> some View {
@@ -4761,24 +6841,28 @@ struct DataAnomalyScreen: View {
         .background(C.cardBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
     }
 
+    private func buildScanOrgUnits() -> [OrgUnit] {
+        if !app.orgUnits.filter(\.isPlant).isEmpty { return app.orgUnits }
+        return app.plants.map { OrgUnit(id: $0.id, name: $0.name, type: "W", depth: 1, hasChildren: false) }
+    }
+
     private func runScan(range: DataAnomalyScanRange) async {
-        let scanAllAuthorized = canViewMultiplePlants && effectivePlantFilter == nil
-        let targetID = effectivePlantFilter ?? singleAuthorizedPlantID ?? app.unit
-        let rawName = scanAllAuthorized ? "全部厂区" : activePlantFilterLabel
+        let targetPlantIDs = effectiveScopePlantIDs
+        let isAllScope = canViewMultiplePlants && scopeSelection == .all
+        let isSectorScope = (activeSectorSelected != nil)
+        let targetID = singleSelectedPlantID ?? activeSectorSelected?.id ?? singleAuthorizedPlantID ?? app.unit
+        let rawName = activeScopeLabel
         let targetName = rawName == "正在加载…" ? "" : rawName
-        let isAgg = scanAllAuthorized || (targetID == app.unit && app.isAggregateUnit)
+        let isAgg = isAllScope || isSectorScope || (targetID == app.unit && app.isAggregateUnit)
         let window = range.makeWindow(selectedMonthKey: selectedMonthKey)
-        let scanOrgUnits: [OrgUnit] = {
-            if !app.orgUnits.filter(\.isPlant).isEmpty { return app.orgUnits }
-            return app.plants.map { OrgUnit(id: $0.id, name: $0.name, type: "W", depth: 1, hasChildren: false) }
-        }()
         let outcome = await store.scanPlant(
             plantID: targetID,
             plantName: targetName,
             operatorName: app.currentUserName,
-            orgUnits: scanOrgUnits,
+            orgUnits: buildScanOrgUnits(),
             isAggregate: isAgg,
             customWindow: window,
+            targetPlantIDs: targetPlantIDs,
             silentBackground: false
         )
         let windowLabel = range.resultLabel(selectedMonthKey: selectedMonthKey, currentMonthKey: store.currentMonthKey)
@@ -4796,11 +6880,48 @@ struct DataAnomalyScreen: View {
             app.show("\(windowLabel)巡检完成：新增 \(outcome.insertedCount) 份异常\(updPart)", style: .success)
         } else if outcome.updatedCount > 0 {
             Haptics.light()
-            app.show("\(windowLabel)巡检完成：更新 \(outcome.updatedCount) 份峰值/恢复时间")
+            app.show("\(windowLabel)巡检完成：更新 \(outcome.updatedCount) 份峰值/小时均值/恢复时间")
         } else {
             Haptics.success()
             let suffix = outcome.scannedPoints > 0 ? "（已巡检 \(outcome.scannedPoints) 个进出水测点）" : ""
             app.show("\(windowLabel)全部达标且无同值卡死\(suffix)", style: .success)
+        }
+    }
+
+    private func runYearScan() async {
+        let targetPlantIDs = effectiveScopePlantIDs
+        let isAllScope = canViewMultiplePlants && scopeSelection == .all
+        let isSectorScope = (activeSectorSelected != nil)
+        let targetID = singleSelectedPlantID ?? activeSectorSelected?.id ?? singleAuthorizedPlantID ?? app.unit
+        let rawName = activeScopeLabel
+        let targetName = rawName == "正在加载…" ? "" : rawName
+        let isAgg = isAllScope || isSectorScope || (targetID == app.unit && app.isAggregateUnit)
+        let outcome = await store.scanPlantYear(
+            year: selectedYear,
+            plantID: targetID,
+            plantName: targetName,
+            operatorName: app.currentUserName,
+            orgUnits: buildScanOrgUnits(),
+            isAggregate: isAgg,
+            targetPlantIDs: targetPlantIDs
+        )
+        let yearLabel = "\(String(selectedYear))年"
+        if outcome.isCancelled {
+            let saved = outcome.insertedCount + outcome.updatedCount
+            app.show(saved > 0 ? "已停止扫描，已自动保存 \(saved) 份记录" : "已停止全年扫描")
+        } else if let err = outcome.errorMessage {
+            Haptics.error()
+            app.show("\(yearLabel)扫描未完成：\(err)", style: .error)
+        } else if outcome.insertedCount > 0 {
+            Haptics.success()
+            let updPart = outcome.updatedCount > 0 ? "，更新 \(outcome.updatedCount) 份" : ""
+            app.show("\(yearLabel)全年扫描完成：新增 \(outcome.insertedCount) 份异常\(updPart)", style: .success)
+        } else if outcome.updatedCount > 0 {
+            Haptics.light()
+            app.show("\(yearLabel)全年扫描完成：更新 \(outcome.updatedCount) 份记录")
+        } else {
+            Haptics.success()
+            app.show("\(yearLabel)全年巡检完成，未发现新增异常", style: .success)
         }
     }
 
@@ -4810,65 +6931,78 @@ struct DataAnomalyScreen: View {
         effectiveTotal: Int,
         exceedanceCount: Int,
         flatlineCount: Int,
+        phExemptCount: Int,
         pendingCount: Int,
         falsePositiveCount: Int
     ) -> some View {
-        let totalOngoing = store.allOngoingRecords(plantID: effectivePlantFilter).count
+        let totalOngoing = store.allOngoingRecords(plantIDs: effectiveScopePlantIDs).count
         let counts: [FilterTag: Int] = [
             .all: effectiveTotal,
             .ongoing: totalOngoing,
             .exceedance: exceedanceCount,
             .flatline: flatlineCount,
+            .phExempt: phExemptCount,
             .pending: pendingCount,
             .excluded: falsePositiveCount
         ]
+        let visibleTags: [FilterTag] = FilterTag.allCases.filter { tag in
+            if tag == .phExempt { return phExemptCount > 0 || filterTag == .phExempt }
+            return true
+        }
         return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 7) {
-                ForEach(FilterTag.allCases) { tag in
-                    let selected = filterTag == tag
-                    let count = counts[tag] ?? 0
-                    Button {
-                        Haptics.selection()
-                        if reduceMotion {
-                            filterTag = tag
-                        } else {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+            AdaptiveGlassContainer(spacing: 7) {
+                HStack(spacing: 7) {
+                    ForEach(visibleTags) { tag in
+                        let selected = filterTag == tag
+                        let count = counts[tag] ?? 0
+                        let chipTint: Color = {
+                            if tag == .exceedance || tag == .ongoing { return C.dangerRedSolid }
+                            if tag == .phExempt { return C.okGreen }
+                            return C.bar
+                        }()
+                        Button {
+                            Haptics.selection()
+                            if reduceMotion {
                                 filterTag = tag
+                            } else {
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                                    filterTag = tag
+                                }
                             }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(tag.rawValue)
+                                    .font(.caption.weight(selected ? .semibold : .medium))
+                                Text("\(count)")
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        selected ? Color.white.opacity(0.24) : chipTint.opacity(0.12),
+                                        in: Capsule()
+                                    )
+                            }
+                            .foregroundStyle(selected ? .white : C.text)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .frame(minHeight: 36)
+                            .liquidGlassChip(
+                                selected: selected,
+                                tint: chipTint
+                            )
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(tag.rawValue)
-                                .font(.caption.weight(selected ? .semibold : .medium))
-                            Text("\(count)")
-                                .font(.caption2.weight(.bold).monospacedDigit())
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(
-                                    selected ? Color.white.opacity(0.24) : C.barAccent.opacity(0.12),
-                                    in: Capsule()
-                                )
-                        }
-                        .foregroundStyle(selected ? .white : C.text)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .frame(minHeight: 36)
-                        .liquidGlassChip(
-                            selected: selected,
-                            tint: (tag == .exceedance || tag == .ongoing) ? C.dangerRedSolid : C.bar
-                        )
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.96))
+                        .accessibilityAddTraits(selected ? [.isSelected] : [])
                     }
-                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-                    .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
+                .padding(.vertical, 2)
             }
-            .padding(.vertical, 2)
         }
     }
 
-    // MARK: - 5. 异常与恢复报告卡片（左侧语义色条 + 清爽排版，释放横向空间）
+    // MARK: - 5. 异常与恢复报告卡片（左侧语义色条 + 出水 pH 小时均值透明核验 + 375pt 防裁切动作栏）
 
     private func cleanNumericThreshold(_ raw: String) -> String {
         let cleaned = raw
@@ -4882,7 +7016,9 @@ struct DataAnomalyScreen: View {
     }
 
     private func recordCard(_ record: DataAnomalyRecord) -> some View {
+        let isExemptPH = record.isPHHourlyExempt
         let accent: Color = {
+            if isExemptPH { return C.okGreen }
             switch record.kind {
             case .flatline: return C.warnOrange
             case .exceedance: return C.dangerRed
@@ -4890,11 +7026,13 @@ struct DataAnomalyScreen: View {
             }
         }()
         let recoveryBadgeColor: Color = {
+            if isExemptPH { return C.okGreen }
             if record.status == .falsePositive { return C.sub }
             if record.isRecovered { return C.okGreen }
             return record.kind == .exceedance ? C.dangerRed : C.warnOrange
         }()
         let recoveryBadgeTitle: String = {
+            if isExemptPH { return "均值达标·免报" }
             if record.status == .falsePositive { return "已排除" }
             if record.isRecovered { return "已恢复" }
             return record.kind == .manual ? record.status.title : "未恢复"
@@ -4928,7 +7066,7 @@ struct DataAnomalyScreen: View {
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                         HStack(spacing: 6) {
-                            StatusPill(text: record.kind.title, color: accent)
+                            StatusPill(text: isExemptPH ? "瞬时波动" : record.kind.title, color: accent)
                             StatusPill(text: recoveryBadgeTitle, color: recoveryBadgeColor)
                         }
                     }
@@ -4939,7 +7077,7 @@ struct DataAnomalyScreen: View {
                             .foregroundStyle(C.text)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
-                        StatusPill(text: record.kind.title, color: accent)
+                        StatusPill(text: isExemptPH ? "瞬时波动" : record.kind.title, color: accent)
                         Spacer(minLength: 4)
                         StatusPill(text: recoveryBadgeTitle, color: recoveryBadgeColor)
                     }
@@ -4949,7 +7087,7 @@ struct DataAnomalyScreen: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(record.observedValue)
                             .font(.system(size: 18, weight: .bold).monospacedDigit())
-                            .foregroundStyle(C.dangerRed)
+                            .foregroundStyle(isExemptPH ? C.warnOrange : C.dangerRed)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                         if !limitBadge.isEmpty {
@@ -4995,6 +7133,38 @@ struct DataAnomalyScreen: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
+                // 出水 pH 自然小时均值核验条（明确告知是否需要向领导打报告）
+                if !record.hourlyAverageDetail.isEmpty {
+                    let phTone: Color = {
+                        if record.hourlyAverageCompliant == true { return C.okGreen }
+                        if record.hourlyAverageCompliant == false { return C.dangerRed }
+                        return C.warnOrange
+                    }()
+                    let phIcon: String = {
+                        if record.hourlyAverageCompliant == true { return "checkmark.seal.fill" }
+                        if record.hourlyAverageCompliant == false { return "exclamationmark.triangle.fill" }
+                        return "clock.fill"
+                    }()
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: phIcon)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(phTone)
+                            .padding(.top, 1.5)
+                        Text(record.hourlyAverageDetail)
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(phTone)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6.5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(phTone.opacity(colorScheme == .dark ? 0.16 : 0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(phTone.opacity(0.28), lineWidth: 0.7)
+                    )
+                }
+
                 // 一句话汇报预览（直接呈现「12月12日19时出水总磷超标，21时恢复正常」+ 持续时长/恢复读数）
                 VStack(alignment: .leading, spacing: 3.5) {
                     HStack(alignment: .top, spacing: 6) {
@@ -5034,7 +7204,7 @@ struct DataAnomalyScreen: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
                         .background(C.cardBg, in: Capsule())
-                    if record.status != .falsePositive {
+                    if record.status != .falsePositive && !isExemptPH {
                         Text(record.status.title)
                             .font(.caption2.weight(.medium))
                             .lineLimit(1)
@@ -5109,19 +7279,20 @@ struct DataAnomalyScreen: View {
 
     @ViewBuilder
     private func recordCardActionBar(_ record: DataAnomalyRecord) -> some View {
+        let isExemptPH = record.isPHHourlyExempt
         let copyButton = Button {
-            UIPasteboard.general.string = record.leaderBriefText
+            UIPasteboard.general.string = isExemptPH ? record.leaderDetailText : record.leaderBriefText
             Haptics.success()
-            app.show("已复制汇报，可直接粘贴发给领导")
+            app.show(isExemptPH ? "已复制 pH 均值核验记录" : "已复制汇报，可直接粘贴发给领导")
         } label: {
-            Label("复制汇报", systemImage: "doc.on.doc")
+            Label(isExemptPH ? "复制均值" : "复制汇报", systemImage: "doc.on.doc")
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(C.barAccent)
-                .padding(.horizontal, 10)
+                .minimumScaleFactor(0.85)
+                .foregroundStyle(isExemptPH ? C.okGreen : C.barAccent)
+                .padding(.horizontal, 9)
                 .frame(minHeight: 34)
-                .background(C.barAccent.opacity(colorScheme == .dark ? 0.20 : 0.11), in: Capsule())
+                .background((isExemptPH ? C.okGreen : C.barAccent).opacity(colorScheme == .dark ? 0.20 : 0.11), in: Capsule())
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
         }
@@ -5146,9 +7317,9 @@ struct DataAnomalyScreen: View {
                     Label("看曲线", systemImage: Self.chartCurveSymbol)
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                        .minimumScaleFactor(0.85)
                         .foregroundStyle(C.text)
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 9)
                         .frame(minHeight: 34)
                         .background(C.cardBg, in: Capsule())
                         .frame(minHeight: 44)
@@ -5165,9 +7336,9 @@ struct DataAnomalyScreen: View {
             Label(record.isRecovered ? "核实" : "补录恢复", systemImage: "checkmark.circle")
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
+                .minimumScaleFactor(0.85)
                 .foregroundStyle(C.text)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .frame(minHeight: 34)
                 .background(C.cardBg, in: Capsule())
                 .frame(minHeight: 44)
@@ -5191,8 +7362,8 @@ struct DataAnomalyScreen: View {
         .padding(.trailing, -5)
         .accessibilityLabel("删除该份异常报告")
 
-        if dynamicTypeSize >= .xLarge {
-            VStack(alignment: .leading, spacing: 6) {
+        if dynamicTypeSize >= .large {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     copyButton
                     curveButton
@@ -5204,12 +7375,124 @@ struct DataAnomalyScreen: View {
                 }
             }
         } else {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 copyButton
                 curveButton
                 editButton
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
                 deleteButton
+            }
+        }
+    }
+}
+
+private struct DataAnomalyYearlyScanCard: View {
+    @ObservedObject var store: DataAnomalyStore
+    @ObservedObject private var scanState = DataAnomalyStore.shared.scanState
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let year: Int
+    let currentYear: Int
+    let targetName: String
+    let disabled: Bool
+    let onScanYear: () -> Void
+
+    var body: some View {
+        let maxMonth: Int = {
+            if year < currentYear { return 12 }
+            return max(1, min(12, DataAnomalyRecord.shanghaiCalendar.component(.month, from: Date())))
+        }()
+        let subtitle = "逐月回溯 \(String(year))年 1月–\(maxMonth)月 进出水曲线，扫完一月立即存档，可随时停止"
+
+        let actionButton = Group {
+            if scanState.isScanning {
+                Button {
+                    Haptics.selection()
+                    store.cancelScan()
+                } label: {
+                    Text("停止")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(C.dangerRed)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 36)
+                        .background(C.dangerRed.opacity(0.14), in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+            } else {
+                Button {
+                    Haptics.selection()
+                    onScanYear()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption2.weight(.semibold))
+                        Text("扫描全年")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 13)
+                    .frame(minHeight: 36)
+                    .background(C.bar, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                .disabled(disabled)
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 10) {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 8) {
+                    headerText(subtitle: subtitle)
+                    actionButton
+                }
+            } else {
+                HStack(spacing: 10) {
+                    headerText(subtitle: subtitle)
+                    Spacer(minLength: 4)
+                    actionButton
+                }
+            }
+
+            if scanState.isScanning {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: max(0.04, scanState.scanProgressFraction))
+                        .tint(C.barAccent)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: scanState.scanProgressFraction)
+                    Text(scanState.scanProgressText)
+                        .font(.caption2)
+                        .foregroundStyle(C.sub)
+                        .lineLimit(1)
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.86), value: scanState.isScanning)
+        .padding(13)
+        .elevatedCard(cornerRadius: 16, shadowRadius: 4)
+    }
+
+    private func headerText(subtitle: String) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: "calendar.badge.clock")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(C.barAccent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("全年异常扫描 · \(targetName)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(C.text)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(C.sub)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -5456,6 +7739,9 @@ private struct EditDataAnomalySheet: View {
                     if !record.observedValue.isEmpty {
                         workOrderValue(record.kind == .flatline ? "恒定读数" : "超标读数", record.observedValue)
                     }
+                    if !record.hourlyAverageDetail.isEmpty {
+                        workOrderValue("自然小时均值", record.hourlyAverageDetail)
+                    }
                     let previewRecAt = hasRecovered ? max(record.startedAt, recoveredAt) : nil
                     let previewDuration = previewRecAt.map { DataAnomalyRecord.safeMinutes(from: record.startedAt, to: $0) } ?? record.durationMinutes
                     let liveBrief = DataAnomalyRecord.makeLeaderBriefText(
@@ -5672,7 +7958,7 @@ struct CurveAnomalyImportSheet: View {
             outflowFlowUpperLimit: flowUpperForPick
         )
         _detectedRecords = State(initialValue: found)
-        _selectedIDs = State(initialValue: Set(found.map(\.id)))
+        _selectedIDs = State(initialValue: Set(found.filter { !$0.isPHHourlyExempt }.map(\.id)))
         _mode = State(initialValue: found.isEmpty ? .pickPoints : .auto)
         _manualKind = State(initialValue: DataAnomalyDetector.isInflowPoint(pointName) ? .flatline : .exceedance)
 
@@ -5829,7 +8115,7 @@ struct CurveAnomalyImportSheet: View {
                                 outflowFlowUpperLimit: flowUpper
                             )
                             detectedRecords = updated
-                            selectedIDs = Set(updated.map(\.id))
+                            selectedIDs = Set(updated.filter { !$0.isPHHourlyExempt }.map(\.id))
                         }
                     } else if !effectivePlantName.isEmpty {
                         workOrderValue("所属厂区", effectivePlantName)
@@ -5884,12 +8170,12 @@ struct CurveAnomalyImportSheet: View {
                                             .padding(.top, 2)
                                         VStack(alignment: .leading, spacing: 4) {
                                             HStack(spacing: 6) {
-                                                Text(rec.kind.title)
+                                                Text(rec.isPHHourlyExempt ? "pH瞬时波动" : rec.kind.title)
                                                     .font(.subheadline.weight(.semibold))
-                                                    .foregroundStyle(rec.kind == .exceedance ? C.dangerRed : C.warnOrange)
+                                                    .foregroundStyle(rec.isPHHourlyExempt ? C.okGreen : (rec.kind == .exceedance ? C.dangerRed : C.warnOrange))
                                                 StatusPill(
-                                                    text: rec.isRecovered ? "已识别恢复" : "尚未恢复",
-                                                    color: rec.isRecovered ? C.okGreen : C.dangerRed
+                                                    text: rec.isPHHourlyExempt ? "均值达标·免报" : (rec.isRecovered ? "已识别恢复" : "尚未恢复"),
+                                                    color: (rec.isPHHourlyExempt || rec.isRecovered) ? C.okGreen : C.dangerRed
                                                 )
                                             }
                                             Text(rec.leaderBriefText)
@@ -5898,7 +8184,12 @@ struct CurveAnomalyImportSheet: View {
                                             if !rec.observedValue.isEmpty {
                                                 Text(rec.kind == .flatline ? "恒定 \(rec.observedValue)" : rec.observedValue)
                                                     .font(.caption.weight(.semibold).monospacedDigit())
-                                                    .foregroundStyle(rec.kind == .exceedance ? C.dangerRed : C.warnOrange)
+                                                    .foregroundStyle(rec.isPHHourlyExempt ? C.okGreen : (rec.kind == .exceedance ? C.dangerRed : C.warnOrange))
+                                            }
+                                            if !rec.hourlyAverageDetail.isEmpty {
+                                                Text(rec.hourlyAverageDetail)
+                                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                                    .foregroundStyle(rec.hourlyAverageCompliant == true ? C.okGreen : C.dangerRed)
                                             }
                                             if !rec.recoveredValue.isEmpty {
                                                 Text("恢复读数：\(rec.recoveredValue)")
@@ -5930,6 +8221,8 @@ struct CurveAnomalyImportSheet: View {
                         ) {
                             if DataAnomalyDetector.isInflowPoint(pointName) {
                                 workOrderValue("异常类型", "数据同值（进水不判超标）")
+                            } else if SCADALimitPresets.isPHName(pointName) {
+                                workOrderValue("异常类型", "数据超标（出水 pH 不计同值）")
                             } else {
                                 Picker("异常类型", selection: $manualKind) {
                                     Text("数据超标").tag(DataAnomalyRecord.Kind.exceedance)
@@ -6105,10 +8398,24 @@ struct CurveAnomalyImportSheet: View {
             ? "曲线导入同值异常"
             : (effLimit?.badgeText ?? "曲线导入超标异常")
 
+        let isPHManual = SCADALimitPresets.isPHName(pointName)
+        let effectiveManualKind: DataAnomalyRecord.Kind = isPHManual ? .exceedance : manualKind
+        let phManualEval: DataAnomalyDetector.PHHourlyEvaluation? = {
+            guard isPHManual, let effLimit else { return nil }
+            return DataAnomalyDetector.evaluatePHHourlyAverages(
+                samples: samples,
+                startedAt: startSample.time,
+                endedAt: endTime,
+                isRecovered: recSample != nil,
+                violatedUpper: isUpper,
+                limit: effLimit
+            )
+        }()
+
         let rec = DataAnomalyRecord(
             id: UUID().uuidString,
             dedupKey: dedup,
-            kind: manualKind,
+            kind: effectiveManualKind,
             source: .curveImport,
             status: .confirmed,
             plantID: targetPlantID,
@@ -6122,6 +8429,9 @@ struct CurveAnomalyImportSheet: View {
             recoveredValue: recSample.map { DataAnomalyDetector.formatValue($0.value, unit: unitText) } ?? "",
             peakNumeric: peakVal,
             violatedUpper: isUpper,
+            hourlyAverage: phManualEval?.worstAverage,
+            hourlyAverageCompliant: phManualEval?.isCompliant,
+            hourlyAverageDetail: phManualEval?.detailText ?? "",
             detectedAt: Date(),
             durationMinutes: durMin,
             sampleCount: max(1, rawSlice.count),
@@ -6170,7 +8480,7 @@ struct AddManualAnomalySheet: View {
     var initialPointName: String = ""
     var initialUnitText: String = ""
     var initialKind: DataAnomalyRecord.Kind = .flatline
-    var initialStart: Date = Date().addingTimeInterval(-3 * 3600)
+    var initialStart: Date = Date().addingTimeInterval(-6 * 3600)
     var initialEnd: Date = Date()
     var initialObservedValue: String = ""
     var initialThresholdText: String = ""
@@ -6200,7 +8510,7 @@ struct AddManualAnomalySheet: View {
         initialPointName: String = "",
         initialUnitText: String = "",
         initialKind: DataAnomalyRecord.Kind = .flatline,
-        initialStart: Date = Date().addingTimeInterval(-3 * 3600),
+        initialStart: Date = Date().addingTimeInterval(-6 * 3600),
         initialEnd: Date = Date(),
         initialObservedValue: String = "",
         initialThresholdText: String = ""
@@ -6319,7 +8629,7 @@ struct AddManualAnomalySheet: View {
                         TextField("恢复读数（选填，如 13.8 mg/L）", text: $recoveredValue)
                     }
                     TextField(kind == .flatline ? "恒定数值（如 18.4 mg/L）" : "超标峰值（如 0.62 mg/L）", text: $observedValue)
-                    TextField(kind == .flatline ? "说明（如 连续 4 小时无变化）" : "限值说明（选填，如 ≤0.5 mg/L）", text: $thresholdText)
+                    TextField(kind == .flatline ? "说明（如 连续 6 小时无变化）" : "限值说明（选填，如 ≤0.5 mg/L）", text: $thresholdText)
                 }
                 .listRowBackground(C.surface)
 
@@ -6410,23 +8720,98 @@ struct AddManualAnomalySheet: View {
     }
 }
 
-// MARK: - 检测规则与标准设置弹窗
+// MARK: - 双代际自适应控制栏视觉修饰器（iOS 26/27 原生液态玻璃 / iOS 15–18 经典精致表面）
+
+private struct AnomalySegmentedTrackModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
+            content
+                .glassEffect(.regular, in: Capsule())
+        } else {
+            content
+                .background(C.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.75))
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.0 : 0.04), radius: 4, x: 0, y: 1.5)
+        }
+    }
+}
+
+private struct AnomalyToolbarContainerModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    let isAccessibilityStack: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
+            if isAccessibilityStack {
+                content
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            } else {
+                content
+                    .glassEffect(.regular, in: Capsule())
+            }
+        } else {
+            let radius: CGFloat = isAccessibilityStack ? 14 : 13
+            let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+            content
+                .background(C.surface, in: shape)
+                .overlay(shape.strokeBorder(C.cardHairline, lineWidth: 0.75))
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.0 : 0.045), radius: 5, x: 0, y: 1.5)
+        }
+    }
+}
+
+// MARK: - 检测规则、标准与数据清理弹窗
 
 private struct DataAnomalySettingsSheet: View {
     @ObservedObject var store: DataAnomalyStore
     let plantID: String
     let plantName: String
+    let selectedMonthKey: String
+    let scopePlantIDs: Set<String>?
+    let scopeLabel: String
+    let canViewMultiplePlants: Bool
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var demoNotice: (text: String, isWarning: Bool)?
     @State private var flowLimitText: String
     @State private var flowValidationError: String?
+    @State private var pendingClearAction: ClearAction?
     private let hourChoices = [2, 3, 4, 6]
 
-    init(store: DataAnomalyStore, plantID: String, plantName: String) {
+    private enum ClearAction: Identifiable {
+        case shortFlatlines(hours: Int, count: Int)
+        case currentMonth(monthKey: String, count: Int)
+        case currentScope(count: Int)
+        case allAuthorized(count: Int)
+
+        var id: String {
+            switch self {
+            case .shortFlatlines(let h, _): return "short-\(h)"
+            case .currentMonth(let mk, _): return "month-\(mk)"
+            case .currentScope: return "scope"
+            case .allAuthorized: return "all"
+            }
+        }
+    }
+
+    init(
+        store: DataAnomalyStore,
+        plantID: String,
+        plantName: String,
+        selectedMonthKey: String,
+        scopePlantIDs: Set<String>?,
+        scopeLabel: String,
+        canViewMultiplePlants: Bool
+    ) {
         self.store = store
         self.plantID = plantID
         self.plantName = plantName
+        self.selectedMonthKey = selectedMonthKey
+        self.scopePlantIDs = scopePlantIDs
+        self.scopeLabel = scopeLabel
+        self.canViewMultiplePlants = canViewMultiplePlants
         let initial: Double? = plantID.isEmpty
             ? store.config.outflowFlowUpperLimit
             : store.config.outflowFlowUpperLimitByPlant[plantID]
@@ -6479,6 +8864,11 @@ private struct DataAnomalySettingsSheet: View {
     }
 
     var body: some View {
+        let shortFlatCount = store.countFlatlineShorterThan(hours: store.config.flatlineHours, plantIDs: scopePlantIDs)
+        let monthCount = store.countRecords(forMonth: selectedMonthKey, plantIDs: scopePlantIDs)
+        let scopeCount = store.countRecords(plantIDs: scopePlantIDs)
+        let allAuthCount = store.countRecords(plantIDs: nil)
+
         StackNavigation(lightStatusBar: false) {
             Form {
                 Section(
@@ -6528,7 +8918,7 @@ private struct DataAnomalySettingsSheet: View {
 
                 Section(
                     header: Text("数据同值（恒值）报警时长"),
-                    footer: Text("当进出水在线仪表在设定时长内连续采样数值完全无变化时，自动记为「数据同值」异常报告并触发报警，待数值恢复变化后自动记录恢复时刻与读数。")
+                    footer: Text("默认连续 6 小时数值无变化自动记为「数据同值」异常并报警（出水 pH 按规则不统计同值），待数值恢复变化后自动记录恢复时刻与读数。")
                 ) {
                     Picker("连续同值时长", selection: $store.config.flatlineHours) {
                         ForEach(hourChoices, id: \.self) { h in
@@ -6541,7 +8931,7 @@ private struct DataAnomalySettingsSheet: View {
 
                 Section(
                     header: Text("自动检测范围"),
-                    footer: Text("完整覆盖出入水数据：出水同步监测超标与连续同值，进水不判超标、仅统计进水 COD 与进水氨氮同值（不统计进水 pH 与进水流量）；绝不抓取平台普通内部报警日志。")
+                    footer: Text("完整覆盖出入水数据：出水 COD/氨氮/TP/TN/瞬时流量同步查超标与同值；出水 pH 不查同值，瞬时跌落/飙高会自动抓取并核算自然小时均值（均值在 6~9 内自动免报并展示均值，超限则计入汇报）；进水仅统计 COD 与氨氮同值。")
                 ) {
                     Toggle("仅检测进出水核心测点", isOn: $store.config.inflowOutflowOnly)
                         .tint(C.bar)
@@ -6591,12 +8981,12 @@ private struct DataAnomalySettingsSheet: View {
                 }
                 .listRowBackground(C.surface)
 
-                Section("出水监测项（超标 + 同值）") {
+                Section("出水监测项") {
                     workOrderValue("出水 COD（化学需氧量）", "≤ 40 mg/L · 查同值")
                     workOrderValue("出水氨氮（NH3-N）", "≤ 5 mg/L · 查同值")
                     workOrderValue("出水总磷（TP）", "≤ 0.5 mg/L · 查同值")
                     workOrderValue("出水总氮（TN）", "≤ 15 mg/L · 查同值")
-                    workOrderValue("出水酸碱度（pH）", "6.0 ~ 9.0 · 查同值")
+                    workOrderValue("出水酸碱度（pH）", "小时均值 6.0 ~ 9.0 · 不查同值")
                     let parsedPreview = parseFlowLimitInput(flowLimitText)
                     let activeFlowUpper: Double? = {
                         if parsedPreview.valid {
@@ -6618,8 +9008,75 @@ private struct DataAnomalySettingsSheet: View {
                 }
                 .listRowBackground(C.surface)
 
+                Section(
+                    header: Text("数据管理与清理"),
+                    footer: Text("所有清理操作仅作用于当前账号授权范围内的本地历史档案，绝不影响其他账号或其他厂区数据；清除后可随时重新巡检或扫描全年。")
+                ) {
+                    workOrderValue("当前范围已存档", "\(scopeCount) 条记录")
+
+                    Button {
+                        Haptics.selection()
+                        pendingClearAction = .shortFlatlines(hours: store.config.flatlineHours, count: shortFlatCount)
+                    } label: {
+                        HStack {
+                            Label("清理低于 \(store.config.flatlineHours) 小时的旧同值记录", systemImage: "clock.arrow.circlepath")
+                                .foregroundStyle(shortFlatCount > 0 ? C.warnOrange : C.sub)
+                            Spacer()
+                            Text("\(shortFlatCount) 条")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(C.sub)
+                        }
+                    }
+                    .disabled(shortFlatCount == 0)
+
+                    Button(role: .destructive) {
+                        Haptics.selection()
+                        pendingClearAction = .currentMonth(monthKey: selectedMonthKey, count: monthCount)
+                    } label: {
+                        HStack {
+                            Label("清除 \(DataAnomalyRecord.monthTitle(for: selectedMonthKey)) 异常数据", systemImage: "calendar.badge.minus")
+                            Spacer()
+                            Text("\(monthCount) 条")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(C.sub)
+                        }
+                    }
+                    .disabled(monthCount == 0)
+
+                    Button(role: .destructive) {
+                        Haptics.selection()
+                        pendingClearAction = .currentScope(count: scopeCount)
+                    } label: {
+                        HStack {
+                            Label(scopePlantIDs == nil ? "清空本账号全部异常数据" : "清除「\(scopeLabel)」全部数据", systemImage: "trash")
+                            Spacer()
+                            Text("\(scopeCount) 条")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(C.sub)
+                        }
+                    }
+                    .disabled(scopeCount == 0)
+
+                    if canViewMultiplePlants && scopePlantIDs != nil {
+                        Button(role: .destructive) {
+                            Haptics.selection()
+                            pendingClearAction = .allAuthorized(count: allAuthCount)
+                        } label: {
+                            HStack {
+                                Label("清空本账号全部厂区数据", systemImage: "trash.fill")
+                                Spacer()
+                                Text("\(allAuthCount) 条")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(C.sub)
+                            }
+                        }
+                        .disabled(allAuthCount == 0)
+                    }
+                }
+                .listRowBackground(C.surface)
+
                 Section("数据持久保存") {
-                    Text("各账号与厂区的异常报告及规则设置独立保存在本机 Application Support 隔离档案目录：普通厂区账号仅保存和查看本厂数据、他厂账号互不可见；高权限领导账号可查看所辖全部厂区；退出/切换账号或清理缓存均不丢失。")
+                    Text("各账号与厂区的异常报告及规则设置独立保存在本机 Application Support 隔离档案目录：普通厂区账号仅保存和查看本厂数据、他厂账号互不可见；高权限领导账号可按板块或全部厂区汇总统计；退出/切换账号或清理缓存均不丢失。")
                         .font(.footnote)
                         .foregroundStyle(C.sub)
                 }
@@ -6647,32 +9104,82 @@ private struct DataAnomalySettingsSheet: View {
             .onDisappear {
                 _ = commitFlowLimitIfValid()
             }
+            .alert(item: $pendingClearAction) { action in
+                switch action {
+                case .shortFlatlines(let hours, let count):
+                    return Alert(
+                        title: Text("清理旧同值记录？"),
+                        message: Text("将清理当前范围内持续不足 \(hours) 小时的 \(count) 条自动同值记录（不影响已手工登记或超标记录）。"),
+                        primaryButton: .destructive(Text("清理 \(count) 条")) {
+                            let removed = store.purgeFlatlineShorterThan(hours: hours, plantIDs: scopePlantIDs)
+                            Haptics.success()
+                            app.show("已清理 \(removed) 条低于 \(hours) 小时的同值记录", style: .success)
+                        },
+                        secondaryButton: .cancel(Text("取消"))
+                    )
+                case .currentMonth(let mk, let count):
+                    return Alert(
+                        title: Text("清除当月异常数据？"),
+                        message: Text("将永久删除「\(scopeLabel)」\(DataAnomalyRecord.monthTitle(for: mk)) 的 \(count) 条异常报告，清除后可重新巡检。"),
+                        primaryButton: .destructive(Text("清除 \(count) 条")) {
+                            let removed = store.clearRecords(forMonth: mk, plantIDs: scopePlantIDs)
+                            Haptics.success()
+                            app.show("已清除 \(removed) 条 \(DataAnomalyRecord.monthTitle(for: mk)) 异常记录", style: .success)
+                        },
+                        secondaryButton: .cancel(Text("取消"))
+                    )
+                case .currentScope(let count):
+                    return Alert(
+                        title: Text(scopePlantIDs == nil ? "清空本账号全部异常数据？" : "清除「\(scopeLabel)」全部数据？"),
+                        message: Text("将永久删除 \(count) 条历史异常报告（此操作不可撤销，清除后可重新点击巡检或扫描全年）。"),
+                        primaryButton: .destructive(Text("全部清除")) {
+                            let removed = store.clearAllRecords(plantIDs: scopePlantIDs)
+                            Haptics.success()
+                            app.show("已清除 \(removed) 条异常记录", style: .success)
+                        },
+                        secondaryButton: .cancel(Text("取消"))
+                    )
+                case .allAuthorized(let count):
+                    return Alert(
+                        title: Text("清空全部厂区异常数据？"),
+                        message: Text("将永久删除当前账号所辖全部厂区的 \(count) 条异常报告（此操作不可撤销）。"),
+                        primaryButton: .destructive(Text("全部清空")) {
+                            let removed = store.clearAllRecords(plantIDs: nil)
+                            Haptics.success()
+                            app.show("已清空本账号全部 \(removed) 条异常记录", style: .success)
+                        },
+                        secondaryButton: .cancel(Text("取消"))
+                    )
+                }
+            }
         }
     }
 }
 
-private struct AnomalyShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
-    func makeUIViewController(context: Context) -> UIActivityViewController {
+/// 直接在当前最顶层 UIViewController 上弹出原生 UIActivityViewController（消除 SwiftUI .sheet 包裹导致的双层转场与 iOS 15 弹窗异常）
+@MainActor
+private enum AnomalySharePresenter {
+    static func present(items: [Any]) {
+        guard !items.isEmpty else { return }
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let root = scene.windows.first(where: \.isKeyWindow)?.rootViewController ?? scene.windows.first?.rootViewController else {
+            return
+        }
+        var presenter = root
+        while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
+            presenter = presented
+        }
         let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
         if let popover = controller.popoverPresentationController {
-            let activeWindow = UIApplication.shared.connectedScenes
-                .compactMap { $0 as? UIWindowScene }
-                .flatMap(\.windows)
-                .first(where: \.isKeyWindow)
-            let anchorView = activeWindow?.rootViewController?.view ?? controller.view
-            popover.sourceView = anchorView
-            popover.sourceRect = CGRect(
-                x: anchorView?.bounds.midX ?? 0,
-                y: anchorView?.bounds.midY ?? 0,
-                width: 1,
-                height: 1
-            )
+            popover.sourceView = presenter.view
+            popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
             popover.permittedArrowDirections = []
         }
-        return controller
+        presenter.present(controller, animated: true)
     }
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 // MARK: - 同值 / 超标未恢复实时报警横幅（独立观察 DataAnomalyStore，正常时 0pt 隐藏）

@@ -1388,7 +1388,9 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertEqual(store.records.first?.recoveredValue, "13.8 mg/L")
         XCTAssertEqual(store.records.first?.durationMinutes, 60)
 
-        // 3d. 连续 3 小时实时同值监测 -> 自动建档 + 同值报警 + 数值恢复变化后自动解除报警并记录恢复读数
+        // 3d. 连续 3 小时实时同值监测（显式将阈值设为 3h 验证实时建档 + 同值报警 + 恢复解除；同时验证新默认阈值为 6h）
+        XCTAssertEqual(store.config.flatlineHours, 6)
+        store.config.flatlineHours = 3
         let flatStart = base.addingTimeInterval(36_000) // +10h (distinct from TN)
         for step in 0...6 { // every 30min across 3 hours (0m..180m)
             store.observeLiveReadings(
@@ -2387,7 +2389,7 @@ final class PatrolAndSessionTests: XCTestCase {
         store.bindAccountSession(server: server, userID: "userA", authorizedPlantIDs: ["pA"], isMultiPlantLeader: false, loadSynchronously: true)
         XCTAssertFalse(store.isMultiPlantLeader)
         XCTAssertEqual(store.records.map(\.id), ["leg-A"])
-        store.config.flatlineHours = 6
+        store.config.flatlineHours = 4
         store.config.setOutflowFlowUpperLimit(120, forPlantID: "pA")
         store.observeLiveReadings(
             plantID: "pA", plantName: "那霍镇",
@@ -2409,7 +2411,7 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertTrue(store.records.isEmpty)
         store.bindAccountSession(server: server, userID: "userB", authorizedPlantIDs: ["pB"], isMultiPlantLeader: false, loadSynchronously: true)
         XCTAssertEqual(store.records.map(\.id), ["leg-B"])
-        XCTAssertEqual(store.config.flatlineHours, 3)
+        XCTAssertEqual(store.config.flatlineHours, 6)
         XCTAssertNil(store.config.effectiveOutflowFlowUpperLimit(forPlantID: "pB"))
         // B厂 越权读取或写入 A厂 均被隔离
         XCTAssertEqual(store.records(forMonth: monthKey, plantID: "pA").count, 0)
@@ -2425,13 +2427,13 @@ final class PatrolAndSessionTests: XCTestCase {
         store.resetSessionTransientState()
         store.bindAccountSession(server: server, userID: "userA2", authorizedPlantIDs: ["pA"], isMultiPlantLeader: false, loadSynchronously: true)
         XCTAssertEqual(store.records.map(\.id), ["leg-A"])
-        XCTAssertEqual(store.config.flatlineHours, 3)
+        XCTAssertEqual(store.config.flatlineHours, 6)
 
-        // 4. 切回 userA：完整恢复 userA 自己的 2 条记录与 6 小时配置，仍无任何 B厂 记录
+        // 4. 切回 userA：完整恢复 userA 自己的 2 条记录与 4 小时配置，仍无任何 B厂 记录
         store.resetSessionTransientState()
         store.bindAccountSession(server: server, userID: "userA", authorizedPlantIDs: ["pA"], isMultiPlantLeader: false, loadSynchronously: true)
         XCTAssertEqual(store.records.count, 2)
-        XCTAssertEqual(store.config.flatlineHours, 6)
+        XCTAssertEqual(store.config.flatlineHours, 4)
         XCTAssertEqual(store.config.effectiveOutflowFlowUpperLimit(forPlantID: "pA"), 120)
         XCTAssertTrue(store.records.allSatisfy { $0.plantID == "pA" })
 

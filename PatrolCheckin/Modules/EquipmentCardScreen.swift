@@ -36,11 +36,25 @@ struct EquipmentCardScreen: View {
     @State private var detailRequestID = UUID()
     @State private var recordsRequestID = UUID()
     @State private var partsRequestID = UUID()
-    @State private var showReportFault = false
-    @State private var showRelatedAlarms = false
-    @State private var showRelatedOrders = false
-    @State private var selectedRecord: IdentifiableRecord?
-    @State private var selectedPoint: IdentifiablePoint?
+    private enum Route: Identifiable {
+        case reportFault
+        case relatedAlarms
+        case relatedOrders
+        case record(IdentifiableRecord)
+        case point(IdentifiablePoint)
+
+        var id: String {
+            switch self {
+            case .reportFault: return "report-fault"
+            case .relatedAlarms: return "related-alarms"
+            case .relatedOrders: return "related-orders"
+            case .record(let item): return "record-\(item.id)"
+            case .point(let pt): return "point-\(pt.id)"
+            }
+        }
+    }
+
+    @State private var activeRoute: Route?
 
     @MainActor
     private static var detailMemoryCache: [String: (detail: [String: Any], savedAt: Date)] = [:]
@@ -113,7 +127,7 @@ struct EquipmentCardScreen: View {
                 trailing: !equipmentId.isEmpty && !reportTargetUnitId.isEmpty ? AnyView(
                     Button {
                         Haptics.selection()
-                        showReportFault = true
+                        activeRoute = .reportFault
                     } label: {
                         HeaderGlassPill {
                             HStack(spacing: 3) {
@@ -152,33 +166,32 @@ struct EquipmentCardScreen: View {
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
         .dismissKeyboardOnDrag()
-        .push(isPresented: $showReportFault) {
-            FaultReportScreen(
-                unitOverride: reportTargetUnitId,
-                unitNameOverride: reportTargetUnitName,
-                initialSectionId: field("processSection", "id"),
-                initialSectionName: resolvedSectionName,
-                initialEquipmentId: equipmentId,
-                initialEquipmentName: field("equipmentname"),
-                initialEquipmentCode: field("equipmentcardid")
-            )
-            .environmentObject(app)
-        }
-        .push(isPresented: $showRelatedAlarms) {
-            AlarmScreen(initialQuery: field("equipmentname").isEmpty ? field("equipmentcardid") : field("equipmentname"))
+        .push(item: $activeRoute) { route in
+            switch route {
+            case .reportFault:
+                FaultReportScreen(
+                    unitOverride: reportTargetUnitId,
+                    unitNameOverride: reportTargetUnitName,
+                    initialSectionId: field("processSection", "id"),
+                    initialSectionName: resolvedSectionName,
+                    initialEquipmentId: equipmentId,
+                    initialEquipmentName: field("equipmentname"),
+                    initialEquipmentCode: field("equipmentcardid")
+                )
                 .environmentObject(app)
-        }
-        .push(isPresented: $showRelatedOrders) {
-            HistoryListScreen(abnormal: true, initialQuery: field("equipmentname").isEmpty ? field("equipmentcardid") : field("equipmentname"))
-                .environmentObject(app)
-        }
-        .push(item: $selectedRecord) { item in
-            HistoryDetailScreen(record: item.record, abnormal: false)
-                .environmentObject(app)
-        }
-        .push(item: $selectedPoint) { pt in
-            PointHistoryScreen(pointId: pt.id, pointName: pt.name, unit: pt.unit)
-                .environmentObject(app)
+            case .relatedAlarms:
+                AlarmScreen(initialQuery: field("equipmentname").isEmpty ? field("equipmentcardid") : field("equipmentname"))
+                    .environmentObject(app)
+            case .relatedOrders:
+                HistoryListScreen(abnormal: true, initialQuery: field("equipmentname").isEmpty ? field("equipmentcardid") : field("equipmentname"))
+                    .environmentObject(app)
+            case .record(let item):
+                HistoryDetailScreen(record: item.record, abnormal: false)
+                    .environmentObject(app)
+            case .point(let pt):
+                PointHistoryScreen(pointId: pt.id, pointName: pt.name, unit: pt.unit)
+                    .environmentObject(app)
+            }
         }
         .task(id: [equipmentId, String(app.foregroundRefresh), String(app.faultListRevision)]) {
             let revisionChanged = lastLoadedKey != "\(equipmentId)|\(app.foregroundRefresh)|\(app.faultListRevision)"
@@ -251,7 +264,7 @@ struct EquipmentCardScreen: View {
             HStack(spacing: 8) {
                 Button {
                     Haptics.selection()
-                    showRelatedAlarms = true
+                    activeRoute = .relatedAlarms
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "bell.badge.fill")
@@ -270,7 +283,7 @@ struct EquipmentCardScreen: View {
 
                 Button {
                     Haptics.selection()
-                    showRelatedOrders = true
+                    activeRoute = .relatedOrders
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "wrench.and.screwdriver.fill")
@@ -377,7 +390,7 @@ struct EquipmentCardScreen: View {
                     Divider()
                     Button {
                         Haptics.selection()
-                        showReportFault = true
+                        activeRoute = .reportFault
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "exclamationmark.triangle.fill")
@@ -751,7 +764,7 @@ struct EquipmentCardScreen: View {
                         card
                     } else {
                         Button {
-                            selectedRecord = item
+                            activeRoute = .record(item)
                         } label: {
                             card
                         }
@@ -930,7 +943,7 @@ struct EquipmentCardScreen: View {
                             let ptUnit = PlantReadingValue.normalizeUnit(value(point, "unit"))
                             Button {
                                 Haptics.selection()
-                                selectedPoint = IdentifiablePoint(id: id, name: name, unit: ptUnit)
+                                activeRoute = .point(IdentifiablePoint(id: id, name: name, unit: ptUnit))
                             } label: {
                                 row
                             }

@@ -1023,15 +1023,22 @@ struct PointHistoryScreen: View {
                     + (compareTargets.isEmpty ? 0 : 38)
                     + (latestViolation != nil ? 48 : 0)
                 let scrollable = geo.size.height < minFixedHeight || verticalSizeClass == .compact || dynamicTypeSize >= .xxLarge
-                if scrollable {
-                    ScrollView {
-                        historyContent(chartMinHeight: verticalSizeClass == .compact ? 220 : 280)
+                Group {
+                    if scrollable {
+                        ScrollView {
+                            historyContent(chartMinHeight: verticalSizeClass == .compact ? 210 : (geo.size.height < 640 ? 250 : 280))
+                                .padding(.top, 8)
+                        }
+                        .softScrollEdges(.bottom)
+                    } else {
+                        historyContent(chartMinHeight: nil)
                             .padding(.top, 8)
                     }
-                    .softScrollEdges(.bottom)
-                } else {
-                    historyContent(chartMinHeight: nil)
-                        .padding(.top, 8)
+                }
+                .onAppear {
+                    if geo.size.height < 640 && filtersExpanded {
+                        filtersExpanded = false
+                    }
                 }
             }
         }
@@ -1711,6 +1718,23 @@ struct PointHistoryScreen: View {
         private let lock = NSLock()
         private var store: [String: Box] = [:]
         private let maxEntries = 24
+        nonisolated(unsafe) private var memoryObserver: NSObjectProtocol?
+
+        private init() {
+            memoryObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.clear()
+            }
+        }
+
+        deinit {
+            if let memoryObserver {
+                NotificationCenter.default.removeObserver(memoryObserver)
+            }
+        }
 
         func get(key: String, ttl: TimeInterval) -> [HistorySample]? {
             let now = Date()
@@ -1746,6 +1770,10 @@ struct PointHistoryScreen: View {
             store.removeAll()
             lock.unlock()
         }
+    }
+
+    static func clearMemoryCaches() {
+        HistorySeriesMemoryCache.shared.clear()
     }
 
     private func loadPrimary(window: DateInterval, quiet: Bool = false, forceRefresh: Bool = false) async {
@@ -1939,29 +1967,52 @@ struct PointHistoryScreen: View {
     }
 
     private var curveAnomalyImportStrip: some View {
-        let count = detectedCurveAnomalies.count
-        let first = detectedCurveAnomalies.first
+        let effectiveList = detectedCurveAnomalies.filter(\.isEffectiveReport)
+        let exemptPHList = detectedCurveAnomalies.filter(\.isPHHourlyExempt)
+        let count = effectiveList.count
+        let first = effectiveList.first
+        let firstExempt = exemptPHList.first
         let hasAnomaly = count > 0
+        let hasOnlyExemptPH = !hasAnomaly && firstExempt != nil
         let accent: Color = {
-            guard let first else { return C.barAccent }
-            return first.kind == .exceedance ? C.dangerRed : C.warnOrange
+            if let first { return first.kind == .exceedance ? C.dangerRed : C.warnOrange }
+            if hasOnlyExemptPH { return C.okGreen }
+            return C.barAccent
         }()
         let ctaSolidBg: Color = {
-            guard let first else { return C.bar }
-            return first.kind == .exceedance ? C.dangerRedSolid : C.warnOrangeSolid
+            if let first { return first.kind == .exceedance ? C.dangerRedSolid : C.warnOrangeSolid }
+            if hasOnlyExemptPH { return C.okGreen }
+            return C.bar
         }()
         let ctaBadge = HStack(spacing: 2) {
-            Text(hasAnomaly ? "一键导入" : "导入异常/恢复")
+            Text(hasAnomaly ? "一键导入" : (hasOnlyExemptPH ? "核验均值" : "导入异常/恢复"))
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
             Image(systemName: "chevron.right")
                 .font(.system(size: 9.5, weight: .semibold))
         }
         .fixedSize(horizontal: true, vertical: false)
-        .foregroundStyle(hasAnomaly ? .white : C.barAccent)
-        .padding(.horizontal, hasAnomaly ? 9 : 4)
-        .padding(.vertical, hasAnomaly ? 4 : 2)
-        .background(hasAnomaly ? ctaSolidBg : Color.clear, in: Capsule())
+        .foregroundStyle(hasAnomaly || hasOnlyExemptPH ? .white : C.barAccent)
+        .padding(.horizontal, hasAnomaly || hasOnlyExemptPH ? 9 : 4)
+        .padding(.vertical, hasAnomaly || hasOnlyExemptPH ? 4 : 2)
+        .background(hasAnomaly || hasOnlyExemptPH ? ctaSolidBg : Color.clear, in: Capsule())
+
+        let bannerSummaryText: String = {
+            if let first {
+                let extraPH = first.hourlyAverageDetail.isEmpty ? "" : " · \(first.hourlyAverageDetail)"
+                return count == 1 ? "\(first.timelineText)\(extraPH)" : "识别到 \(count) 段异常 · \(first.timelineText)\(extraPH)"
+            }
+            if let firstExempt {
+                return "出水 pH 瞬时波动 · \(firstExempt.hourlyAverageDetail.isEmpty ? "小时均值达标免报" : firstExempt.hourlyAverageDetail)"
+            }
+            return "后台漏记？可从本曲线导入异常与恢复数据"
+        }()
+
+        let bannerIcon: String = {
+            if hasAnomaly { return "exclamationmark.triangle.fill" }
+            if hasOnlyExemptPH { return "checkmark.seal.fill" }
+            return "waveform.path.ecg"
+        }()
 
         return Button {
             Haptics.selection()
@@ -1971,21 +2022,14 @@ struct PointHistoryScreen: View {
                 if dynamicTypeSize.isAccessibilitySize {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(alignment: .top, spacing: 7) {
-                            Image(systemName: hasAnomaly ? "exclamationmark.triangle.fill" : "waveform.path.ecg")
+                            Image(systemName: bannerIcon)
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(accent)
                                 .padding(.top, 2)
-                            if let first {
-                                Text(count == 1 ? first.timelineText : "识别到 \(count) 段异常 · \(first.timelineText)")
-                                    .font(.caption.weight(.medium).monospacedDigit())
-                                    .foregroundStyle(C.text)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            } else {
-                                Text("后台漏记？可从本曲线导入异常与恢复数据")
-                                    .font(.caption)
-                                    .foregroundStyle(C.sub)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
+                            Text(bannerSummaryText)
+                                .font(.caption.weight(hasAnomaly || hasOnlyExemptPH ? .medium : .regular).monospacedDigit())
+                                .foregroundStyle(hasAnomaly || hasOnlyExemptPH ? C.text : C.sub)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         HStack {
                             Spacer(minLength: 0)
@@ -1994,20 +2038,13 @@ struct PointHistoryScreen: View {
                     }
                 } else {
                     HStack(spacing: 7) {
-                        Image(systemName: hasAnomaly ? "exclamationmark.triangle.fill" : "waveform.path.ecg")
+                        Image(systemName: bannerIcon)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(accent)
-                        if let first {
-                            Text(count == 1 ? first.timelineText : "识别到 \(count) 段异常 · \(first.timelineText)")
-                                .font(.caption.weight(.medium).monospacedDigit())
-                                .foregroundStyle(C.text)
-                                .lineLimit(2)
-                        } else {
-                            Text("后台漏记？可从本曲线导入异常与恢复数据")
-                                .font(.caption)
-                                .foregroundStyle(C.sub)
-                                .lineLimit(2)
-                        }
+                        Text(bannerSummaryText)
+                            .font(.caption.weight(hasAnomaly || hasOnlyExemptPH ? .medium : .regular).monospacedDigit())
+                            .foregroundStyle(hasAnomaly || hasOnlyExemptPH ? C.text : C.sub)
+                            .lineLimit(2)
                         Spacer(minLength: 4)
                         ctaBadge
                     }
@@ -2017,12 +2054,12 @@ struct PointHistoryScreen: View {
             .padding(.vertical, 8)
             .frame(minHeight: 44)
             .background(
-                hasAnomaly ? accent.opacity(colorScheme == .dark ? 0.14 : 0.09) : C.surface,
+                (hasAnomaly || hasOnlyExemptPH) ? accent.opacity(colorScheme == .dark ? 0.14 : 0.09) : C.surface,
                 in: RoundedRectangle(cornerRadius: 11, style: .continuous)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(hasAnomaly ? accent.opacity(0.28) : C.cardHairline, lineWidth: 0.75)
+                    .strokeBorder((hasAnomaly || hasOnlyExemptPH) ? accent.opacity(0.28) : C.cardHairline, lineWidth: 0.75)
             )
             .contentShape(Rectangle())
         }
@@ -3889,11 +3926,19 @@ private struct HistoryChart: View {
                 GeometryReader { proxy in
                     Color.clear
                         .contentShape(Rectangle())
+                        .onTapGesture {
+                            guard !isPinching else { return }
+                            if selectedTime != nil {
+                                selectedTime = nil
+                            }
+                        }
                         .gesture(
-                            DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                            DragGesture(minimumDistance: 8, coordinateSpace: .local)
                                 .onChanged { value in
                                     guard !isPinching else { return }
+                                    // Yield vertical drags to enclosing ScrollView on compact screens (iPhone SE / Landscape).
                                     if dragStartedSelectedTime == nil {
+                                        guard abs(value.translation.width) >= abs(value.translation.height) * 0.85 else { return }
                                         dragStartedSelectedTime = selectedTime
                                     }
                                     selectTime(at: value.location, in: proxy.size, metrics: metrics)
@@ -3903,7 +3948,7 @@ private struct HistoryChart: View {
                                     dragStartedSelectedTime = nil
                                     guard !isPinching, let prev else { return }
                                     let travel = hypot(value.translation.width, value.translation.height)
-                                    if travel < 6, let curr = selectedTime, curr == prev {
+                                    if travel < 10, let curr = selectedTime, curr == prev {
                                         selectedTime = nil
                                     }
                                 }

@@ -495,14 +495,33 @@ extension UIImage {
             if imageOrientation == .up, scale == 1, ratio >= 0.999 {
                 return self
             }
-            if imageOrientation == .up, scale == 1, ratio < 0.999,
+            let isOpaque: Bool = {
+                guard let alpha = cgImage?.alphaInfo else { return false }
+                switch alpha {
+                case .none, .noneSkipFirst, .noneSkipLast: return true
+                default: return false
+                }
+            }()
+            if ratio < 0.999,
                let fastThumb = preparingThumbnail(of: targetSize),
                let cg = fastThumb.cgImage {
-                return UIImage(cgImage: cg, scale: 1, orientation: .up)
+                if imageOrientation == .up {
+                    return UIImage(cgImage: cg, scale: 1, orientation: .up)
+                }
+                // Rotate only the already-downsampled <=2048px thumbnail instead of decoding a 48MP sensor bitmap.
+                let oriented = UIImage(cgImage: cg, scale: 1, orientation: imageOrientation)
+                let rotSize = oriented.size
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                format.opaque = isOpaque
+                format.preferredRange = .standard
+                return UIGraphicsImageRenderer(size: rotSize, format: format).image { _ in
+                    oriented.draw(in: CGRect(origin: .zero, size: rotSize))
+                }
             }
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
-            format.opaque = false
+            format.opaque = isOpaque
             format.preferredRange = .standard
             return UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
                 draw(in: CGRect(origin: .zero, size: targetSize))
@@ -3885,7 +3904,7 @@ struct WeChatPhotoEditorView: View {
                                 plantNameOverride: plantNameOverride,
                                 location: capturedLocation ?? Self.cachedAuthorizedCoordinate()
                             )
-                            addQuickWatermarkText(text, position: CGPoint(x: 0.36, y: 0.84), style: .engineeringCard, scale: 0.72)
+                            addQuickWatermarkText(text, position: CGPoint(x: 0.48, y: 0.84), style: .engineeringCard, scale: 0.72)
                         } label: {
                             Label("工程铭牌", systemImage: engineeringCardFillSymbol)
                                 .font(.caption.weight(.semibold))
@@ -4603,7 +4622,7 @@ struct WeChatPhotoEditorView: View {
                 AdaptiveGlassContainer(spacing: 10) {
                     HStack {
                         Button {
-                            textFieldFocused = false
+                            UIApplication.shared.endEditing()
                             showTextInput = false
                         } label: {
                             Text("取消")
@@ -4701,8 +4720,6 @@ struct WeChatPhotoEditorView: View {
                             .shadow(color: (draftTextStyle == .plain || draftTextStyle == .outlined) ? Color.black.opacity(0.85) : .clear, radius: 3, x: 0, y: 1.2)
                             .padding(.horizontal, 24)
                             .focused($textFieldFocused)
-                            .submitLabel(.done)
-                            .onSubmit { commitTextInput() }
                             .onAppear {
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                                     textFieldFocused = true
@@ -4876,7 +4893,7 @@ struct WeChatPhotoEditorView: View {
 
     private func commitTextInput() {
         let clean = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        textFieldFocused = false
+        UIApplication.shared.endEditing()
         showTextInput = false
         guard !clean.isEmpty else { return }
         let color = palette.indices.contains(draftTextColorIndex) ? palette[draftTextColorIndex] : .systemRed

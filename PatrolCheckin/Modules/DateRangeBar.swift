@@ -200,12 +200,20 @@ struct BusinessDateButton: View {
             Haptics.selection()
             showing = true
         } label: {
-            Text(value)
-                .monospacedDigit()
-                .lineLimit(1)
-                .foregroundColor(date == nil ? C.sub : C.text)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+            HStack(spacing: 6) {
+                Text(value)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .foregroundColor(date == nil ? C.sub : C.text)
+                Spacer(minLength: 4)
+                Image(systemName: "calendar")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(C.sub.opacity(0.8))
+                    .accessibilityHidden(true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -242,11 +250,13 @@ struct BusinessDatePickerSheet: View {
     }
 
     private var needsTallSheet: Bool {
-        verticalSizeClass == .compact || dynamicTypeSize >= .xxLarge
+        verticalSizeClass == .compact || dynamicTypeSize >= .xLarge
     }
 
     var body: some View {
-        let compactDetent: CGFloat = isValid(draft) ? 266 : 290
+        // Stable detent height accommodating Face ID 34pt bottom safe area, grabber clearance,
+        // 194pt wheel, and optional validation text without live detent relayout mid-scroll.
+        let compactDetent: CGFloat = 318
         let content = controls
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(C.bg.ignoresSafeArea())
@@ -261,7 +271,19 @@ struct BusinessDatePickerSheet: View {
                 .presentationDetents(needsTallSheet ? [.large] : [.height(compactDetent)])
                 .presentationDragIndicator(.visible)
         } else {
-            content.frame(maxHeight: .infinity, alignment: .top)
+            // iOS 15 native UISheetPresentationController medium detent + grabber (no full-screen void!)
+            content
+                .frame(maxHeight: .infinity, alignment: .top)
+                .background(
+                    LegacySheetDetentConfigurator(
+                        prefersMedium: !needsTallSheet,
+                        prefersGrabberVisible: true,
+                        cornerRadius: 20
+                    )
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                )
         }
     }
 
@@ -269,8 +291,8 @@ struct BusinessDatePickerSheet: View {
     private var controls: some View {
         let inner = pickerBody
             .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 4)
+            .padding(.top, 16)
+            .padding(.bottom, 6)
         Group {
             if needsTallSheet {
                 ScrollView { inner }
@@ -367,10 +389,13 @@ struct BusinessDatePickerSheet: View {
             dismiss()
         }
         .font(.subheadline.weight(.semibold))
-        .foregroundStyle(valid ? .white : C.sub.opacity(0.55))
+        .foregroundStyle(valid ? .white : C.sub)
         .padding(.horizontal, 13)
         .frame(minHeight: 32)
-        .background(valid ? C.bar : C.cardBg, in: Capsule())
+        .background(valid ? C.bar : C.trackBg, in: Capsule())
+        .overlay(
+            Capsule().strokeBorder(valid ? Color.clear : C.cardHairline, lineWidth: 0.6)
+        )
         .lineLimit(1)
         .fixedSize(horizontal: true, vertical: false)
         .frame(minWidth: 44, minHeight: 40)

@@ -41,7 +41,7 @@ struct ChangePasswordScreen: View {
         VStack(spacing: 0) {
             BlueHeader(title: "修改密码", back: {
                 guard !busy else { return }
-                focused = nil
+                UIApplication.shared.endEditing()
                 dismiss()
             })
             Form {

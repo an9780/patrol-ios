@@ -621,8 +621,10 @@ struct ProductionMonitoringScreen: View {
                 centralLoading = true
             }
 
-            if unitChanged || !sectionsLoaded {
-                sectionCode = rememberedSection
+            if loadedSectionsUnit != unitKey && !sectionsLoaded {
+                if sectionCode.isEmpty {
+                    sectionCode = rememberedSection
+                }
                 if let secHit = resolvedSectionHit, !secHit.value.isEmpty {
                     sections = secHit.value.map(\.optionByCode)
                     sectionsLoaded = true
@@ -790,7 +792,11 @@ struct ProductionMonitoringScreen: View {
             }
 
             if showSectionGrid {
-                ScrollView {
+                PullRefreshScrollView(
+                    refresh: {
+                        await loadSections(quiet: sectionsLoaded, forceRefresh: true)
+                    }
+                ) {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("请选择工艺段查看测点")
                             .font(.subheadline.weight(.medium))
@@ -839,10 +845,6 @@ struct ProductionMonitoringScreen: View {
                     .padding(.vertical, 8)
                 }
                 .background(C.bg)
-                .softScrollEdges(.vertical)
-                .refreshable {
-                    await loadSections(quiet: sectionsLoaded, forceRefresh: true)
-                }
             } else {
                 List {
                     if !sectionsLoaded && sectionError == nil && sectionCode.isEmpty && points.isEmpty {
@@ -1200,7 +1202,6 @@ struct ProductionMonitoringScreen: View {
                             unitSize: 11.5,
                             numberWeight: violation != nil ? .bold : .medium
                         )
-                        .fixedSize(horizontal: true, vertical: false)
                         .layoutPriority(1)
                         Image(systemName: "chevron.right")
                             .font(.caption.weight(.semibold))

@@ -166,4 +166,102 @@ final class PatrolUITests: XCTestCase {
         app.buttons["退出演示"].tap()
         XCTAssertTrue(app.buttons["登录"].waitForExistence(timeout: 10))
     }
+
+    func testDataAnomalyReportVisualAuditModern() {
+        let app = XCUIApplication()
+        app.launchArguments.append("--patrol-ui-test")
+        app.launch()
+        func screenshot(_ name: String) {
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = name
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+
+        XCTAssertTrue(app.buttons["设置"].waitForExistence(timeout: 15))
+        app.buttons["设置"].tap()
+        let openDemo = app.buttons["数据异常报表预览"]
+        XCTAssertTrue(openDemo.waitForExistence(timeout: 8))
+        openDemo.tap()
+
+        XCTAssertTrue(app.staticTexts["数据异常报告"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["本月报告"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["排名统计"].waitForExistence(timeout: 5))
+        screenshot("10-anomaly-month-modern")
+
+        // 向下滚动截图展示 pH 小时均值超标卡 & pH 均值达标免报核验区
+        app.swipeUp()
+        screenshot("10b-anomaly-ph-cards-modern")
+        app.swipeDown()
+
+        // 切到「今年报告」：验证无 2,026 逗号、1月-12月柱图、扫描全年卡片、点击高频指标直达
+        let yearTab = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "今年报告")).firstMatch
+        XCTAssertTrue(yearTab.waitForExistence(timeout: 5))
+        yearTab.tap()
+        XCTAssertTrue(app.buttons["扫描全年"].waitForExistence(timeout: 5))
+        screenshot("11-anomaly-year-modern")
+
+        // 点击高频指标「出水 TP」筛选并跳转
+        let tpChip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "出水 TP")).firstMatch
+        if tpChip.waitForExistence(timeout: 4) && tpChip.isHittable {
+            tpChip.tap()
+            sleep(1)
+            screenshot("12-anomaly-tp-filtered-modern")
+        }
+
+        // 切到独立「排名统计」模块：展示全厂汇总 + 电白/高州板块对比 + 高发指标 + 各厂排行
+        app.buttons["排名统计"].tap()
+        XCTAssertTrue(app.staticTexts["各板块异常对比"].waitForExistence(timeout: 6))
+        screenshot("13-anomaly-ranking-all-modern")
+
+        // 点击「电白」板块胶囊切换至单板块统计
+        let dbChip = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "电白")).firstMatch
+        if dbChip.waitForExistence(timeout: 4) && dbChip.isHittable {
+            dbChip.tap()
+            sleep(1)
+            screenshot("14-anomaly-ranking-dianbai-modern")
+        }
+
+        // 打开「检测规则设置」：验证默认 6 小时、pH 小时均值规则及「数据管理与清理」
+        let rulesBtn = app.buttons["检测规则设置"]
+        XCTAssertTrue(rulesBtn.waitForExistence(timeout: 5))
+        rulesBtn.tap()
+        XCTAssertTrue(app.staticTexts["异常检测规则"].waitForExistence(timeout: 5))
+        app.swipeUp()
+        app.swipeUp()
+        screenshot("15-anomaly-settings-clear-modern")
+        app.buttons["完成"].tap()
+    }
+
+    func testLegacyIOS15To18VisualAudit() {
+        let app = XCUIApplication()
+        app.launchArguments.append("--patrol-ui-test")
+        app.launchArguments.append("--legacy-ios-ui-preview")
+        app.launch()
+        func screenshot(_ name: String) {
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = name
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+
+        XCTAssertTrue(app.buttons["设置"].waitForExistence(timeout: 15))
+        screenshot("20-legacy-login")
+
+        app.buttons["设置"].tap()
+        app.buttons["本地巡检演示"].tap()
+        XCTAssertTrue(app.buttons["shift-daily"].waitForExistence(timeout: 10))
+        screenshot("21-legacy-patrol")
+        app.buttons["退出演示"].tap()
+
+        XCTAssertTrue(app.buttons["设置"].waitForExistence(timeout: 10))
+        app.buttons["设置"].tap()
+        app.buttons["数据异常报表预览"].tap()
+        XCTAssertTrue(app.staticTexts["数据异常报告"].waitForExistence(timeout: 10))
+        screenshot("22-legacy-anomaly-month")
+
+        app.buttons["排名统计"].tap()
+        XCTAssertTrue(app.staticTexts["各板块异常对比"].waitForExistence(timeout: 6))
+        screenshot("23-legacy-anomaly-ranking")
+    }
 }

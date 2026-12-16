@@ -204,8 +204,8 @@ struct ScheduleAuditScreen: View {
             .refreshable {
                 if !previewOnly && !busy && !deleting { await load(forceRefresh: true) }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if !loading && loadError == nil { submitBar }
+            if !loading && loadError == nil {
+                submitBar
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))

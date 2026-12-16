@@ -32,7 +32,10 @@ final class DiskSWRCache: @unchecked Sendable {
 
     private let lock = NSLock()
     private var memory: [String: MemoryBox] = [:]
+    /// Disk mutation epoch (incremented only by remove/clearAllDisk/clearNamespace).
     private var mutationEpoch: UInt64 = 0
+    /// RAM-only eviction epoch (incremented on memory warnings so L2 disk reads/writes are never aborted by RAM pressure).
+    private var memoryEpoch: UInt64 = 0
     private var keyWriteSeq: [String: UInt64] = [:]
     nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
     /// 并发 I/O 队列：读操作以 `.userInitiated` 并发执行，原子写与目录删改互不队头阻塞；
@@ -110,6 +113,7 @@ final class DiskSWRCache: @unchecked Sendable {
         savedAt: Date,
         compositeKey: String,
         expectedEpoch: UInt64? = nil,
+        expectedMemoryEpoch: UInt64? = nil,
         expectedKeySeq: UInt64? = nil
     ) -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
@@ -117,6 +121,10 @@ final class DiskSWRCache: @unchecked Sendable {
         var overflow = 0
         lock.lock()
         if let expectedEpoch, mutationEpoch != expectedEpoch {
+            lock.unlock()
+            return false
+        }
+        if let expectedMemoryEpoch, memoryEpoch != expectedMemoryEpoch {
             lock.unlock()
             return false
         }
@@ -197,6 +205,12 @@ final class DiskSWRCache: @unchecked Sendable {
         return mutationEpoch
     }
 
+    private func currentMemoryEpoch() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return memoryEpoch
+    }
+
     /// L1 优先、未命中则后台线程读取 L2 磁盘文件并回填 L1
     func load<T: Codable>(
         _ type: T.Type,
@@ -211,6 +225,7 @@ final class DiskSWRCache: @unchecked Sendable {
         let url = fileURL(namespace: namespace, key: key, ext: "json")
         let ck = compositeMemoryKey(namespace: namespace, key: key)
         let ver = currentVersion(for: ck)
+        let memEpoch = currentMemoryEpoch()
         return await withCheckedContinuation { continuation in
             ioQueue.async(qos: .userInitiated) { [weak self] in
                 guard let self else {
@@ -239,7 +254,14 @@ final class DiskSWRCache: @unchecked Sendable {
                     continuation.resume(returning: nil)
                     return
                 }
-                _ = self.setMemory(env.payload, savedAt: env.savedAt, compositeKey: ck, expectedEpoch: ver.epoch, expectedKeySeq: ver.seq)
+                _ = self.setMemory(
+                    env.payload,
+                    savedAt: env.savedAt,
+                    compositeKey: ck,
+                    expectedEpoch: ver.epoch,
+                    expectedMemoryEpoch: memEpoch,
+                    expectedKeySeq: ver.seq
+                )
                 continuation.resume(returning: EntryResult(
                     value: env.payload,
                     savedAt: env.savedAt,
@@ -377,13 +399,17 @@ final class DiskSWRCache: @unchecked Sendable {
 
     func clearMemory() {
         lock.lock()
-        mutationEpoch &+= 1
+        memoryEpoch &+= 1
         memory.removeAll(keepingCapacity: false)
         lock.unlock()
     }
 
     func clearAllDisk() {
-        clearMemory()
+        lock.lock()
+        mutationEpoch &+= 1
+        memoryEpoch &+= 1
+        memory.removeAll(keepingCapacity: false)
+        lock.unlock()
         let root = rootDirectory
         ioQueue.async(qos: .utility, flags: .barrier) {
             try? FileManager.default.removeItem(at: root)
@@ -391,7 +417,11 @@ final class DiskSWRCache: @unchecked Sendable {
     }
 
     func clearAllDiskAndWait() async {
-        clearMemory()
+        lock.lock()
+        mutationEpoch &+= 1
+        memoryEpoch &+= 1
+        memory.removeAll(keepingCapacity: false)
+        lock.unlock()
         let root = rootDirectory
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             ioQueue.async(qos: .userInitiated, flags: .barrier) {

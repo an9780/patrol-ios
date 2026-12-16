@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+export HOMEBREW_NO_AUTO_UPDATE=1
 cd "$(dirname "$0")/.."
 mkdir -p dist
 udid="$(xcrun simctl list devices available -j | python3 -c '
@@ -11,7 +12,11 @@ print(next(d["udid"] for runtime,devices in sorted(sets.items(), reverse=True)
 xcrun simctl bootstatus "$udid" -b
 if ! command -v mediamtx >/dev/null; then brew install mediamtx; fi
 if ! command -v ffmpeg >/dev/null; then brew install ffmpeg; fi
-rm -rf "$PWD/dist/Smoke.xcresult"
+rm -rf "$PWD/dist/Smoke.xcresult" "$PWD/dist/screenshots"
+xcodebuild build-for-testing -workspace PatrolCheckin.xcworkspace -scheme PatrolCheckin \
+  -destination "platform=iOS Simulator,id=$udid" \
+  -derivedDataPath "$PWD/build/simulator" \
+  2>&1 | tee "$PWD/dist/simulator-build.log"
 fixture_dir="$(mktemp -d)"
 cat > "$fixture_dir/mediamtx.yml" <<'YAML'
 rtspAddress: 127.0.0.1:18554
@@ -46,7 +51,7 @@ if ! grep -q "is publishing to path 'patrol-fixture'" dist/rtsp-fixture.log; the
   cat dist/rtsp-fixture.log dist/rtsp-publisher.log
   exit 1
 fi
-xcodebuild test -workspace PatrolCheckin.xcworkspace -scheme PatrolCheckin \
+xcodebuild test-without-building -workspace PatrolCheckin.xcworkspace -scheme PatrolCheckin \
   -destination "platform=iOS Simulator,id=$udid" -parallel-testing-enabled NO \
   -test-timeouts-enabled YES -default-test-execution-time-allowance 240 \
   -resultBundlePath "$PWD/dist/Smoke.xcresult" -derivedDataPath "$PWD/build/simulator" \

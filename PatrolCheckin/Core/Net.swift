@@ -1275,6 +1275,10 @@ final class Net {
 
         func inspectDownloadedJSONError(at fileURL: URL) async -> (isAuthExpired: Bool, isExplicit: Bool, message: String?) {
             await Task.detached(priority: .userInitiated) {
+                let fileSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                guard fileSize > 0, fileSize <= 64 * 1024 else {
+                    return (false, false, nil)
+                }
                 guard let data = try? Data(contentsOf: fileURL),
                       let obj = try? JSONSerialization.jsonObject(with: data) else {
                     return (true, false, nil)

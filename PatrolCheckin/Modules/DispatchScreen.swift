@@ -1264,13 +1264,14 @@ struct DispatchDetailScreen: View {
         do {
             let url = try await AttachmentMediaCache.shared.fetchFile(for: item, priority: URLSessionTask.highPriority)
             if Task.isCancelled { return }
+            guard gallerySession == nil && previewItem == nil && activeAlert == nil else { return }
             guard QLPreviewController.canPreview(url as NSURL) else {
                 activeAlert = .attachmentFailure(file: file, message: "当前设备暂不支持直接预览该格式文件", canRetry: false)
                 return
             }
             previewItem = PreviewDocItem(url: url)
         } catch {
-            if !Task.isCancelled && !(error is CancellationError) {
+            if !Task.isCancelled && !(error is CancellationError) && gallerySession == nil && activeAlert == nil {
                 activeAlert = .attachmentFailure(file: file, message: error.localizedDescription, canRetry: true)
             }
         }

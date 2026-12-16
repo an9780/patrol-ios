@@ -1484,7 +1484,11 @@ struct PlantReadingIcon: View, Equatable {
             return Spec(kind: .pressure, content: .symbol("gauge"), palette: .slate)
         }
         if text.contains("液位") || text.contains("水位") || text.contains("泥位") || text.contains("料位") || text.contains("池位") {
-            return Spec(kind: .level, content: .symbol("humidity.fill"), palette: .ocean)
+            let levelSym: String = {
+                if #available(iOS 16.0, *) { return "humidity.fill" }
+                return "drop.fill"
+            }()
+            return Spec(kind: .level, content: .symbol(levelSym), palette: .ocean)
         }
         if text.contains("频率") || text.contains("转速") || containsASCIIWord("hz", in: text) {
             return Spec(kind: .frequency, content: .glyph("Hz"), palette: .slate)
@@ -1627,6 +1631,16 @@ private struct HomeInlineAnomalyTabPanel: View {
                                 .padding(.vertical, 2)
                                 .background(C.warnOrange.opacity(pillAlpha), in: Capsule())
                         }
+                        if summary.phExemptCount > 0 {
+                            Text("pH免报 \(summary.phExemptCount)")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(C.okGreen)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(C.okGreen.opacity(pillAlpha), in: Capsule())
+                        }
                         if !ongoingList.isEmpty {
                             Text("\(ongoingList.count) 未恢复")
                                 .font(.caption2.weight(.semibold).monospacedDigit())
@@ -1726,10 +1740,10 @@ private struct HomeInlineAnomalyTabPanel: View {
                                         if !rec.observedValue.isEmpty {
                                             Text(rec.kind == .flatline
                                                  ? "恒定 \(rec.observedValue) · 连续 \(DataAnomalyRecord.formatDuration(minutes: rec.durationMinutes))"
-                                                 : rec.observedValue)
+                                                 : (rec.hourlyAverageDetail.isEmpty ? rec.observedValue : "\(rec.observedValue) · \(rec.hourlyAverageDetail)"))
                                                 .font(.caption.weight(.bold).monospacedDigit())
                                                 .foregroundStyle(accent)
-                                                .lineLimit(1)
+                                                .lineLimit(2)
                                         }
                                         Text(rec.leaderBriefText)
                                             .font(.caption2.monospacedDigit())

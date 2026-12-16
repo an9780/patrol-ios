@@ -948,22 +948,24 @@ struct PatrolScreen: View {
                 }
 
             ZStack(alignment: .leading) {
-                if #available(iOS 26.0, *) {
-                    Capsule().fill(Color(uiColor: .secondarySystemFill))
-                } else {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(isDark ? Color(hex: 0x1E1E22) : Color(uiColor: .secondarySystemFill))
-                }
+                Capsule().fill(isDark ? Color(hex: 0x1E1F24) : Color(uiColor: .secondarySystemFill))
 
-                // Single persistent sliding thumb (zero view teardown -> locked 120Hz)
+                // Single persistent sliding thumb (zero view teardown -> locked 120Hz across iOS 15–27)
                 Group {
-                    if #available(iOS 26.0, *) {
+                    if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
                         Color.clear
                             .frame(width: halfWidth, height: 38)
                             .liquidGlassChrome(in: Capsule(), tint: C.bar.opacity(0.68), interactive: false)
                     } else {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(isDark ? Color(hex: 0x36363A) : C.surface)
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [C.bar, C.bar.opacity(isDark ? 0.88 : 0.94)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .shadow(color: isDark ? .clear : C.bar.opacity(0.24), radius: 5, x: 0, y: 2)
                             .frame(width: halfWidth, height: 38)
                     }
                 }
@@ -986,10 +988,6 @@ struct PatrolScreen: View {
 
     private func patrolTabButton(title: String, index: Int, visualActive: Bool, id: String) -> some View {
         let selected = tabIndex == index
-        let useLightText: Bool = {
-            if #available(iOS 26.0, *) { return visualActive }
-            return false
-        }()
         return Button {
             guard tabIndex != index else { return }
             Haptics.selection()
@@ -998,7 +996,7 @@ struct PatrolScreen: View {
             Text(title)
                 .tracking(3)
                 .font(.system(size: 14, weight: visualActive ? .semibold : .medium))
-                .foregroundColor(useLightText ? .white : (visualActive ? (colorScheme == .dark ? .white : C.bar) : C.tabUnsel))
+                .foregroundColor(visualActive ? .white : C.tabUnsel)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
         }
@@ -1088,7 +1086,18 @@ struct PatrolDetailScreen: View {
     @ObservedObject var store: PatrolStore
     let shiftId: String
     @Environment(\.dismiss) private var dismiss
-    @State private var showReport = false
+    private enum DetailRoute: Identifiable {
+        case report
+        case equipment(EquipmentSelection)
+        var id: String {
+            switch self {
+            case .report: return "report"
+            case .equipment(let sel): return "equ-\(sel.id)"
+            }
+        }
+    }
+
+    @State private var activeRoute: DetailRoute?
     @State private var detailsError: String?
     @State private var loadingDetails = false
     @State private var confirmLeaveWithFailedPhotos = false
@@ -1124,7 +1133,6 @@ struct PatrolDetailScreen: View {
     @State private var pendingRemarks = ""
     @State private var submissionMessage: String?
     @State private var pointErrors: [String: String] = [:]
-    @State private var equipmentSelection: EquipmentSelection?
     @State private var isVisible = false
     @State private var draftRemarksPreview = ""
     @State private var showUncheckedOnly = false
@@ -1149,13 +1157,32 @@ struct PatrolDetailScreen: View {
 
     private var patrolDetailWithPresentations: some View {
         patrolDetailWithAlerts
-            .push(isPresented: $showReport) {
-                FaultReportScreen(patrolRecordID: shiftId).environmentObject(app)
+            .push(item: $activeRoute) { route in
+                switch route {
+                case .report:
+                    FaultReportScreen(patrolRecordID: shiftId).environmentObject(app)
+                case .equipment(let selection):
+                    PatrolEquDetailScreen(point: selection.point, shift: selection.shift, unit: app.unit) {
+                        await store.refreshEquipmentPoint(selection.point, shiftID: shiftId)
+                        app.patrolRevision += 1
+                        let stillOnThisEquipment: Bool = {
+                            if case .equipment(let cur) = activeRoute {
+                                return cur.id == selection.point.id
+                            }
+                            return false
+                        }()
+                        if isVisible || stillOnThisEquipment {
+                            await submitWhenComplete()
+                        }
+                    }
+                }
             }
             .background {
                 Color.clear.fullScreenCover(isPresented: $showCamera, onDismiss: {
                     photoSheetDismissed = true
-                    presentPendingPhotoReviewIfReady()
+                    DispatchQueue.main.async {
+                        presentPendingPhotoReviewIfReady()
+                    }
                 }) {
                     SingleCameraDraftPicker(
                         quality: 0.72,
@@ -1171,7 +1198,9 @@ struct PatrolDetailScreen: View {
             .background {
                 Color.clear.sheet(isPresented: $showLibrary, onDismiss: {
                     photoSheetDismissed = true
-                    presentPendingPhotoReviewIfReady()
+                    DispatchQueue.main.async {
+                        presentPendingPhotoReviewIfReady()
+                    }
                 }) {
                     OrderedPhotoLibraryPicker(
                         selectionLimit: 18,
@@ -1200,15 +1229,6 @@ struct PatrolDetailScreen: View {
                             activePhotoReview = nil
                         }
                     )
-                }
-            }
-            .push(item: $equipmentSelection) { selection in
-                PatrolEquDetailScreen(point: selection.point, shift: selection.shift, unit: app.unit) {
-                    await store.refreshEquipmentPoint(selection.point, shiftID: shiftId)
-                    app.patrolRevision += 1
-                    if isVisible || equipmentSelection?.id == selection.point.id {
-                        await submitWhenComplete()
-                    }
                 }
             }
             .overlay {
@@ -1341,7 +1361,7 @@ struct PatrolDetailScreen: View {
             }
             .background(
                 C.headerGradient,
-                ignoresSafeAreaEdges: .top
+                ignoresSafeAreaEdges: [.top, .horizontal]
             )
 
             // 点位区（顶部圆角 14，深色/浅色自适应）
@@ -1637,7 +1657,7 @@ struct PatrolDetailScreen: View {
             } else if p.isEquipmentPoint {
                 if let s = shift {
                     if let restriction = s.checkInRestriction(at: Date()) { pointErrors[p.id] = restriction }
-                    else { pointErrors[p.id] = nil; equipmentSelection = EquipmentSelection(point: p, shift: s) }
+                    else { pointErrors[p.id] = nil; activeRoute = .equipment(EquipmentSelection(point: p, shift: s)) }
                 }
             } else {
                 pointErrors[p.id] = nil
@@ -1915,7 +1935,7 @@ struct PatrolDetailScreen: View {
     @ViewBuilder
     private func patrolBottomBar(shift s: Shift?) -> some View {
         let submitDisabled = submittingShift || uploadingPhotos || importingPhotoCount > 0 || s?.isSubmitted == true
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
             // iOS 26 / 27: 分体式悬浮双胶囊液态玻璃工具栏（统一容器合并玻璃采样）
             VStack(spacing: 6) {
                 photoUploadStatusBanner
@@ -1958,19 +1978,18 @@ struct PatrolDetailScreen: View {
             }
             .floatingBottomFadeScrim()
         } else {
-            // iOS 15–25: 经典全宽贴底磨砂工具栏（仅背景延伸进底部安全区，按钮绝不掉入 Home Indicator）
+            // iOS 15–25: 经典全宽贴底磨砂工具栏（仅底部工具栏铺磨砂背景，不蔓延到上方悬浮上传进度条）
             VStack(spacing: 6) {
                 photoUploadStatusBanner
                 VStack(spacing: 0) {
+                    Rectangle()
+                        .fill(C.line)
+                        .frame(height: 0.5)
                     if let submissionMessage {
                         submissionMessageContent(submissionMessage, shift: s)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 6)
-                            .background(C.surface)
                     }
-                    Rectangle()
-                        .fill(C.line)
-                        .frame(height: 0.5)
                     HStack(spacing: 8) {
                         HStack(spacing: 2) {
                             patrolActionTools
@@ -2000,7 +2019,7 @@ struct PatrolDetailScreen: View {
                 }
                 .background {
                     Color.clear
-                        .legacyFrostedChromeSurface(in: Rectangle(), tintOpacity: colorScheme == .dark ? 0.68 : 0.50)
+                        .legacyFrostedChromeSurface(in: Rectangle(), tintOpacity: colorScheme == .dark ? 0.34 : 0.26)
                         .ignoresSafeArea(edges: .bottom)
                 }
             }
@@ -2009,7 +2028,7 @@ struct PatrolDetailScreen: View {
 
     @ViewBuilder
     private var patrolActionTools: some View {
-        Button { showReport = true } label: {
+        Button { activeRoute = .report } label: {
             bottomItem("异常上报", systemName: "exclamationmark.triangle")
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))

@@ -597,6 +597,7 @@ struct ProductionBoardScreen: View {
                     Spacer(minLength: 8)
                     readingValue
                         .minimumScaleFactor(0.8)
+                        .layoutPriority(1)
                     if clickable {
                         Image(systemName: "chevron.right")
                             .font(.caption.weight(.semibold))

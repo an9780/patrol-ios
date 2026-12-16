@@ -161,7 +161,7 @@ struct TaskRemarksDialog: View {
         }
         .padding(16)
 
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
             card.liquidGlassChrome(in: RoundedRectangle(cornerRadius: 24, style: .continuous), shadowOpacity: 0.22)
         } else {
             card
@@ -179,7 +179,7 @@ struct TaskRemarksDialog: View {
         Button {
             requestDismiss()
         } label: {
-            if #available(iOS 26.0, *) {
+            if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
                 Text("取消")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(C.text)
@@ -238,7 +238,7 @@ struct TaskRemarksDialog: View {
     }
 
     private func dismissDialog() {
-        editorFocused = false
+        // Avoid synchronous `@FocusState` mutation in the same transaction as unmount (iOS 15 hang/crash).
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         if reduceMotion {
             isPresented = false
@@ -250,7 +250,6 @@ struct TaskRemarksDialog: View {
     }
 
     private func save() {
-        editorFocused = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         guard !recordId.isEmpty else {
             app.show("当前任务缺少编号，无法保存备注", style: .error)
