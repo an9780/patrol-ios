@@ -404,12 +404,16 @@ final class DiskSWRCache: @unchecked Sendable {
         lock.unlock()
     }
 
-    func clearAllDisk() {
+    private func resetMemoryAndBumpEpochs() {
         lock.lock()
         mutationEpoch &+= 1
         memoryEpoch &+= 1
         memory.removeAll(keepingCapacity: false)
         lock.unlock()
+    }
+
+    func clearAllDisk() {
+        resetMemoryAndBumpEpochs()
         let root = rootDirectory
         ioQueue.async(qos: .utility, flags: .barrier) {
             try? FileManager.default.removeItem(at: root)
@@ -417,11 +421,7 @@ final class DiskSWRCache: @unchecked Sendable {
     }
 
     func clearAllDiskAndWait() async {
-        lock.lock()
-        mutationEpoch &+= 1
-        memoryEpoch &+= 1
-        memory.removeAll(keepingCapacity: false)
-        lock.unlock()
+        resetMemoryAndBumpEpochs()
         let root = rootDirectory
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             ioQueue.async(qos: .userInitiated, flags: .barrier) {

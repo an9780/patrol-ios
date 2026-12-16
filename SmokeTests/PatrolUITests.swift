@@ -192,13 +192,14 @@ final class PatrolUITests: XCTestCase {
         // 向下滚动截图展示 pH 小时均值超标卡 & pH 均值达标免报核验区
         app.swipeUp()
         screenshot("10b-anomaly-ph-cards-modern")
-        app.swipeDown()
 
-        // 切到「今年报告」：验证无 2,026 逗号、1月-12月柱图、扫描全年卡片、点击高频指标直达
+        // 回到顶部并切到「今年报告」：验证无 2,026 逗号、1月-12月柱图、扫描全年卡片、点击高频指标直达
         let yearTab = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "今年报告")).firstMatch
+        for _ in 0..<3 where !yearTab.isHittable { app.swipeDown() }
         XCTAssertTrue(yearTab.waitForExistence(timeout: 5))
         yearTab.tap()
-        XCTAssertTrue(app.buttons["扫描全年"].waitForExistence(timeout: 5))
+        let scanYearBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "扫描全年")).firstMatch
+        XCTAssertTrue(scanYearBtn.waitForExistence(timeout: 5))
         screenshot("11-anomaly-year-modern")
 
         // 点击高频指标「出水 TP」筛选并跳转
@@ -209,13 +210,22 @@ final class PatrolUITests: XCTestCase {
             screenshot("12-anomaly-tp-filtered-modern")
         }
 
-        // 切到独立「排名统计」模块：展示全厂汇总 + 电白/高州板块对比 + 高发指标 + 各厂排行
-        app.buttons["排名统计"].tap()
+        // 滚回顶部再切到独立「排名统计」模块：展示全厂汇总 + 电白/高州板块对比 + 高发指标 + 各厂排行
+        let rankingTab = app.buttons["排名统计"]
+        for _ in 0..<4 where !rankingTab.isHittable { app.swipeDown() }
+        XCTAssertTrue(rankingTab.waitForExistence(timeout: 5))
+        rankingTab.tap()
         XCTAssertTrue(app.staticTexts["各板块异常对比"].waitForExistence(timeout: 6))
         screenshot("13-anomaly-ranking-all-modern")
 
+        // 向下滚动展示「高发异常指标分布 + 各厂异常排行榜 + 零异常达标厂区」
+        app.swipeUp()
+        screenshot("13b-anomaly-ranking-list-modern")
+        app.swipeDown()
+
         // 点击「电白」板块胶囊切换至单板块统计
         let dbChip = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "电白")).firstMatch
+        for _ in 0..<2 where !dbChip.isHittable { app.swipeDown() }
         if dbChip.waitForExistence(timeout: 4) && dbChip.isHittable {
             dbChip.tap()
             sleep(1)
@@ -263,5 +273,8 @@ final class PatrolUITests: XCTestCase {
         app.buttons["排名统计"].tap()
         XCTAssertTrue(app.staticTexts["各板块异常对比"].waitForExistence(timeout: 6))
         screenshot("23-legacy-anomaly-ranking")
+
+        app.swipeUp()
+        screenshot("23b-legacy-anomaly-ranking-list")
     }
 }

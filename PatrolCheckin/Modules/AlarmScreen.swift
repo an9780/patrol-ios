@@ -1736,24 +1736,62 @@ struct AlarmScreen: View {
             }
 
             // 4. 发生 / 恢复时间线与右侧独立时长徽章（清爽对称收口 + 375pt / 大字号自适应防截断）
-            if dynamicTypeSize >= .xLarge && (!confirmUser.isEmpty || !durationText.isEmpty) {
-                VStack(alignment: .leading, spacing: 4) {
+            Group {
+                if dynamicTypeSize >= .xLarge && (!confirmUser.isEmpty || !durationText.isEmpty) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .center, spacing: 6) {
+                            Image(systemName: recoverTime.isEmpty ? "clock.fill" : "checkmark.circle.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(recoverTime.isEmpty ? stateColor : C.okGreen)
+                            Text(!recoverDisplay.isEmpty ? "\(startDisplay) → 恢复 \(recoverDisplay)" : "触发 \(startDisplay)")
+                                .font(.caption.weight(.medium).monospacedDigit())
+                                .foregroundStyle(C.text)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.78)
+                        }
+                        HStack(spacing: 6) {
+                            if !confirmUser.isEmpty {
+                                Text("确认 \(confirmUser)")
+                                    .font(.caption2)
+                                    .foregroundStyle(C.sub)
+                                    .lineLimit(1)
+                            }
+                            if !durationText.isEmpty {
+                                Text(durationText)
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(C.okGreen)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(C.okGreen.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule())
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                } else {
                     HStack(alignment: .center, spacing: 6) {
                         Image(systemName: recoverTime.isEmpty ? "clock.fill" : "checkmark.circle.fill")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(recoverTime.isEmpty ? stateColor : C.okGreen)
-                        Text(!recoverDisplay.isEmpty ? "\(startDisplay) → 恢复 \(recoverDisplay)" : "触发 \(startDisplay)")
-                            .font(.caption.weight(.medium).monospacedDigit())
-                            .foregroundStyle(C.text)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.78)
-                    }
-                    HStack(spacing: 6) {
+                        if !recoverDisplay.isEmpty {
+                            Text("\(startDisplay) → 恢复 \(recoverDisplay)")
+                                .font(.caption.weight(.medium).monospacedDigit())
+                                .foregroundStyle(C.text)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.78)
+                        } else {
+                            Text("触发 \(startDisplay)")
+                                .font(.caption.weight(.medium).monospacedDigit())
+                                .foregroundStyle(C.text)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                        }
+                        Spacer(minLength: 4)
                         if !confirmUser.isEmpty {
                             Text("确认 \(confirmUser)")
                                 .font(.caption2)
                                 .foregroundStyle(C.sub)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.82)
                         }
                         if !durationText.isEmpty {
                             Text(durationText)
@@ -1763,44 +1801,8 @@ struct AlarmScreen: View {
                                 .padding(.vertical, 2)
                                 .background(C.okGreen.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule())
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
-                    }
-                }
-            } else {
-                HStack(alignment: .center, spacing: 6) {
-                    Image(systemName: recoverTime.isEmpty ? "clock.fill" : "checkmark.circle.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(recoverTime.isEmpty ? stateColor : C.okGreen)
-                    if !recoverDisplay.isEmpty {
-                        Text("\(startDisplay) → 恢复 \(recoverDisplay)")
-                            .font(.caption.weight(.medium).monospacedDigit())
-                            .foregroundStyle(C.text)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.78)
-                    } else {
-                        Text("触发 \(startDisplay)")
-                            .font(.caption.weight(.medium).monospacedDigit())
-                            .foregroundStyle(C.text)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.82)
-                    }
-                    Spacer(minLength: 4)
-                    if !confirmUser.isEmpty {
-                        Text("确认 \(confirmUser)")
-                            .font(.caption2)
-                            .foregroundStyle(C.sub)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.82)
-                    }
-                    if !durationText.isEmpty {
-                        Text(durationText)
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(C.okGreen)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(C.okGreen.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule())
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
                     }
                 }
             }

@@ -519,19 +519,14 @@ final class PatrolAlarmLiveActivityManager: NSObject {
 
         /// Thread-safe one-shot endBackgroundTask — safe to invoke synchronously inside expiration handlers
         /// without risking 0x8badf00d watchdog kills or double-end mismatches.
+        @MainActor
         func claimAndEnd() {
             lock.lock()
             let current = id
             id = .invalid
             lock.unlock()
             guard current != .invalid else { return }
-            if Thread.isMainThread {
-                UIApplication.shared.endBackgroundTask(current)
-            } else {
-                DispatchQueue.main.async {
-                    UIApplication.shared.endBackgroundTask(current)
-                }
-            }
+            UIApplication.shared.endBackgroundTask(current)
         }
     }
 
