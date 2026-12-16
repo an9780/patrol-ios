@@ -130,6 +130,8 @@ struct WorkOrderPartsScreen: View {
         VStack(spacing: 0) {
             BlueHeader(title: "设备备件", back: {
                 guard !saving else { return }
+                focusedField = nil
+                UIApplication.shared.endEditing()
                 if hasDraftInput {
                     activeAlert = .discardDraft
                 } else {
@@ -139,6 +141,8 @@ struct WorkOrderPartsScreen: View {
             Form {
                 Section("设备") {
                     Button {
+                        focusedField = nil
+                        UIApplication.shared.endEditing()
                         choosingEquipment = true
                     } label: {
                         HStack(spacing: 8) {
@@ -161,7 +165,7 @@ struct WorkOrderPartsScreen: View {
                     Section("已登记备件") {
                         if loading && !hasLoaded && parts.isEmpty {
                             ProgressView("正在读取备件")
-                        } else if parts.isEmpty && !loading, let err = error {
+                        } else if !hasLoaded && parts.isEmpty && !loading, let err = error {
                             Text(err).font(.footnote).foregroundStyle(C.dangerRed)
                             Button("重新读取") {
                                 Task { await load(selectedEquipment.id, forceRefresh: true) }
@@ -195,20 +199,22 @@ struct WorkOrderPartsScreen: View {
             }
             .hideScrollBackground()
             .background(C.bg)
+            .compactFormTopPadding(8)
             .softScrollEdges(.bottom)
             .refreshable { if let equipment { await load(equipment.id, quiet: true, forceRefresh: true) } }
             .dismissKeyboardOnDrag()
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let equipment {
+                    let showingInlineLoadError = !hasLoaded && parts.isEmpty && !loading && error != nil
                     WorkOrderSubmitBar(
                         title: saving ? "正在保存…" : "保存备件",
                         busy: saving,
                         busyTitle: "正在保存…",
                         disabled: !canSave,
-                        notice: error,
+                        notice: showingInlineLoadError ? nil : error,
                         noticeIsError: true,
-                        noticeActionTitle: (!hasLoaded && error != nil && !loading) ? "重新读取" : nil,
-                        noticeAction: (!hasLoaded && error != nil && !loading) ? { Task { await load(equipment.id, forceRefresh: true) } } : nil
+                        noticeActionTitle: (!showingInlineLoadError && !hasLoaded && error != nil && !loading) ? "重新读取" : nil,
+                        noticeAction: (!showingInlineLoadError && !hasLoaded && error != nil && !loading) ? { Task { await load(equipment.id, forceRefresh: true) } } : nil
                     ) {
                         focusedField = nil
                         UIApplication.shared.endEditing()
@@ -237,6 +243,7 @@ struct WorkOrderPartsScreen: View {
                     title: Text("放弃未保存的备件信息？"),
                     message: Text("已填写的备件内容尚未保存，返回后将丢失。"),
                     primaryButton: .destructive(Text("放弃并返回")) {
+                        UIApplication.shared.endEditing()
                         dismiss()
                     },
                     secondaryButton: .cancel(Text("继续编辑"))

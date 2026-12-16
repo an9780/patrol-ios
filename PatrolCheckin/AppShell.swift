@@ -122,7 +122,12 @@ enum RootDestination: Identifiable {
         case .video: return "video"
         case .productionBoard: return "productionBoard"
         case .dataAnomaly: return "dataAnomaly"
-        case let .pointHistory(id, name, _, _): return "pointHistory:\(id):\(name)"
+        case let .pointHistory(id, name, interval, _):
+            let span: String = {
+                guard let interval else { return "" }
+                return ":\(Int(interval.start.timeIntervalSince1970))-\(Int(interval.end.timeIntervalSince1970))"
+            }()
+            return "pointHistory:\(id):\(name)\(span)"
         case .about: return "about"
         case .knowledge: return "knowledge"
         case .changePwd: return "changePwd"
@@ -271,7 +276,7 @@ final class AppState: ObservableObject {
             // then push the new destination on the next runloop beat.
             tabRouter.rootDestination = nil
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 220_000_000)
+                try? await Task.sleep(nanoseconds: 450_000_000)
                 guard let self, self.loggedIn, self.tabRouter.rootDestination == nil else { return }
                 self.tabRouter.rootDestination = destination
             }
@@ -281,9 +286,28 @@ final class AppState: ObservableObject {
     }
 
     func pushRootView<V: View>(@ViewBuilder _ content: @escaping () -> V) {
-        guard tabRouter.rootDestination == nil else { return }
-        tabRouter.rootDestination = .custom(id: UUID(), build: { AnyView(content()) })
+        pushRoot(.custom(id: UUID(), build: { AnyView(content()) }))
     }
+
+    #if DEBUG
+    func configureVisualAuditFixture(unitID: String) {
+        let units: [OrgUnit] = [
+            OrgUnit(id: "audit-group", name: "粤西环保运营片区", type: "B", depth: 0, hasChildren: true),
+            OrgUnit(id: unitID, name: "电白霞洞镇水质净化厂", type: "W", depth: 1, hasChildren: false),
+            OrgUnit(id: "audit-plant-2", name: "电白那霍镇水质净化厂", type: "W", depth: 1, hasChildren: false)
+        ]
+        orgUnits = units
+        plants = [
+            FormOption(id: unitID, name: "电白霞洞镇水质净化厂"),
+            FormOption(id: "audit-plant-2", name: "电白那霍镇水质净化厂")
+        ]
+        unit = unitID
+        caption = "林值班"
+        user = "audit_demo"
+        hasFreshPlantsInSession = true
+        loggedIn = true
+    }
+    #endif
 
     @Published private(set) var sessionNonce = UUID()
     private(set) var hasFreshPlantsInSession = false
@@ -1179,45 +1203,72 @@ struct PatrolCheckinApp: App {
         // Polished classic docked frosted UITabBar on iOS 15–25 (and `--legacy-ios-ui-preview` debug mode);
         // leave UITabBar completely untouched on real iOS 26/27 so Apple's native Liquid Glass lens runs pure.
         if !AppDesignSystem.usesLiquidGlass {
-            let tabAppearance = UITabBarAppearance()
-            tabAppearance.configureWithDefaultBackground()
-            tabAppearance.backgroundEffect = UIBlurEffect(style: .systemChromeMaterial)
-            tabAppearance.shadowColor = UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor.white.withAlphaComponent(0.10)
-                    : UIColor.black.withAlphaComponent(0.08)
-            }
-            let selectedColor = UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 0x60/255, green: 0xA5/255, blue: 0xFA/255, alpha: 1)
-                    : UIColor(red: 0x27/255, green: 0x48/255, blue: 0xF1/255, alpha: 1)
-            }
-            let normalColor = UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor.white.withAlphaComponent(0.56)
-                    : UIColor(red: 0x64/255, green: 0x6A/255, blue: 0x74/255, alpha: 1)
-            }
-            let normalAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 10.5, weight: .medium),
-                .foregroundColor: normalColor
-            ]
-            let selectedAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 10.5, weight: .semibold),
-                .foregroundColor: selectedColor
-            ]
-            for layout in [tabAppearance.stackedLayoutAppearance, tabAppearance.inlineLayoutAppearance, tabAppearance.compactInlineLayoutAppearance] {
-                layout.normal.iconColor = normalColor
-                layout.normal.titleTextAttributes = normalAttrs
-                layout.selected.iconColor = selectedColor
-                layout.selected.titleTextAttributes = selectedAttrs
-            }
-            tabAppearance.stackedLayoutAppearance.normal.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -1.5)
-            tabAppearance.stackedLayoutAppearance.selected.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -1.5)
-            UITabBar.appearance().standardAppearance = tabAppearance
-            UITabBar.appearance().scrollEdgeAppearance = tabAppearance
-            UITabBar.appearance().tintColor = selectedColor
-            UITabBar.appearance().unselectedItemTintColor = normalColor
+            Self.applyLegacyTabBarAppearanceGlobally()
         }
+    }
+
+    @MainActor
+    static func makeLegacyTabBarAppearance() -> (appearance: UITabBarAppearance, selected: UIColor, normal: UIColor) {
+        let tabAppearance = UITabBarAppearance()
+        tabAppearance.configureWithDefaultBackground()
+        tabAppearance.backgroundEffect = UIBlurEffect(style: .systemChromeMaterial)
+        tabAppearance.shadowColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.10)
+                : UIColor.black.withAlphaComponent(0.08)
+        }
+        let selectedColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0x60/255, green: 0xA5/255, blue: 0xFA/255, alpha: 1)
+                : UIColor(red: 0x27/255, green: 0x48/255, blue: 0xF1/255, alpha: 1)
+        }
+        let normalColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.56)
+                : UIColor(red: 0x64/255, green: 0x6A/255, blue: 0x74/255, alpha: 1)
+        }
+        let normalAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 10.5, weight: .medium),
+            .foregroundColor: normalColor
+        ]
+        let selectedAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 10.5, weight: .semibold),
+            .foregroundColor: selectedColor
+        ]
+        for layout in [tabAppearance.stackedLayoutAppearance, tabAppearance.inlineLayoutAppearance, tabAppearance.compactInlineLayoutAppearance] {
+            layout.normal.iconColor = normalColor
+            layout.normal.titleTextAttributes = normalAttrs
+            layout.selected.iconColor = selectedColor
+            layout.selected.titleTextAttributes = selectedAttrs
+        }
+        tabAppearance.stackedLayoutAppearance.normal.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -0.5)
+        tabAppearance.stackedLayoutAppearance.selected.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -0.5)
+        return (tabAppearance, selectedColor, normalColor)
+    }
+
+    @MainActor
+    static func applyLegacyTabBarAppearanceGlobally() {
+        let (tabAppearance, selectedColor, normalColor) = makeLegacyTabBarAppearance()
+        UITabBar.appearance().standardAppearance = tabAppearance
+        UITabBar.appearance().scrollEdgeAppearance = tabAppearance
+        UITabBar.appearance().tintColor = selectedColor
+        UITabBar.appearance().unselectedItemTintColor = normalColor
+    }
+
+    @MainActor
+    static func refreshLiveLegacyTabBars(in view: UIView) {
+        let (tabAppearance, selectedColor, normalColor) = makeLegacyTabBarAppearance()
+        func walk(_ v: UIView) {
+            if let bar = v as? UITabBar {
+                bar.standardAppearance = tabAppearance
+                bar.scrollEdgeAppearance = tabAppearance
+                bar.tintColor = selectedColor
+                bar.unselectedItemTintColor = normalColor
+                bar.setNeedsLayout()
+            }
+            for sub in v.subviews { walk(sub) }
+        }
+        walk(view)
     }
 
     var body: some Scene {
@@ -1225,6 +1276,8 @@ struct PatrolCheckinApp: App {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--camera-playback-test") {
                 CameraPlaybackPreview()
+            } else if ProcessInfo.processInfo.arguments.contains("--ui-visual-audit") {
+                UIVisualAuditRootView()
             } else {
                 RootView()
             }
@@ -1287,8 +1340,13 @@ struct RootView: View {
         }
         for scene in UIApplication.shared.connectedScenes {
             guard let ws = scene as? UIWindowScene else { continue }
-            for window in ws.windows where window.overrideUserInterfaceStyle != style {
-                window.overrideUserInterfaceStyle = style
+            for window in ws.windows {
+                if window.overrideUserInterfaceStyle != style {
+                    window.overrideUserInterfaceStyle = style
+                }
+                if !AppDesignSystem.usesLiquidGlass {
+                    PatrolCheckinApp.refreshLiveLegacyTabBars(in: window)
+                }
             }
         }
     }
@@ -1422,7 +1480,7 @@ struct RootView: View {
             guard app.loggedIn else { return }
             if app.tabRouter.rootDestination?.id == RootDestination.dataAnomaly.id {
                 app.tabRouter.rootDestination = nil
-                try? await Task.sleep(nanoseconds: 220_000_000)
+                try? await Task.sleep(nanoseconds: 450_000_000)
                 guard app.loggedIn else { return }
             }
             app.pushRoot(.dataAnomaly)
@@ -1515,7 +1573,7 @@ struct LoginView: View {
     @State private var showPassword = false
     @State private var showSettings = false
     @State private var showAbout = false
-    private enum LoginField: Hashable { case account, password }
+    private enum LoginField: Hashable { case account, password, passwordPlain }
     @FocusState private var focusedField: LoginField?
     private enum LoginPreview: String, Identifiable {
         case patrol, schedule, anomaly
@@ -1527,8 +1585,10 @@ struct LoginView: View {
     var body: some View {
         let isCompactHeight = verticalSizeClass == .compact
         GeometryReader { geometry in
+            let viewportWidth = max(1, geometry.size.width)
+            let formWidth = min(360, max(240, viewportWidth - 48))
             ScrollViewReader { proxy in
-                ScrollView {
+                ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: isCompactHeight ? 14 : 22) {
                         if !isCompactHeight { Spacer(minLength: 14) }
                         VStack(spacing: isCompactHeight ? 8 : 12) {
@@ -1580,16 +1640,16 @@ struct LoginView: View {
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: .infinity)
                     }
-                    .frame(maxWidth: 360)
-                    .padding(.horizontal, 24)
+                    .frame(width: formWidth)
                     .padding(.vertical, isCompactHeight ? 10 : 16)
-                    .frame(maxWidth: .infinity, minHeight: max(0, geometry.size.height - (isCompactHeight ? 46 : 54)))
+                    // 显式锁死内容宽度等于视口宽度，根治 iOS 15 键盘弹出 + ScrollViewReader.scrollTo 将整张表单向左拉偏裁切的问题
+                    .frame(width: viewportWidth, minHeight: max(1, geometry.size.height), alignment: .center)
                 }
                 .dismissKeyboardOnDrag()
                 .onChange(of: focusedField) { field in
                     guard let field else { return }
-                    let targetID = field == .password ? "login-submit-anchor" : "login-account-anchor"
-                    let anchor: UnitPoint = field == .password ? .bottom : .center
+                    let targetID = (field == .password || field == .passwordPlain) ? "login-submit-anchor" : "login-form-anchor"
+                    let anchor: UnitPoint = .bottom
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                         if reduceMotion {
                             proxy.scrollTo(targetID, anchor: anchor)
@@ -1907,7 +1967,6 @@ struct LoginView: View {
                     .submitLabel(.next)
                     .focused($focusedField, equals: .account)
                     .onSubmit { focusedField = .password }
-                    .id("login-account-anchor")
                 if !app.recentAccounts.isEmpty {
                     Menu {
                         ForEach(app.recentAccounts, id: \.self) { account in
@@ -1936,51 +1995,60 @@ struct LoginView: View {
                 }
             }
             loginField(icon: "lock") {
-                Group {
-                    if showPassword {
-                        TextField(
-                            "密码",
-                            text: Binding(
-                                get: { password },
-                                set: { newValue in
-                                    password = newValue
-                                    passwordFromKeychain = false
-                                }
-                            ),
-                            prompt: Text("密码").foregroundColor(.white.opacity(0.76))
-                        )
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                    } else {
-                        SecureField(
-                            "密码",
-                            text: Binding(
-                                get: { password },
-                                set: { newValue in
-                                    password = newValue
-                                    passwordFromKeychain = false
-                                }
-                            ),
-                            prompt: Text("密码").foregroundColor(.white.opacity(0.76))
-                        )
+                let passwordBinding = Binding(
+                    get: { password },
+                    set: { newValue in
+                        password = newValue
+                        passwordFromKeychain = false
                     }
-                }
-                .textContentType(.password)
-                .tint(.white)
-                .submitLabel(.go)
-                .focused($focusedField, equals: .password)
-                .onSubmit {
-                    guard canLogin else { return }
-                    UIApplication.shared.endEditing()
-                    Task { await app.login(password: password) }
+                )
+                ZStack(alignment: .leading) {
+                    TextField(
+                        "密码",
+                        text: passwordBinding,
+                        prompt: Text("密码").foregroundColor(.white.opacity(0.76))
+                    )
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                    .textContentType(.password)
+                    .tint(.white)
+                    .submitLabel(.go)
+                    .focused($focusedField, equals: .passwordPlain)
+                    .opacity(showPassword ? 1 : 0)
+                    .allowsHitTesting(showPassword)
+                    .accessibilityHidden(!showPassword)
+                    .onSubmit {
+                        guard canLogin else { return }
+                        UIApplication.shared.endEditing()
+                        Task { await app.login(password: password) }
+                    }
+
+                    SecureField(
+                        "密码",
+                        text: passwordBinding,
+                        prompt: Text("密码").foregroundColor(.white.opacity(0.76))
+                    )
+                    .textContentType(.password)
+                    .tint(.white)
+                    .submitLabel(.go)
+                    .focused($focusedField, equals: .password)
+                    .opacity(showPassword ? 0 : 1)
+                    .allowsHitTesting(!showPassword)
+                    .accessibilityHidden(showPassword)
+                    .onSubmit {
+                        guard canLogin else { return }
+                        UIApplication.shared.endEditing()
+                        Task { await app.login(password: password) }
+                    }
                 }
 
                 if !passwordFromKeychain {
                     Button {
-                        let wasFocused = focusedField == .password
+                        let wasFocused = (focusedField == .password || focusedField == .passwordPlain)
                         showPassword.toggle()
                         if wasFocused {
-                            DispatchQueue.main.async { focusedField = .password }
+                            let nextField: LoginField = showPassword ? .passwordPlain : .password
+                            DispatchQueue.main.async { focusedField = nextField }
                         }
                     } label: {
                         Image(systemName: showPassword ? "eye.slash" : "eye")
@@ -2306,6 +2374,10 @@ private enum StatusBarAppearanceBridge {
     private static var patchedClasses: Set<ObjectIdentifier> = []
 
     static func apply(lightStatusBar: Bool?, on vc: UIViewController) {
+        let previous = objc_getAssociatedObject(vc, &pcLightStatusBarAssocKey) as? Bool
+        if previous == lightStatusBar {
+            return
+        }
         if let lightStatusBar {
             objc_setAssociatedObject(vc, &pcLightStatusBarAssocKey, lightStatusBar, .OBJC_ASSOCIATION_COPY_NONATOMIC)
         } else {
@@ -2473,7 +2545,10 @@ private struct NavigationTransitionBackground: UIViewRepresentable {
             if #unavailable(iOS 16.0), lightStatusBar {
                 navigation.navigationBar.prefersLargeTitles = false
                 if !navigation.isNavigationBarHidden {
-                    navigation.setNavigationBarHidden(true, animated: false)
+                    DispatchQueue.main.async { [weak navigation] in
+                        guard let navigation, !navigation.isNavigationBarHidden, navigation.transitionCoordinator == nil else { return }
+                        navigation.setNavigationBarHidden(true, animated: false)
+                    }
                 }
             }
             let targetStyle: UIBarStyle = lightStatusBar ? .black : .default
@@ -2615,11 +2690,16 @@ extension View {
     }
 }
 
+private final class RetainedItemBox<Item> {
+    var value: Item?
+}
+
 @available(iOS 16.0, *)
 private struct NavigationDestinationItemModifier<Item, Destination: View>: ViewModifier {
     @Binding var item: Item?
     let destination: (Item) -> Destination
-    @State private var lastItem: Item?
+    @State private var retained = false
+    @State private var itemBox = RetainedItemBox<Item>()
     @State private var clearWork: DispatchWorkItem?
 
     private var isPresented: Binding<Bool> {
@@ -2627,7 +2707,8 @@ private struct NavigationDestinationItemModifier<Item, Destination: View>: ViewM
             get: { item != nil },
             set: { active in
                 if !active, let selected = item {
-                    lastItem = selected
+                    itemBox.value = selected
+                    retained = true
                     item = nil
                 }
             }
@@ -2635,15 +2716,21 @@ private struct NavigationDestinationItemModifier<Item, Destination: View>: ViewM
     }
 
     func body(content: Content) -> some View {
-        content
+        if let current = item {
+            itemBox.value = current
+        }
+        return content
             .navigationDestination(isPresented: isPresented) {
                 ZStack {
-                    if let selected = item ?? lastItem {
+                    if let selected = item ?? (retained ? itemBox.value : nil) {
                         destination(selected)
                             .hideTabBar()
                             .hideSystemNavBar()
                             .onDisappear {
-                                if item == nil { lastItem = nil }
+                                if item == nil {
+                                    retained = false
+                                    itemBox.value = nil
+                                }
                             }
                     }
                 }
@@ -2651,7 +2738,10 @@ private struct NavigationDestinationItemModifier<Item, Destination: View>: ViewM
                 .hideSystemNavBar()
             }
             .onAppear {
-                if let current = item { lastItem = current }
+                if let current = item {
+                    itemBox.value = current
+                    retained = true
+                }
             }
             .onDisappear {
                 clearWork?.cancel()
@@ -2661,10 +2751,14 @@ private struct NavigationDestinationItemModifier<Item, Destination: View>: ViewM
                 clearWork?.cancel()
                 clearWork = nil
                 if active {
-                    lastItem = item
+                    if let current = item { itemBox.value = current }
+                    retained = true
                 } else {
                     let work = DispatchWorkItem { @MainActor in
-                        if item == nil { lastItem = nil }
+                        if item == nil {
+                            retained = false
+                            itemBox.value = nil
+                        }
                     }
                     clearWork = work
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
@@ -2676,45 +2770,46 @@ private struct NavigationDestinationItemModifier<Item, Destination: View>: ViewM
 private struct RetainedNavigationLink<Item, Destination: View>: View {
     @Binding var item: Item?
     let destination: (Item) -> Destination
-    @State private var lastItem: Item?
+    @State private var retained = false
+    @State private var itemBox = RetainedItemBox<Item>()
     @State private var pushToken = UUID()
     @State private var clearWork: DispatchWorkItem?
 
     private var isActive: Bool { item != nil }
 
     var body: some View {
-        ZStack {
-            // Hidden dummy NavigationLink works around the iOS 15.0–15.4 SwiftUI auto-pop bug
-            // when a NavigationView contains 2 dynamic NavigationLinks.
-            NavigationLink(destination: EmptyView()) { EmptyView() }
-                .isDetailLink(false)
-                .accessibilityHidden(true)
-
-            NavigationLink(isActive: Binding(get: { isActive }, set: { active in
-                // Never mutate @State synchronously inside NavigationLink's writeback transaction on iOS 15;
-                // retention and cleanup are driven solely via `onChange(of: isActive)`.
-                if !active, item != nil { item = nil }
-            })) {
-                ZStack {
-                    if let selected = item ?? lastItem {
-                        destination(selected)
-                            .id(pushToken)
-                            .hideTabBar()
-                            .hideSystemNavBar()
-                            .onDisappear {
-                                if item == nil { lastItem = nil }
-                            }
-                    }
-                }
-                .hideTabBar()
-                .hideSystemNavBar()
-            } label: { EmptyView() }
-            .isDetailLink(false)
-            .accessibilityHidden(true)
+        if let current = item {
+            itemBox.value = current
         }
+        return NavigationLink(isActive: Binding(get: { isActive }, set: { active in
+            // Never mutate @State synchronously inside NavigationLink's writeback transaction on iOS 15;
+            // retention and cleanup are driven solely via `onChange(of: isActive)`.
+            if !active, item != nil { item = nil }
+        })) {
+            ZStack {
+                if let selected = item ?? (retained ? itemBox.value : nil) {
+                    destination(selected)
+                        .id(pushToken)
+                        .hideTabBar()
+                        .hideSystemNavBar()
+                        .onDisappear {
+                            if item == nil {
+                                retained = false
+                                itemBox.value = nil
+                                pushToken = UUID()
+                            }
+                        }
+                }
+            }
+            .hideTabBar()
+            .hideSystemNavBar()
+        } label: { EmptyView() }
+        .isDetailLink(false)
+        .accessibilityHidden(true)
         .onAppear {
             if let current = item {
-                lastItem = current
+                itemBox.value = current
+                retained = true
             }
         }
         .onDisappear {
@@ -2725,11 +2820,15 @@ private struct RetainedNavigationLink<Item, Destination: View>: View {
             clearWork?.cancel()
             clearWork = nil
             if active {
-                pushToken = UUID()
-                lastItem = item
+                if let current = item { itemBox.value = current }
+                retained = true
             } else {
                 let work = DispatchWorkItem { @MainActor in
-                    if item == nil { lastItem = nil }
+                    if item == nil {
+                        retained = false
+                        itemBox.value = nil
+                        pushToken = UUID()
+                    }
                 }
                 clearWork = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: work)
@@ -2746,29 +2845,26 @@ private struct RetainedBoolNavigationLink<Destination: View>: View {
     @State private var clearWork: DispatchWorkItem?
 
     var body: some View {
-        ZStack {
-            NavigationLink(destination: EmptyView()) { EmptyView() }
-                .isDetailLink(false)
-                .accessibilityHidden(true)
-
-            NavigationLink(isActive: $isPresented) {
-                ZStack {
-                    if isPresented || retained {
-                        destination()
-                            .id(pushToken)
-                            .hideTabBar()
-                            .hideSystemNavBar()
-                            .onDisappear {
-                                if !isPresented { retained = false }
+        NavigationLink(isActive: $isPresented) {
+            ZStack {
+                if isPresented || retained {
+                    destination()
+                        .id(pushToken)
+                        .hideTabBar()
+                        .hideSystemNavBar()
+                        .onDisappear {
+                            if !isPresented {
+                                retained = false
+                                pushToken = UUID()
                             }
-                    }
+                        }
                 }
-                .hideTabBar()
-                .hideSystemNavBar()
-            } label: { EmptyView() }
-            .isDetailLink(false)
-            .accessibilityHidden(true)
-        }
+            }
+            .hideTabBar()
+            .hideSystemNavBar()
+        } label: { EmptyView() }
+        .isDetailLink(false)
+        .accessibilityHidden(true)
         .onAppear {
             if isPresented { retained = true }
         }
@@ -2780,11 +2876,13 @@ private struct RetainedBoolNavigationLink<Destination: View>: View {
             clearWork?.cancel()
             clearWork = nil
             if active {
-                pushToken = UUID()
                 retained = true
             } else {
                 let work = DispatchWorkItem { @MainActor in
-                    if !isPresented { retained = false }
+                    if !isPresented {
+                        retained = false
+                        pushToken = UUID()
+                    }
                 }
                 clearWork = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: work)
@@ -2871,9 +2969,12 @@ struct BlueHeader: View {
         let effectiveT = (hasTrailing && trailingWidth > 0) ? (trailingWidth + 10) : 0
         let total = effectiveL + effectiveT
         let sideMax = max(effectiveL, effectiveT)
-        if !useInlineStack && (total > 176 || sideMax > 96) {
+        let bothSides = hasLeading && hasTrailing
+        let sideEnter: CGFloat = bothSides ? 96 : 136
+        let sideExit: CGFloat = bothSides ? 84 : 120
+        if !useInlineStack && (total > 176 || sideMax > sideEnter) {
             useInlineStack = true
-        } else if useInlineStack && total < 150 && sideMax < 84 {
+        } else if useInlineStack && total < 150 && sideMax < sideExit {
             useInlineStack = false
         }
     }
@@ -2925,6 +3026,14 @@ struct BlueHeader: View {
                     }
             }
             .padding(.trailing, 10)
+        }
+        .onChange(of: hasLeading) { present in
+            if !present { leadingW = 0 }
+            updateLayoutMode(leadingWidth: present ? leadingW : 0, trailingWidth: trailingW, hasLeading: present, hasTrailing: hasTrailing)
+        }
+        .onChange(of: hasTrailing) { present in
+            if !present { trailingW = 0 }
+            updateLayoutMode(leadingWidth: leadingW, trailingWidth: present ? trailingW : 0, hasLeading: hasLeading, hasTrailing: present)
         }
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .frame(minHeight: Self.standardHeight)
@@ -3018,7 +3127,7 @@ struct SearchBlueHeader: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.white.opacity(0.85))
-                            .frame(width: 34, height: 34)
+                            .frame(width: 38, height: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -3027,7 +3136,7 @@ struct SearchBlueHeader: View {
             }
             .padding(.leading, 12)
             .padding(.trailing, text.isEmpty ? 12 : 4)
-            .frame(height: 36)
+            .frame(minHeight: 36)
             .liquidGlassVividHeader(in: Capsule(), interactive: false, fillOpacity: 0.16, applyDarkSchemeToContent: true)
 
             Button {
@@ -3041,7 +3150,7 @@ struct SearchBlueHeader: View {
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 12)
-                        .frame(minHeight: 36)
+                        .padding(.vertical, 6)
                 }
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
@@ -3118,19 +3227,24 @@ struct EmptyHint: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(isError ? C.text : .secondary)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 24)
             if let subtitle, !subtitle.isEmpty {
                 Text(subtitle)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 28)
             }
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
                     .font(.footnote.weight(.medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .buttonStyle(.bordered)
                     .tint(C.barAccent)
+                    .frame(minHeight: 44)
                     .padding(.top, 2)
             }
         }

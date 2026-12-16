@@ -48,13 +48,16 @@ struct PullRefreshScrollView<Content: View>: View {
                         VStack(spacing: 0, content: content)
                             .frame(
                                 maxWidth: .infinity,
-                                minHeight: centerShortContent ? viewport.size.height : nil,
+                                minHeight: centerShortContent ? max(1, viewport.size.height) : nil,
                                 alignment: centerShortContent ? .center : .top
                             )
                     }
                     .scrollBounceBehavior(.always, axes: .vertical)
                     .refreshable { await runNonCancellingRefresh() }
+                    .clipped()
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
             } else if #available(iOS 16.0, *) {
                 GeometryReader { viewport in
                     ScrollView {
@@ -66,15 +69,22 @@ struct PullRefreshScrollView<Content: View>: View {
                             )
                     }
                     .refreshable { await runNonCancellingRefresh() }
+                    .clipped()
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
             } else {
-                // iOS 15 fallback: SwiftUI ScrollView `.refreshable` requires iOS 16+, so attach UIRefreshControl cleanly.
+                // iOS 15 fallback: SwiftUI ScrollView `.refreshable` requires iOS 16+, so attach UIRefreshControl cleanly
+                // and strictly clip scroll bounds so content / background NEVER spills upward over segmented controls.
                 GeometryReader { viewport in
                     ScrollView {
-                        page(height: viewport.size.height + 1)
+                        page(height: max(1, viewport.size.height + 1))
                             .background(RefreshControlHost(updatedAt: updatedAt, refresh: refresh))
                     }
+                    .clipped()
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
             }
         }
         .onDisappear {
@@ -155,6 +165,7 @@ private struct RefreshControlHost: UIViewRepresentable {
         private weak var scroll: UIScrollView?
         private var previousBounces = true
         private var previousAlwaysBounce = false
+        private var previousClipsToBounds = true
         private var task: Task<Void, Never>?
         private var activeToken: UUID?
         private var pendingEndRefreshing = false
@@ -168,15 +179,22 @@ private struct RefreshControlHost: UIViewRepresentable {
             control.addTarget(self, action: #selector(pulled), for: .valueChanged)
         }
 
+        deinit {
+            task?.cancel()
+        }
+
         func attach(to view: UIScrollView) {
             if scroll !== view {
                 detach()
                 scroll = view
                 previousBounces = view.bounces
                 previousAlwaysBounce = view.alwaysBounceVertical
+                previousClipsToBounds = view.clipsToBounds
+                control.addTarget(self, action: #selector(pulled), for: .valueChanged)
             }
             view.bounces = true
             view.alwaysBounceVertical = true
+            view.clipsToBounds = true
             if view.refreshControl !== control { view.refreshControl = control }
             if pendingEndRefreshing && view.window != nil {
                 pendingEndRefreshing = false
@@ -191,11 +209,13 @@ private struct RefreshControlHost: UIViewRepresentable {
             activeToken = nil
             pendingEndRefreshing = false
             completed = false
+            control.removeTarget(self, action: nil, for: .allEvents)
             control.endRefreshing()
             if scroll?.refreshControl === control {
                 scroll?.refreshControl = nil
                 scroll?.bounces = previousBounces
                 scroll?.alwaysBounceVertical = previousAlwaysBounce
+                scroll?.clipsToBounds = previousClipsToBounds
             }
             scroll = nil
         }
@@ -203,7 +223,7 @@ private struct RefreshControlHost: UIViewRepresentable {
         func updateTitle() {
             var title = completed ? "刷新完成" : (control.isRefreshing ? "正在刷新…" : "下拉刷新")
             if let updatedAt {
-                title += "\n上次更新 " + Self.clock.string(from: updatedAt)
+                title += " · 上次更新 " + Self.clock.string(from: updatedAt)
             }
             guard control.attributedTitle?.string != title else { return }
             control.attributedTitle = NSAttributedString(string: title, attributes: [

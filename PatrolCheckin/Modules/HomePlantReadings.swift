@@ -193,7 +193,7 @@ struct HomePlantReadings: View {
         let removalRates = currentCategory == .quality ? Self.computeRemovalRates(from: activeReadings[.quality] ?? []) : []
 
         VStack(alignment: .leading, spacing: 0) {
-            MonitoringTabs(titles: tabTitles, selection: $selection, horizontalPadding: 0)
+            MonitoringTabs(titles: tabTitles, selection: $selection, horizontalPadding: 0, backgroundColor: .clear)
                 .padding(.horizontal, 12)
                 .padding(.top, 3)
             if isAnomalyTabSelected, let openReport = onOpenDataAnomaly {
@@ -478,8 +478,10 @@ struct HomePlantReadings: View {
                     .accessibilityHidden(true)
                 Text("运行 \(running)")
                     .font(.caption.weight(.medium).monospacedDigit())
+                    .lineLimit(1)
                     .foregroundStyle(C.bodyText)
             }
+            .fixedSize(horizontal: true, vertical: false)
             HStack(spacing: 4) {
                 Image(systemName: "stop.circle.fill")
                     .font(.system(size: 11, weight: .semibold))
@@ -487,8 +489,10 @@ struct HomePlantReadings: View {
                     .accessibilityHidden(true)
                 Text("停止 \(stopped)")
                     .font(.caption.weight(.medium).monospacedDigit())
+                    .lineLimit(1)
                     .foregroundStyle(C.sub)
             }
+            .fixedSize(horizontal: true, vertical: false)
             if fault > 0 {
                 HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -497,12 +501,14 @@ struct HomePlantReadings: View {
                         .accessibilityHidden(true)
                     Text("故障 \(fault)")
                         .font(.caption.weight(.semibold).monospacedDigit())
+                        .lineLimit(1)
                         .foregroundStyle(C.dangerRed)
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
         Group {
-            if dynamicTypeSize.isAccessibilitySize {
+            if dynamicTypeSize >= .xxLarge {
                 VStack(alignment: .leading, spacing: 6) { items }
             } else {
                 HStack(spacing: 12) { items; Spacer() }
@@ -576,6 +582,7 @@ struct HomePlantReadings: View {
                 )
                 .multilineTextAlignment(.trailing)
                 .frame(minWidth: 64, alignment: .trailing)
+                .layoutPriority(1)
             }
             Image(systemName: "chevron.right")
                 .font(.system(size: 10.5, weight: .semibold))
@@ -1697,6 +1704,8 @@ private struct HomeInlineAnomalyTabPanel: View {
                     } label: {
                         Text("打开月度异常报告 / 立即巡检")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
                             .foregroundStyle(C.barAccent)
                             .padding(.horizontal, 14)
                             .frame(minHeight: 36)
@@ -1744,11 +1753,13 @@ private struct HomeInlineAnomalyTabPanel: View {
                                                 .font(.caption.weight(.bold).monospacedDigit())
                                                 .foregroundStyle(accent)
                                                 .lineLimit(2)
+                                                .fixedSize(horizontal: false, vertical: true)
                                         }
                                         Text(rec.leaderBriefText)
                                             .font(.caption2.monospacedDigit())
                                             .foregroundStyle(C.sub)
                                             .lineLimit(2)
+                                            .fixedSize(horizontal: false, vertical: true)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 }

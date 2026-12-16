@@ -135,6 +135,8 @@ struct EquipmentCardScreen: View {
                                     .font(.caption2.weight(.semibold))
                                 Text("报障")
                                     .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             .foregroundColor(.white)
                             .padding(.horizontal, 10)
@@ -251,6 +253,8 @@ struct EquipmentCardScreen: View {
                     Spacer()
                     Button("重试") { Task { await loadDetail() } }
                         .font(.footnote.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundColor(C.barAccent)
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
@@ -261,7 +265,7 @@ struct EquipmentCardScreen: View {
             }
 
             // 快捷关联跳转：关联报警 / 历史工单 / 维保记录（Feature 【5】）
-            HStack(spacing: 8) {
+            let shortcutButtons = Group {
                 Button {
                     Haptics.selection()
                     activeRoute = .relatedAlarms
@@ -274,6 +278,7 @@ struct EquipmentCardScreen: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(C.text)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     }
                     .padding(.horizontal, 6)
                     .frame(maxWidth: .infinity, minHeight: 44)
@@ -293,6 +298,7 @@ struct EquipmentCardScreen: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(C.text)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     }
                     .padding(.horizontal, 6)
                     .frame(maxWidth: .infinity, minHeight: 44)
@@ -313,12 +319,18 @@ struct EquipmentCardScreen: View {
                             .font(.caption.weight(.semibold).monospacedDigit())
                             .foregroundStyle(C.text)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     }
                     .padding(.horizontal, 6)
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .elevatedCard(cornerRadius: 11, shadowRadius: 4)
                 }
                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+            }
+            if dynamicTypeSize >= .xxLarge {
+                VStack(spacing: 8) { shortcutButtons }
+            } else {
+                HStack(spacing: 8) { shortcutButtons }
             }
 
             // 基本档案卡片
@@ -360,6 +372,8 @@ struct EquipmentCardScreen: View {
                             } label: {
                                 Label("复制", systemImage: "doc.on.doc")
                                     .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundColor(C.barAccent)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
@@ -971,6 +985,7 @@ struct EquipmentCardScreen: View {
                             .font(.system(size: 10.5, weight: .semibold))
                             .lineLimit(1)
                             .minimumScaleFactor(0.80)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundColor(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -979,6 +994,7 @@ struct EquipmentCardScreen: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 reading()
+                    .layoutPriority(1)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)

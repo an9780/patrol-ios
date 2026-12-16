@@ -48,6 +48,7 @@ enum TaskRemarksScreen {
 
 struct TaskRemarksDialog: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -78,8 +79,6 @@ struct TaskRemarksDialog: View {
                             .contentShape(Rectangle())
                             .onTapGesture { handleBackdropTap() }
                         dialogBody
-                            .contentShape(Rectangle())
-                            .onTapGesture {}
                             .frame(maxWidth: 380)
                             .padding(.horizontal, 24)
                             .padding(.vertical, 16)
@@ -138,11 +137,16 @@ struct TaskRemarksDialog: View {
                         .accessibilityHidden(true)
                 }
             }
-            .background(C.cardBg,
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(
+                colorScheme == .dark ? Color(hex: 0x141416) : C.cardBg,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(C.controlBorder, lineWidth: 0.65)
+                    .strokeBorder(
+                        editorFocused ? C.barAccent.opacity(0.65) : C.controlBorder,
+                        lineWidth: editorFocused ? 1.2 : 0.65
+                    )
             )
 
             Group {
@@ -160,18 +164,18 @@ struct TaskRemarksDialog: View {
             }
         }
         .padding(16)
+        .background(
+            // Non-interfering tap absorber behind foreground controls so taps inside the card margin
+            // don't dismiss the modal while never competing with TextEditor focus gestures on iOS 15.
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture {}
+        )
 
         if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
             card.liquidGlassChrome(in: RoundedRectangle(cornerRadius: 24, style: .continuous), shadowOpacity: 0.22)
         } else {
-            card
-                .elevatedCard(
-                    cornerRadius: 20,
-                    borderColor: C.cardHairline,
-                    shadowOpacity: 0.20,
-                    shadowRadius: 22,
-                    shadowY: 10
-                )
+            card.liquidGlassChrome(in: RoundedRectangle(cornerRadius: 22, style: .continuous), shadowOpacity: 0.22)
         }
     }
 
@@ -182,23 +186,32 @@ struct TaskRemarksDialog: View {
             if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
                 Text("取消")
                     .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.80)
                     .foregroundStyle(C.text)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .background(Color(uiColor: .secondarySystemFill), in: Capsule())
                     .contentShape(Capsule())
             } else {
                 Text("取消")
                     .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.80)
                     .foregroundStyle(C.text)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .background(
-                        C.cardBg,
-                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        Color(uiColor: .secondarySystemFill),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(C.controlBorder, lineWidth: 0.65)
                     )
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
@@ -210,7 +223,7 @@ struct TaskRemarksDialog: View {
             height: 44,
             legacyHeight: 44,
             font: .subheadline.weight(.semibold),
-            legacyCornerRadius: 11
+            legacyCornerRadius: 12
         ) {
             save()
         }

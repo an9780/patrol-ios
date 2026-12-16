@@ -320,6 +320,18 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
 
     private var hasRequestedTempFullAccuracy = false
 
+    /// Invoked from a `nonisolated` static helper so Swift 6.2 never emits a `@MainActor`
+    /// dynamic isolation check on CoreLocation's Objective-C completion callback (preventing SIGTRAP on iOS 15–17).
+    nonisolated private static func requestTempFullAccuracy(
+        manager: CLLocationManager,
+        purposeKey: String,
+        onComplete: @escaping @Sendable () -> Void
+    ) {
+        manager.requestTemporaryFullAccuracyAuthorization(withPurposeKey: purposeKey) { _ in
+            onComplete()
+        }
+    }
+
     private func startIfAuthorized() {
         guard result != nil, !isLocating else { return }
         switch manager.authorizationStatus {
@@ -328,9 +340,17 @@ final class PatrolSubmissionLocation: NSObject, CLLocationManagerDelegate {
                 if requirePreciseAccuracy {
                     if !hasRequestedTempFullAccuracy {
                         hasRequestedTempFullAccuracy = true
-                        manager.requestTemporaryFullAccuracyAuthorization(withPurposeKey: "PatrolCheckIn") { [weak self] _ in
+                        timeout?.cancel()
+                        timeout = Task { [weak self] in
+                            do { try await Task.sleep(nanoseconds: 45_000_000_000) }
+                            catch { return }
+                            self?.finish(.failure(APIError.message("精确定位权限等待超时，请重试")))
+                        }
+                        Self.requestTempFullAccuracy(manager: manager, purposeKey: "PatrolCheckIn") { [weak self] in
                             Task { @MainActor [weak self] in
                                 guard let self, self.result != nil else { return }
+                                self.timeout?.cancel()
+                                self.timeout = nil
                                 if self.manager.accuracyAuthorization == .fullAccuracy {
                                     self.startIfAuthorized()
                                 } else {

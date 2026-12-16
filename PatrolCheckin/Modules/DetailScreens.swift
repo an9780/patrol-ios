@@ -521,7 +521,7 @@ struct WorkOrderIssuerLine: View {
     var body: some View {
         if !info.isEmpty || !trailingText.isEmpty {
             Group {
-                if dynamicTypeSize >= .xxLarge {
+                if dynamicTypeSize >= .xLarge {
                     VStack(alignment: .leading, spacing: 4) {
                         personItem
                         timeItem
@@ -529,10 +529,10 @@ struct WorkOrderIssuerLine: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         personItem
                         if !info.person.isEmpty && trailingText.isEmpty && !info.time.isEmpty {
-                            Spacer(minLength: 6)
+                            Spacer(minLength: 4)
                         }
                         timeItem
                         if !trailingText.isEmpty || info.person.isEmpty {
@@ -573,9 +573,10 @@ struct WorkOrderIssuerLine: View {
                 Text(info.time)
                     .font(.caption.monospacedDigit())
                     .lineLimit(1)
+                    .minimumScaleFactor(0.84)
             }
             .foregroundColor(C.sub)
-            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(0.8)
         }
     }
 
@@ -1186,6 +1187,7 @@ struct HistoryDetailScreen: View {
             }
             .hideScrollBackground()
             .background(C.bg)
+            .compactFormTopPadding(8)
             .softScrollEdges(.vertical)
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))

@@ -276,12 +276,17 @@ struct HistoryListScreen: View {
                             HStack(spacing: 4) {
                                 Text(option.title)
                                     .font(.caption.weight(selected ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                 if let cnt, cnt > 0, (status == .all || selected) {
                                     Text("\(cnt)")
                                         .font(.caption2.weight(.bold).monospacedDigit())
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundStyle(selected ? .white.opacity(0.92) : C.barAccent)
                                 }
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(selected ? .white : .primary)
                             .padding(.horizontal, 12)
                             .frame(minHeight: 32)
@@ -380,6 +385,8 @@ struct HistoryListScreen: View {
                                 Task { await reload(force: true) }
                             }
                             .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundColor(C.barAccent)
                             .frame(minWidth: 44, minHeight: 44)
                         }
@@ -412,7 +419,7 @@ struct HistoryListScreen: View {
                     ListPaginationFooter(
                         loadingMore: store.loadingMore,
                         hasMore: store.hasMore,
-                        error: store.error,
+                        error: store.lastFailedWasNextPage ? store.error : nil,
                         count: items.count,
                         onLoadMore: {
                             let retryNextPage = store.error == nil ? true : store.lastFailedWasNextPage
@@ -532,6 +539,7 @@ struct HistoryListScreen: View {
                             .foregroundStyle(C.sub)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                            .frame(maxWidth: 130, alignment: .trailing)
                             .layoutPriority(1)
                     }
                 }

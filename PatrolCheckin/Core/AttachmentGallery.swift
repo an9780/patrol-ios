@@ -2428,41 +2428,40 @@ struct AttachmentGalleryViewer: View {
             }
 
             if stackCaptionAbove, let item = currentItem {
-                Text(item.displayFilename)
-                    .font(.caption.weight(.medium))
-                    .foregroundColor(.white.opacity(0.94))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.displayFilename)
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(.white.opacity(0.94))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
+                    if let meta = currentMetadata {
+                        Text(meta.compactSummary)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(.white.opacity(0.80))
+                            .lineLimit(1)
+                            .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
             }
 
             HStack(spacing: 8) {
-                if let item = currentItem {
-                    if stackCaptionAbove {
+                if !stackCaptionAbove, let item = currentItem {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.displayFilename)
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.white.opacity(0.94))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
                         if let meta = currentMetadata {
                             Text(meta.compactSummary)
                                 .font(.caption2.monospacedDigit())
-                                .foregroundColor(.white.opacity(0.80))
+                                .foregroundColor(.white.opacity(0.78))
                                 .lineLimit(1)
                                 .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.displayFilename)
-                                .font(.caption.weight(.medium))
-                                .foregroundColor(.white.opacity(0.94))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
-                            if let meta = currentMetadata {
-                                Text(meta.compactSummary)
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundColor(.white.opacity(0.78))
-                                    .lineLimit(1)
-                                    .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
-                            }
                         }
                     }
                 }
@@ -2844,6 +2843,7 @@ private struct GalleryPagerRepresentable: UIViewControllerRepresentable {
         private var isProgrammaticTransitioning = false
         private var programmaticTransitionGeneration: UInt64 = 0
         private var isUserTransitioning = false
+        private var userTransitionGeneration: UInt64 = 0
         private var pendingReload: (index: Int, forceReload: Bool)?
         private var pageCache: [Int: ZoomableRemotePhotoViewController] = [:]
         nonisolated(unsafe) private var memoryObserver: NSObjectProtocol?
@@ -2887,9 +2887,21 @@ private struct GalleryPagerRepresentable: UIViewControllerRepresentable {
             }
         }
 
+        private func isPagerActivelyScrolling(_ pager: UIPageViewController) -> Bool {
+            for sub in pager.view.subviews {
+                if let scroll = sub as? UIScrollView, (scroll.isTracking || scroll.isDecelerating) {
+                    return true
+                }
+            }
+            return false
+        }
+
         func requestNavigation(to rawTarget: Int, on pager: UIPageViewController, forceReload: Bool = false) {
             guard !parent.items.isEmpty else { return }
             let target = max(0, min(parent.items.count - 1, rawTarget))
+            if isUserTransitioning && !isPagerActivelyScrolling(pager) {
+                isUserTransitioning = false
+            }
             if isProgrammaticTransitioning || isUserTransitioning {
                 let mergedForce = (pendingReload?.forceReload ?? false) || forceReload
                 pendingReload = (index: target, forceReload: mergedForce)
@@ -2981,6 +2993,18 @@ private struct GalleryPagerRepresentable: UIViewControllerRepresentable {
                                 willTransitionTo pendingViewControllers: [UIViewController]) {
             isProgrammaticTransitioning = false
             isUserTransitioning = true
+            userTransitionGeneration &+= 1
+            let gen = userTransitionGeneration
+            // Guard against interrupted system gestures where UIPageViewController omits didFinishAnimating.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.80) { [weak self, weak pageViewController] in
+                guard let self, self.isUserTransitioning, self.userTransitionGeneration == gen else { return }
+                if let pager = pageViewController, self.isPagerActivelyScrolling(pager) { return }
+                self.isUserTransitioning = false
+                if let queued = self.pendingReload, let pager = pageViewController {
+                    self.pendingReload = nil
+                    self.requestNavigation(to: queued.index, on: pager, forceReload: queued.forceReload)
+                }
+            }
         }
 
         func pageViewController(_ pageViewController: UIPageViewController,

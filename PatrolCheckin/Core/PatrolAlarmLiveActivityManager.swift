@@ -367,7 +367,7 @@ final class PatrolAlarmLiveActivityManager: NSObject {
             plantName: cleanPlant,
             pointName: "出水总氮（演示）",
             compactTag: "总氮超标",
-            detailText: "峰值 17.2 mg/L · 一级A ≤15",
+            detailText: "峰值 17.2 mg/L · 限值 ≤15",
             recoveredValue: "",
             startedAt: Date().addingTimeInterval(-12 * 60),
             ongoingCount: 1,

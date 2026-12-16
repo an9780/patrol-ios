@@ -611,6 +611,7 @@ struct FormView: View {
                                  : selectedName)
                                 .font(.system(size: 15))
                                 .foregroundColor(selectedName.isEmpty ? C.sub : C.text)
+                                .multilineTextAlignment(.leading)
                             Spacer()
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 12, weight: .semibold))
@@ -618,6 +619,7 @@ struct FormView: View {
                                 .accessibilityHidden(true)
                         }
                         .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
                         .frame(minHeight: 44)
                         .background(
                             inputFieldBackground,
@@ -787,6 +789,7 @@ struct FormView: View {
                                     .strokeBorder(C.controlBorder, lineWidth: 0.8)
                             )
                         }
+                        .padding(.top, 8)
                         .disabled(importingPhotoCount > 0)
                         .accessibilityLabel("添加照片")
                     }

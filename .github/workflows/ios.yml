@@ -48,7 +48,7 @@ jobs:
         with:
           name: Simulator-results
           path: |
-            dist/simulator.log
-            dist/Smoke.xcresult
+            dist/simulator*.log
+            dist/Smoke*.xcresult
             dist/screenshots
           if-no-files-found: warn

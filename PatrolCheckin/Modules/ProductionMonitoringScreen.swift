@@ -505,6 +505,8 @@ struct ProductionMonitoringScreen: View {
                         .zIndex(tab == 1 ? 1 : 0)
                 }
             }
+            .clipped()
+            .zIndex(0)
             .transaction { $0.animation = nil }
             .onChange(of: tab) { newTab in
                 if newTab == 1 {
@@ -1142,6 +1144,9 @@ struct ProductionMonitoringScreen: View {
                             if let violation {
                                 Text(violation.detailText)
                                     .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.80)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
@@ -1179,6 +1184,7 @@ struct ProductionMonitoringScreen: View {
                                         .font(.caption2.weight(.bold))
                                     Text(violation.detailText)
                                         .font(.caption2.weight(.semibold))
+                                        .minimumScaleFactor(0.80)
                                 }
                                 .foregroundColor(.white)
                                 .lineLimit(1)
@@ -1588,26 +1594,66 @@ struct ProductionMonitoringScreen: View {
 
 
 struct MonitoringTabs: View {
+    @Environment(\.colorScheme) private var colorScheme
     let titles: [String]
     @Binding var selection: Int
     var horizontalPadding: CGFloat = 12
     var verticalPadding: CGFloat = 6
     var accessibilityTitle: String = "切换视图"
+    var backgroundColor: Color = C.bg
 
     var body: some View {
-        // Native Apple UISegmentedControl:
-        // - iOS 26 / 27: Genuine 120Hz draggable Liquid Glass magnifying thumb (render-server driven, zero stall).
-        // - iOS 15 – 25: Authentic classic Apple segmented control.
-        Picker(accessibilityTitle, selection: $selection) {
-            ForEach(titles.indices, id: \.self) { index in
-                Text(titles[index]).tag(index)
+        // iOS 16–27: Native Apple UISegmentedControl (iOS 26/27 Liquid Glass draggable thumb);
+        // iOS 15: Fixed-height classic Apple segmented control avoiding UISegmentedControl height collapse above GeometryReader.
+        Group {
+            if !AppDesignSystem.usesLegacyIOS15Fallbacks {
+                Picker(accessibilityTitle, selection: $selection) {
+                    ForEach(titles.indices, id: \.self) { index in
+                        Text(titles[index]).tag(index)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(minHeight: 32)
+                .fixedSize(horizontal: false, vertical: true)
+            } else {
+                HStack(spacing: 2) {
+                    ForEach(titles.indices, id: \.self) { index in
+                        let selected = (selection == index)
+                        Button {
+                            guard selection != index else { return }
+                            selection = index
+                        } label: {
+                            Text(titles[index])
+                                .font(.system(size: 13.5, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? C.text : C.sub)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, minHeight: 30)
+                                .background {
+                                    if selected {
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill(colorScheme == .dark ? Color(hex: 0x3A3A3C) : C.surface)
+                                            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.10), radius: 2, x: 0, y: 1)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? [.isSelected] : [])
+                    }
+                }
+                .padding(2)
+                .frame(height: 34)
+                .background(Color(UIColor.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .animation(.easeInOut(duration: 0.16), value: selection)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
         .accessibilityLabel(accessibilityTitle)
         .onChange(of: selection) { _ in Haptics.selection() }
         .padding(.horizontal, horizontalPadding)
         .padding(.vertical, verticalPadding)
+        .background(backgroundColor)
+        .zIndex(10)
     }
 }

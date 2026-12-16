@@ -143,6 +143,9 @@ struct FaultLibraryPicker: View {
                         }
                         Button("搜索") { triggerSearch() }
                             .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
                             .foregroundColor(C.barAccent)
                             .frame(minHeight: 44)
                             .buttonStyle(.plain)
@@ -166,7 +169,7 @@ struct FaultLibraryPicker: View {
                         .listRowBackground(C.surface)
                     }
 
-                    Section(entries.isEmpty ? "" : "故障条目") {
+                    Section {
                         if loading && entries.isEmpty {
                             HStack {
                                 Spacer()
@@ -246,10 +249,18 @@ struct FaultLibraryPicker: View {
                                 }
                             }
                         }
+                    } header: {
+                        if !entries.isEmpty {
+                            Text("故障条目")
+                        }
                     }
                     .listRowBackground(C.surface)
 
                     if !entries.isEmpty {
+                        let footerRowBg: Color = {
+                            if #available(iOS 16.0, *) { return Color.clear }
+                            return C.bg
+                        }()
                         ListPaginationFooter(
                             loadingMore: loading && !entries.isEmpty,
                             hasMore: hasMore,
@@ -260,22 +271,26 @@ struct FaultLibraryPicker: View {
                                 triggerLoadMore(targetPage: error == nil ? page + 1 : retryPage)
                             }
                         )
-                        .listRowBackground(Color.clear)
+                        .listRowBackground(footerRowBg)
                         .listRowSeparator(.hidden)
                     }
                 }
                 .listStyle(.insetGrouped)
                 .hideScrollBackground()
                 .background(C.bg)
+                .compactFormTopPadding(6)
                 .softScrollEdges(.vertical)
                 .dismissKeyboardOnDrag()
             }
             .background(C.bg)
             .navigationTitle("故障库")
             .navigationBarTitleDisplayMode(.inline)
-            .keyboardDoneToolbar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { UIApplication.shared.endEditing() }
+                }
             }
             .onAppear {
                 if categories.isEmpty, let memCats = FaultLibraryCache.shared.peekCategories(), !memCats.value.isEmpty {

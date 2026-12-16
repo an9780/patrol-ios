@@ -101,7 +101,10 @@ struct FaultDetailScreen: View {
                 Section("生成缺陷") {
                     Button { activeSheet = .fault } label: {
                         HStack(spacing: 6) {
-                            Text("故障库").foregroundStyle(.primary)
+                            Text("故障库")
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             Spacer(minLength: 4)
                             Text(fault?.name ?? "选填")
                                 .foregroundColor(fault != nil ? C.text : C.sub)
@@ -126,7 +129,10 @@ struct FaultDetailScreen: View {
                     }
                     Button { activeSheet = .solver } label: {
                         HStack(spacing: 6) {
-                            Text("接收人").foregroundStyle(.primary)
+                            Text("接收人")
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             Spacer(minLength: 4)
                             Text(solver?.name ?? "选择接收人")
                                 .foregroundColor(solver != nil ? C.text : C.sub)
@@ -145,6 +151,7 @@ struct FaultDetailScreen: View {
             }
             .hideScrollBackground()
             .background(C.bg)
+            .compactFormTopPadding(8)
             .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -701,6 +708,7 @@ struct FaultAuditScreen: View {
             }
             .hideScrollBackground()
             .background(C.bg)
+            .compactFormTopPadding(8)
             .softScrollEdges(.bottom)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if showsForm && mayEdit { workflowSubmitBar }
@@ -735,7 +743,7 @@ struct FaultAuditScreen: View {
         .background {
             Color.clear.sheet(item: $activeSheet, onDismiss: {
                 photoSheetDismissed = true
-                DispatchQueue.main.async {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
                     if let chosen = pendingTransfer {
                         pendingTransfer = nil
                         transfer = chosen
@@ -766,7 +774,7 @@ struct FaultAuditScreen: View {
         .background {
             Color.clear.fullScreenCover(isPresented: $showCamera, onDismiss: {
                 photoSheetDismissed = true
-                DispatchQueue.main.async {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
                     presentPendingReviewIfReady()
                 }
             }) {
@@ -951,12 +959,14 @@ struct FaultAuditScreen: View {
                 }
                 .disabled(evaluationSaved)
             } else if audit {
-                Picker("审核结果", selection: $passed) {
-                    Text("通过").tag(true)
-                    Text("驳回").tag(false)
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: passed) { _ in Haptics.selection() }
+                MonitoringTabs(
+                    titles: ["通过", "驳回"],
+                    selection: Binding(get: { passed ? 0 : 1 }, set: { passed = ($0 == 0) }),
+                    horizontalPadding: 0,
+                    verticalPadding: 2,
+                    accessibilityTitle: "审核结果",
+                    backgroundColor: .clear
+                )
                 if !passed {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("驳回意见")
@@ -1033,9 +1043,18 @@ struct FaultAuditScreen: View {
             } else if !readingRoutes && availableRoutes.isEmpty {
                 Button("重新读取下一节点") { Task { await readRoutes() } }
             }
+            let uniqueRoutes: [(id: String, name: String)] = {
+                var seen = Set<String>()
+                return availableRoutes.compactMap { row in
+                    let id = Net.str(row, "routeNum")
+                    let name = routeName(row)
+                    guard !id.isEmpty, seen.insert(id).inserted else { return nil }
+                    return (id: id, name: name)
+                }
+            }()
             Picker("下一节点", selection: $selectedRoute) {
-                if availableRoutes.isEmpty { Text(readingRoutes ? "加载中…" : "暂无可选节点").tag("") }
-                ForEach(availableRoutes.map { (id: Net.str($0, "routeNum"), name: routeName($0)) }, id: \.id) { route in
+                if uniqueRoutes.isEmpty { Text(readingRoutes ? "加载中…" : "暂无可选节点").tag("") }
+                ForEach(uniqueRoutes, id: \.id) { route in
                     Text(route.name).tag(route.id)
                 }
             }
@@ -1043,7 +1062,10 @@ struct FaultAuditScreen: View {
             if requiresHandler {
                 Button { activeSheet = .handler } label: {
                     HStack(spacing: 6) {
-                        Text("接收人").foregroundStyle(.primary)
+                        Text("接收人")
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Spacer(minLength: 4)
                         Text(handler?.name ?? "选择人员")
                             .foregroundColor(handler != nil ? C.text : C.sub)
@@ -2341,14 +2363,18 @@ struct MaintainDetailScreen: View {
                         if !entries.isEmpty {
                             let ratio = Double(doneCount) / Double(max(1, entries.count))
                             VStack(alignment: .leading, spacing: 5) {
-                                HStack {
+                                HStack(spacing: 6) {
                                     Text("保养进度")
                                         .font(.caption.weight(.medium))
                                         .foregroundColor(C.sub)
-                                    Spacer()
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    Spacer(minLength: 4)
                                     Text(pendingCount == 0 ? "全部 \(entries.count) 项已完成" : "已完成 \(doneCount) / \(entries.count) 项 · 待保养 \(pendingCount) 项")
                                         .font(.caption.weight(.semibold))
                                         .monospacedDigit()
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.84)
                                         .foregroundColor(pendingCount == 0 ? C.okGreen : C.barAccent)
                                 }
                                 GeometryReader { barGeo in
@@ -2412,14 +2438,14 @@ struct MaintainDetailScreen: View {
                                 Spacer()
                             }
                             if entries.count > 1 {
-                                Picker("明细状态", selection: $statusFilter) {
-                                    Text("全部(\(entries.count))").tag(0)
-                                    Text("待保养(\(pendingCount))").tag(1)
-                                    Text("已完成(\(doneCount))").tag(2)
-                                }
-                                .pickerStyle(.segmented)
-                                .labelsHidden()
-                                .onChange(of: statusFilter) { _ in Haptics.selection() }
+                                MonitoringTabs(
+                                    titles: ["全部(\(entries.count))", "待保养(\(pendingCount))", "已完成(\(doneCount))"],
+                                    selection: $statusFilter,
+                                    horizontalPadding: 0,
+                                    verticalPadding: 0,
+                                    accessibilityTitle: "明细状态",
+                                    backgroundColor: .clear
+                                )
                             }
                             if entries.count >= 4 {
                                 HStack(spacing: 8) {
@@ -2624,15 +2650,19 @@ struct MaintainDetailScreen: View {
                         }
                     }
                     if hasValidPlanMoney || hasValidActualMoney {
-                        HStack(spacing: 12) {
+                        HStack(spacing: 10) {
                             if hasValidPlanMoney {
                                 Label("计划 ¥" + planMoney, systemImage: "yensign.circle")
                                     .monospacedDigit()
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                             }
                             if hasValidActualMoney {
                                 Label("实际 ¥" + actualMoney, systemImage: "yensign.circle.fill")
                                     .foregroundColor(C.barAccent)
                                     .monospacedDigit()
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                             }
                         }
                     }
@@ -2708,6 +2738,8 @@ struct MaintainDetailScreen: View {
                     } label: {
                         Label("填写保养结果", systemImage: "square.and.pencil")
                             .font(.system(size: 13.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundColor(.white)
                             .padding(.horizontal, 14)
                             .frame(minHeight: 36)
@@ -2725,7 +2757,9 @@ struct MaintainDetailScreen: View {
     }
 
     private func applyRows(_ rows: [[String: Any]]) {
+        var seen = Set<String>()
         let built = rows.enumerated().map { GenericRow.from($0.element, index: $0.offset) }
+            .filter { seen.insert($0.id).inserted }
         entries = built
         snapshots = built.map { Self.buildSnapshot($0) }
         hasLoaded = true
@@ -2835,6 +2869,8 @@ private struct MaintainResultScreen: View {
                                 } label: {
                                     Text(tpl.label)
                                         .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundColor(C.barAccent)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 7)
@@ -2869,6 +2905,7 @@ private struct MaintainResultScreen: View {
             }
             .hideScrollBackground()
             .background(C.bg)
+            .compactFormTopPadding(8)
             .softScrollEdges(.bottom)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)
@@ -2979,8 +3016,11 @@ struct MaintainFillScreen: View {
                     }
                     Button { chooseEquipment = true } label: {
                         HStack(spacing: 6) {
-                            Text("保养设备").foregroundStyle(.primary)
-                            Spacer()
+                            Text("保养设备")
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                            Spacer(minLength: 4)
                             Text(equipment?.name ?? "请选择")
                                 .foregroundColor(equipment != nil ? C.text : C.sub)
                                 .lineLimit(1)
@@ -2991,8 +3031,11 @@ struct MaintainFillScreen: View {
                     }
                     Button { chooseStaff = true } label: {
                         HStack(spacing: 6) {
-                            Text("保养人员").foregroundStyle(.primary)
-                            Spacer()
+                            Text("保养人员")
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                            Spacer(minLength: 4)
                             Text(staff.isEmpty ? "请选择" : staff.map(\.name).joined(separator: "、"))
                                 .foregroundColor(staff.isEmpty ? C.sub : C.text)
                                 .lineLimit(1)
@@ -3027,6 +3070,7 @@ struct MaintainFillScreen: View {
             }
             .hideScrollBackground()
             .background(C.bg)
+            .compactFormTopPadding(8)
             .softScrollEdges(.bottom)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)

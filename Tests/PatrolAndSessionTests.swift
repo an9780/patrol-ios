@@ -1945,6 +1945,7 @@ final class PatrolAndSessionTests: XCTestCase {
         let isolatedLimitStore = SCADALimitStore(defaults: limitDefaults, storageKey: "limits", namespaceProvider: { "https://leader.test" })
         let store = DataAnomalyStore(directory: tempDir, limitStore: isolatedLimitStore)
         store.updateAuthorizedPlants(["p1"])
+        store.config.flatlineHours = 4
         XCTAssertEqual(store.upsert(tpSameDay), .inserted)
         XCTAssertEqual(
             store.formatLeaderBriefListText(monthKey: "2026-12", plantID: "p1", plantLabel: "那霍镇"),

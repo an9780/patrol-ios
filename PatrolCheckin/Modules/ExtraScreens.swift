@@ -162,6 +162,7 @@ struct ScheduleCreateScreen: View {
             }
             .hideScrollBackground()
             .background(C.bg)
+            .compactFormTopPadding(8)
             .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
             .disabled(busy)
@@ -418,19 +419,13 @@ struct ScheduleCreateScreen: View {
         invalidMessage: String = "请选择有效日期",
         isValid: @escaping (Date) -> Bool = { _ in true }
     ) -> some View {
-        let pickerControl = HStack(spacing: 5) {
-            BusinessDateButton(
-                title: title,
-                date: selection.wrappedValue,
-                invalidMessage: invalidMessage,
-                isValid: isValid
-            ) {
-                selection.wrappedValue = $0
-            }
-            Image(systemName: "calendar")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(C.sub)
-                .accessibilityHidden(true)
+        let pickerControl = BusinessDateButton(
+            title: title,
+            date: selection.wrappedValue,
+            invalidMessage: invalidMessage,
+            isValid: isValid
+        ) {
+            selection.wrappedValue = $0
         }
         .frame(minHeight: 44)
 

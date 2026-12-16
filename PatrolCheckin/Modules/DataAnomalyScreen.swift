@@ -765,7 +765,8 @@ enum DataAnomalyDetector {
         minDurationHours: Double = 6.0,
         epsilon: Double = 1e-4,
         maxSampleGapSeconds: TimeInterval = 4 * 3600,
-        ignoreZeroValues: Bool = false
+        ignoreZeroValues: Bool = false,
+        now: Date? = nil
     ) -> [FlatlineEpisode] {
         guard samples.count >= 2, minDurationHours.isFinite, minDurationHours > 0 else { return [] }
         let sorted = cleanSortedSamples(samples)
@@ -786,20 +787,27 @@ enum DataAnomalyDetector {
             let span = sorted[runEnd].time.timeIntervalSince(sorted[runStart].time)
             if count >= 2 && span >= minSeconds && !(ignoreZeroValues && abs(anchorVal) <= epsilon) {
                 let candidateNext = (runEnd + 1 < sorted.count) ? sorted[runEnd + 1] : nil
-                // 仅当下一变化点与同值末端间隔未超断档上限时，才确认为有效恢复点（避免 12 小时断网膨胀持续时长）
+                // 仅当下一变化点与同值末端间隔未超断档上限时，才确认为精确恢复点（避免断网膨胀持续时长）
                 let recoveredSample: HistorySample? = {
                     guard let next = candidateNext else { return nil }
                     guard abs(next.value - anchorVal) > epsilon else { return nil }
                     guard next.time.timeIntervalSince(sorted[runEnd].time) <= maxSampleGapSeconds else { return nil }
                     return next
                 }()
+                // 若后方存在断档后的新采样，或该段同值已属于 >6 小时前的历史曲线，必须就地以末端时刻闭合，
+                // 绝不遗留 recoveredAt == nil 导致数月后被实时监测误盖戳膨胀成数千小时！
+                let isStaleHistorical = now.map { $0.timeIntervalSince(sorted[runEnd].time) > 6 * 3600 } ?? false
+                let isHistoricalClosed = recoveredSample == nil && (
+                    candidateNext != nil || isStaleHistorical
+                )
+                let resolvedRecoveredAt: Date? = recoveredSample?.time ?? (isHistoricalClosed ? sorted[runEnd].time : nil)
                 let endAt = recoveredSample?.time ?? sorted[runEnd].time
                 let totalSpan = endAt.timeIntervalSince(sorted[runStart].time)
                 episodes.append(FlatlineEpisode(
                     value: anchorVal,
                     startedAt: sorted[runStart].time,
                     endedAt: endAt,
-                    recoveredAt: recoveredSample?.time,
+                    recoveredAt: resolvedRecoveredAt,
                     recoveredValue: recoveredSample?.value,
                     durationMinutes: max(1, DataAnomalyRecord.safeClampedInt(totalSpan / 60.0, min: 1)),
                     sampleCount: count
@@ -815,7 +823,8 @@ enum DataAnomalyDetector {
         samples: [HistorySample],
         limit: SCADALimitRange,
         continuousMaxGapSeconds: TimeInterval = 4 * 3600,
-        briefDipMergeSeconds: TimeInterval = 30 * 60
+        briefDipMergeSeconds: TimeInterval = 30 * 60,
+        now: Date? = nil
     ) -> [ExceedanceEpisode] {
         guard !samples.isEmpty else { return [] }
         let sorted = cleanSortedSamples(samples)
@@ -828,11 +837,16 @@ enum DataAnomalyDetector {
         var activePeak: Double = 0
         var activeViolatedUpper = true
         var pendingRecovery: HistorySample?
+        var closedWithoutNormalSample = false
 
         func flush() {
             guard let s = activeStart, let lastEx = activeLastExceeded, activeCount > 0 else { return }
-            let recAt = pendingRecovery?.time
-            let recVal = pendingRecovery?.value
+            let isStaleHistorical = now.map { $0.timeIntervalSince(lastEx) > 6 * 3600 } ?? false
+            let isHistoricalClosed = pendingRecovery == nil && (
+                closedWithoutNormalSample || isStaleHistorical
+            )
+            let recAt: Date? = pendingRecovery?.time ?? (isHistoricalClosed ? lastEx : nil)
+            let recVal: Double? = pendingRecovery?.value
             let endAt = recAt ?? lastEx
             let durMin = DataAnomalyRecord.safeMinutes(from: s, to: endAt)
             episodes.append(ExceedanceEpisode(
@@ -850,6 +864,7 @@ enum DataAnomalyDetector {
             activeLastExceeded = nil
             activeCount = 0
             pendingRecovery = nil
+            closedWithoutNormalSample = false
         }
 
         for sample in sorted {
@@ -872,6 +887,7 @@ enum DataAnomalyDetector {
                             activeLastExceeded = sample.time
                             activeCount += 1
                             pendingRecovery = nil
+                            closedWithoutNormalSample = false
                             if isUpper {
                                 if sample.value > activePeak { activePeak = sample.value }
                             } else {
@@ -879,9 +895,12 @@ enum DataAnomalyDetector {
                             }
                             continue
                         }
+                        if pendingRecovery == nil {
+                            closedWithoutNormalSample = true
+                        }
                     } else if pendingRecovery == nil {
-                        // 直接从下限超标跃迁到上限超标（如 pH 5.5 -> 9.5）：闭合前一段而非永久挂「未恢复」
-                        pendingRecovery = sample
+                        // 直接从下限超标跃迁到上限超标（如 5.5 -> 9.5）：闭合前一段但绝不把相反超标值写为「恢复读数」
+                        closedWithoutNormalSample = true
                     }
                 }
                 flush()
@@ -891,8 +910,14 @@ enum DataAnomalyDetector {
                 activePeak = sample.value
                 activeViolatedUpper = isUpper
                 pendingRecovery = nil
+                closedWithoutNormalSample = false
             } else if activeStart != nil && pendingRecovery == nil {
-                pendingRecovery = sample
+                if let lastEx = activeLastExceeded, sample.time.timeIntervalSince(lastEx) <= continuousMaxGapSeconds {
+                    pendingRecovery = sample
+                } else {
+                    closedWithoutNormalSample = true
+                    flush()
+                }
             }
         }
         flush()
@@ -1056,6 +1081,201 @@ enum DataAnomalyDetector {
         )
     }
 
+    struct PHHourlyEpisode: Equatable, Sendable {
+        let startedAt: Date
+        let endedAt: Date
+        let recoveredAt: Date?
+        let recoveredValue: Double?
+        let durationMinutes: Int
+        let sampleCount: Int
+        let worstAverage: Double
+        let violatedUpper: Bool
+        let detailText: String
+        let firstHourStart: Date
+    }
+
+    /// 出水 pH 专属自然小时均值超标引擎：
+    /// 严格按自然整点小时（Asia/Shanghai `[HH:00, HH+1:00)`）计算时间加权小时均值，
+    /// 仅当某自然小时均值 `< 6` 或 `> 9` 时才判定为超标，并将相邻超标小时合并为单份异常报告；
+    /// 彻底杜绝电极剧烈抖动（如 14.81 -> 0 -> 10.84 -> 0）被拆成多张互相矛盾的废卡或将 `0`/`10.84` 误标为「恢复读数」。
+    nonisolated static func detectPHHourlyExceedanceEpisodes(
+        samples: [HistorySample],
+        limit: SCADALimitRange,
+        maxSampleGapSeconds: TimeInterval = 4 * 3600,
+        now: Date = Date()
+    ) -> [PHHourlyEpisode] {
+        let sorted = cleanSortedSamples(samples)
+        guard let firstTime = sorted.first?.time, let lastTime = sorted.last?.time else { return [] }
+        let cal = DataAnomalyRecord.shanghaiCalendar
+        let lower = limit.lower ?? 6.0
+        let upper = limit.upper ?? 9.0
+
+        func floorToHour(_ date: Date) -> Date {
+            let comps = cal.dateComponents([.year, .month, .day, .hour], from: date)
+            return cal.date(from: comps) ?? date
+        }
+
+        let startHour = floorToHour(firstTime)
+        let endHour = floorToHour(lastTime)
+        let seriesLastTime = lastTime
+
+        struct ViolatedHour {
+            let hourStart: Date
+            let hourNumber: Int
+            let average: Double
+            let firstExceedTime: Date
+            let lastSampleTime: Date
+            let sampleCount: Int
+        }
+
+        var violatedHours: [ViolatedHour] = []
+        var cursor = startHour
+        var guardCount = 0
+        while cursor <= endHour && guardCount < 2000 {
+            guardCount += 1
+            let hStart = cursor
+            let hEnd = hStart.addingTimeInterval(3600)
+            let evalEnd = min(hEnd, max(seriesLastTime, hStart.addingTimeInterval(1)))
+
+            let prevSample = sorted.last(where: { $0.time <= hStart })
+            let inHour = sorted.filter { $0.time > hStart && $0.time <= evalEnd }
+
+            var pts: [(t: TimeInterval, v: Double)] = []
+            if let prev = prevSample, hStart.timeIntervalSince(prev.time) <= maxSampleGapSeconds {
+                pts.append((hStart.timeIntervalSince1970, prev.value))
+            }
+            for s in inHour {
+                let ts = s.time.timeIntervalSince1970
+                if let last = pts.last, abs(ts - last.t) < 0.5 {
+                    pts[pts.count - 1] = (ts, s.value)
+                } else {
+                    pts.append((ts, s.value))
+                }
+            }
+
+            // 必须有实际采样（含 4h 内连续延续），跳过长时间断网空白小时
+            if !pts.isEmpty && (!inHour.isEmpty || (prevSample != nil && hStart.timeIntervalSince(prevSample!.time) <= maxSampleGapSeconds && seriesLastTime >= hEnd)) {
+                let avg: Double
+                if pts.count == 1 {
+                    avg = pts[0].v
+                } else {
+                    var weightedSum = 0.0
+                    var totalDur = 0.0
+                    for i in 0..<(pts.count - 1) {
+                        let dt = max(0, pts[i + 1].t - pts[i].t)
+                        weightedSum += pts[i].v * dt
+                        totalDur += dt
+                    }
+                    let tailDt = max(0, min(3600, evalEnd.timeIntervalSince1970 - pts[pts.count - 1].t))
+                    if tailDt > 0 {
+                        weightedSum += pts[pts.count - 1].v * tailDt
+                        totalDur += tailDt
+                    }
+                    avg = totalDur > 0 ? (weightedSum / totalDur) : (pts.reduce(0.0) { $0 + $1.v } / Double(pts.count))
+                }
+
+                if avg.isFinite && limit.isExceeded(by: avg) {
+                    let hrNum = cal.component(.hour, from: hStart)
+                    let firstExInHour = inHour.first(where: { limit.isExceeded(by: $0.value) })?.time
+                        ?? ((prevSample != nil && limit.isExceeded(by: prevSample!.value)) ? hStart : (inHour.first?.time ?? hStart))
+                    let lastInHour = inHour.last?.time ?? evalEnd
+                    violatedHours.append(ViolatedHour(
+                        hourStart: hStart,
+                        hourNumber: hrNum,
+                        average: avg,
+                        firstExceedTime: firstExInHour,
+                        lastSampleTime: lastInHour,
+                        sampleCount: max(1, inHour.count)
+                    ))
+                }
+            }
+            cursor = hEnd
+        }
+
+        guard !violatedHours.isEmpty else { return [] }
+
+        // 将相邻超标自然小时合并为同一事件（间隔 <= 1 小时即连续；中间一旦出现达标自然小时即视为已恢复）
+        var groups: [[ViolatedHour]] = []
+        for vh in violatedHours {
+            if let lastGroup = groups.last, let prev = lastGroup.last,
+               vh.hourStart.timeIntervalSince(prev.hourStart) <= 3600 + 1 {
+                groups[groups.count - 1].append(vh)
+            } else {
+                groups.append([vh])
+            }
+        }
+
+        var episodes: [PHHourlyEpisode] = []
+        for grp in groups {
+            guard let firstVH = grp.first, let lastVH = grp.last else { continue }
+            let startedAt = firstVH.firstExceedTime
+            let lastHourEnd = lastVH.hourStart.addingTimeInterval(3600)
+            let lastOutOfRangeInGroup = sorted.last(where: {
+                $0.time >= startedAt && $0.time <= lastHourEnd && limit.isExceeded(by: $0.value)
+            })?.time ?? startedAt
+
+            // 恢复读数必须严格落在 6~9 正常范围内，绝不把 0 或 10.84 等超标值当成恢复！
+            let normalRecoverySample: HistorySample? = sorted.first(where: {
+                $0.time > lastOutOfRangeInGroup
+                    && !limit.isExceeded(by: $0.value)
+                    && $0.time.timeIntervalSince(lastOutOfRangeInGroup) <= maxSampleGapSeconds
+            })
+            let nextNormalHourExists = (seriesLastTime >= lastHourEnd.addingTimeInterval(60))
+                && !violatedHours.contains(where: { $0.hourStart == lastHourEnd })
+            let isHistoricalClosed = normalRecoverySample == nil && (
+                nextNormalHourExists || now.timeIntervalSince(lastHourEnd) > 2 * 3600
+            )
+            let recoveredAt: Date? = normalRecoverySample?.time ?? (isHistoricalClosed ? max(startedAt, lastOutOfRangeInGroup) : nil)
+            let recoveredValue: Double? = normalRecoverySample?.value
+            let endedAt = recoveredAt ?? max(startedAt, lastVH.lastSampleTime)
+            let durMin = max(1, DataAnomalyRecord.safeMinutes(from: startedAt, to: endedAt))
+            let totalSamples = grp.reduce(0) { $0 + $1.sampleCount }
+
+            // 选取偏离 6~9 最严重的超标小时作为代表均值与极性
+            let worstVH = grp.max(by: { a, b in
+                let devA = a.average < lower ? (lower - a.average) : (a.average - upper)
+                let devB = b.average < lower ? (lower - b.average) : (b.average - upper)
+                return devA < devB
+            }) ?? firstVH
+            let violatedUpper = worstVH.average > upper
+
+            let detailText: String = {
+                if grp.count == 1 {
+                    let hrStr = String(format: "%02d时", worstVH.hourNumber)
+                    let valStr = String(format: "%.2f", worstVH.average)
+                    let dir = worstVH.average < lower
+                        ? "<\(SCADALimitRange.fmt(lower))"
+                        : ">\(SCADALimitRange.fmt(upper))"
+                    return "\(hrStr)均值 \(valStr)（\(dir) 超标需汇报）"
+                }
+                if grp.count <= 3 {
+                    return grp.map { s in
+                        let hrStr = String(format: "%02d时", s.hourNumber)
+                        let valStr = String(format: "%.2f", s.average)
+                        return "\(hrStr)均值 \(valStr)(超标)"
+                    }.joined(separator: " · ")
+                }
+                let worstHr = String(format: "%02d时", worstVH.hourNumber)
+                let worstVal = String(format: "%.2f", worstVH.average)
+                return "连续\(grp.count)小时超标，最差\(worstHr)均值 \(worstVal)（超标需汇报）"
+            }()
+
+            episodes.append(PHHourlyEpisode(
+                startedAt: startedAt,
+                endedAt: endedAt,
+                recoveredAt: recoveredAt,
+                recoveredValue: recoveredValue,
+                durationMinutes: durMin,
+                sampleCount: max(1, totalSamples),
+                worstAverage: worstVH.average,
+                violatedUpper: violatedUpper,
+                detailText: detailText,
+                firstHourStart: firstVH.hourStart
+            ))
+        }
+        return episodes
+    }
+
     /// 统一分析单条测点历史曲线，按时间顺序输出带精确发生时间、峰值与恢复时间的异常报告记录
     /// - Parameter includeCompliantPH: 默认 `false`（出水 pH 仅在自然小时均值 < 6 或 > 9 时记录异常）；仅历史曲线页查看时传 `true` 用于绿标提示均值正常。
     nonisolated static func analyzeSeries(
@@ -1088,7 +1308,8 @@ enum DataAnomalyDetector {
             let flatlines = detectFlatlineEpisodes(
                 samples: samples,
                 minDurationHours: flatlineHours,
-                ignoreZeroValues: ignoreZeroFlowFlatline && isFlowPoint(pointName)
+                ignoreZeroValues: ignoreZeroFlowFlatline && isFlowPoint(pointName),
+                now: now
             )
             for ep in flatlines {
                 let slot = minuteBucket(ep.startedAt)
@@ -1123,64 +1344,131 @@ enum DataAnomalyDetector {
             }
         }
 
-        // 2. 一级A / 自定义警戒线 / 出水瞬时流量自定义上限超标检测（出水 pH 额外自动抓取并核算自然小时均值）
+        // 2. 一级A / 自定义警戒线 / 出水瞬时流量自定义上限超标检测
+        //    出水 pH 走专属「自然小时均值」引擎（小时均值 <6 或 >9 才记录异常，绝不拆分抖动或错写异常恢复值）
         if let limit = effectiveStandardLimit(
             for: pointName,
             customLimit: customLimit,
             outflowFlowUpperLimit: outflowFlowUpperLimit,
             unitText: unitText
         ) {
-            let exceeds = detectExceedanceEpisodes(samples: samples, limit: limit)
-            for ep in exceeds {
-                let slot = minuteBucket(ep.startedAt)
-                let polarity = ep.violatedUpper ? "hi" : "lo"
-                let dedup = "exceed|\(plantID)|\(ptKey)|\(polarity)|\(slot)"
-                let peakPrefix = ep.violatedUpper ? "峰值 " : "谷值 "
-                let obs = peakPrefix + formatValue(ep.peakValue, unit: unitText)
-                let recValStr = ep.recoveredValue.map { formatValue($0, unit: unitText) } ?? ""
-                let phEval: PHHourlyEvaluation? = isPHPoint
-                    ? evaluatePHHourlyAverages(
-                        samples: samples,
+            if isPHPoint {
+                let phEpisodes = detectPHHourlyExceedanceEpisodes(samples: samples, limit: limit, now: now)
+                for ep in phEpisodes {
+                    let slot = minuteBucket(ep.firstHourStart)
+                    let dedup = "exceed|\(plantID)|\(ptKey)|ph|\(slot)"
+                    let obsPrefix = ep.violatedUpper ? "最高时均 " : "最低时均 "
+                    let obs = obsPrefix + String(format: "%.2f", ep.worstAverage)
+                    let recValStr = ep.recoveredValue.map { formatValue($0, unit: unitText) } ?? ""
+                    out.append(DataAnomalyRecord(
+                        id: UUID().uuidString,
+                        dedupKey: dedup,
+                        kind: .exceedance,
+                        source: source,
+                        status: .pending,
+                        plantID: plantID,
+                        plantName: plantName,
+                        pointID: pointID,
+                        pointName: pointName,
+                        unitText: unitText,
                         startedAt: ep.startedAt,
                         endedAt: ep.endedAt,
-                        isRecovered: ep.recoveredAt != nil,
+                        recoveredAt: ep.recoveredAt,
+                        recoveredValue: recValStr,
+                        peakNumeric: ep.worstAverage,
                         violatedUpper: ep.violatedUpper,
-                        limit: limit,
-                        now: now
-                    )
-                    : nil
-                // 出水 pH 严格以自然小时均值 < 6 或 > 9 为超标门槛；小时均值仍在 6~9 内时不记录为异常
-                if isPHPoint && !includeCompliantPH && phEval?.isCompliant != false {
-                    continue
+                        hourlyAverage: ep.worstAverage,
+                        hourlyAverageCompliant: false,
+                        hourlyAverageDetail: ep.detailText,
+                        detectedAt: now,
+                        durationMinutes: ep.durationMinutes,
+                        sampleCount: ep.sampleCount,
+                        observedValue: obs,
+                        thresholdText: limit.badgeText,
+                        reason: "",
+                        operatorName: operatorName
+                    ))
                 }
-                out.append(DataAnomalyRecord(
-                    id: UUID().uuidString,
-                    dedupKey: dedup,
-                    kind: .exceedance,
-                    source: source,
-                    status: .pending,
-                    plantID: plantID,
-                    plantName: plantName,
-                    pointID: pointID,
-                    pointName: pointName,
-                    unitText: unitText,
-                    startedAt: ep.startedAt,
-                    endedAt: ep.endedAt,
-                    recoveredAt: ep.recoveredAt,
-                    recoveredValue: recValStr,
-                    peakNumeric: ep.peakValue,
-                    violatedUpper: ep.violatedUpper,
-                    hourlyAverage: phEval?.worstAverage,
-                    hourlyAverageCompliant: phEval?.isCompliant,
-                    hourlyAverageDetail: phEval?.detailText ?? "",
-                    detectedAt: now,
-                    durationMinutes: ep.durationMinutes,
-                    sampleCount: ep.sampleCount,
-                    observedValue: obs,
-                    thresholdText: limit.badgeText,
-                    reason: "",
-                    operatorName: operatorName
-                ))
+                // 仅历史曲线页查看（includeCompliantPH == true）且无正式超标小时时，提示瞬时波动但小时均值 6~9 正常
+                if includeCompliantPH && phEpisodes.isEmpty {
+                    let rawExceeds = detectExceedanceEpisodes(samples: samples, limit: limit, now: now)
+                    if let firstRaw = rawExceeds.first,
+                       let phEval = evaluatePHHourlyAverages(
+                           samples: samples,
+                           startedAt: firstRaw.startedAt,
+                           endedAt: firstRaw.endedAt,
+                           isRecovered: firstRaw.recoveredAt != nil,
+                           violatedUpper: firstRaw.violatedUpper,
+                           limit: limit,
+                           now: now
+                       ),
+                       phEval.isCompliant == true {
+                        let slot = minuteBucket(firstRaw.startedAt)
+                        out.append(DataAnomalyRecord(
+                            id: UUID().uuidString,
+                            dedupKey: "exceed|\(plantID)|\(ptKey)|phok|\(slot)",
+                            kind: .exceedance,
+                            source: source,
+                            status: .pending,
+                            plantID: plantID,
+                            plantName: plantName,
+                            pointID: pointID,
+                            pointName: pointName,
+                            unitText: unitText,
+                            startedAt: firstRaw.startedAt,
+                            endedAt: firstRaw.endedAt,
+                            recoveredAt: firstRaw.recoveredAt,
+                            recoveredValue: firstRaw.recoveredValue.map { formatValue($0, unit: unitText) } ?? "",
+                            peakNumeric: firstRaw.peakValue,
+                            violatedUpper: firstRaw.violatedUpper,
+                            hourlyAverage: phEval.worstAverage,
+                            hourlyAverageCompliant: true,
+                            hourlyAverageDetail: phEval.detailText,
+                            detectedAt: now,
+                            durationMinutes: firstRaw.durationMinutes,
+                            sampleCount: firstRaw.sampleCount,
+                            observedValue: (firstRaw.violatedUpper ? "峰值 " : "谷值 ") + formatValue(firstRaw.peakValue, unit: unitText),
+                            thresholdText: limit.badgeText,
+                            reason: "",
+                            operatorName: operatorName
+                        ))
+                    }
+                }
+            } else {
+                let exceeds = detectExceedanceEpisodes(samples: samples, limit: limit, now: now)
+                for ep in exceeds {
+                    let slot = minuteBucket(ep.startedAt)
+                    let polarity = ep.violatedUpper ? "hi" : "lo"
+                    let dedup = "exceed|\(plantID)|\(ptKey)|\(polarity)|\(slot)"
+                    let peakPrefix = ep.violatedUpper ? "峰值 " : "谷值 "
+                    let obs = peakPrefix + formatValue(ep.peakValue, unit: unitText)
+                    let recValStr = ep.recoveredValue.map { formatValue($0, unit: unitText) } ?? ""
+                    out.append(DataAnomalyRecord(
+                        id: UUID().uuidString,
+                        dedupKey: dedup,
+                        kind: .exceedance,
+                        source: source,
+                        status: .pending,
+                        plantID: plantID,
+                        plantName: plantName,
+                        pointID: pointID,
+                        pointName: pointName,
+                        unitText: unitText,
+                        startedAt: ep.startedAt,
+                        endedAt: ep.endedAt,
+                        recoveredAt: ep.recoveredAt,
+                        recoveredValue: recValStr,
+                        peakNumeric: ep.peakValue,
+                        violatedUpper: ep.violatedUpper,
+                        detectedAt: now,
+                        durationMinutes: ep.durationMinutes,
+                        sampleCount: ep.sampleCount,
+                        observedValue: obs,
+                        thresholdText: limit.badgeText,
+                        reason: "",
+                        operatorName: operatorName
+                    ))
+                }
             }
         }
 
@@ -1560,12 +1848,34 @@ final class DataAnomalyStore: ObservableObject {
            rec.effectiveFlatlineMinutes < minMin {
             return false
         }
-        // 出水 pH 仅当自然小时均值 < 6 或 > 9（hourlyAverageCompliant == false）时才记录异常，小时均值正常/未超标一律剔除
+        // 自动清理旧版被实时监测跨数月误盖戳膨胀的异常记录（如 4月11日被盖戳成 12月16日 恢复、长达数千小时且仅寥寥几个采样点）
+        if (rec.source == .autoScan || rec.source == .curveImport),
+           rec.recoveredAt != nil,
+           rec.effectiveFlatlineMinutes > max(72 * 60, (rec.sampleCount + 2) * 300) {
+            return false
+        }
+        // 出水 pH 仅当自然小时均值 < 6 或 > 9（hourlyAverageCompliant == false）时才记录异常，
+        // 同时自动清除旧版误把 0 / 10.84 写成「恢复读数」、极性互相矛盾（如峰值 >9 却标均值 <6）或 0 分钟自恢复的坏记录
         if rec.kind == .exceedance,
            rec.source != .manual,
-           SCADALimitPresets.isPHName(rec.pointName),
-           rec.hourlyAverageCompliant != false {
-            return false
+           SCADALimitPresets.isPHName(rec.pointName) {
+            if rec.hourlyAverageCompliant != false {
+                return false
+            }
+            if !rec.recoveredValue.isEmpty,
+               let recNum = SCADALimitStore.parseNumericValue(rec.recoveredValue),
+               recNum.isFinite,
+               (recNum < 6.0 || recNum > 9.0) {
+                return false
+            }
+            if let avg = rec.hourlyAverage, avg.isFinite {
+                if (rec.violatedUpper && avg < 6.0) || (!rec.violatedUpper && avg > 9.0) {
+                    return false
+                }
+            }
+            if let recAt = rec.recoveredAt, recAt <= rec.startedAt, rec.durationMinutes == 0 {
+                return false
+            }
         }
         return true
     }
@@ -3085,12 +3395,21 @@ final class DataAnomalyStore: ObservableObject {
         var latestRecoveredRecord: DataAnomalyRecord? = nil
         var seenPointKeys = Set<String>()
 
-        // 预筛当前厂区所有未恢复记录索引（不限 72h 上限，确保跨多天持续异常也能实时更新峰值并自动盖戳恢复）
+        // 预筛当前厂区近期活跃的未恢复记录索引：
+        // - `.autoScan` / `.curveImport` 仅匹配 endedAt 距今 <= 6 小时内的活跃事件，彻底杜绝把数月前的历史档案误盖戳成今天（5979 小时错乱）；
+        // - `.passiveLive` 允许最长 7 天内跨天续接并自动盖戳恢复。
+        func isLiveEligibleOpenRecord(_ r: DataAnomalyRecord) -> Bool {
+            guard r.source != .manual, r.recoveredAt == nil, r.plantID == plantID else { return false }
+            let staleGap = now.timeIntervalSince(r.endedAt)
+            guard staleGap >= -300 else { return false }
+            let maxGap: TimeInterval = (r.source == .passiveLive) ? (7 * 86_400) : (6 * 3600)
+            return staleGap <= maxGap
+        }
         var openExceedIndices: [Int] = []
         var openFlatlineIndices: [Int] = []
         for idx in records.indices {
             let r = records[idx]
-            guard r.source != .manual, r.recoveredAt == nil, r.plantID == plantID else { continue }
+            guard isLiveEligibleOpenRecord(r) else { continue }
             if r.kind == .exceedance {
                 openExceedIndices.append(idx)
             } else if r.kind == .flatline {
@@ -3227,13 +3546,11 @@ final class DataAnomalyStore: ObservableObject {
                                     needsSort = true
                                     openExceedIndices = records.indices.filter {
                                         let r = records[$0]
-                                        return r.kind == .exceedance && r.source != .manual && r.recoveredAt == nil
-                                            && r.plantID == plantID
+                                        return r.kind == .exceedance && isLiveEligibleOpenRecord(r)
                                     }
                                     openFlatlineIndices = records.indices.filter {
                                         let r = records[$0]
-                                        return r.kind == .flatline && r.source != .manual && r.recoveredAt == nil
-                                            && r.plantID == plantID
+                                        return r.kind == .flatline && isLiveEligibleOpenRecord(r)
                                     }
                                 }
                             }
@@ -3354,13 +3671,11 @@ final class DataAnomalyStore: ObservableObject {
                                 needsSort = true
                                 openExceedIndices = records.indices.filter {
                                     let r = records[$0]
-                                    return r.kind == .exceedance && r.source != .manual && r.recoveredAt == nil
-                                        && r.plantID == plantID
+                                    return r.kind == .exceedance && isLiveEligibleOpenRecord(r)
                                 }
                                 openFlatlineIndices = records.indices.filter {
                                     let r = records[$0]
-                                    return r.kind == .flatline && r.source != .manual && r.recoveredAt == nil
-                                        && r.plantID == plantID
+                                    return r.kind == .flatline && isLiveEligibleOpenRecord(r)
                                 }
                             }
                         }
@@ -4884,16 +5199,8 @@ struct DataAnomalyScreen: View {
                                     ForEach(displayed) { record in
                                         recordCard(record)
                                             .adaptiveZoomTransitionSource(id: "anomaly-edit-\(record.id)", in: sheetTransitionNS)
-                                            .transition(.asymmetric(
-                                                insertion: .opacity.combined(with: .scale(scale: 0.97, anchor: .top)),
-                                                removal: .opacity
-                                            ))
                                     }
                                 }
-                                .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: filterTag)
-                                .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: pointNameFilter)
-                                .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: selectedMonthKey)
-                                .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: reportPeriod)
                             }
 
                             // 5b. 出水 pH 瞬时异常但自然小时均值达标（6~9）免报透明核验区
@@ -5160,11 +5467,15 @@ struct DataAnomalyScreen: View {
                                             .fill(C.bar.opacity(0.88))
                                             .glassEffect(.regular.tint(C.bar).interactive(), in: Capsule())
                                             .matchedGeometryEffect(id: "anomalyPeriodThumb", in: periodTabNS)
-                                    } else {
+                                    } else if #available(iOS 16.0, *) {
                                         Capsule()
                                             .fill(C.bar)
                                             .shadow(color: C.bar.opacity(colorScheme == .dark ? 0.25 : 0.22), radius: 4, x: 0, y: 1.5)
                                             .matchedGeometryEffect(id: "anomalyPeriodThumb", in: periodTabNS)
+                                    } else {
+                                        Capsule()
+                                            .fill(C.bar)
+                                            .shadow(color: C.bar.opacity(colorScheme == .dark ? 0.25 : 0.22), radius: 4, x: 0, y: 1.5)
                                     }
                                 }
                             }
@@ -5188,7 +5499,7 @@ struct DataAnomalyScreen: View {
             : (selectedMonthKey < store.currentMonthKey)
 
         let timeSection = HStack(spacing: 0) {
-            periodTimeStepperContent(isYearly: isYearMode, countPlantIDs: effectiveScopePlantIDs)
+            periodTimeStepperContent(isYearly: isYearMode, countPlantIDs: effectiveScopePlantIDs, compact: showJumpCurrent)
             if showJumpCurrent {
                 Button {
                     Haptics.selection()
@@ -5200,10 +5511,14 @@ struct DataAnomalyScreen: View {
                 } label: {
                     Text(isYearMode ? "今年" : "本月")
                         .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(C.barAccent)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3.5)
                         .background(C.barAccent.opacity(colorScheme == .dark ? 0.20 : 0.12), in: Capsule())
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, 4)
@@ -5310,12 +5625,13 @@ struct DataAnomalyScreen: View {
                 HStack(spacing: 0) {
                     timeSection
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .layoutPriority(1)
                     Rectangle()
                         .fill(C.cardHairline)
                         .frame(width: 0.7, height: 22)
                         .padding(.horizontal, 2)
                     plantSection
-                        .frame(minWidth: 96, maxWidth: 162, alignment: .trailing)
+                        .frame(minWidth: 88, maxWidth: showJumpCurrent ? 136 : 162, alignment: .trailing)
                 }
                 .padding(.horizontal, 4)
                 .frame(minHeight: 44)
@@ -5572,10 +5888,13 @@ struct DataAnomalyScreen: View {
                 Text(title)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(C.sub)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 4)
                 Text(pointNameFilter != nil ? "已选「\(pointNameFilter ?? "")」· 再点取消" : "点击指标直达明细")
                     .font(.caption2)
                     .foregroundStyle(pointNameFilter != nil ? C.barAccent : C.sub.opacity(0.75))
+                    .lineLimit(1)
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -5587,11 +5906,14 @@ struct DataAnomalyScreen: View {
                             HStack(spacing: 4) {
                                 Text("\(pt.name) · \(pt.count)次")
                                     .font(.caption2.weight(isSelected ? .semibold : .medium).monospacedDigit())
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                 if isSelected {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.system(size: 10, weight: .semibold))
                                 }
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(isSelected ? .white : C.bodyText)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 5)
@@ -5637,6 +5959,8 @@ struct DataAnomalyScreen: View {
             } label: {
                 Text("查看全部")
                     .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(C.barAccent)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
@@ -6101,14 +6425,21 @@ struct DataAnomalyScreen: View {
                 } label: {
                     Text(isYr ? "全年" : "当月")
                         .font(.caption.weight(sel ? .semibold : .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(sel ? .white : C.bodyText)
                         .padding(.horizontal, 9)
                         .frame(minHeight: 32)
                         .background {
                             if sel {
-                                Capsule()
-                                    .fill(C.bar)
-                                    .matchedGeometryEffect(id: "rankingModeThumb", in: rankingModeNS)
+                                if #available(iOS 16.0, *) {
+                                    Capsule()
+                                        .fill(C.bar)
+                                        .matchedGeometryEffect(id: "rankingModeThumb", in: rankingModeNS)
+                                } else {
+                                    Capsule()
+                                        .fill(C.bar)
+                                }
                             }
                         }
                         .contentShape(Capsule())
@@ -6270,9 +6601,12 @@ struct DataAnomalyScreen: View {
                     Text("\(periodTitle) 异常综合分析")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(C.text)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                     Text("\(scopeLabel) · 管辖 \(analytics.totalPlantsInScope) 座厂区 · 厂均 \(avgPerPlant) 份")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(C.sub)
+                        .lineLimit(2)
                 }
                 Spacer(minLength: 4)
                 if let prev = analytics.previousPeriodTotal {
@@ -6281,6 +6615,8 @@ struct DataAnomalyScreen: View {
                     let deltaText = delta == 0 ? "持平" : (isUp ? "较上期 +\(delta)" : "较上期 \(delta)")
                     Text(deltaText)
                         .font(.caption2.weight(.semibold).monospacedDigit())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(isUp ? C.dangerRed : C.okGreen)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3.5)
@@ -6388,6 +6724,8 @@ struct DataAnomalyScreen: View {
                                     .lineLimit(1)
                                 Text("涉 \(sec.affectedPlants)/\(sec.totalPlants) 厂")
                                     .font(.caption2.monospacedDigit())
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(C.barAccent)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
@@ -6395,9 +6733,13 @@ struct DataAnomalyScreen: View {
                                 Spacer(minLength: 4)
                                 Text("\(sec.totalReports) 份")
                                     .font(.footnote.weight(.bold).monospacedDigit())
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(sec.totalReports > 0 ? C.text : C.sub)
                                 Text("\(pct)%")
                                     .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(C.sub)
                                     .frame(minWidth: 30, alignment: .trailing)
                                 Image(systemName: "chevron.right")
@@ -6432,12 +6774,14 @@ struct DataAnomalyScreen: View {
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(C.sub)
                                     .lineLimit(1)
+                                    .minimumScaleFactor(0.84)
                                 Spacer(minLength: 4)
                                 if !sec.topPlantName.isEmpty {
                                     Text("最多：\(sec.topPlantName) \(sec.topPlantCount)份")
                                         .font(.caption2.weight(.medium).monospacedDigit())
                                         .foregroundStyle(C.bodyText)
                                         .lineLimit(1)
+                                        .minimumScaleFactor(0.84)
                                 }
                             }
                         }
@@ -6493,10 +6837,14 @@ struct DataAnomalyScreen: View {
                                     .lineLimit(1)
                                 Text("\(item.total) 份")
                                     .font(.footnote.weight(.bold).monospacedDigit())
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(C.text)
                                     .frame(minWidth: 38, alignment: .trailing)
                                 Text("\(pct)%")
                                     .font(.caption2.monospacedDigit())
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(C.sub)
                                     .frame(minWidth: 28, alignment: .trailing)
                             }
@@ -6571,10 +6919,14 @@ struct DataAnomalyScreen: View {
                         } label: {
                             Text(mode.rawValue)
                                 .font(.caption2.weight(sel ? .semibold : .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundStyle(sel ? .white : C.bodyText)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .background(sel ? C.bar : C.cardBg, in: Capsule())
+                                .frame(minHeight: 36)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -6635,27 +6987,33 @@ struct DataAnomalyScreen: View {
                                     if showSectorTag && !entry.sectorName.isEmpty {
                                         Text(entry.sectorName)
                                             .font(.system(size: 10, weight: .medium))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
                                             .foregroundStyle(C.barAccent)
                                             .padding(.horizontal, 5.5)
                                             .padding(.vertical, 1.5)
                                             .background(C.barAccent.opacity(colorScheme == .dark ? 0.20 : 0.11), in: Capsule())
-                                            .lineLimit(1)
                                     }
                                     if entry.ongoingCount > 0 {
                                         Text("未恢复\(entry.ongoingCount)")
                                             .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
                                             .foregroundStyle(.white)
                                             .padding(.horizontal, 5.5)
                                             .padding(.vertical, 1.5)
                                             .background(C.dangerRedSolid, in: Capsule())
-                                            .lineLimit(1)
                                     }
                                     Spacer(minLength: 4)
                                     Text("\(entry.total) 份")
                                         .font(.footnote.weight(.bold).monospacedDigit())
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundStyle(rank == 1 ? C.dangerRed : C.text)
                                     Text("\(pct)%")
                                         .font(.caption2.monospacedDigit())
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundStyle(C.sub)
                                         .frame(minWidth: 28, alignment: .trailing)
                                 }
@@ -6682,6 +7040,8 @@ struct DataAnomalyScreen: View {
                                 HStack(spacing: 6) {
                                     Text("超标 \(entry.exceedanceCount) · 同值 \(entry.flatlineCount)")
                                         .font(.caption2.monospacedDigit())
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundStyle(C.sub)
                                     if !entry.topPointName.isEmpty {
                                         Text("· 主因 \(entry.topPointName)(\(entry.topPointCount))")
@@ -6749,6 +7109,8 @@ struct DataAnomalyScreen: View {
                                 } label: {
                                     Text("\(m.month)月：\(m.topPlantName ?? "") \(m.topPlantCount)份")
                                         .font(.caption2.weight(.medium).monospacedDigit())
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundStyle(C.barAccent)
                                         .padding(.horizontal, 9)
                                         .padding(.vertical, 4.5)
@@ -6783,8 +7145,11 @@ struct DataAnomalyScreen: View {
                     Text("本周期零异常达标厂区")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(C.text)
+                        .lineLimit(1)
                     Text("\(plants.count) 座")
                         .font(.caption2.weight(.bold).monospacedDigit())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(C.okGreen)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
@@ -7047,7 +7412,7 @@ struct DataAnomalyScreen: View {
                         let count = counts[tag] ?? 0
                         let chipTint: Color = {
                             if tag == .exceedance || tag == .ongoing { return C.dangerRedSolid }
-                            if tag == .phExempt { return C.okGreen }
+                            if tag == .phExempt { return C.okGreenSolid }
                             return C.bar
                         }()
                         Button {
@@ -7212,10 +7577,13 @@ struct DataAnomalyScreen: View {
                                 .font(.system(size: 17, weight: .bold).monospacedDigit())
                                 .foregroundStyle(C.warnOrange)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.82)
                             Text("连续 \(DataAnomalyRecord.formatDuration(minutes: record.durationMinutes)) 无变化")
                                 .font(.caption2.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(C.sub)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2.5)
                                 .background(C.cardBg, in: Capsule())
@@ -7380,16 +7748,20 @@ struct DataAnomalyScreen: View {
             Haptics.success()
             app.show(isExemptPH ? "已复制 pH 均值核验记录" : "已复制汇报，可直接粘贴发给领导")
         } label: {
-            Label(isExemptPH ? "复制均值" : "复制汇报", systemImage: "doc.on.doc")
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .foregroundStyle(isExemptPH ? C.okGreen : C.barAccent)
-                .padding(.horizontal, 9)
-                .frame(minHeight: 34)
-                .background((isExemptPH ? C.okGreen : C.barAccent).opacity(colorScheme == .dark ? 0.20 : 0.11), in: Capsule())
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+            HStack(spacing: 4) {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 11, weight: .semibold))
+                Text(isExemptPH ? "复制均值" : "复制汇报")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(isExemptPH ? C.okGreen : C.barAccent)
+            .padding(.horizontal, 9)
+            .frame(minHeight: 34)
+            .background((isExemptPH ? C.okGreen : C.barAccent).opacity(colorScheme == .dark ? 0.20 : 0.11), in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
 
@@ -7409,16 +7781,20 @@ struct DataAnomalyScreen: View {
                         interval: DateInterval(start: start, end: max(start.addingTimeInterval(3600), end))
                     )
                 } label: {
-                    Label("看曲线", systemImage: Self.chartCurveSymbol)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .foregroundStyle(C.text)
-                        .padding(.horizontal, 9)
-                        .frame(minHeight: 34)
-                        .background(C.cardBg, in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                    HStack(spacing: 4) {
+                        Image(systemName: Self.chartCurveSymbol)
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("看曲线")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(C.text)
+                    .padding(.horizontal, 9)
+                    .frame(minHeight: 34)
+                    .background(C.cardBg, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
             }
@@ -7428,16 +7804,20 @@ struct DataAnomalyScreen: View {
             Haptics.selection()
             activeSheet = .edit(record)
         } label: {
-            Label(record.isRecovered ? "核实" : "补录恢复", systemImage: "checkmark.circle")
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .foregroundStyle(C.text)
-                .padding(.horizontal, 9)
-                .frame(minHeight: 34)
-                .background(C.cardBg, in: Capsule())
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+            HStack(spacing: 4) {
+                Image(systemName: "checkmark.circle")
+                    .font(.system(size: 11, weight: .semibold))
+                Text(record.isRecovered ? "核实" : "补录恢复")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(C.text)
+            .padding(.horizontal, 9)
+            .frame(minHeight: 34)
+            .background(C.cardBg, in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
 
@@ -7457,7 +7837,7 @@ struct DataAnomalyScreen: View {
         .padding(.trailing, -5)
         .accessibilityLabel("删除该份异常报告")
 
-        if dynamicTypeSize >= .xxLarge {
+        if dynamicTypeSize >= .xLarge {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     copyButton
@@ -7705,7 +8085,6 @@ private struct DataAnomalyScanControlCard: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.85), value: selectedRange)
         .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.86), value: scanState.isScanning)
         .padding(13)
         .elevatedCard(cornerRadius: 16, shadowRadius: 4)
@@ -7724,7 +8103,8 @@ private struct DataAnomalyScanControlCard: View {
                 Text(statusLine)
                     .font(.caption2)
                     .foregroundStyle(C.sub)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -7771,9 +8151,14 @@ private struct DataAnomalyScanControlCard: View {
                 .frame(maxWidth: fillWidth ? .infinity : nil, minHeight: 34)
                 .background {
                     if isSelected {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(C.bar)
-                            .matchedGeometryEffect(id: "scanRangePill", in: rangePillNS)
+                        if #available(iOS 16.0, *) {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(C.bar)
+                                .matchedGeometryEffect(id: "scanRangePill", in: rangePillNS)
+                        } else {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(C.bar)
+                        }
                     } else {
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
                             .fill(C.cardBg)
@@ -7908,6 +8293,8 @@ private struct EditDataAnomalySheet: View {
                                 } label: {
                                     Text(tag)
                                         .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundStyle(C.barAccent)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
@@ -7943,6 +8330,7 @@ private struct EditDataAnomalySheet: View {
                 .listRowBackground(C.surface)
             }
             .hideScrollBackground()
+            .compactFormTopPadding(8)
             .background(C.bg)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .environment(\.timeZone, DateRangeBar.zone)
@@ -8362,6 +8750,7 @@ struct CurveAnomalyImportSheet: View {
                 }
             }
             .hideScrollBackground()
+            .compactFormTopPadding(8)
             .background(C.bg)
             .keyboardDoneToolbar()
             .dismissKeyboardOnDrag()
@@ -8682,6 +9071,8 @@ struct AddManualAnomalySheet: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                    .id(isInflow)
+                    .frame(minHeight: 32)
                     .onChange(of: kind) { newKind in
                         Haptics.selection()
                         if DataAnomalyDetector.isInflowPoint(pointName) && newKind == .exceedance {
@@ -8689,12 +9080,15 @@ struct AddManualAnomalySheet: View {
                         }
                     }
 
-                    TextField("测点名称（如 出水总氮、出水 COD）", text: $pointName)
-                        .onChange(of: pointName) { newName in
+                    TextField("测点名称（如 出水总氮、出水 COD）", text: Binding(
+                        get: { pointName },
+                        set: { newName in
+                            pointName = newName
                             if DataAnomalyDetector.isInflowPoint(newName) && kind == .exceedance {
                                 kind = .flatline
                             }
                         }
+                    ))
                     if isInflow {
                         Text("进水仅统计同值异常（进水 COD / 氨氮），不判超标。")
                             .font(.caption)
@@ -8713,6 +9107,8 @@ struct AddManualAnomalySheet: View {
                                 } label: {
                                     Text(pt)
                                         .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundStyle(pointName == pt ? .white : C.barAccent)
                                         .padding(.horizontal, 9)
                                         .padding(.vertical, 5)
@@ -8760,6 +9156,7 @@ struct AddManualAnomalySheet: View {
                 .listRowBackground(C.surface)
             }
             .hideScrollBackground()
+            .compactFormTopPadding(8)
             .background(C.bg)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .environment(\.timeZone, DateRangeBar.zone)
@@ -9065,15 +9462,18 @@ private struct DataAnomalySettingsSheet: View {
                         Text(plantID.isEmpty ? "全局默认上限" : "\(plantName) 上限")
                             .foregroundStyle(C.text)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                         Spacer(minLength: 8)
                         TextField(flowPlaceholder, text: $flowLimitText)
                             .keyboardType(.decimalPad)
                             .multilineTextAlignment(.trailing)
-                            .frame(maxWidth: 120)
+                            .frame(minWidth: 68, maxWidth: 120)
                             .onChange(of: flowLimitText) { validateFlowLimitInput($0) }
                         Text("m³/h")
                             .font(.subheadline)
                             .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         if !flowLimitText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             Button {
                                 Haptics.selection()
@@ -9146,6 +9546,8 @@ private struct DataAnomalySettingsSheet: View {
                             Text("\(shortFlatCount) 条")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(C.sub)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                     .disabled(shortFlatCount == 0)
@@ -9165,6 +9567,8 @@ private struct DataAnomalySettingsSheet: View {
                             Text("\(monthCount) 条")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(C.sub)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                     .disabled(monthCount == 0)
@@ -9184,6 +9588,8 @@ private struct DataAnomalySettingsSheet: View {
                             Text("\(scopeCount) 条")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(C.sub)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                     .disabled(scopeCount == 0)
@@ -9204,6 +9610,8 @@ private struct DataAnomalySettingsSheet: View {
                                 Text("\(allAuthCount) 条")
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(C.sub)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                         }
                         .disabled(allAuthCount == 0)
@@ -9219,6 +9627,7 @@ private struct DataAnomalySettingsSheet: View {
                 .listRowBackground(C.surface)
             }
             .hideScrollBackground()
+            .compactFormTopPadding(8)
             .background(C.bg)
             .keyboardDoneToolbar()
             .dismissKeyboardOnDrag()
@@ -9295,7 +9704,7 @@ private struct DataAnomalySettingsSheet: View {
 /// 直接在当前最顶层 UIViewController 上弹出原生 UIActivityViewController（消除 SwiftUI .sheet 包裹导致的双层转场与 iOS 15 弹窗异常）
 @MainActor
 private enum AnomalySharePresenter {
-    static func present(items: [Any]) {
+    static func present(items: [Any], retryCount: Int = 0) {
         guard !items.isEmpty else { return }
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
@@ -9307,6 +9716,13 @@ private enum AnomalySharePresenter {
         var presenter = root
         while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
             presenter = presented
+        }
+        if presenter.presentedViewController != nil {
+            guard retryCount < 4 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                present(items: items, retryCount: retryCount + 1)
+            }
+            return
         }
         let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
         if let popover = controller.popoverPresentationController {
@@ -9421,14 +9837,18 @@ struct DataAnomalyOngoingBanner: View {
                                         Text(item.observedValue)
                                             .font(.caption.weight(.bold).monospacedDigit())
                                             .foregroundStyle(C.warnOrange)
+                                            .lineLimit(1)
                                     }
                                     Text(tagText)
                                         .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 6.5)
                                         .padding(.vertical, 2)
                                         .background(tagBg, in: Capsule())
                                 }
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
                                 .frame(minHeight: 36)

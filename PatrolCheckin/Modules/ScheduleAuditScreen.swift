@@ -155,6 +155,8 @@ struct ScheduleAuditScreen: View {
                                 }
                                 Text(deleting ? "删除中" : "删除")
                                     .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             .foregroundColor(.white)
                             .padding(.horizontal, 10)
@@ -200,6 +202,7 @@ struct ScheduleAuditScreen: View {
             }
             .hideScrollBackground()
             .background(C.bg)
+            .compactFormTopPadding(8)
             .softScrollEdges(.bottom)
             .refreshable {
                 if !previewOnly && !busy && !deleting { await load(forceRefresh: true) }
@@ -235,7 +238,7 @@ struct ScheduleAuditScreen: View {
             Color.clear
                 .fullScreenCover(isPresented: $showCamera, onDismiss: {
                     photoPickerDismissed = true
-                    DispatchQueue.main.async { presentPendingReviewIfReady() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { presentPendingReviewIfReady() }
                 }) {
                     SingleCameraDraftPicker(
                         quality: 0.75,
@@ -252,7 +255,7 @@ struct ScheduleAuditScreen: View {
             Color.clear
                 .sheet(isPresented: $showLibrary, onDismiss: {
                     photoPickerDismissed = true
-                    DispatchQueue.main.async { presentPendingReviewIfReady() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { presentPendingReviewIfReady() }
                 }) {
                     OrderedPhotoLibraryPicker(
                         selectionLimit: max(1, 18 - photos.count),
@@ -268,7 +271,7 @@ struct ScheduleAuditScreen: View {
         .background {
             Color.clear
                 .fullScreenCover(item: $reviewPresentation, onDismiss: {
-                    DispatchQueue.main.async { presentPendingReviewIfReady() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { presentPendingReviewIfReady() }
                 }) { presentation in
                     WeChatPhotoReviewSheet(
                         mode: presentation.mode,
@@ -337,6 +340,7 @@ struct ScheduleAuditScreen: View {
 
     private func deleteOrder() async {
         guard !deleting, !busy, !businessId.isEmpty else { return }
+        let startedAt = Date()
         deleting = true
         defer { deleting = false }
         do {
@@ -356,6 +360,10 @@ struct ScheduleAuditScreen: View {
             dismiss()
         } catch {
             Haptics.error()
+            let elapsed = Date().timeIntervalSince(startedAt)
+            if elapsed < 0.28 {
+                try? await Task.sleep(nanoseconds: UInt64((0.28 - elapsed) * 1_000_000_000))
+            }
             activeAlert = .deleteError(error.localizedDescription)
         }
     }
@@ -459,6 +467,8 @@ struct ScheduleAuditScreen: View {
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Text(label)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     Spacer(minLength: 4)
                     Text(value.isEmpty ? "—" : value)
                         .multilineTextAlignment(.trailing)
@@ -470,11 +480,14 @@ struct ScheduleAuditScreen: View {
 
     private var approval: some View {
         Section("审核") {
-            Picker("审核结果", selection: $pass) {
-                Text("通过").tag(true)
-                Text("驳回").tag(false)
-            }
-            .pickerStyle(.segmented)
+            MonitoringTabs(
+                titles: ["通过", "驳回"],
+                selection: Binding(get: { pass ? 0 : 1 }, set: { pass = ($0 == 0) }),
+                horizontalPadding: 0,
+                verticalPadding: 2,
+                accessibilityTitle: "审核结果",
+                backgroundColor: .clear
+            )
             Picker("下一节点", selection: $route) {
                 if routes.isEmpty { Text("无").tag("") }
                 ForEach(routes) { Text($0.name).tag($0.id) }

@@ -95,9 +95,14 @@ final class ScheduleListStore: ObservableObject {
                     let result = Net.dict(root["result"])
                     guard let incoming = Net.objectRows(root["rows"] ?? result["rows"] ?? result["list"] ?? raw),
                           !incoming.isEmpty else { return nil }
+                    var seen = Set<String>()
+                    let deduped = incoming.filter {
+                        let id = Net.str($0, "id")
+                        return !id.isEmpty && seen.insert(id).inserted
+                    }
                     let total = max(Net.int(root, "total"), Net.int(result, "total"))
                     let more = total > 0 ? pageSize < total : incoming.count == pageSize
-                    return (incoming, more)
+                    return (deduped, more)
                 }.value
                 if requestNumber == request, rows.isEmpty, let parsed {
                     updateRows(parsed.rows)
@@ -251,7 +256,8 @@ struct ScheduleListScreen: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                     }
-                    .frame(maxWidth: 86, minHeight: 44)
+                    .frame(maxWidth: 96, minHeight: 44)
+                    .clipped()
                 }
             }
             Button {
@@ -261,6 +267,8 @@ struct ScheduleListScreen: View {
                 HeaderGlassPill {
                     Text("新增")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundColor(.white)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 6)
@@ -306,6 +314,8 @@ struct ScheduleListScreen: View {
                 triggerSearch(keyword)
             }
             .font(.subheadline.weight(.medium))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(C.barAccent)
             .frame(minHeight: 44)
             .disabled(store.loading)
@@ -355,6 +365,8 @@ struct ScheduleListScreen: View {
                                     Task { await store.load(unit: app.unit, keyword: appliedKeyword, force: true) }
                                 }
                                 .font(.footnote.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundColor(C.barAccent)
                                 .frame(minWidth: 44, minHeight: 44)
                             }
@@ -379,7 +391,7 @@ struct ScheduleListScreen: View {
                         ListPaginationFooter(
                             loadingMore: store.loadingMore,
                             hasMore: store.hasMore,
-                            error: store.error,
+                            error: store.lastFailedWasNextPage ? store.error : nil,
                             count: indexedRows.count,
                             onLoadMore: {
                                 Task {
@@ -633,6 +645,7 @@ struct ScheduleListScreen: View {
 
     private func performDelete(_ target: PendingDeleteRow) async {
         guard deletingID == nil else { return }
+        let startedAt = Date()
         deletingID = target.id
         defer { deletingID = nil }
         do {
@@ -651,6 +664,11 @@ struct ScheduleListScreen: View {
             app.show("调度单已同步删除", style: .success)
         } catch {
             Haptics.error()
+            let elapsed = Date().timeIntervalSince(startedAt)
+            if elapsed < 0.28 {
+                try? await Task.sleep(nanoseconds: UInt64((0.28 - elapsed) * 1_000_000_000))
+            }
+            guard isVisible else { return }
             activeAlert = .deleteError(error.localizedDescription)
         }
     }

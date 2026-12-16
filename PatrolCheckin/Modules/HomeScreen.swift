@@ -612,6 +612,7 @@ struct HomeScreen: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .minimumScaleFactor(0.85)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
@@ -1024,7 +1025,7 @@ private struct HomeAggregateOverview: View {
                     }
                     .padding(.leading, 12)
                     .padding(.trailing, plantQuery.isEmpty ? 12 : 4)
-                    .frame(height: 38)
+                    .frame(minHeight: 44)
                     .adaptiveSearchField()
                     .padding(.horizontal, 12)
                 }
@@ -1200,6 +1201,7 @@ private struct HomeAggregateOverview: View {
                         .font(.system(size: 16.5, weight: .semibold))
                         .foregroundStyle(C.text)
                         .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     HStack(spacing: 3) {
                         Image(systemName: "drop.fill")

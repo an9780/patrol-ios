@@ -246,15 +246,18 @@ struct ProductionBoardScreen: View {
             } else {
                 BlueHeader(title: "生产看板", back: { dismiss() })
             }
-            Picker("看板", selection: $kind) {
-                ForEach(ProductionBoardKind.allCases) { item in Text(item.rawValue).tag(item) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .accessibilityLabel("看板类型")
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .onChange(of: kind) { _ in Haptics.selection() }
+            MonitoringTabs(
+                titles: ProductionBoardKind.allCases.map(\.rawValue),
+                selection: Binding(
+                    get: { ProductionBoardKind.allCases.firstIndex(of: kind) ?? 0 },
+                    set: { idx in
+                        if ProductionBoardKind.allCases.indices.contains(idx) {
+                            kind = ProductionBoardKind.allCases[idx]
+                        }
+                    }
+                ),
+                accessibilityTitle: "看板类型"
+            )
             if kind == .flow {
                 VStack(spacing: 4) {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -427,6 +430,7 @@ struct ProductionBoardScreen: View {
             .listStyle(.insetGrouped)
             .hideScrollBackground()
             .background(C.bg)
+            .compactFormTopPadding(8)
             .softScrollEdges(.vertical)
             .refreshable { await load(quiet: !groups.isEmpty, forceRefresh: true) }
         }

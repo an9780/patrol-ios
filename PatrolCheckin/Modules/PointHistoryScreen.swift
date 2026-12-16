@@ -536,6 +536,8 @@ struct SCADALimitManagerSheet: View {
                     }
                     .listStyle(.insetGrouped)
                     .hideScrollBackground()
+                    .background(C.bg)
+                    .compactFormTopPadding(8)
                 }
             }
             .background(C.bg)
@@ -614,7 +616,7 @@ struct SCADALimitManagerSheet: View {
             }
             .hideScrollBackground()
             .background(C.bg)
-            .keyboardDoneToolbar()
+            .compactFormTopPadding(8)
             .dismissKeyboardOnDrag()
             .navigationTitle("编辑警戒线")
             .navigationBarTitleDisplayMode(.inline)
@@ -634,6 +636,10 @@ struct SCADALimitManagerSheet: View {
                     }
                     .font(.body.weight(.semibold))
                     .disabled(!canSave)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { UIApplication.shared.endEditing() }
                 }
             }
         }
@@ -668,6 +674,8 @@ struct SCADALimitAlarmBanner: View {
                     Spacer(minLength: 4)
                     Text("点击查看曲线")
                         .font(.caption2)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundColor(C.dangerRed.opacity(0.78))
                 }
 
@@ -686,13 +694,16 @@ struct SCADALimitAlarmBanner: View {
                                     Text(PlantReadingValue.displayValue(item.valueText))
                                         .font(.caption.weight(.bold).monospacedDigit())
                                         .foregroundColor(C.dangerRed)
+                                        .lineLimit(1)
                                     Text(item.violation.detailText)
                                         .font(.caption2.weight(.semibold))
                                         .foregroundColor(.white)
+                                        .lineLimit(1)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
                                         .background(C.dangerRedSolid, in: Capsule())
                                 }
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
                                 .frame(minHeight: 36)
@@ -1022,19 +1033,16 @@ struct PointHistoryScreen: View {
                 let minFixedHeight: CGFloat = (filtersExpanded ? 740 : 640)
                     + (compareTargets.isEmpty ? 0 : 38)
                     + (latestViolation != nil ? 48 : 0)
-                let scrollable = geo.size.height < minFixedHeight || verticalSizeClass == .compact || dynamicTypeSize >= .xxLarge
-                Group {
-                    if scrollable {
-                        ScrollView {
-                            historyContent(chartMinHeight: verticalSizeClass == .compact ? 210 : (geo.size.height < 640 ? 250 : 280))
-                                .padding(.top, 8)
-                        }
-                        .softScrollEdges(.bottom)
-                    } else {
-                        historyContent(chartMinHeight: nil)
-                            .padding(.top, 8)
-                    }
+                let needsCompactChart = geo.size.height < minFixedHeight || verticalSizeClass == .compact || dynamicTypeSize >= .xxLarge
+                let chartMinH: CGFloat = verticalSizeClass == .compact ? 210 : (geo.size.height < 640 ? 250 : 280)
+                // Always keep one persistent ScrollView so expanding filters or adding compare targets
+                // never recreates HistoryChart and resets zoom/pan/scrub state.
+                ScrollView {
+                    historyContent(chartMinHeight: needsCompactChart ? chartMinH : nil)
+                        .padding(.top, 8)
+                        .frame(minHeight: needsCompactChart ? nil : max(1, geo.size.height))
                 }
+                .softScrollEdges(.bottom)
                 .onAppear {
                     if geo.size.height < 640 && filtersExpanded {
                         filtersExpanded = false
@@ -1293,14 +1301,15 @@ struct PointHistoryScreen: View {
             if !availablePresets.isEmpty {
                 Divider()
                 ForEach(availablePresets, id: \.label) { preset in
+                    let menuTitle = preset.label == "一级A" ? "默认限值 \(preset.compactRangeText)" : preset.badgeText
                     Button {
                         Haptics.selection()
                         applyLimit(preset)
                     } label: {
                         if activeLimit == preset {
-                            Label(preset.badgeText, systemImage: "checkmark")
+                            Label(menuTitle, systemImage: "checkmark")
                         } else {
-                            Text(preset.badgeText)
+                            Text(menuTitle)
                         }
                     }
                 }
@@ -1409,7 +1418,7 @@ struct PointHistoryScreen: View {
             }
             .hideScrollBackground()
             .background(C.bg)
-            .keyboardDoneToolbar()
+            .compactFormTopPadding(8)
             .dismissKeyboardOnDrag()
             .navigationTitle("自定义警戒线")
             .navigationBarTitleDisplayMode(.inline)
@@ -1426,6 +1435,10 @@ struct PointHistoryScreen: View {
                     }
                     .font(.body.weight(.semibold))
                     .disabled(!canSave)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { UIApplication.shared.endEditing() }
                 }
             }
         }
@@ -1532,6 +1545,8 @@ struct PointHistoryScreen: View {
                             .font(.caption2.weight(.semibold))
                         Text(independentAxes ? "双轴缩放" : "同轴数值")
                             .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .foregroundColor(C.barAccent)
                     .padding(.horizontal, 10)
@@ -1579,6 +1594,8 @@ struct PointHistoryScreen: View {
         } label: {
             Text("本月")
                 .font(.caption.weight(isSelected ? .semibold : .medium))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(isSelected ? Color.white : C.barAccent)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
@@ -1603,6 +1620,8 @@ struct PointHistoryScreen: View {
         } label: {
             Text(title)
                 .font(.caption.weight(isSelected ? .semibold : .medium))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(isSelected ? Color.white : C.barAccent)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
@@ -2561,40 +2580,32 @@ private struct ComparePointPickerSheet: View {
                 .padding(.horizontal, 14)
                 .padding(.bottom, 6)
 
-                List {
-                    if loading {
-                        HStack {
-                            Spacer()
-                            ProgressView("正在读取本厂测点…")
-                                .font(.footnote)
-                            Spacer()
-                        }
-                        .padding(.vertical, 24)
-                        .listRowBackground(C.bg)
-                        .listRowSeparator(.hidden)
-                    } else if let error {
-                        EmptyHint(
-                            text: error,
-                            isError: true,
-                            actionTitle: "重试",
-                            action: { Task { await loadOptions() } }
-                        )
-                        .listRowBackground(C.bg)
-                        .listRowSeparator(.hidden)
-                    } else if filteredOptions.isEmpty {
-                        let emptyChartSymbol: String = {
-                            if #available(iOS 16.0, *) { return "chart.xyaxis.line" }
-                            return "chart.line.uptrend.xyaxis"
-                        }()
-                        EmptyHint(
-                            text: query.isEmpty ? "暂无可叠加的模拟量测点" : "未找到匹配「\(query)」的测点",
-                            systemImage: query.isEmpty ? emptyChartSymbol : "magnifyingglass",
-                            actionTitle: query.isEmpty ? nil : "清除筛选",
-                            action: query.isEmpty ? nil : { query = "" }
-                        )
-                        .listRowBackground(C.bg)
-                        .listRowSeparator(.hidden)
-                    } else {
+                if loading {
+                    ProgressView("正在读取本厂测点…")
+                        .font(.footnote)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let error {
+                    EmptyHint(
+                        text: error,
+                        isError: true,
+                        actionTitle: "重试",
+                        action: { Task { await loadOptions() } }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if filteredOptions.isEmpty {
+                    let emptyChartSymbol: String = {
+                        if #available(iOS 16.0, *) { return "chart.xyaxis.line" }
+                        return "chart.line.uptrend.xyaxis"
+                    }()
+                    EmptyHint(
+                        text: query.isEmpty ? "暂无可叠加的模拟量测点" : "未找到匹配「\(query)」的测点",
+                        systemImage: query.isEmpty ? emptyChartSymbol : "magnifyingglass",
+                        actionTitle: query.isEmpty ? nil : "清除筛选",
+                        action: query.isEmpty ? nil : { query = "" }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
                         ForEach(groupedOptions, id: \.0) { groupName, items in
                             Section(groupName) {
                                 ForEach(items) { item in
@@ -2621,14 +2632,14 @@ private struct ComparePointPickerSheet: View {
                             .listRowBackground(C.surface)
                         }
                     }
+                    .listStyle(.insetGrouped)
+                    .hideScrollBackground()
+                    .background(C.bg)
+                    .compactFormTopPadding(6)
+                    .dismissKeyboardOnDrag()
                 }
-                .listStyle(.insetGrouped)
-                .hideScrollBackground()
-                .background(C.bg)
-                .dismissKeyboardOnDrag()
             }
             .background(C.bg)
-            .keyboardDoneToolbar()
             .navigationTitle("叠加对比测点")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2642,6 +2653,10 @@ private struct ComparePointPickerSheet: View {
                         onApply()
                     }
                     .font(.body.weight(.semibold))
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { UIApplication.shared.endEditing() }
                 }
             }
             .onAppear { draft = selected }
@@ -2938,6 +2953,8 @@ private struct HistorySummaryBar: View {
                         Spacer(minLength: 4)
                         Text("去设置")
                             .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundColor(C.barAccent)
                     }
                     .padding(.horizontal, 10)
@@ -3680,6 +3697,7 @@ private struct HistoryChart: View {
 
     @State private var selectedTime: Date?
     @State private var dragStartedSelectedTime: Date?
+    @State private var isScrubbingChart = false
     @State private var committedZoomScale: CGFloat = 1.0
     @State private var panFraction: Double = 0.5 // 0 = leftmost, 0.5 = center, 1 = rightmost of zoomed window
     @State private var cachedMetrics: ChartPreparedMetrics?
@@ -3940,16 +3958,19 @@ private struct HistoryChart: View {
                                 .onChanged { value in
                                     guard !isPinching else { return }
                                     // Yield vertical drags to enclosing ScrollView on compact screens (iPhone SE / Landscape).
-                                    if dragStartedSelectedTime == nil {
+                                    if !isScrubbingChart {
                                         guard abs(value.translation.width) >= abs(value.translation.height) * 0.85 else { return }
+                                        isScrubbingChart = true
                                         dragStartedSelectedTime = selectedTime
                                     }
                                     selectTime(at: value.location, in: proxy.size, metrics: metrics)
                                 }
                                 .onEnded { value in
+                                    let wasScrubbing = isScrubbingChart
                                     let prev = dragStartedSelectedTime
+                                    isScrubbingChart = false
                                     dragStartedSelectedTime = nil
-                                    guard !isPinching, let prev else { return }
+                                    guard wasScrubbing, !isPinching, let prev else { return }
                                     let travel = hypot(value.translation.width, value.translation.height)
                                     if travel < 10, let curr = selectedTime, curr == prev {
                                         selectedTime = nil
@@ -4001,6 +4022,8 @@ private struct HistoryChart: View {
                         }
                     }
                     .font(.caption2.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 4)
                     .frame(height: 28)
 

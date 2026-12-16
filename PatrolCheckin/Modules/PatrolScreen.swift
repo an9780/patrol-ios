@@ -798,8 +798,9 @@ struct PatrolScreen: View {
                                        }
                                    } label: {
                                        HeaderGlassPill(subtlePillOnLegacy: true) {
+                                           let shortUnit = app.unitName.count > 6 ? String(app.unitName.prefix(6)) + "…" : app.unitName
                                            HStack(spacing: 2) {
-                                               Text(app.unitName)
+                                               Text(shortUnit)
                                                    .font(.caption.weight(.medium))
                                                    .lineLimit(1)
                                                Image(systemName: "chevron.down")
@@ -809,7 +810,8 @@ struct PatrolScreen: View {
                                            .padding(.horizontal, 9)
                                            .padding(.vertical, 6)
                                        }
-                                       .frame(maxWidth: 124, minHeight: 44)
+                                       .frame(maxWidth: 112, minHeight: 44)
+                                       .clipped()
                                    }
                                }
                                if store.loading {
@@ -868,6 +870,8 @@ struct PatrolScreen: View {
                                 Task { await loadForCurrentKey("\(app.unit)|\(app.date)", forceRefresh: true) }
                             }
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .buttonStyle(.bordered)
                         }
                         .listRowSeparator(.hidden)

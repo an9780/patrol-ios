@@ -116,6 +116,7 @@ struct ChangePasswordScreen: View {
             .disabled(busy)
             .hideScrollBackground()
             .background(C.bg)
+            .compactFormTopPadding(8)
             .softScrollEdges(.vertical)
             .dismissKeyboardOnDrag()
             .onChange(of: oldPwd) { _ in if message != nil && !ok { message = nil } }
@@ -381,6 +382,7 @@ struct AboutScreen: View {
                                             .font(.footnote.weight(.semibold))
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)
+                                            .minimumScaleFactor(0.82)
                                         Text(item.detail)
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
@@ -792,6 +794,7 @@ struct KnowledgeTreeScreen: View {
                     .listStyle(.insetGrouped)
                     .hideScrollBackground()
                     .background(C.bg)
+                    .compactFormTopPadding(8)
                     .softScrollEdges(.vertical)
                     .refreshable {
                         let task = Task { await load(quiet: true) }
@@ -931,7 +934,7 @@ struct KnowledgeDocScreen: View {
         guard (showingOfflineCache || favoritesOnly), !q.isEmpty else { return base }
         return base.filter {
             $0.title.localizedCaseInsensitiveContains(q)
-                || $0.subtitle.localizedCaseInsensitiveContains(q)
+                || RichHTMLFormatter.plainPreview($0.subtitle, maxLength: 320).localizedCaseInsensitiveContains(q)
                 || $0.categoryName.localizedCaseInsensitiveContains(q)
         }
     }
@@ -992,6 +995,8 @@ struct KnowledgeDocScreen: View {
                 } label: {
                     Text("全部文档")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(!favoritesOnly ? .white : C.text)
                         .padding(.horizontal, 12)
                         .frame(minHeight: 34)
@@ -1012,6 +1017,8 @@ struct KnowledgeDocScreen: View {
                             .font(.caption2.weight(.semibold))
                         Text(favoriteIDs.isEmpty ? "离线收藏" : "离线收藏(\(favoriteIDs.count))")
                             .font(.caption.weight(.semibold).monospacedDigit())
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .foregroundStyle(favoritesOnly ? .white : C.partialText)
                     .padding(.horizontal, 12)
@@ -1121,8 +1128,9 @@ struct KnowledgeDocScreen: View {
                                                     StatusPill(text: statusLabel, color: C.sub)
                                                 }
                                             }
-                                            if !r.subtitle.isEmpty {
-                                                Text(r.subtitle)
+                                            let previewText = RichHTMLFormatter.plainPreview(r.subtitle, maxLength: 180)
+                                            if !previewText.isEmpty {
+                                                Text(previewText)
                                                     .font(.system(size: 13)).foregroundColor(C.sub)
                                                     .lineLimit(2)
                                                     .multilineTextAlignment(.leading)
@@ -1135,6 +1143,7 @@ struct KnowledgeDocScreen: View {
                                                             .font(.caption2)
                                                             .foregroundStyle(C.barAccent)
                                                             .lineLimit(1)
+                                                            .minimumScaleFactor(0.84)
                                                     }
                                                     if !r.updatedAt.isEmpty {
                                                         Text(r.updatedAt)

@@ -167,7 +167,9 @@ final class FaultStore: ObservableObject {
             let result = Net.dict(root["result"])
             let total = max(Net.int(root, "total"), Net.int(result, "total"))
             let more = total > 0 ? pageSize < total : parsed.rawCount == pageSize
-            return (parsed.rows, more)
+            var seen = Set<String>()
+            let uniqueRows = parsed.rows.filter { seen.insert($0.id).inserted }
+            return (uniqueRows, more)
         }.value
         guard requestNumber == expectedRequest, self.filter == filter, rows.isEmpty, let decoded = decodedResult else {
             return false
@@ -369,6 +371,7 @@ struct FaultScreen: View {
     @State private var lastFaultRevision = -1
     @State private var lastObservedUnit = ""
     @State private var tabLoadTask: Task<Void, Never>?
+    @State private var showDispatchComposeSheet = false
 
     private func openFaultReport() {
         Haptics.selection()
@@ -381,7 +384,7 @@ struct FaultScreen: View {
 
     @ViewBuilder
     private var headerComposeAction: some View {
-        if tab == .dispatch {
+        if !AppDesignSystem.usesLegacyIOS15Fallbacks, tab == .dispatch {
             Menu {
                 Button {
                     openFaultReport()
@@ -408,15 +411,22 @@ struct FaultScreen: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
+            .fixedSize()
             .accessibilityLabel("新增或上报")
         } else {
+            // iOS 15 统一使用常驻圆形按钮 + confirmationDialog，彻底杜绝切换 Menu 时按钮向上飘进状态栏的 iOS 15 SwiftUI Bug
             HeaderGlassCircleButton(
                 systemName: "square.and.pencil",
-                accessibilityLabel: "上报异常",
+                accessibilityLabel: tab == .dispatch ? "新增或上报" : "上报异常",
                 fontSize: 15.5,
                 hitWidth: 44
             ) {
-                openFaultReport()
+                if tab == .dispatch {
+                    Haptics.selection()
+                    showDispatchComposeSheet = true
+                } else {
+                    openFaultReport()
+                }
             }
         }
     }
@@ -482,6 +492,8 @@ struct FaultScreen: View {
                                 HeaderGlassPill {
                                     Text("历史")
                                         .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundColor(.white)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
@@ -509,89 +521,116 @@ struct FaultScreen: View {
                 }
             }
 
-            // ── 搜索行 ──
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                TextField("搜索\(tab.rawValue)", text: $search)
-                    .font(.system(size: 15))
-                    .submitLabel(.search)
-                    .onSubmit {
-                        appliedSearch = search.trimmingCharacters(in: .whitespacesAndNewlines)
-                        tabLoadTask?.cancel()
-                        tabLoadTask = Task { await reload(force: true) }
-                    }
-                    .onChange(of: search) { newValue in
-                        if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !appliedSearch.isEmpty {
+            // ── 顶部固定操作区（zIndex 10 + 实色底衬，杜绝 iOS 15 下方列表回弹时覆盖分段栏）──
+            VStack(spacing: 0) {
+                // ── 搜索行 ──
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    TextField("搜索\(tab.rawValue)", text: $search)
+                        .font(.system(size: 15))
+                        .submitLabel(.search)
+                        .onSubmit {
+                            appliedSearch = search.trimmingCharacters(in: .whitespacesAndNewlines)
+                            tabLoadTask?.cancel()
+                            tabLoadTask = Task { await reload(force: true) }
+                        }
+                        .onChange(of: search) { newValue in
+                            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !appliedSearch.isEmpty {
+                                appliedSearch = ""
+                                if tab != .dispatch {
+                                    tabLoadTask?.cancel()
+                                    tabLoadTask = Task { await reload(force: true) }
+                                }
+                            }
+                        }
+                    if !search.isEmpty {
+                        Button {
+                            search = ""
                             appliedSearch = ""
                             if tab != .dispatch {
                                 tabLoadTask?.cancel()
                                 tabLoadTask = Task { await reload(force: true) }
                             }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索")
                     }
-                if !search.isEmpty {
-                    Button {
-                        search = ""
-                        appliedSearch = ""
-                        if tab != .dispatch {
-                            tabLoadTask?.cancel()
-                            tabLoadTask = Task { await reload(force: true) }
-                        }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清除搜索")
                 }
-            }
-            .padding(.leading, 12)
-            .padding(.trailing, search.isEmpty ? 12 : 0)
-            .frame(minHeight: 44)
-            .adaptiveSearchField()
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
-            .padding(.bottom, 4)
+                .padding(.leading, 12)
+                .padding(.trailing, search.isEmpty ? 12 : 0)
+                .frame(minHeight: 44)
+                .adaptiveSearchField()
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
 
-            // ── 5 个页签：原生系统 UISegmentedControl（iOS 26/27 真正 120Hz 可拖动液态玻璃放大镜，无裁切）──
-            Picker("工单分类", selection: $tab) {
-                ForEach(FaultTab.allCases) { item in
-                    Text(item.shortTitle).tag(item)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
-            .onChange(of: tab) { newTab in
-                Haptics.selection()
-                tabLoadTask?.cancel()
-                ownershipFilter = .all
-                if newTab == .dispatch {
-                    visitedDispatch = true
-                } else {
-                    store.prepareTabSwitch(tab: newTab, unit: app.unit, search: appliedSearch)
-                    // 45 秒内的热缓存切换秒出，同步更新 lastLoadedKey 防止切回底部 Tab 时误触发全量重拉
-                    if !store.isCacheFresh(tab: newTab, unit: app.unit, search: appliedSearch, maxAge: 45) {
-                        tabLoadTask = Task { await reload(force: false) }
+                // ── 5 个页签：iOS 16–27 原生系统 UISegmentedControl；iOS 15 固定高度经典苹果分段栏（根治 iOS 15 UISegmentedControl 塌陷/半截裁切）──
+                let tabBinding = Binding<FaultTab>(
+                    get: { tab },
+                    set: { nextTab in selectFaultTab(nextTab) }
+                )
+                Group {
+                    if !AppDesignSystem.usesLegacyIOS15Fallbacks {
+                        Picker("工单分类", selection: tabBinding) {
+                            ForEach(FaultTab.allCases) { item in
+                                Text(item.shortTitle).tag(item)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(minHeight: 32)
+                        .fixedSize(horizontal: false, vertical: true)
                     } else {
-                        let effectiveUnit = newTab == .abnormity ? app.unit : ""
-                        let globalKey = "\(app.foregroundRefresh)|\(app.faultListRevision)"
-                        lastLoadedKey = "\(effectiveUnit)|\(globalKey)"
+                        HStack(spacing: 2) {
+                            ForEach(FaultTab.allCases) { item in
+                                let selected = (tab == item)
+                                Button {
+                                    selectFaultTab(item)
+                                } label: {
+                                    Text(item.shortTitle)
+                                        .font(.system(size: 13.5, weight: selected ? .semibold : .medium))
+                                        .foregroundStyle(selected ? C.text : C.sub)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, minHeight: 30)
+                                        .background {
+                                            if selected {
+                                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                    .fill(colorScheme == .dark ? Color(hex: 0x3A3A3C) : C.surface)
+                                                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.10), radius: 2, x: 0, y: 1)
+                                            }
+                                        }
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(selected ? [.isSelected] : [])
+                            }
+                        }
+                        .padding(2)
+                        .frame(height: 34)
+                        .background(Color(UIColor.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .animation(.easeInOut(duration: 0.16), value: tab)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-            }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
 
-            if tab != .abnormity && tab != .dispatch && !store.rows.isEmpty {
-                ownershipFilterBar
+                if tab != .abnormity && tab != .dispatch && !store.rows.isEmpty {
+                    ownershipFilterBar
+                }
             }
+            .background(C.bg)
+            .zIndex(10)
 
-            // ── 列表区：保留调度单实例避免切换重建卡顿 ──
+            // ── 列表区：严格裁剪防向上溢出 + 保留调度单实例避免切换重建卡顿 ──
             ZStack {
                 faultList
                     .opacity(tab == .dispatch ? 0 : 1)
@@ -612,11 +651,34 @@ struct FaultScreen: View {
                         .zIndex(tab == .dispatch ? 1 : 0)
                 }
             }
+            .clipped()
+            .zIndex(0)
             .transaction { $0.animation = nil }
         }
         .background(C.bg, ignoresSafeAreaEdges: .bottom)
         .hideSystemNavBar()
         .dismissKeyboardOnDrag()
+        .confirmationDialog("新增工单", isPresented: $showDispatchComposeSheet, titleVisibility: .visible) {
+            Button("异常上报") {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    openFaultReport()
+                }
+            }
+            Button("新增调度单") {
+                Haptics.selection()
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    app.pushRootView {
+                        ScheduleCreateScreen(onCreated: {
+                            dispatchRefreshTrigger += 1
+                        })
+                        .environmentObject(app)
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
         .onDisappear { tabLoadTask?.cancel() }
         .task(id: [app.unit, String(app.foregroundRefresh), String(app.faultListRevision), String(isTabActive)]) {
             guard isTabActive else { return }
@@ -655,6 +717,28 @@ struct FaultScreen: View {
             await reload(force: fgChanged || revChanged)
             if !Task.isCancelled && store.error == nil {
                 lastLoadedKey = key
+            }
+        }
+    }
+
+    private func selectFaultTab(_ newTab: FaultTab) {
+        guard tab != newTab else { return }
+        Haptics.selection()
+        tabLoadTask?.cancel()
+        ownershipFilter = .all
+        if newTab == .dispatch {
+            visitedDispatch = true
+            tab = newTab
+        } else {
+            // 同步更新缓存/骨架状态与 tab，彻底避免切页首帧拿旧 rows 渲染新页签引发 iOS 15 布局跳动与崩溃
+            store.prepareTabSwitch(tab: newTab, unit: app.unit, search: appliedSearch)
+            tab = newTab
+            if !store.isCacheFresh(tab: newTab, unit: app.unit, search: appliedSearch, maxAge: 45) {
+                tabLoadTask = Task { await reload(force: false) }
+            } else {
+                let effectiveUnit = newTab == .abnormity ? app.unit : ""
+                let globalKey = "\(app.foregroundRefresh)|\(app.faultListRevision)"
+                lastLoadedKey = "\(effectiveUnit)|\(globalKey)"
             }
         }
     }
@@ -707,13 +791,18 @@ struct FaultScreen: View {
             HStack(spacing: 4) {
                 Text(option.rawValue)
                     .font(.caption.weight(selected ? .semibold : .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Text("\(count)")
                     .font(.caption2.weight(.bold).monospacedDigit())
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(selected ? Color.white : tint)
                     .padding(.horizontal, 5.5)
                     .padding(.vertical, 1)
                     .background(selected ? Color.white.opacity(0.24) : tint.opacity(0.14), in: Capsule())
             }
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(selected ? Color.white : C.text)
             .padding(.horizontal, 11)
             .frame(minHeight: 34)
@@ -761,6 +850,8 @@ struct FaultScreen: View {
                                 }
                                 Text(store.loadingMore ? "正在加载下一页…" : "加载下一页继续查找")
                                     .font(.footnote.weight(.medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             .foregroundColor(C.barAccent)
                             .padding(.horizontal, 16)
@@ -786,6 +877,8 @@ struct FaultScreen: View {
                                 Task { await reload(force: true) }
                             }
                             .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundColor(C.barAccent)
                             .frame(minWidth: 44, minHeight: 44)
                         }
@@ -794,9 +887,10 @@ struct FaultScreen: View {
                         .background(C.dangerRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     ForEach(items) { row in
+                        let capturedTab = tab
                         Button {
                             app.pushRootView {
-                                destination(for: row)
+                                destination(for: row, activeTab: capturedTab)
                             }
                         } label: {
                             faultRow(row)
@@ -821,6 +915,7 @@ struct FaultScreen: View {
                 .padding(.bottom, 16)
             }
         }
+        .id(tab)
         .background(C.bg)
     }
 
@@ -925,6 +1020,7 @@ struct FaultScreen: View {
                             .font(.caption)
                             .foregroundStyle(C.sub)
                             .lineLimit(1)
+                            .layoutPriority(1)
                     }
                     Spacer(minLength: 4)
                     if !orderNo.isEmpty {
@@ -933,7 +1029,7 @@ struct FaultScreen: View {
                             .foregroundStyle(C.sub)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                            .layoutPriority(1)
+                            .frame(maxWidth: 132, alignment: .trailing)
                     }
                 }
             }
@@ -963,12 +1059,14 @@ struct FaultScreen: View {
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(C.sub)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                     if !waitText.isEmpty {
                         Text("已等 \(waitText)")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(C.sub)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                     if attachmentCount > 0 {
                         Label("\(attachmentCount)", systemImage: "paperclip")
@@ -1001,8 +1099,8 @@ struct FaultScreen: View {
     }
 
     @ViewBuilder
-    private func destination(for r: GenericRow) -> some View {
-        switch tab {
+    private func destination(for r: GenericRow, activeTab: FaultTab) -> some View {
+        switch activeTab {
         case .abnormity:
             FaultDetailScreen(report: r) {
                 store.removeRow(id: r.id)
@@ -1011,7 +1109,7 @@ struct FaultScreen: View {
         case .dispose, .repairTask, .maintainTask:
             FaultAuditScreen(
                 order: r,
-                title: tab.rawValue,
+                title: activeTab.rawValue,
                 onChanged: {
                     store.removeRow(id: r.id)
                     // FaultAuditScreen 已触发 app.faultListRevision += 1，不再二次并发 reload 造成双发

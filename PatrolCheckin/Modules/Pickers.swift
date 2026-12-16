@@ -104,10 +104,15 @@ struct UserPickerScreen: View {
                                 Text(error)
                                     .font(.footnote)
                                     .foregroundColor(C.dangerRed)
-                                Spacer()
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 4)
                                 Button("重试") { Task { await load() } }
                                     .font(.footnote.weight(.medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundColor(C.barAccent)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                                     .buttonStyle(.borderless)
                             }
                             .padding(.horizontal, 12)
@@ -175,10 +180,13 @@ struct UserPickerScreen: View {
             .background(C.bg)
             .navigationTitle("选择人员")
             .navigationBarTitleDisplayMode(.inline)
-            .keyboardDoneToolbar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { UIApplication.shared.endEditing() }
                 }
             }
             .task { await load() }

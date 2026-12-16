@@ -30,6 +30,7 @@ struct TreeRow: View {
 
 /// 历史工单卡片（连续圆角白卡 + 柔和投影 + 语义状态徽章）
 struct HistoryTaskRow: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let id: String
     let status: String
     let fields: [(String, String)]
@@ -66,16 +67,33 @@ struct HistoryTaskRow: View {
             Divider()
 
             ForEach(Array(fields.enumerated()), id: \.offset) { _, f in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(f.0)
-                        .font(.caption)
-                        .foregroundStyle(C.sub)
-                        .frame(minWidth: 64, alignment: .leading)
-                    Text(f.1)
-                        .font(.subheadline)
-                        .foregroundStyle(C.bodyText)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(f.0)
+                            .font(.caption)
+                            .foregroundStyle(C.sub)
+                        Text(f.1)
+                            .font(.subheadline)
+                            .foregroundStyle(C.bodyText)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(f.0)
+                            .font(.caption)
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                            .frame(minWidth: 64, alignment: .leading)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text(f.1)
+                            .font(.subheadline)
+                            .foregroundStyle(C.bodyText)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             }
         }

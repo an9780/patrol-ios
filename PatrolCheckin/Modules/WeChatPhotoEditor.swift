@@ -470,7 +470,9 @@ struct UploadPhotoDraft: Identifiable {
 }
 
 extension UIImage {
-    /// 显式锁定 8-bit sRGB 工作/输出色彩空间并禁止缓存中间大纹理，避免 iOS 15 3GB 设备 OOM
+    /// 显式锁定 8-bit sRGB 工作/输出色彩空间并禁止缓存中间大纹理，避免 iOS 15 3GB 设备 OOM；
+    /// 配合 `filterCILock` 串行化后台多任务 `createCGImage`/`clearCaches`，根治并发释放 Metal 中间缓冲的 EXC_BAD_ACCESS。
+    private static let filterCILock = NSLock()
     private static let sharedFilterCIContext: CIContext = {
         let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         return CIContext(options: [
@@ -480,6 +482,15 @@ extension UIImage {
             .outputColorSpace: srgb
         ])
     }()
+
+    nonisolated private static func renderCIImageLocked(_ image: CIImage, extent: CGRect) -> CGImage? {
+        filterCILock.lock()
+        defer {
+            sharedFilterCIContext.clearCaches()
+            filterCILock.unlock()
+        }
+        return sharedFilterCIContext.createCGImage(image, from: extent)
+    }
 
     /// 统一修正 iPhone 相机 EXIF 方向与 @2x/@3x scale，并按真实像素长边限制到 maxSide
     nonisolated func normalizedUpForEditing(maxSide: CGFloat) -> UIImage {
@@ -503,13 +514,14 @@ extension UIImage {
                 }
             }()
             if ratio < 0.999,
-               let fastThumb = preparingThumbnail(of: targetSize),
+               let fastThumb = preparingThumbnail(of: CGSize(width: maxSide, height: maxSide)),
                let cg = fastThumb.cgImage {
-                if imageOrientation == .up {
+                let thumbOrient = fastThumb.imageOrientation
+                if thumbOrient == .up {
                     return UIImage(cgImage: cg, scale: 1, orientation: .up)
                 }
                 // Rotate only the already-downsampled <=2048px thumbnail instead of decoding a 48MP sensor bitmap.
-                let oriented = UIImage(cgImage: cg, scale: 1, orientation: imageOrientation)
+                let oriented = UIImage(cgImage: cg, scale: 1, orientation: thumbOrient)
                 let rotSize = oriented.size
                 let format = UIGraphicsImageRendererFormat()
                 format.scale = 1
@@ -575,14 +587,13 @@ extension UIImage {
         autoreleasepool {
             let base = normalizedUpForEditing(maxSide: 1400)
             guard let cg = base.cgImage else { return base }
-            defer { Self.sharedFilterCIContext.clearCaches() }
             let ciInput = CIImage(cgImage: cg)
             let filter = CIFilter.pixellate()
             filter.inputImage = ciInput.clampedToExtent()
             filter.scale = max(14, Float(min(cg.width, cg.height)) / 30.0)
             filter.center = CGPoint(x: CGFloat(cg.width) / 2, y: CGFloat(cg.height) / 2)
             guard let output = filter.outputImage?.cropped(to: ciInput.extent),
-                  let outCG = Self.sharedFilterCIContext.createCGImage(output, from: ciInput.extent) else {
+                  let outCG = Self.renderCIImageLocked(output, extent: ciInput.extent) else {
                 return base
             }
             return UIImage(cgImage: outCG, scale: 1, orientation: .up)
@@ -594,14 +605,13 @@ extension UIImage {
         autoreleasepool {
             let base = normalizedUpForEditing(maxSide: 1400)
             guard let cg = base.cgImage else { return base }
-            defer { Self.sharedFilterCIContext.clearCaches() }
             let ciInput = CIImage(cgImage: cg)
             let clamped = ciInput.clampedToExtent()
             let filter = CIFilter.gaussianBlur()
             filter.inputImage = clamped
             filter.radius = max(12, Float(min(cg.width, cg.height)) / 42.0)
             guard let output = filter.outputImage?.cropped(to: ciInput.extent),
-                  let outCG = Self.sharedFilterCIContext.createCGImage(output, from: ciInput.extent) else {
+                  let outCG = Self.renderCIImageLocked(output, extent: ciInput.extent) else {
                 return base
             }
             return UIImage(cgImage: outCG, scale: 1, orientation: .up)
@@ -614,7 +624,6 @@ extension UIImage {
         return autoreleasepool {
             let base = normalizedUpForEditing(maxSide: 2048)
             guard let cg = base.cgImage else { return base }
-            defer { Self.sharedFilterCIContext.clearCaches() }
             let input = CIImage(cgImage: cg)
             var current = input
 
@@ -653,7 +662,7 @@ extension UIImage {
             }
 
             let cropped = current.cropped(to: input.extent)
-            guard let outCG = Self.sharedFilterCIContext.createCGImage(cropped, from: input.extent) else {
+            guard let outCG = Self.renderCIImageLocked(cropped, extent: input.extent) else {
                 return base
             }
             return UIImage(cgImage: outCG, scale: 1, orientation: .up)
@@ -3450,6 +3459,8 @@ struct WeChatPhotoEditorView: View {
 
                 Text("\(Int(round(item.scale * 100)))%")
                     .font(.caption2.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                     .foregroundColor(.white.opacity(0.88))
                     .frame(width: 38, alignment: .trailing)
             }
@@ -3461,12 +3472,15 @@ struct WeChatPhotoEditorView: View {
                 } label: {
                     Label("改字", systemImage: "pencil")
                         .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundColor(.white)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
                         .background(Color.white.opacity(0.16), in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .layoutPriority(1)
 
                 Button {
                     Haptics.selection()
@@ -3477,12 +3491,15 @@ struct WeChatPhotoEditorView: View {
                 } label: {
                     Text(item.style.label)
                         .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundColor(.white)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
                         .background(C.bar, in: Capsule())
                 }
                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
+                .layoutPriority(1)
 
                 if abs(item.rotationDegrees) > 1 {
                     Button {
@@ -3494,12 +3511,15 @@ struct WeChatPhotoEditorView: View {
                     } label: {
                         Text("摆正")
                             .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundColor(.white)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
                             .background(Color.white.opacity(0.16), in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .layoutPriority(1)
                 }
 
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -3560,6 +3580,8 @@ struct WeChatPhotoEditorView: View {
         return HStack(spacing: 8) {
             Text("大小")
                 .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundColor(.white.opacity(0.85))
             Slider(
                 value: scaleBinding,
@@ -3577,6 +3599,8 @@ struct WeChatPhotoEditorView: View {
 
             Text("\(Int(round(item.scale * 100)))%")
                 .font(.caption2.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
                 .foregroundColor(.white.opacity(0.88))
                 .frame(width: 36, alignment: .trailing)
 
@@ -3590,12 +3614,15 @@ struct WeChatPhotoEditorView: View {
                 } label: {
                     Text("摆正")
                         .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundColor(.white)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(Color.white.opacity(0.16), in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .layoutPriority(1)
             }
 
             Button {
@@ -3603,12 +3630,15 @@ struct WeChatPhotoEditorView: View {
             } label: {
                 Text("复制")
                     .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundColor(.white)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(Color.white.opacity(0.16), in: Capsule())
             }
             .buttonStyle(.plain)
+            .layoutPriority(1)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -3760,6 +3790,8 @@ struct WeChatPhotoEditorView: View {
                             .font(.system(size: 12, weight: .semibold))
                         Text(mode.label)
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.80)
                     }
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
@@ -3845,7 +3877,7 @@ struct WeChatPhotoEditorView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
             }
-            .frame(maxWidth: 340)
+            .fixedSize(horizontal: true, vertical: false)
             .liquidGlassMedia(
                 in: Capsule(),
                 tint: Color.black.opacity(0.36),
@@ -3867,16 +3899,21 @@ struct WeChatPhotoEditorView: View {
                     } label: {
                         Text(title)
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundColor(.white)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 5)
                             .background(stickerTab == idx ? C.bar : Color.white.opacity(0.14), in: Capsule())
                     }
                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
+                    .layoutPriority(1)
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 Text("添加后可拖缩放")
                     .font(.caption2)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                     .foregroundColor(.white.opacity(0.62))
             }
 
@@ -4084,6 +4121,8 @@ struct WeChatPhotoEditorView: View {
                     .frame(width: 12, height: 12)
                 Text(["细", "中", "粗"][brushSizeLevel])
                     .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundColor(.white)
             }
             .padding(.horizontal, 9)
@@ -4091,6 +4130,7 @@ struct WeChatPhotoEditorView: View {
             .background(Color.white.opacity(0.16), in: Capsule())
         }
         .buttonStyle(.plain)
+        .layoutPriority(1)
     }
 
     private func toolIconButton(tool: Tool, icon: String, label: String, highlighted: Bool = false, action: @escaping () -> Void) -> some View {
@@ -4410,7 +4450,7 @@ struct WeChatPhotoEditorView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .frame(maxWidth: 340)
+            .fixedSize(horizontal: true, vertical: false)
             .liquidGlassMedia(
                 in: Capsule(),
                 tint: Color.black.opacity(0.36),
@@ -4749,6 +4789,8 @@ struct WeChatPhotoEditorView: View {
                         .foregroundColor(.white)
                     Text("\(Int(round(draftTextScale * 100)))%")
                         .font(.caption2.weight(.semibold).monospacedDigit())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                         .foregroundColor(.white.opacity(0.85))
                         .frame(width: 38, alignment: .trailing)
                 }
@@ -4815,6 +4857,8 @@ struct WeChatPhotoEditorView: View {
                                 .font(.system(size: 16, weight: .semibold))
                             Text(draftTextStyle.label)
                                 .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .foregroundColor(.white)
                         .padding(.horizontal, 10)
@@ -4822,6 +4866,7 @@ struct WeChatPhotoEditorView: View {
                         .background(C.bar.opacity(0.85), in: Capsule())
                     }
                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
+                    .layoutPriority(1)
                     .accessibilityLabel("切换文字样式，当前\(draftTextStyle.label)")
 
                     ScrollView(.horizontal, showsIndicators: false) {

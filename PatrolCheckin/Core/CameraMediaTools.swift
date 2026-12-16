@@ -1070,7 +1070,7 @@ final class CameraMP4Recorder: @unchecked Sendable {
     private func encodeFrame(image: UIImage, capturedAt: CFTimeInterval) {
         lock.lock()
         guard active, !isStopping,
-              let writer, writer.status == .writing,
+              let writer,
               let input, let adaptor else {
             lock.unlock()
             return
@@ -1284,7 +1284,8 @@ final class CameraMP4Recorder: @unchecked Sendable {
                 return
             }
 
-            // Re-verify immediately before markAsFinished to avoid NSInternalInconsistencyException if encoder failed asynchronously
+            // Re-verify immediately before and after markAsFinished to avoid NSInternalInconsistencyException
+            // if the hardware H.264 encoder failed asynchronously (e.g. background transition on iOS 15–17).
             guard writer.status == .writing else {
                 let err = writer.error ?? APIError.message("录制已被系统中断")
                 try? FileManager.default.removeItem(at: url)
@@ -1295,8 +1296,14 @@ final class CameraMP4Recorder: @unchecked Sendable {
                 return
             }
             input.markAsFinished()
-            if finalPTS.isValid && finalPTS.isNumeric && finalPTS.seconds.isFinite && finalPTS.seconds > 0 {
-                writer.endSession(atSourceTime: finalPTS)
+            guard writer.status == .writing else {
+                let err = writer.error ?? APIError.message("录制已被系统中断")
+                try? FileManager.default.removeItem(at: url)
+                Task { @MainActor in
+                    completion(.failure(err))
+                    endBgTask()
+                }
+                return
             }
             writer.finishWriting {
                 if writer.status == .completed {
@@ -1405,6 +1412,22 @@ struct CameraClipPlayerSheet: UIViewControllerRepresentable {
         let audioToken = UUID()
         var muteObservation: NSKeyValueObservation?
         var isDismantled = false
+
+        /// Registered from a `nonisolated` method so Swift 6.2 never injects a `@MainActor` thunk
+        /// onto the KVO closure (which would SIGTRAP when AVPlayer mutates `isMuted` off-main on iOS 15–17).
+        nonisolated static func observeMute(
+            on player: AVPlayer,
+            token: UUID,
+            coordinator: Coordinator
+        ) -> NSKeyValueObservation {
+            player.observe(\.isMuted, options: [.new]) { [weak coordinator] observed, _ in
+                let wantsAudio = !observed.isMuted
+                Task { @MainActor in
+                    guard let coordinator, !coordinator.isDismantled else { return }
+                    CameraAudioSessionCoordinator.shared.register(token: token, wantsAudio: wantsAudio)
+                }
+            }
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -1418,13 +1441,7 @@ struct CameraClipPlayerSheet: UIViewControllerRepresentable {
         coordinator.isDismantled = false
         let token = coordinator.audioToken
         CameraAudioSessionCoordinator.shared.register(token: token, wantsAudio: false)
-        coordinator.muteObservation = player.observe(\.isMuted, options: [.new]) { [weak coordinator] observed, _ in
-            let wantsAudio = !observed.isMuted
-            Task { @MainActor in
-                guard let coordinator, !coordinator.isDismantled else { return }
-                CameraAudioSessionCoordinator.shared.register(token: token, wantsAudio: wantsAudio)
-            }
-        }
+        coordinator.muteObservation = Coordinator.observeMute(on: player, token: token, coordinator: coordinator)
         vc.player = player
         vc.showsPlaybackControls = true
         vc.allowsPictureInPicturePlayback = false
@@ -1732,6 +1749,8 @@ struct CameraMotionEventsPanel: View {
                         Text("本机哨兵动检报警")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(C.text)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                         if guardEnabled {
                             StatusPill(text: "值守中", color: C.okGreen)
                         }
@@ -1786,6 +1805,7 @@ struct CameraMotionEventsPanel: View {
                                 Text(alertSoundEnabled ? "报警鸣音已开" : "报警鸣音已关")
                                     .font(.caption.weight(.semibold))
                                     .lineLimit(1)
+                                    .minimumScaleFactor(0.84)
                             }
                             .foregroundStyle(alertSoundEnabled ? .white : C.sub)
                             .frame(maxWidth: .infinity, minHeight: 38)
@@ -1806,6 +1826,7 @@ struct CameraMotionEventsPanel: View {
                                 Text(autoRecordClip ? "自动录10s已开" : "自动录10s已关")
                                     .font(.caption.weight(.semibold))
                                     .lineLimit(1)
+                                    .minimumScaleFactor(0.84)
                             }
                             .foregroundStyle(autoRecordClip ? .white : C.sub)
                             .frame(maxWidth: .infinity, minHeight: 38)
@@ -2257,10 +2278,17 @@ struct CameraMotionEventDetailSheet: View {
     }
 
     private func detailRow(_ label: String, _ value: String) -> some View {
-        HStack {
-            Text(label).font(.subheadline).foregroundStyle(C.sub)
-            Spacer()
-            Text(value).font(.subheadline.weight(.medium).monospacedDigit()).foregroundStyle(C.text)
+        HStack(alignment: .top, spacing: 8) {
+            Text(label)
+                .font(.subheadline)
+                .foregroundStyle(C.sub)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            Spacer(minLength: 6)
+            Text(value)
+                .font(.subheadline.weight(.medium).monospacedDigit())
+                .foregroundStyle(C.text)
+                .multilineTextAlignment(.trailing)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)

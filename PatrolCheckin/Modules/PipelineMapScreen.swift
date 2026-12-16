@@ -495,6 +495,7 @@ struct PipelineMapScreen: View {
                             completed: completedFeatureIDs,
                             selectedFeatureID: selectedFeature?.id,
                             mapStyle: mapStyle,
+                            colorScheme: colorScheme,
                             scaleTopInset: locationOnly ? 10 : (legendHeight + 18),
                             bottomMargin: estimatedBottomInset,
                             showsUserLocation: scenePhase == .active && isScreenVisible,
@@ -1109,6 +1110,8 @@ struct PipelineMapScreen: View {
                             Text(pair.label + ":")
                                 .font(.caption2)
                                 .foregroundColor(panelSubText)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             Text(pair.value)
                                 .font(.caption2.weight(.medium))
                                 .foregroundColor(panelBodyText)
@@ -1302,7 +1305,9 @@ struct PipelineMapScreen: View {
                     Text("已自动纠偏至中国地图底图")
                         .font(.caption2)
                         .foregroundColor(panelSubText)
-                    Spacer()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.84)
+                    Spacer(minLength: 4)
                     Menu {
                         ForEach(PlantCoordinateDatum.allCases) { datum in
                             Button {
@@ -1320,6 +1325,8 @@ struct PipelineMapScreen: View {
                             Image(systemName: "scope").font(.caption2)
                             Text("坐标制式: \(plantDatum.shortTitle)")
                                 .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
                         }
                         .foregroundColor(panelAccentText)
@@ -1364,8 +1371,13 @@ struct PipelineMapScreen: View {
             .contentShape(Rectangle())
             .onTapGesture {
                 Haptics.selection()
-                if reduceMotion { panelExpanded.toggle() }
-                else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { panelExpanded.toggle() } }
+                let nextExpanded = !panelExpanded
+                let apply = {
+                    panelExpanded = nextExpanded
+                    if nextExpanded { selectedFeature = nil }
+                }
+                if reduceMotion { apply() }
+                else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86), apply) }
             }
             .gesture(
                 DragGesture(minimumDistance: 12)
@@ -1377,8 +1389,12 @@ struct PipelineMapScreen: View {
                             else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { panelExpanded = false } }
                         } else if value.translation.height < -20 && !panelExpanded {
                             Haptics.selection()
-                            if reduceMotion { panelExpanded = true }
-                            else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { panelExpanded = true } }
+                            let apply = {
+                                panelExpanded = true
+                                selectedFeature = nil
+                            }
+                            if reduceMotion { apply() }
+                            else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86), apply) }
                         }
                     }
             )
@@ -1462,6 +1478,8 @@ struct PipelineMapScreen: View {
                         Text(pendingCount == 0 ? "全部 \(records.count) 点已巡检" : "已巡检 \(doneCount)/\(records.count) · 待检 \(pendingCount)")
                             .font(.caption2.monospacedDigit())
                             .foregroundColor(pendingCount == 0 ? panelGreenText : panelSubText)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.84)
                     }
                 }
                 Spacer(minLength: 4)
@@ -1477,7 +1495,7 @@ struct PipelineMapScreen: View {
                         }
                     } label: {
                         Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold))
-                            .frame(minWidth: 34, minHeight: 36)
+                            .frame(minWidth: 30, minHeight: 36)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -1486,6 +1504,8 @@ struct PipelineMapScreen: View {
                     .accessibilityLabel("前一天")
                     Text(String(activeDateString.dropFirst(5)))
                         .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     let nextDisabled = isBusyWithSubmission || DateRangeBar.calendar.isDateInToday(selectedDate)
                     Button {
                         if let next = DateRangeBar.calendar.date(byAdding: .day, value: 1, to: selectedDate),
@@ -1497,7 +1517,7 @@ struct PipelineMapScreen: View {
                         }
                     } label: {
                         Image(systemName: "chevron.right").font(.system(size: 10.5, weight: .semibold))
-                            .frame(minWidth: 34, minHeight: 36)
+                            .frame(minWidth: 30, minHeight: 36)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -1530,8 +1550,13 @@ struct PipelineMapScreen: View {
 
                 Button {
                     Haptics.selection()
-                    if reduceMotion { panelExpanded.toggle() }
-                    else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { panelExpanded.toggle() } }
+                    let nextExpanded = !panelExpanded
+                    let apply = {
+                        panelExpanded = nextExpanded
+                        if nextExpanded { selectedFeature = nil }
+                    }
+                    if reduceMotion { apply() }
+                    else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86), apply) }
                 } label: {
                     Image(systemName: panelExpanded ? "chevron.down" : "chevron.up")
                         .font(.system(size: 11.5, weight: .semibold))
@@ -1800,7 +1825,7 @@ struct PipelineMapScreen: View {
             else { withAnimation(.easeInOut(duration: 0.18)) { showRemarks = true } }
         } label: {
             compactToolButton(
-                hasRemarks ? "已有备注" : "备注",
+                hasRemarks ? "已备注" : "备注",
                 systemImage: hasRemarks ? "checkmark.square" : "note.text",
                 tint: hasRemarks ? panelAccentText : panelBodyText
             )
@@ -1826,12 +1851,13 @@ struct PipelineMapScreen: View {
                 Text(submittingShift ? "提交中…" : (plan.isSubmitted ? "已提交" : "完成任务"))
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.88)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .foregroundColor(submitDisabled && !submittingShift ? panelSubText : .white)
             .padding(.horizontal, 11)
             .padding(.vertical, 5)
             .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 34)
+            .fixedSize(horizontal: !fullWidth, vertical: false)
             .background(
                 submitDisabled && !submittingShift
                     ? panelChipBg
@@ -1858,8 +1884,9 @@ struct PipelineMapScreen: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.82)
         }
+        .fixedSize(horizontal: true, vertical: false)
         .foregroundColor(tint ?? panelBodyText)
-        .padding(.horizontal, 8.5)
+        .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .frame(minHeight: 34)
         .background(panelChipBg, in: Capsule())
@@ -1923,6 +1950,8 @@ struct PipelineMapScreen: View {
             if item.done {
                 Label("已巡检", systemImage: "checkmark.circle.fill")
                     .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(panelGreenText)
             } else {
                 Button {
@@ -1934,6 +1963,8 @@ struct PipelineMapScreen: View {
                         }
                         Text(submitting == item.id ? "打卡中…" : "现场打卡")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .foregroundColor(.white)
                     .padding(.horizontal, 10)
@@ -3026,7 +3057,9 @@ private struct PipelineMapData {
 // MARK: - 交互式 MapKit 管网地图视图（支持图层切换、合批渲染、选中高亮、聚合点位、蓝点定位）
 
 private final class CasedPolylineRenderer: MKPolylineRenderer {
-    var casingColor: UIColor = UIColor.white.withAlphaComponent(0.88)
+    /// Pre-resolved immutable CGColors computed on MainActor in `rendererFor`, safe to read from MapKit background tile threads.
+    var resolvedCasingCGColor: CGColor = UIColor.white.withAlphaComponent(0.88).cgColor
+    var resolvedStrokeCGColor: CGColor?
 
     override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
         guard zoomScale > 0, zoomScale.isFinite else {
@@ -3051,13 +3084,13 @@ private final class CasedPolylineRenderer: MKPolylineRenderer {
         context.saveGState()
         context.clip(to: rect(for: paddedMapRect))
         context.addPath(localPath)
-        context.setStrokeColor(casingColor.cgColor)
+        context.setStrokeColor(resolvedCasingCGColor)
         context.setLineWidth(casingWidth)
         context.setLineCap(.round)
         context.setLineJoin(.round)
         context.strokePath()
 
-        if let strokeCG = strokeColor?.cgColor {
+        if let strokeCG = resolvedStrokeCGColor {
             context.addPath(localPath)
             context.setStrokeColor(strokeCG)
             context.setLineWidth(scaledWidth)
@@ -3074,7 +3107,9 @@ private final class CasedPolylineRenderer: MKPolylineRenderer {
 }
 
 private final class CasedMultiPolylineRenderer: MKMultiPolylineRenderer {
-    var casingColor: UIColor = UIColor.white.withAlphaComponent(0.88)
+    /// Pre-resolved immutable CGColors computed on MainActor in `rendererFor`, safe to read from MapKit background tile threads.
+    var resolvedCasingCGColor: CGColor = UIColor.white.withAlphaComponent(0.88).cgColor
+    var resolvedStrokeCGColor: CGColor?
 
     override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
         guard zoomScale > 0, zoomScale.isFinite else {
@@ -3108,13 +3143,13 @@ private final class CasedMultiPolylineRenderer: MKMultiPolylineRenderer {
         context.saveGState()
         context.clip(to: clipRect)
         context.addPath(visiblePath)
-        context.setStrokeColor(casingColor.cgColor)
+        context.setStrokeColor(resolvedCasingCGColor)
         context.setLineWidth(casingWidth)
         context.setLineCap(.round)
         context.setLineJoin(.round)
         context.strokePath()
 
-        if let strokeCG = strokeColor?.cgColor {
+        if let strokeCG = resolvedStrokeCGColor {
             context.addPath(visiblePath)
             context.setStrokeColor(strokeCG)
             context.setLineWidth(scaledWidth)
@@ -3136,6 +3171,7 @@ private struct PipelineMap: UIViewRepresentable {
     let completed: Set<String>
     let selectedFeatureID: String?
     let mapStyle: PipelineMapLayerStyle
+    let colorScheme: ColorScheme
     let scaleTopInset: CGFloat
     let bottomMargin: CGFloat
     let showsUserLocation: Bool
@@ -3219,7 +3255,7 @@ private struct PipelineMap: UIViewRepresentable {
             coordinator.tapRecognizer = nil
         }
         uiView.removeOverlays(uiView.overlays)
-        uiView.removeAnnotations(uiView.annotations)
+        uiView.removeAnnotations(uiView.annotations.filter { !($0 is MKUserLocation) && !($0 is MKClusterAnnotation) })
         uiView.delegate = nil
         coordinator.mapView = nil
     }
@@ -3231,7 +3267,9 @@ private struct PipelineMap: UIViewRepresentable {
         let styleChanged = (previousStyle != mapStyle)
         let wasImagery = (previousStyle == .satellite || previousStyle == .hybrid)
         let nowImagery = (mapStyle == .satellite || mapStyle == .hybrid)
-        let imageryModeChanged = (previousStyle != nil && wasImagery != nowImagery)
+        let schemeChanged = (coordinator.appliedColorScheme != nil && coordinator.appliedColorScheme != colorScheme)
+        coordinator.appliedColorScheme = colorScheme
+        let imageryModeChanged = (previousStyle != nil && wasImagery != nowImagery) || schemeChanged
         if styleChanged {
             coordinator.appliedMapStyle = mapStyle
             applyMapConfiguration(to: map, style: mapStyle)
@@ -3266,7 +3304,7 @@ private struct PipelineMap: UIViewRepresentable {
             coordinator.annotationsByFeatureID = [:]
             coordinator.annotationToFeature = [:]
             map.removeOverlays(map.overlays)
-            map.removeAnnotations(map.annotations.filter { !($0 is MKUserLocation) })
+            map.removeAnnotations(map.annotations.filter { !($0 is MKUserLocation) && !($0 is MKClusterAnnotation) })
 
             var batchAnnotations: [MKPointAnnotation] = []
             batchAnnotations.reserveCapacity(data.points.count)
@@ -3380,6 +3418,7 @@ private struct PipelineMap: UIViewRepresentable {
         var onSelectFeature: (PipelineMapData.Feature?) -> Void
         var lastID: UUID?
         var appliedMapStyle: PipelineMapLayerStyle?
+        var appliedColorScheme: ColorScheme?
         var lastMetadataVersion: Int = -1
         var fittedUnitID: String?
         var lastFocusID: UUID?
@@ -3567,11 +3606,18 @@ private struct PipelineMap: UIViewRepresentable {
             let width: CGFloat = isSelected ? 6 : 4
             let dash: [NSNumber]? = (!isSelected && !isDone) ? [8, 5] : nil
             let isImagery = (appliedMapStyle == .satellite || appliedMapStyle == .hybrid)
-            let casing = isImagery ? UIColor(white: 0.05, alpha: 0.80) : UIColor.white.withAlphaComponent(0.88)
+            let traits = mapView.traitCollection
+            let resolvedStroke = color.resolvedColor(with: traits)
+            let casing = isImagery
+                ? UIColor(white: 0.05, alpha: 0.80)
+                : (traits.userInterfaceStyle == .dark ? UIColor(white: 0.08, alpha: 0.86) : UIColor.white.withAlphaComponent(0.88))
+            let resolvedCasingCG = casing.resolvedColor(with: traits).cgColor
+            let resolvedStrokeCG = resolvedStroke.cgColor
             if let line = overlay as? MKPolyline {
                 let renderer = CasedPolylineRenderer(polyline: line)
-                renderer.casingColor = casing
-                renderer.strokeColor = color
+                renderer.resolvedCasingCGColor = resolvedCasingCG
+                renderer.resolvedStrokeCGColor = resolvedStrokeCG
+                renderer.strokeColor = resolvedStroke
                 renderer.lineWidth = width
                 renderer.lineCap = .round
                 renderer.lineDashPattern = dash
@@ -3579,8 +3625,9 @@ private struct PipelineMap: UIViewRepresentable {
             }
             if let lines = overlay as? MKMultiPolyline {
                 let renderer = CasedMultiPolylineRenderer(multiPolyline: lines)
-                renderer.casingColor = casing
-                renderer.strokeColor = color
+                renderer.resolvedCasingCGColor = resolvedCasingCG
+                renderer.resolvedStrokeCGColor = resolvedStrokeCG
+                renderer.strokeColor = resolvedStroke
                 renderer.lineWidth = width
                 renderer.lineCap = .round
                 renderer.lineDashPattern = dash
@@ -3588,15 +3635,15 @@ private struct PipelineMap: UIViewRepresentable {
             }
             if let polygon = overlay as? MKPolygon {
                 let renderer = MKPolygonRenderer(polygon: polygon)
-                renderer.strokeColor = color
-                renderer.fillColor = color.withAlphaComponent(isSelected ? 0.28 : 0.16)
+                renderer.strokeColor = resolvedStroke
+                renderer.fillColor = resolvedStroke.withAlphaComponent(isSelected ? 0.28 : 0.16)
                 renderer.lineWidth = max(2, width - 2)
                 return renderer
             }
             if let multiPolygon = overlay as? MKMultiPolygon {
                 let renderer = MKMultiPolygonRenderer(multiPolygon: multiPolygon)
-                renderer.strokeColor = color
-                renderer.fillColor = color.withAlphaComponent(isSelected ? 0.28 : 0.16)
+                renderer.strokeColor = resolvedStroke
+                renderer.fillColor = resolvedStroke.withAlphaComponent(isSelected ? 0.28 : 0.16)
                 renderer.lineWidth = max(2, width - 2)
                 return renderer
             }
@@ -3745,6 +3792,7 @@ private struct PipelineMap: UIViewRepresentable {
                 lastDidSelectTime = CACurrentMediaTime()
                 mapView.deselectAnnotation(cluster, animated: false)
                 let coords = cluster.memberAnnotations.map(\.coordinate).filter { PipelineGeometry.isValidNonZeroCoordinate($0) }
+                guard !coords.isEmpty else { return }
                 let latSpan = (coords.map(\.latitude).max() ?? 0) - (coords.map(\.latitude).min() ?? 0)
                 let lonSpan = (coords.map(\.longitude).max() ?? 0) - (coords.map(\.longitude).min() ?? 0)
                 // 重合点位或已放大到极近距离时，直接展开选中首个要素避免死循环放大
@@ -3758,7 +3806,20 @@ private struct PipelineMap: UIViewRepresentable {
                 if latSpan < 0.0005 && lonSpan < 0.0005, let center = coords.first {
                     mapView.setRegion(MKCoordinateRegion(center: center, latitudinalMeters: 120, longitudinalMeters: 120), animated: true)
                 } else {
-                    mapView.showAnnotations(cluster.memberAnnotations, animated: true)
+                    var rect = MKMapRect.null
+                    for c in coords {
+                        let p = MKMapPoint(c)
+                        let r = MKMapRect(x: p.x - 40, y: p.y - 40, width: 80, height: 80)
+                        rect = rect.isNull ? r : rect.union(r)
+                    }
+                    if !rect.isNull {
+                        let bottomPad = min(max(120, mapView.layoutMargins.bottom), max(120, mapView.bounds.height * 0.42))
+                        mapView.setVisibleMapRect(
+                            rect,
+                            edgePadding: UIEdgeInsets(top: 72, left: 40, bottom: bottomPad, right: 48),
+                            animated: true
+                        )
+                    }
                 }
                 return
             }

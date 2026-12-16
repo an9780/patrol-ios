@@ -23,6 +23,16 @@ enum AppDesignSystem {
         if #available(iOS 26.0, *) { return true }
         return false
     }
+
+    /// True on real iOS 15 (where UISegmentedControl & Menu have layout bugs) AND in `--legacy-ios-ui-preview`
+    /// debug runs so CI visually verifies the exact iOS 15 segmented-bar & compose-button fallback views.
+    static var usesLegacyIOS15Fallbacks: Bool {
+        #if DEBUG
+        if forceLegacyChrome { return true }
+        #endif
+        if #available(iOS 16.0, *) { return false }
+        return true
+    }
 }
 
 /// Coordinates adjacent Liquid Glass controls on iOS 26+ so their edges fluidly blend and share one lensing pass.
@@ -417,7 +427,12 @@ struct HeaderGlassPill<Content: View>: View {
 
     var body: some View {
         content()
-            .liquidGlassVividHeader(in: Capsule(), interactive: interactive && isEnabled, fillOpacity: 0.16)
+            .frame(minHeight: 32)
+            .liquidGlassVividHeader(
+                in: Capsule(),
+                interactive: interactive && isEnabled,
+                fillOpacity: subtlePillOnLegacy ? 0.12 : 0.16
+            )
             .frame(minHeight: 44)
             .contentShape(Rectangle())
             .opacity(isEnabled ? 1.0 : 0.44)
@@ -1429,13 +1444,20 @@ private struct LegacyNavBarHider: UIViewControllerRepresentable {
             enforceHidden()
         }
 
-        func enforceHidden() {
+        func enforceHidden(asyncIfNeeded: Bool = false) {
             var cursor: UIViewController? = self
             while let vc = cursor {
                 if let nav = vc.navigationController ?? (vc as? UINavigationController) {
                     nav.navigationBar.prefersLargeTitles = false
                     if !nav.isNavigationBarHidden {
-                        nav.setNavigationBarHidden(true, animated: false)
+                        if asyncIfNeeded {
+                            DispatchQueue.main.async { [weak nav] in
+                                guard let nav, !nav.isNavigationBarHidden, nav.transitionCoordinator == nil else { return }
+                                nav.setNavigationBarHidden(true, animated: false)
+                            }
+                        } else if nav.transitionCoordinator == nil {
+                            nav.setNavigationBarHidden(true, animated: false)
+                        }
                     }
                     break
                 }
@@ -1452,51 +1474,73 @@ private struct LegacyNavBarHider: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: HiderVC, context: Context) {
-        uiViewController.enforceHidden()
+        uiViewController.enforceHidden(asyncIfNeeded: true)
     }
 }
 
 /// iOS 15 UIKit bridge: clears default opaque `UITableView` / `UICollectionView` / `UITextView` backgrounds
-/// when SwiftUI's iOS 16+ `.scrollContentBackground(.hidden)` is unavailable (recursively traverses PlatformViewHost subtrees).
+/// when SwiftUI's iOS 16+ `.scrollContentBackground(.hidden)` is unavailable (clears ALL matching subviews cleanly).
 private struct LegacyScrollBackgroundClearer: UIViewRepresentable {
     final class ProbeView: UIView {
+        private var clearedTables = NSHashTable<UIView>.weakObjects()
+        private var pendingPass = false
+
         override func didMoveToWindow() {
             super.didMoveToWindow()
             clearNearestScrollBackground()
         }
 
-        private static func clearRecursive(in root: UIView, maxDepth: Int) -> Bool {
+        override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+            super.traitCollectionDidChange(previousTraitCollection)
+            if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+                clearedTables.removeAllObjects()
+                clearNearestScrollBackground()
+            }
+        }
+
+        private func clearAllMatching(in root: UIView, maxDepth: Int) -> Bool {
+            var found = false
             if let table = root as? UITableView {
-                table.backgroundColor = .clear
-                table.backgroundView = nil
-                return true
+                if !clearedTables.contains(table) || table.backgroundColor != .clear || table.backgroundView != nil {
+                    table.backgroundColor = .clear
+                    table.backgroundView = nil
+                    clearedTables.add(table)
+                }
+                found = true
+            } else if let collection = root as? UICollectionView {
+                if !clearedTables.contains(collection) || collection.backgroundColor != .clear || collection.backgroundView != nil {
+                    collection.backgroundColor = .clear
+                    collection.backgroundView = nil
+                    clearedTables.add(collection)
+                }
+                found = true
+            } else if let textView = root as? UITextView {
+                if !clearedTables.contains(textView) || textView.backgroundColor != .clear {
+                    textView.backgroundColor = .clear
+                    clearedTables.add(textView)
+                }
+                found = true
             }
-            if let collection = root as? UICollectionView {
-                collection.backgroundColor = .clear
-                collection.backgroundView = nil
-                return true
-            }
-            if let textView = root as? UITextView {
-                textView.backgroundColor = .clear
-                return true
-            }
-            guard maxDepth > 0 else { return false }
+            guard maxDepth > 0 else { return found }
             for sub in root.subviews {
-                if clearRecursive(in: sub, maxDepth: maxDepth - 1) {
-                    return true
+                if clearAllMatching(in: sub, maxDepth: maxDepth - 1) {
+                    found = true
                 }
             }
-            return false
+            return found
         }
 
         func clearNearestScrollBackground() {
-            guard window != nil else { return }
+            guard window != nil, !pendingPass else { return }
+            pendingPass = true
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.window != nil else { return }
+                guard let self else { return }
+                self.pendingPass = false
+                guard self.window != nil else { return }
                 var ancestor: UIView? = self.superview
                 var depth = 0
                 while let view = ancestor, depth < 6 {
-                    if Self.clearRecursive(in: view, maxDepth: 4) {
+                    if self.clearAllMatching(in: view, maxDepth: 4) {
                         return
                     }
                     ancestor = view.superview
@@ -1529,26 +1573,53 @@ struct LegacySheetDetentConfigurator: UIViewControllerRepresentable {
         var prefersMedium = true
         var prefersGrabberVisible = true
         var cornerRadius: CGFloat = 20
+        private var hasAppliedInitialDetent = false
+        private var lastPrefersMedium: Bool?
+        private var lastGrabberVisible: Bool?
+        private var lastCornerRadius: CGFloat?
 
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
-            applySheetConfig()
+            applySheetConfig(isUpdate: false)
         }
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
-            applySheetConfig()
+            applySheetConfig(isUpdate: false)
         }
 
-        func applySheetConfig() {
+        func applySheetConfig(isUpdate: Bool) {
             var cursor: UIViewController? = self
             while let vc = cursor {
                 if let sheet = vc.sheetPresentationController {
-                    sheet.detents = prefersMedium ? [.medium(), .large()] : [.large()]
-                    sheet.selectedDetentIdentifier = prefersMedium ? .medium : .large
-                    sheet.prefersGrabberVisible = prefersGrabberVisible
-                    sheet.preferredCornerRadius = cornerRadius
-                    sheet.prefersEdgeAttachedInCompactHeight = true
+                    let changedMode = (lastPrefersMedium != prefersMedium)
+                    let changedChrome = (lastGrabberVisible != prefersGrabberVisible) || (lastCornerRadius != cornerRadius)
+                    guard !hasAppliedInitialDetent || changedMode || changedChrome else { return }
+                    let applyBlock = { [weak self, weak sheet] in
+                        guard let self, let sheet else { return }
+                        if !self.hasAppliedInitialDetent || self.lastPrefersMedium != self.prefersMedium {
+                            sheet.detents = self.prefersMedium ? [.medium(), .large()] : [.large()]
+                            sheet.selectedDetentIdentifier = self.prefersMedium ? .medium : .large
+                            self.lastPrefersMedium = self.prefersMedium
+                        }
+                        if self.lastGrabberVisible != self.prefersGrabberVisible {
+                            sheet.prefersGrabberVisible = self.prefersGrabberVisible
+                            self.lastGrabberVisible = self.prefersGrabberVisible
+                        }
+                        if self.lastCornerRadius != self.cornerRadius {
+                            sheet.preferredCornerRadius = self.cornerRadius
+                            self.lastCornerRadius = self.cornerRadius
+                        }
+                        sheet.prefersEdgeAttachedInCompactHeight = true
+                        self.hasAppliedInitialDetent = true
+                    }
+                    if isUpdate && hasAppliedInitialDetent {
+                        DispatchQueue.main.async {
+                            sheet.animateChanges { applyBlock() }
+                        }
+                    } else {
+                        applyBlock()
+                    }
                     return
                 }
                 cursor = vc.parent
@@ -1570,16 +1641,19 @@ struct LegacySheetDetentConfigurator: UIViewControllerRepresentable {
         uiViewController.prefersMedium = prefersMedium
         uiViewController.prefersGrabberVisible = prefersGrabberVisible
         uiViewController.cornerRadius = cornerRadius
-        uiViewController.applySheetConfig()
+        uiViewController.applySheetConfig(isUpdate: true)
     }
 }
 
-/// Collapses excessive ~35pt default grouped List top inset on iOS 15–16 (where `.contentMargins(.top, ...)` is unavailable).
+/// Collapses excessive ~57pt default grouped `UITableView` top inset strictly on iOS 15
+/// (iOS 16 uses `UICollectionView` where negative `contentInset.top` breaks `.refreshable`; iOS 17+ uses native `.contentMargins(.top, ...)`).
 struct LegacyCompactListTopPaddingBridge: UIViewRepresentable {
     var topPadding: CGFloat = 6
 
     final class ProbeView: UIView {
         var topPadding: CGFloat = 6
+        private weak var adjustedTable: UITableView?
+        private var pendingPass = false
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -1588,15 +1662,10 @@ struct LegacyCompactListTopPaddingBridge: UIViewRepresentable {
 
         private func walk(_ view: UIView, depth: Int) -> Bool {
             if let table = view as? UITableView {
-                table.sectionHeaderTopPadding = 0
-                if table.tableHeaderView == nil || (table.tableHeaderView?.frame.height ?? 0) > topPadding + 1 {
+                if adjustedTable !== table || table.sectionHeaderTopPadding > 0 || (table.tableHeaderView?.frame.height ?? 99) > topPadding + 1 {
+                    table.sectionHeaderTopPadding = 0
                     table.tableHeaderView = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: max(1, topPadding)))
-                }
-                return true
-            }
-            if let collection = view as? UICollectionView {
-                if collection.contentInset.top == 0 {
-                    collection.contentInset.top = -(max(0, 26 - topPadding))
+                    adjustedTable = table
                 }
                 return true
             }
@@ -1608,9 +1677,16 @@ struct LegacyCompactListTopPaddingBridge: UIViewRepresentable {
         }
 
         func adjustNearestList() {
-            guard window != nil else { return }
+            guard window != nil, !pendingPass else { return }
+            pendingPass = true
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.window != nil else { return }
+                guard let self else { return }
+                self.pendingPass = false
+                guard self.window != nil else { return }
+                if let existing = self.adjustedTable, existing.window === self.window {
+                    if existing.sectionHeaderTopPadding > 0 { existing.sectionHeaderTopPadding = 0 }
+                    return
+                }
                 var ancestor: UIView? = self.superview
                 var depth = 0
                 while let view = ancestor, depth < 6 {
@@ -1636,15 +1712,49 @@ struct LegacyCompactListTopPaddingBridge: UIViewRepresentable {
     }
 }
 
+extension View {
+    /// 收紧 Grouped List / Form 在 iOS 15 顶部多余的 ~57pt 留白，iOS 17+ 使用原生 `.contentMargins(.top, ...)`
+    @ViewBuilder
+    func compactFormTopPadding(_ top: CGFloat = 8) -> some View {
+        if #available(iOS 17.0, *) {
+            self.contentMargins(.top, top, for: .scrollContent)
+        } else if #available(iOS 16.0, *) {
+            self
+        } else {
+            self.background(
+                LegacyCompactListTopPaddingBridge(topPadding: top)
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            )
+        }
+    }
+}
+
 private final class TransparentCoverHostingController<Content: View>: UIHostingController<Content> {
     var onDidDismiss: (@MainActor () -> Void)?
+    var pendingDismissAnimated: Bool?
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+    }
+
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        view.backgroundColor = .clear
         modalPresentationCapturesStatusBarAppearance = true
         setNeedsStatusBarAppearanceUpdate()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if let anim = pendingDismissAnimated {
+            pendingDismissAnimated = nil
+            presentingViewController?.dismiss(animated: anim)
+        }
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -1734,7 +1844,16 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
                     Task { @MainActor in performDismiss() }
                 }
             } else {
-                Task { @MainActor in performDismiss() }
+                target.pendingDismissAnimated = animated
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 180_000_000)
+                    if target.presentingViewController != nil {
+                        target.pendingDismissAnimated = nil
+                        performDismiss()
+                    } else {
+                        finishCleanup()
+                    }
+                }
             }
         } else {
             performDismiss()
@@ -1774,7 +1893,6 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
             host.modalPresentationStyle = .overFullScreen
             host.modalTransitionStyle = .crossDissolve
             host.modalPresentationCapturesStatusBarAppearance = true
-            host.view.backgroundColor = .clear
             host.onDidDismiss = { [weak host] in
                 if coord.presentedID == expectedID {
                     coord.presentedID = nil
@@ -1895,7 +2013,9 @@ private struct TransparentFullScreenCoverHost<Item: Identifiable, CoverContent: 
         coordinator.pendingAfterDismiss = nil
         if let existing = coordinator.presentedController {
             existing.onDidDismiss = nil
-            if let presenter = existing.presentingViewController {
+            if existing.isBeingPresented {
+                existing.pendingDismissAnimated = false
+            } else if let presenter = existing.presentingViewController {
                 presenter.dismiss(animated: false)
             }
         }
@@ -2038,29 +2158,47 @@ struct DarkAdaptedQuickLookSheet: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {
         uiViewController.overrideUserInterfaceStyle = colorScheme == .dark ? .dark : .light
-        if context.coordinator.url != url {
-            context.coordinator.url = url
+        if context.coordinator.currentURL() != url {
+            context.coordinator.setURL(url)
             (uiViewController.topViewController as? QLPreviewController)?.reloadData()
         }
     }
 
-    @MainActor
-    final class Coordinator: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
-        var url: URL
-        let onDismiss: () -> Void
+    static func dismantleUIViewController(_ uiViewController: UINavigationController, coordinator: Coordinator) {
+        if let preview = uiViewController.topViewController as? QLPreviewController {
+            preview.dataSource = nil
+            preview.delegate = nil
+        }
+    }
 
-        init(url: URL, onDismiss: @escaping () -> Void) {
-            self.url = url
+    final class Coordinator: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
+        private let lock = NSLock()
+        private var _url: URL
+        private let onDismiss: @MainActor () -> Void
+
+        init(url: URL, onDismiss: @escaping @MainActor () -> Void) {
+            self._url = url
             self.onDismiss = onDismiss
         }
 
+        func currentURL() -> URL {
+            lock.lock(); defer { lock.unlock() }
+            return _url
+        }
+
+        func setURL(_ next: URL) {
+            lock.lock(); defer { lock.unlock() }
+            _url = next
+        }
+
         @objc func closeTapped() {
-            onDismiss()
+            let dismissAction = onDismiss
+            Task { @MainActor in dismissAction() }
         }
 
         func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
         func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
-            url as NSURL
+            currentURL() as NSURL
         }
     }
 }

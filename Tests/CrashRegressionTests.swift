@@ -328,4 +328,206 @@ final class CrashRegressionTests: XCTestCase {
         XCTAssertEqual(readBack?.value, payload)
         await cache.clearAllDiskAndWait()
     }
+
+    @MainActor
+    func testHistoricalFlatlineNeverCrossMonthsInflatesAndCorruptedRecordsAutoPurge() throws {
+        let apr11 = shanghaiDate(year: 2026, month: 4, day: 11, hour: 18, minute: 50)
+        let dec16 = shanghaiDate(year: 2026, month: 12, day: 16, hour: 22, minute: 8)
+
+        // 1. 历史 4月11日同值 7 小时后遇到 >4h 断档，扫描于 12月16日时必须就地闭合在 4月12日 01:50，绝不遗留 recoveredAt == nil
+        let aprSamples: [HistorySample] = (0...7).map { h in
+            HistorySample(time: apr11.addingTimeInterval(Double(h) * 3600), value: 0.4369)
+        } + [
+            HistorySample(time: apr11.addingTimeInterval(20 * 3600), value: 0.512)
+        ]
+        let detected = DataAnomalyDetector.analyzeSeries(
+            samples: aprSamples,
+            pointID: "nh3-out",
+            pointName: "出水氨氮",
+            unitText: "mg/L",
+            plantID: "p-xd",
+            plantName: "霞洞镇",
+            customLimit: nil,
+            flatlineHours: 6,
+            source: .autoScan,
+            operatorName: "测试",
+            now: dec16
+        )
+        XCTAssertEqual(detected.count, 1)
+        let ep = try XCTUnwrap(detected.first)
+        XCTAssertNotNil(ep.recoveredAt, "断档终止的历史同值必须就地闭合，避免数月后被实时监测误盖戳")
+        XCTAssertEqual(ep.durationMinutes, 420)
+        XCTAssertTrue(ep.recoveredValue.isEmpty)
+
+        // 2. 即便磁盘里曾残留一条 4月11日未恢复的 autoScan 记录，12月16日实时监测绝不给它跨数月盖戳成 5979 小时；
+        //    同时磁盘中已被旧版写坏的 5979h / 1727h 记录启动读盘时自动清除
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("patrol-v147-5979h-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let limitSuite = "patrol.v147.5979h.\(UUID().uuidString)"
+        let limitDefaults = UserDefaults(suiteName: limitSuite)!
+        defer { limitDefaults.removePersistentDomain(forName: limitSuite) }
+        let isolatedLimitStore = SCADALimitStore(defaults: limitDefaults, storageKey: "limits", namespaceProvider: { "https://v147.test" })
+
+        let corrupted5979h = DataAnomalyRecord(
+            id: "bad-5979h", dedupKey: "flatline|p-xd|nh3|2026-04-11-1850", kind: .flatline, source: .autoScan, status: .pending,
+            plantID: "p-xd", plantName: "霞洞镇", pointID: "nh3-out", pointName: "出水氨氮", unitText: "mg/L",
+            startedAt: apr11, endedAt: dec16, recoveredAt: dec16, recoveredValue: "0.055 mg/L",
+            peakNumeric: 0.4369, violatedUpper: true, detectedAt: apr11, durationMinutes: 358_758, sampleCount: 8,
+            observedValue: "0.4369 mg/L", thresholdText: "连续 ≥6 小时同值无变化", reason: "", operatorName: "测试"
+        )
+        let staleOpenApr = DataAnomalyRecord(
+            id: "stale-open-apr", dedupKey: "flatline|p-xd|nh3|2026-04-12-0000", kind: .flatline, source: .autoScan, status: .pending,
+            plantID: "p-xd", plantName: "霞洞镇", pointID: "nh3-out", pointName: "出水氨氮", unitText: "mg/L",
+            startedAt: apr11, endedAt: apr11.addingTimeInterval(7 * 3600), recoveredAt: nil, recoveredValue: "",
+            peakNumeric: 0.4369, violatedUpper: true, detectedAt: apr11, durationMinutes: 420, sampleCount: 8,
+            observedValue: "0.4369 mg/L", thresholdText: "连续 ≥6 小时同值无变化", reason: "", operatorName: "测试"
+        )
+        let valid8h = DataAnomalyRecord(
+            id: "valid-8h", dedupKey: "flatline|p-xd|nh3|2026-04-17-1454", kind: .flatline, source: .autoScan, status: .pending,
+            plantID: "p-xd", plantName: "霞洞镇", pointID: "nh3-out", pointName: "出水氨氮", unitText: "mg/L",
+            startedAt: shanghaiDate(year: 2026, month: 4, day: 17, hour: 14, minute: 54),
+            endedAt: shanghaiDate(year: 2026, month: 4, day: 17, hour: 22, minute: 3),
+            recoveredAt: shanghaiDate(year: 2026, month: 4, day: 17, hour: 22, minute: 3),
+            recoveredValue: "0.0839 mg/L", peakNumeric: 0.0868, violatedUpper: true,
+            detectedAt: shanghaiDate(year: 2026, month: 4, day: 17, hour: 22, minute: 5),
+            durationMinutes: 429, sampleCount: 9,
+            observedValue: "0.0868 mg/L", thresholdText: "连续 ≥6 小时同值无变化", reason: "", operatorName: "测试"
+        )
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        try enc.encode([corrupted5979h, staleOpenApr, valid8h]).write(to: tempDir.appendingPathComponent("records_v1.json"))
+
+        let store = DataAnomalyStore(directory: tempDir, limitStore: isolatedLimitStore)
+        XCTAssertFalse(store.records.contains(where: { $0.id == "bad-5979h" }), "旧版跨数月膨胀的 5979 小时错乱记录读盘时应自动清除")
+        XCTAssertTrue(store.records.contains(where: { $0.id == "valid-8h" }), "正常 7~8 小时同值记录应完好保留")
+
+        // 12月16日实时观测到 0.055 mg/L，绝不能给 4月11日的 stale-open-apr 盖戳 12月16日恢复
+        store.observeLiveReadings(
+            plantID: "p-xd",
+            plantName: "霞洞镇",
+            readings: [(pointID: "nh3-out", name: "出水氨氮", valueText: "0.055 mg/L", digital: false)],
+            operatorName: "测试",
+            now: dec16,
+            playFeedback: false
+        )
+        let afterLive = store.records.first { $0.id == "stale-open-apr" }
+        XCTAssertNil(afterLive?.recoveredAt, "实时监测绝不能跨越数月给旧历史同值记录盖戳成今天恢复")
+    }
+
+    @MainActor
+    func testPHWildOscillationMergesIntoSingleClockHourEpisodeAndPurgesCorruptedCards() throws {
+        // 复现 10月9日电极剧烈抖动（14.81 -> 0 -> 10.84 -> 0 -> 7.12）
+        let samples: [HistorySample] = [
+            HistorySample(time: shanghaiDate(year: 2026, month: 10, day: 9, hour: 15, minute: 0), value: 7.2),
+            HistorySample(time: shanghaiDate(year: 2026, month: 10, day: 9, hour: 15, minute: 33), value: 14.8115),
+            HistorySample(time: shanghaiDate(year: 2026, month: 10, day: 9, hour: 15, minute: 34), value: 0.0),
+            HistorySample(time: shanghaiDate(year: 2026, month: 10, day: 9, hour: 16, minute: 0), value: 0.0),
+            HistorySample(time: shanghaiDate(year: 2026, month: 10, day: 9, hour: 17, minute: 33), value: 10.8491),
+            HistorySample(time: shanghaiDate(year: 2026, month: 10, day: 9, hour: 17, minute: 39), value: 0.0),
+            HistorySample(time: shanghaiDate(year: 2026, month: 10, day: 9, hour: 18, minute: 5), value: 7.12),
+            HistorySample(time: shanghaiDate(year: 2026, month: 10, day: 9, hour: 19, minute: 0), value: 7.15)
+        ]
+        let detected = DataAnomalyDetector.analyzeSeries(
+            samples: samples,
+            pointID: "ph-out",
+            pointName: "出水 PH",
+            unitText: "",
+            plantID: "p-xd",
+            plantName: "霞洞镇",
+            customLimit: nil,
+            flatlineHours: 6,
+            source: .autoScan,
+            operatorName: "测试",
+            now: shanghaiDate(year: 2026, month: 10, day: 10, hour: 8, minute: 0)
+        )
+        XCTAssertEqual(detected.count, 1, "连续抖动超标小时应合并为单份异常报告，绝不拆成多张互相矛盾的废卡")
+        let rec = try XCTUnwrap(detected.first)
+        XCTAssertFalse(rec.violatedUpper)
+        XCTAssertEqual(rec.hourlyAverageCompliant, false)
+        XCTAssertLessThan(rec.hourlyAverage ?? 9.9, 6.0)
+        XCTAssertEqual(rec.recoveredValue, "7.12", "恢复读数必须是真正回到 6~9 范围内的正常读数，绝不能写 0 或 10.84")
+        XCTAssertEqual(rec.recoveredAt, shanghaiDate(year: 2026, month: 10, day: 9, hour: 18, minute: 5))
+        XCTAssertTrue(rec.hourlyAverageDetail.contains("15时均值"))
+        XCTAssertTrue(rec.hourlyAverageDetail.contains("16时均值"))
+        XCTAssertTrue(rec.hourlyAverageDetail.contains("17时均值"))
+
+        // 验证磁盘里旧版 3 张坏 pH 卡启动自动清理，合法 pH 卡完好保留
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("patrol-v147-ph-purge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let limitSuite = "patrol.v147.ph.\(UUID().uuidString)"
+        let limitDefaults = UserDefaults(suiteName: limitSuite)!
+        defer { limitDefaults.removePersistentDomain(forName: limitSuite) }
+        let isolatedLimitStore = SCADALimitStore(defaults: limitDefaults, storageKey: "limits", namespaceProvider: { "https://v147ph.test" })
+
+        let t1533 = shanghaiDate(year: 2026, month: 10, day: 9, hour: 15, minute: 33)
+        let t1733 = shanghaiDate(year: 2026, month: 10, day: 9, hour: 17, minute: 33)
+        let badPolarity = DataAnomalyRecord(
+            id: "bad-ph-1", dedupKey: "bad-ph-1", kind: .exceedance, source: .autoScan, status: .pending,
+            plantID: "p-xd", plantName: "霞洞镇", pointID: "ph-out", pointName: "出水 PH", unitText: "",
+            startedAt: t1533, endedAt: t1533, recoveredAt: t1533, recoveredValue: "0",
+            peakNumeric: 14.8115, violatedUpper: true, hourlyAverage: 5.79, hourlyAverageCompliant: false,
+            hourlyAverageDetail: "15时均值 5.79（<6 超标需汇报）",
+            detectedAt: t1533, durationMinutes: 0, sampleCount: 1, observedValue: "峰值 14.8115", thresholdText: "6~9", reason: "", operatorName: ""
+        )
+        let badRecVal = DataAnomalyRecord(
+            id: "bad-ph-2", dedupKey: "bad-ph-2", kind: .exceedance, source: .autoScan, status: .pending,
+            plantID: "p-xd", plantName: "霞洞镇", pointID: "ph-out", pointName: "出水 PH", unitText: "",
+            startedAt: t1533, endedAt: t1733, recoveredAt: t1733, recoveredValue: "10.8372",
+            peakNumeric: 0.0, violatedUpper: false, hourlyAverage: 3.51, hourlyAverageCompliant: false,
+            hourlyAverageDetail: "17时均值 3.51（<6 超标需汇报）",
+            detectedAt: t1733, durationMinutes: 120, sampleCount: 3, observedValue: "谷值 0", thresholdText: "6~9", reason: "", operatorName: ""
+        )
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        try enc.encode([badPolarity, badRecVal, rec]).write(to: tempDir.appendingPathComponent("records_v1.json"))
+
+        let store = DataAnomalyStore(directory: tempDir, limitStore: isolatedLimitStore)
+        XCTAssertEqual(store.records.map(\.id), [rec.id], "旧版坏 pH 卡片应被自动清理，仅保留规范的 pH 时均超标记录")
+    }
+
+    func testRichHTMLFormatterStripsTagsDecodesEntitiesAndParsesStructuredBlocks() throws {
+        let simpleHTML = "<p>请参照用户使用说明书！</p>"
+        XCTAssertEqual(RichHTMLFormatter.plainPreview(simpleHTML), "请参照用户使用说明书！")
+
+        let reportHTML = """
+        <style>.foo { color: red; }</style>
+        <!-- Word comment -->
+        <p style="text-indent: 44.15pt; text-align: center;"><strong>对标企业（北控水务）情况报告</strong></p>
+        <p style="text-indent: 32pt; text-align: center;">（2021年8月更新）</p>
+        <p style="text-indent: 32pt; text-align: center;">&nbsp; </p>
+        <p style="text-indent: 32pt; text-align: left;"><span style="color: black;">北京控股集团有限公司（简称&ldquo;北控集团&rdquo;）成立于2005年1月18日，COD &le; 40 mg/L。</span></p>
+        <p style="text-indent: 32.15pt; text-align: left;"><strong>一、北控水务基本情况</strong></p>
+        <ul><li>重点优化加药系统</li><li>提升除磷效率</li></ul>
+        """
+        let preview = RichHTMLFormatter.plainPreview(reportHTML, maxLength: 160)
+        XCTAssertFalse(preview.contains("<p"))
+        XCTAssertFalse(preview.contains("style="))
+        XCTAssertFalse(preview.contains("color: red"))
+        XCTAssertTrue(preview.contains("对标企业（北控水务）情况报告"))
+        XCTAssertTrue(preview.contains("“北控集团”"))
+        XCTAssertTrue(preview.contains("≤ 40"))
+
+        let blocks = RichHTMLFormatter.parseBlocks(reportHTML)
+        XCTAssertEqual(blocks.count, 6, "空白占位段与 style/注释应自动过滤")
+        XCTAssertEqual(blocks[0].style, .subheading)
+        XCTAssertEqual(blocks[0].alignment, .center)
+        XCTAssertEqual(blocks[0].plainText, "对标企业（北控水务）情况报告")
+        XCTAssertEqual(blocks[1].alignment, .center)
+        XCTAssertEqual(blocks[1].plainText, "（2021年8月更新）")
+        XCTAssertEqual(blocks[2].style, .paragraph)
+        XCTAssertTrue(blocks[2].hasFirstLineIndent)
+        XCTAssertTrue(blocks[2].plainText.contains("“北控集团”"))
+        XCTAssertEqual(blocks[3].style, .subheading)
+        XCTAssertEqual(blocks[3].plainText, "一、北控水务基本情况")
+        XCTAssertEqual(blocks[4].style, .listItem)
+        XCTAssertEqual(blocks[5].style, .listItem)
+
+        // 双重转义 HTML 与纯文本数学比较符保护
+        XCTAssertEqual(RichHTMLFormatter.plainPreview("&lt;p&gt;出水总氮&lt;/p&gt;"), "出水总氮")
+        XCTAssertEqual(RichHTMLFormatter.plainPreview("pH < 6 或 > 9 时汇报"), "pH < 6 或 > 9 时汇报")
+    }
 }

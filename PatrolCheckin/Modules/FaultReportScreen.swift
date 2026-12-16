@@ -449,7 +449,7 @@ struct FaultReportScreen: View {
                 }
                 if !photos.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 4) {
+                        HStack(spacing: 4) {
                             ForEach(Array(photos.enumerated()), id: \.element.id) { index, draft in
                                 let isUploaded = uploadedPhotoIDs.contains(draft.id)
                                 ZStack(alignment: .topTrailing) {
@@ -528,6 +528,7 @@ struct FaultReportScreen: View {
                             }
                         }
                     }
+                    .frame(height: 82)
                 }
                 Menu {
                     Button {
@@ -552,6 +553,7 @@ struct FaultReportScreen: View {
         }
         .hideScrollBackground()
         .background(C.bg)
+        .compactFormTopPadding(8)
         .softScrollEdges(.bottom)
         .disabled(busy)
         .safeAreaInset(edge: .bottom, spacing: 0) {

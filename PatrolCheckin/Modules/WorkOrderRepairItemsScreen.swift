@@ -71,25 +71,29 @@ struct WorkOrderRepairItemsScreen: View {
         VStack(spacing: 0) {
             BlueHeader(title: "故障部件登记", back: {
                 guard !saving else { return }
+                UIApplication.shared.endEditing()
                 if hasUnsavedChanges { activeAlert = .discardBack } else { dismiss() }
             })
             Form {
                 if !devices.isEmpty {
-                    Picker("设备", selection: Binding(
-                        get: { selectedID },
-                        set: { nextID in
-                            guard nextID != selectedID else { return }
-                            if hasUnsavedChanges {
-                                activeAlert = .switchDevice(nextID)
-                            } else {
-                                selectedID = nextID
+                    Section("设备") {
+                        Picker("设备", selection: Binding(
+                            get: { selectedID },
+                            set: { nextID in
+                                guard nextID != selectedID else { return }
+                                UIApplication.shared.endEditing()
+                                if hasUnsavedChanges {
+                                    activeAlert = .switchDevice(nextID)
+                                } else {
+                                    selectedID = nextID
+                                }
                             }
+                        )) {
+                            ForEach(devices) { Text($0.name).tag($0.id) }
                         }
-                    )) {
-                        ForEach(devices) { Text($0.name).tag($0.id) }
+                        .pickerStyle(.menu)
+                        .disabled(saving)
                     }
-                    .pickerStyle(.menu)
-                    .disabled(saving)
                     .listRowBackground(C.surface)
                 }
                 if loading {
@@ -118,11 +122,24 @@ struct WorkOrderRepairItemsScreen: View {
                     .listRowBackground(C.surface)
                     Section("故障项目") {
                         ForEach($faults) { $fault in
-                            Toggle(fault.name, isOn: $fault.selected)
-                                .tint(C.bar)
-                            if fault.selected {
-                                TextField("备注", text: $fault.remark)
+                            // Wrap Toggle + inline remark TextField in one VStack so each ForEach ID always
+                            // emits 1 stable UITableView row (preventing iOS 15 row-count diffing crashes).
+                            VStack(alignment: .leading, spacing: 8) {
+                                Toggle(fault.name, isOn: $fault.selected)
+                                    .tint(C.bar)
+                                if fault.selected {
+                                    TextField("填写故障备注（选填）", text: $fault.remark)
+                                        .font(.subheadline)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 8)
+                                        .background(C.cardBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .strokeBorder(C.controlBorder, lineWidth: 0.6)
+                                        )
+                                }
                             }
+                            .padding(.vertical, 2)
                         }
                         if faults.isEmpty { Text("暂无故障项目").foregroundStyle(.secondary) }
                     }
@@ -141,16 +158,16 @@ struct WorkOrderRepairItemsScreen: View {
                                         .lineLimit(dynamicTypeSize >= .xxLarge ? 2 : 1)
                                 }
                             }
-                            let stepper = HStack(spacing: 2) {
+                            let stepper = HStack(spacing: 0) {
                                 Button {
                                     Haptics.selection()
                                     let next = max(0, qty - 1)
                                     part.quantity = next == 0 ? "" : String(next)
                                 } label: {
                                     Image(systemName: "minus.circle.fill")
-                                        .font(.system(size: 22))
+                                        .font(.system(size: 21))
                                         .foregroundStyle(qty > 0 ? C.barAccent : C.mutedIcon.opacity(0.45))
-                                        .frame(width: 44, height: 44)
+                                        .frame(width: 36, height: 44)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.borderless)
@@ -161,7 +178,13 @@ struct WorkOrderRepairItemsScreen: View {
                                     .keyboardType(.numberPad)
                                     .multilineTextAlignment(.center)
                                     .monospacedDigit()
-                                    .frame(minWidth: 44, maxWidth: 58)
+                                    .font(.subheadline.weight(.medium))
+                                    .frame(width: 42, height: 32)
+                                    .background(C.cardBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(C.controlBorder, lineWidth: 0.6)
+                                    )
                                     .accessibilityLabel("\(part.name) 数量")
 
                                 Button {
@@ -169,9 +192,9 @@ struct WorkOrderRepairItemsScreen: View {
                                     part.quantity = String(min(9999, qty + 1))
                                 } label: {
                                     Image(systemName: "plus.circle.fill")
-                                        .font(.system(size: 22))
+                                        .font(.system(size: 21))
                                         .foregroundStyle(C.barAccent)
-                                        .frame(width: 44, height: 44)
+                                        .frame(width: 36, height: 44)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.borderless)
@@ -187,10 +210,12 @@ struct WorkOrderRepairItemsScreen: View {
                                 }
                                 .padding(.vertical, 2)
                             } else {
-                                HStack(spacing: 8) {
+                                HStack(spacing: 6) {
                                     partInfo
-                                    Spacer(minLength: 6)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .layoutPriority(1)
                                     stepper
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
                             }
                         }
@@ -201,6 +226,7 @@ struct WorkOrderRepairItemsScreen: View {
             }
             .hideScrollBackground()
             .background(C.bg)
+            .compactFormTopPadding(8)
             .softScrollEdges(.vertical)
             .disabled(saving)
             .dismissKeyboardOnDrag()
@@ -228,14 +254,20 @@ struct WorkOrderRepairItemsScreen: View {
                 return Alert(
                     title: Text("放弃未保存的修改？"),
                     message: Text("当前故障部件登记尚未保存，返回后未保存的修改将丢失。"),
-                    primaryButton: .destructive(Text("放弃并返回")) { dismiss() },
+                    primaryButton: .destructive(Text("放弃并返回")) {
+                        UIApplication.shared.endEditing()
+                        dismiss()
+                    },
                     secondaryButton: .cancel(Text("继续编辑"))
                 )
             case .switchDevice(let next):
                 return Alert(
                     title: Text("放弃未保存的修改？"),
                     message: Text("当前设备的故障部件登记尚未保存，切换设备后未保存的修改将丢失。"),
-                    primaryButton: .destructive(Text("切换设备")) { selectedID = next },
+                    primaryButton: .destructive(Text("切换设备")) {
+                        UIApplication.shared.endEditing()
+                        selectedID = next
+                    },
                     secondaryButton: .cancel(Text("继续编辑"))
                 )
             }

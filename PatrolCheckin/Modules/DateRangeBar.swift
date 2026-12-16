@@ -127,6 +127,8 @@ struct DateRangeBar: View {
                 Text(boundary.rawValue)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(C.sub)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Text(text)
                     .font(.system(size: 13, weight: .medium))
                     .monospacedDigit()
@@ -256,7 +258,7 @@ struct BusinessDatePickerSheet: View {
     var body: some View {
         // Stable detent height accommodating Face ID 34pt bottom safe area, grabber clearance,
         // 194pt wheel, and optional validation text without live detent relayout mid-scroll.
-        let compactDetent: CGFloat = 318
+        let compactDetent: CGFloat = 332
         let content = controls
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(C.bg.ignoresSafeArea())

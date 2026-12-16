@@ -994,15 +994,22 @@ struct AlarmScreen: View {
                                 }
                                 Text(preset.rawValue)
                                     .font(.caption.weight(selected ? .semibold : .medium))
+                                    .lineLimit(1)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(selected ? Color.white : C.bodyText)
                             .padding(.horizontal, 11)
                             .frame(minHeight: 30)
                             .background {
                                 if selected {
-                                    Capsule()
-                                        .fill(C.bar)
-                                        .matchedGeometryEffect(id: "alarmDatePresetPill", in: datePresetPillNS)
+                                    if #available(iOS 16.0, *) {
+                                        Capsule()
+                                            .fill(C.bar)
+                                            .matchedGeometryEffect(id: "alarmDatePresetPill", in: datePresetPillNS)
+                                    } else {
+                                        Capsule()
+                                            .fill(C.bar)
+                                    }
                                 } else {
                                     Capsule()
                                         .fill(C.surface)
@@ -1045,7 +1052,9 @@ struct AlarmScreen: View {
                                     .font(.system(size: 10, weight: .semibold))
                                 Text("重置")
                                     .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(C.barAccent)
                             .padding(.horizontal, 10)
                             .frame(minHeight: 30)
@@ -1131,6 +1140,8 @@ struct AlarmScreen: View {
                     Spacer(minLength: 4)
                     Button("重新加载") { Task { await reload() } }
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundColor(C.barAccent)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
@@ -1147,6 +1158,8 @@ struct AlarmScreen: View {
                             Task { await confirmAlarm(failedID) }
                         }
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundColor(C.barAccent)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
@@ -1430,6 +1443,7 @@ struct AlarmScreen: View {
                     .font(.system(size: 9, weight: .semibold))
                     .accessibilityHidden(true)
             }
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(isFiltered ? C.barAccent : C.bodyText)
             .padding(.horizontal, 11)
             .frame(minHeight: 32)
@@ -1481,6 +1495,7 @@ struct AlarmScreen: View {
                     .font(.system(size: 9, weight: .semibold))
                     .accessibilityHidden(true)
             }
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(isFiltered ? levelAccent(level) : C.bodyText)
             .padding(.horizontal, 11)
             .frame(minHeight: 32)
@@ -1515,8 +1530,12 @@ struct AlarmScreen: View {
             HStack(spacing: 5) {
                 Text(title)
                     .font(.caption.weight(selected ? .semibold : .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Text(countText)
                     .font(.caption.weight(.bold).monospacedDigit())
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .adaptiveNumericTransition()
                     .padding(.horizontal, 5.5)
                     .padding(.vertical, 1.5)
@@ -1525,6 +1544,7 @@ struct AlarmScreen: View {
                         in: Capsule()
                     )
             }
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(selected ? Color.white : (count > 0 && tag == "0" ? C.dangerRed : C.text))
             .padding(.horizontal, 11)
             .frame(minHeight: 36)
@@ -1557,8 +1577,10 @@ struct AlarmScreen: View {
                     .lineLimit(1)
                 Text("\(count)")
                     .font(.caption2.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
                     .opacity(selected ? 0.92 : 0.85)
             }
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(selected ? Color.white : C.barAccent)
             .padding(.horizontal, 9)
             .frame(minHeight: 30)
@@ -1737,7 +1759,8 @@ struct AlarmScreen: View {
 
             // 4. 发生 / 恢复时间线与右侧独立时长徽章（清爽对称收口 + 375pt / 大字号自适应防截断）
             Group {
-                if dynamicTypeSize >= .xLarge && (!confirmUser.isEmpty || !durationText.isEmpty) {
+                if (dynamicTypeSize >= .xLarge && (!confirmUser.isEmpty || !durationText.isEmpty))
+                    || (!recoverDisplay.isEmpty && !confirmUser.isEmpty) {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(alignment: .center, spacing: 6) {
                             Image(systemName: recoverTime.isEmpty ? "clock.fill" : "checkmark.circle.fill")
@@ -1764,6 +1787,7 @@ struct AlarmScreen: View {
                                     .padding(.vertical, 2)
                                     .background(C.okGreen.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule())
                                     .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                         }
                     }
@@ -1801,6 +1825,7 @@ struct AlarmScreen: View {
                                 .padding(.vertical, 2)
                                 .background(C.okGreen.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule())
                                 .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .minimumScaleFactor(0.85)
                         }
                     }

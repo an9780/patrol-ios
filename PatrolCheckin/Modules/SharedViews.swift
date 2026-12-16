@@ -58,6 +58,8 @@ struct ZoomableImageViewer: View {
                                         .font(.subheadline.weight(.semibold))
                                     Text("关闭")
                                         .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
                                 .foregroundStyle(.white)
                                 .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
@@ -69,9 +71,8 @@ struct ZoomableImageViewer: View {
                                     interactive: true,
                                     fallbackFill: Color.black.opacity(0.76)
                                 )
-                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
                             .accessibilityLabel("关闭")
 
                             Spacer()
@@ -88,6 +89,8 @@ struct ZoomableImageViewer: View {
                                     }
                                     Text(saving ? "保存中…" : "保存")
                                         .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
                                 .foregroundStyle(.white)
                                 .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
@@ -99,13 +102,13 @@ struct ZoomableImageViewer: View {
                                     interactive: true,
                                     fallbackFill: Color.black.opacity(0.76)
                                 )
-                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
                             .disabled(saving)
                             .accessibilityLabel("保存到相册")
                         }
                     }
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                     .padding(.horizontal, 14)
                     .padding(.top, 10)
                     .background(
@@ -130,6 +133,7 @@ struct ZoomableImageViewer: View {
                             interactive: false,
                             fallbackFill: Color.black.opacity(0.72)
                         )
+                        .padding(.horizontal, 16)
                         .padding(.bottom, 28)
                         .transition(.opacity)
                 }

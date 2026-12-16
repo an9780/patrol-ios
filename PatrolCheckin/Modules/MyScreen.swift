@@ -220,7 +220,7 @@ struct MyScreen: View {
 
     private var profileCard: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if dynamicTypeSize >= .xxLarge {
+            if dynamicTypeSize >= .xLarge {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(displayName)
                         .font(.title3.weight(.bold))
@@ -269,14 +269,15 @@ struct MyScreen: View {
 
     @ViewBuilder
     private var appearanceRow: some View {
-        let pickerControl = Picker("外观模式", selection: $appearanceModeRaw) {
-            ForEach(AppAppearanceMode.allCases) { mode in
-                Text(mode.title).tag(mode.rawValue)
-            }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .onChange(of: appearanceModeRaw) { _ in Haptics.selection() }
+        let modeTitles = AppAppearanceMode.allCases.map(\.title)
+        let pickerControl = MonitoringTabs(
+            titles: modeTitles,
+            selection: $appearanceModeRaw,
+            horizontalPadding: 0,
+            verticalPadding: 0,
+            accessibilityTitle: "外观模式",
+            backgroundColor: .clear
+        )
 
         if dynamicTypeSize >= .xxLarge {
             VStack(alignment: .leading, spacing: 10) {
@@ -296,6 +297,7 @@ struct MyScreen: View {
                 Text("外观模式")
                     .font(.system(size: 16))
                     .foregroundColor(C.text)
+                    .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 pickerControl
                     .frame(minWidth: 156, maxWidth: 184)
@@ -331,6 +333,7 @@ struct MyScreen: View {
                 Text("清理缓存")
                     .font(.system(size: 16))
                     .foregroundColor(C.text)
+                    .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if clearingCache {
                     ProgressView()
@@ -338,6 +341,8 @@ struct MyScreen: View {
                 } else {
                     Text(cacheSizeText)
                         .font(.system(size: 13).monospacedDigit())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(C.sub)
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))

@@ -354,6 +354,7 @@ struct PipelineEditorScreen: View {
 struct PipelineAssetForm: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let plant: String
     let asset: PipelineEditableAsset
     let onSaved: () -> Void
@@ -431,6 +432,8 @@ struct PipelineAssetForm: View {
         VStack(spacing: 0) {
             BlueHeader(title: asset.name, back: {
                 guard !saving else { return }
+                focusedFieldKey = nil
+                UIApplication.shared.endEditing()
                 if currentEdits.isEmpty { dismiss() }
                 else { activeAlert = .confirmDiscard }
             })
@@ -461,7 +464,7 @@ struct PipelineAssetForm: View {
                                     .foregroundColor(C.text)
                                     .keyboardType(Self.keyboardType(for: kind))
                                     .focused($focusedFieldKey, equals: field.key)
-                                    .multilineTextAlignment(dynamicTypeSize.isAccessibilitySize ? .leading : .trailing)
+                                    .multilineTextAlignment(dynamicTypeSize >= .xxLarge ? .leading : .trailing)
                                     .submitLabel(isLastField ? .done : .next)
                                     .onSubmit {
                                         if isLastField { focusedFieldKey = nil }
@@ -470,24 +473,28 @@ struct PipelineAssetForm: View {
                                     .accessibilityLabel(field.label)
 
                                 Group {
-                                    if dynamicTypeSize.isAccessibilitySize {
+                                    if dynamicTypeSize >= .xxLarge {
                                         VStack(alignment: .leading, spacing: 6) {
-                                            HStack(spacing: 6) {
+                                            HStack(spacing: changed ? 6 : 0) {
                                                 Text(field.label)
                                                     .font(.body.weight(changed ? .semibold : .regular))
                                                     .foregroundColor(changed ? C.barAccent : C.text)
-                                                changedTag(for: field.key, visible: changed)
+                                                if changed {
+                                                    changedTag(for: field.key, visible: true)
+                                                }
                                             }
                                             textField
                                         }
                                     } else {
                                         HStack(spacing: 8) {
-                                            HStack(spacing: 4) {
+                                            HStack(spacing: changed ? 4 : 0) {
                                                 Text(field.label)
                                                     .font(.body.weight(changed ? .semibold : .regular))
                                                     .foregroundColor(changed ? C.barAccent : C.text)
                                                     .fixedSize(horizontal: true, vertical: false)
-                                                changedTag(for: field.key, visible: changed)
+                                                if changed {
+                                                    changedTag(for: field.key, visible: true)
+                                                }
                                             }
                                             .frame(minWidth: 84, alignment: .leading)
                                             textField
@@ -502,13 +509,36 @@ struct PipelineAssetForm: View {
                 }
                 .hideScrollBackground()
                 .background(C.bg)
+                .compactFormTopPadding(8)
                 .softScrollEdges(.bottom)
                 .dismissKeyboardOnDrag()
                 .disabled(saving)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    WorkOrderSubmitBar(
+                        title: currentEdits.isEmpty ? "暂无修改" : "保存修改（\(currentEdits.count) 项）",
+                        busy: saving,
+                        busyTitle: "保存中…",
+                        disabled: currentEdits.isEmpty || saving,
+                        notice: error,
+                        noticeIsError: true
+                    ) {
+                        focusedFieldKey = nil
+                        UIApplication.shared.endEditing()
+                        if validate(currentEdits) {
+                            activeAlert = .confirmSave
+                        }
+                    }
+                }
                 .onChange(of: focusedFieldKey) { nextKey in
                     guard let nextKey else { return }
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        scrollProxy.scrollTo(nextKey, anchor: .center)
+                    DispatchQueue.main.async {
+                        if reduceMotion {
+                            scrollProxy.scrollTo(nextKey, anchor: .center)
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                scrollProxy.scrollTo(nextKey, anchor: .center)
+                            }
+                        }
                     }
                 }
                 .toolbar {
@@ -536,19 +566,6 @@ struct PipelineAssetForm: View {
                     }
                 }
             }
-            WorkOrderSubmitBar(
-                title: currentEdits.isEmpty ? "暂无修改" : "保存修改（\(currentEdits.count) 项）",
-                busy: saving,
-                busyTitle: "保存中…",
-                disabled: currentEdits.isEmpty || saving,
-                notice: error,
-                noticeIsError: true
-            ) {
-                focusedFieldKey = nil
-                if validate(currentEdits) {
-                    activeAlert = .confirmSave
-                }
-            }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
@@ -566,7 +583,10 @@ struct PipelineAssetForm: View {
                 return Alert(
                     title: Text("放弃未保存的修改？"),
                     message: Text("当前有 \(currentEdits.count) 项管网资料修改尚未保存，返回将丢失这些更改。"),
-                    primaryButton: .destructive(Text("放弃")) { dismiss() },
+                    primaryButton: .destructive(Text("放弃")) {
+                        UIApplication.shared.endEditing()
+                        dismiss()
+                    },
                     secondaryButton: .cancel(Text("继续编辑"))
                 )
             }

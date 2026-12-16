@@ -280,4 +280,106 @@ final class PatrolUITests: XCTestCase {
         app.swipeUp()
         screenshot("23b-legacy-anomaly-ranking-list")
     }
+
+    func testLegacyChromeVisualAuditLight() {
+        runLegacyVisualAudit(appearance: "light", prefix: "30-legacy-light")
+    }
+
+    func testLegacyChromeVisualAuditDark() {
+        runLegacyVisualAudit(appearance: "dark", prefix: "40-legacy-dark")
+    }
+
+    private func runLegacyVisualAudit(appearance: String, prefix: String) {
+        let app = XCUIApplication()
+        app.launchArguments.append("--ui-visual-audit")
+        app.launchArguments.append("--legacy-ios-ui-preview")
+        app.launchArguments.append("--ui-appearance=\(appearance)")
+        app.launch()
+
+        func screenshot(_ name: String) {
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = name
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+
+        // 1. FaultScreen — all 5 tabs including 调度 (real iOS 15 segmented bar + compose button crash verification)
+        let faultBtn = app.buttons["audit-fault"]
+        XCTAssertTrue(faultBtn.waitForExistence(timeout: 15))
+        faultBtn.tap()
+        XCTAssertTrue(app.staticTexts["异常处理"].waitForExistence(timeout: 10))
+        screenshot("\(prefix)-01-fault-report")
+        for (tabLabel, shotSuffix) in [("检修", "repair"), ("维修", "maintain"), ("处置", "dispose"), ("调度", "dispatch")] {
+            let tabButton = app.buttons[tabLabel].firstMatch
+            XCTAssertTrue(tabButton.waitForExistence(timeout: 6), "缺少页签：\(tabLabel)")
+            tabButton.tap()
+            if tabLabel == "调度" {
+                usleep(400_000)
+                screenshot("\(prefix)-02-fault-\(shotSuffix)")
+            }
+        }
+        // Switch back to 上报 to ensure rapid iOS 15 tab toggling stays rock-solid
+        app.buttons["上报"].firstMatch.tap()
+        let closeModal = app.buttons["audit-close"]
+        XCTAssertTrue(closeModal.waitForExistence(timeout: 5))
+        closeModal.tap()
+
+        // 2. VideoCatalogScreen — verify zero 60pt top void on iOS 15
+        let videoBtn = app.buttons["audit-video"]
+        XCTAssertTrue(videoBtn.waitForExistence(timeout: 10))
+        videoBtn.tap()
+        XCTAssertTrue(app.staticTexts["视频监控"].waitForExistence(timeout: 10))
+        usleep(300_000)
+        screenshot("\(prefix)-03-video-catalog")
+        app.buttons["返回"].firstMatch.tap()
+
+        // 3. AlarmScreen — verify 全部 30 chip stays horizontal without vertical wrapping
+        let alarmBtn = app.buttons["audit-alarm"]
+        XCTAssertTrue(alarmBtn.waitForExistence(timeout: 10))
+        alarmBtn.tap()
+        XCTAssertTrue(app.buttons["近7天"].waitForExistence(timeout: 10))
+        usleep(350_000)
+        screenshot("\(prefix)-04-alarm")
+        app.buttons["返回"].firstMatch.tap()
+
+        // 4. ScheduleListScreen
+        let scheduleBtn = app.buttons["audit-schedule"]
+        XCTAssertTrue(scheduleBtn.waitForExistence(timeout: 10))
+        scheduleBtn.tap()
+        XCTAssertTrue(app.staticTexts["调度单"].waitForExistence(timeout: 10))
+        usleep(300_000)
+        screenshot("\(prefix)-05-schedule")
+        app.buttons["返回"].firstMatch.tap()
+
+        // 5. KnowledgeDocScreen & KnowledgeAttachmentScreen — verify ZERO raw HTML tags
+        let knowledgeBtn = app.buttons["audit-knowledge"]
+        XCTAssertTrue(knowledgeBtn.waitForExistence(timeout: 10))
+        knowledgeBtn.tap()
+        XCTAssertTrue(app.staticTexts["全部文档"].waitForExistence(timeout: 10))
+        usleep(300_000)
+        screenshot("\(prefix)-06-knowledge-list")
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '<p'")).firstMatch.exists, "知识库列表不应出现原始 HTML 标签")
+
+        let reportDoc = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "对标企业（北控水务）情况报告")).firstMatch
+        XCTAssertTrue(reportDoc.waitForExistence(timeout: 6))
+        reportDoc.tap()
+        XCTAssertTrue(app.staticTexts["文档正文"].waitForExistence(timeout: 10))
+        usleep(300_000)
+        screenshot("\(prefix)-07-knowledge-detail")
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '<p' OR label CONTAINS '<strong>'")).firstMatch.exists, "知识库详情不应出现原始 HTML 标签")
+        app.buttons["返回"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["全部文档"].waitForExistence(timeout: 8))
+        app.buttons["返回"].firstMatch.tap()
+
+        // 6. LoginView — verify centered form with zero left-shift clipping
+        if appearance == "light" {
+            let loginBtn = app.buttons["audit-login"]
+            XCTAssertTrue(loginBtn.waitForExistence(timeout: 10))
+            loginBtn.tap()
+            XCTAssertTrue(app.buttons["登录"].waitForExistence(timeout: 10))
+            usleep(250_000)
+            screenshot("\(prefix)-08-login")
+            app.buttons["audit-close"].tap()
+        }
+    }
 }

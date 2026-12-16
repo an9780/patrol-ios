@@ -244,7 +244,8 @@ final class DispatchStore: ObservableObject {
                     let root = Net.dict(raw)
                     let result = Net.dict(root["result"])
                     guard let records = Net.objectRows(result["rows"]) ?? Net.objectRows(root["rows"]) else { return nil }
-                    let list = records.compactMap(DispatchOrder.init)
+                    var seenIDs = Set<String>()
+                    let list = records.compactMap(DispatchOrder.init).filter { seenIDs.insert($0.id).inserted }
                     let total = Net.optionalInt(result, "total") ?? Net.optionalInt(root, "total")
                     return (list, total)
                 }.value
@@ -600,6 +601,8 @@ struct DispatchScreen: View {
                                 Task { await store.loadList(forceRefresh: true) }
                             }
                             .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundColor(C.barAccent)
                             .frame(minWidth: 44, minHeight: 44)
                         }
@@ -660,7 +663,7 @@ struct DispatchScreen: View {
                     ListPaginationFooter(
                         loadingMore: store.loadingMore,
                         hasMore: store.hasMore,
-                        error: store.listError,
+                        error: store.lastFailedWasNextPage ? store.listError : nil,
                         count: items.count,
                         onLoadMore: {
                             let retryNextPage = store.listError == nil ? true : store.lastFailedWasNextPage
@@ -719,6 +722,7 @@ struct DispatchScreen: View {
 
     private func performDelete(_ order: DispatchOrder) async {
         guard deletingOrderID == nil else { return }
+        let startedAt = Date()
         deletingOrderID = order.businessId
         defer { deletingOrderID = nil }
         do {
@@ -737,6 +741,11 @@ struct DispatchScreen: View {
             app.show("调度单已同步删除", style: .success)
         } catch {
             Haptics.error()
+            let elapsed = Date().timeIntervalSince(startedAt)
+            if elapsed < 0.28 {
+                try? await Task.sleep(nanoseconds: UInt64((0.28 - elapsed) * 1_000_000_000))
+            }
+            guard isActive else { return }
             activeAlert = .deleteError(error.localizedDescription)
         }
     }
@@ -890,6 +899,8 @@ struct DispatchDetailScreen: View {
                                 }
                                 Text(deleting ? "删除中" : "删除")
                                     .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             .foregroundColor(.white)
                             .padding(.horizontal, 10)
@@ -932,6 +943,8 @@ struct DispatchDetailScreen: View {
                                     Task { await store.loadDetail(orderId) }
                                 }
                                 .font(.footnote.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundColor(C.barAccent)
                                 .frame(minWidth: 44, minHeight: 44)
                             }
@@ -1020,6 +1033,7 @@ struct DispatchDetailScreen: View {
 
     private func deleteCurrentOrder() async {
         guard !deleting, !orderId.isEmpty else { return }
+        let startedAt = Date()
         deleting = true
         defer { deleting = false }
         do {
@@ -1032,6 +1046,10 @@ struct DispatchDetailScreen: View {
             dismiss()
         } catch {
             Haptics.error()
+            let elapsed = Date().timeIntervalSince(startedAt)
+            if elapsed < 0.28 {
+                try? await Task.sleep(nanoseconds: UInt64((0.28 - elapsed) * 1_000_000_000))
+            }
             activeAlert = .deleteError(error.localizedDescription)
         }
     }
@@ -1058,8 +1076,11 @@ struct DispatchDetailScreen: View {
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("调度信息", systemImage: "doc.text")
-                    .font(.headline).foregroundColor(C.text)
-                Spacer()
+                    .font(.headline)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundColor(C.text)
+                Spacer(minLength: 6)
                 if !resolvedStatus.isEmpty {
                     StatusPill(text: resolvedStatus, color: resolvedStatus == "已完成" ? C.okGreen : (resolvedStatus == "已驳回" ? C.dangerRed : C.barAccent))
                 }
@@ -1067,8 +1088,8 @@ struct DispatchDetailScreen: View {
 
             if !nonEmptyFields.isEmpty {
                 VStack(spacing: 0) {
-                    ForEach(nonEmptyFields.indices, id: \.self) { index in
-                        let (label, value) = nonEmptyFields[index]
+                    ForEach(Array(nonEmptyFields.enumerated()), id: \.element.0) { index, item in
+                        let (label, value) = item
                         Group {
                             if dynamicTypeSize.isAccessibilitySize {
                                 VStack(alignment: .leading, spacing: 3) {
@@ -1117,8 +1138,11 @@ struct DispatchDetailScreen: View {
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("流程记录", systemImage: "clock.arrow.circlepath")
-                    .font(.headline).foregroundColor(C.text)
-                Spacer()
+                    .font(.headline)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundColor(C.text)
+                Spacer(minLength: 6)
                 if allImages.count >= 2 {
                     Button {
                         Haptics.selection()
@@ -1132,6 +1156,8 @@ struct DispatchDetailScreen: View {
                                 .font(.caption2.weight(.semibold))
                             Text("全部 \(allImages.count) 张图")
                                 .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .foregroundColor(C.barAccent)
                         .padding(.horizontal, 10)
@@ -1227,6 +1253,8 @@ struct DispatchDetailScreen: View {
                         .accessibilityHidden(true)
                 } else {
                     Text("缺少文件地址")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .font(.footnote.weight(.medium))

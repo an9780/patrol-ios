@@ -219,6 +219,7 @@ struct MaintainScreen: View {
     @StateObject private var store = MaintainStore()
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var status = ""
     @State private var start = DateRangeBar.calendar.dateInterval(of: .month, for: Date())?.start ?? Date()
     @State private var end = Date()
@@ -277,14 +278,52 @@ struct MaintainScreen: View {
 
             VStack(spacing: 4) {
                 DateRangeBar(start: $start, end: $end)
-                Picker("工单状态", selection: $status) {
-                    Text("全部").tag("")
-                    Text("已开始").tag("1")
-                    Text("处理中").tag("2")
-                    Text("已完成").tag("3")
+                Group {
+                    if !AppDesignSystem.usesLegacyIOS15Fallbacks {
+                        Picker("工单状态", selection: $status) {
+                            Text("全部").tag("")
+                            Text("已开始").tag("1")
+                            Text("处理中").tag("2")
+                            Text("已完成").tag("3")
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(height: 32)
+                        .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        let statusItems: [(tag: String, title: String)] = [("", "全部"), ("1", "已开始"), ("2", "处理中"), ("3", "已完成")]
+                        HStack(spacing: 2) {
+                            ForEach(statusItems, id: \.tag) { item in
+                                let selected = (status == item.tag)
+                                Button {
+                                    guard status != item.tag else { return }
+                                    status = item.tag
+                                } label: {
+                                    Text(item.title)
+                                        .font(.system(size: 13.5, weight: selected ? .semibold : .medium))
+                                        .foregroundStyle(selected ? C.text : C.sub)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, minHeight: 30)
+                                        .background {
+                                            if selected {
+                                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                    .fill(colorScheme == .dark ? Color(hex: 0x3A3A3C) : C.surface)
+                                                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.10), radius: 2, x: 0, y: 1)
+                                            }
+                                        }
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(selected ? [.isSelected] : [])
+                            }
+                        }
+                        .padding(2)
+                        .frame(height: 34)
+                        .background(Color(UIColor.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .animation(.easeInOut(duration: 0.16), value: status)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
                 .padding(.horizontal, 12)
                 .padding(.bottom, 6)
                 .onChange(of: status) { newStatus in
@@ -292,6 +331,8 @@ struct MaintainScreen: View {
                     store.prepareFilter(unit: app.unit, start: start, end: end, status: newStatus)
                 }
             }
+            .background(C.bg)
+            .zIndex(10)
 
             if let error = store.error, !store.rows.isEmpty, !store.lastFailedWasNextPage {
                 HStack(spacing: 8) {
@@ -302,6 +343,8 @@ struct MaintainScreen: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Button("重试") { Task { await reload(nextPage: false, force: true) } }
                         .font(.footnote.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundColor(C.barAccent)
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
@@ -442,6 +485,7 @@ struct MaintainScreen: View {
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(C.sub)
                             .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     Spacer(minLength: 0)
                 }

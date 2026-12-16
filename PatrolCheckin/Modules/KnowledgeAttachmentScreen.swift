@@ -33,12 +33,23 @@ struct KnowledgeAttachmentScreen: View {
     @State private var previewDoc: PreviewDoc?
     @State private var shareDoc: PreviewDoc?
     @State private var gallerySession: AttachmentGallerySession?
+    @State private var cachedSummaryBlocks: [RichHTMLBlock] = []
+    @State private var lastParsedSummary: String = ""
 
     private typealias Attachment = KnowledgeOfflineCache.CachedAttachment
 
     private struct PreviewDoc: Identifiable {
         let id = UUID()
         let url: URL
+        var pinnedCacheKey: String? = nil
+        var cleanupOnDismiss: Bool = false
+    }
+
+    private func refreshSummaryBlocksIfNeeded() {
+        let effective = summary.isEmpty ? initialSummary : summary
+        guard effective != lastParsedSummary || (cachedSummaryBlocks.isEmpty && !effective.isEmpty) else { return }
+        lastParsedSummary = effective
+        cachedSummaryBlocks = RichHTMLFormatter.parseBlocks(effective)
     }
 
     private func remoteItem(for file: Attachment) -> RemoteAttachmentItem {
@@ -70,6 +81,8 @@ struct KnowledgeAttachmentScreen: View {
         let docAttachments = attachments
             .filter { !RemoteAttachmentItem.isImageFile(filename: $0.name, path: $0.path) }
         let effectiveSummary = summary.isEmpty ? initialSummary : summary
+        let summaryBlocks = cachedSummaryBlocks
+        let hasSummaryContent = !summaryBlocks.isEmpty || !effectiveSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let effectiveVersion = version.isEmpty ? initialVersion : version
         let effectiveUpdated = updatedAt.isEmpty ? initialUpdatedAt : updatedAt
 
@@ -122,6 +135,8 @@ struct KnowledgeAttachmentScreen: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Button("关闭") { self.downloadError = nil }
                         .font(.footnote.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundColor(C.sub)
                         .frame(minWidth: 44, minHeight: 44)
                 }
@@ -134,7 +149,7 @@ struct KnowledgeAttachmentScreen: View {
                     ProgressView("正在读取文档详情…")
                         .font(.footnote)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let error, attachments.isEmpty && effectiveSummary.isEmpty {
+                } else if let error, attachments.isEmpty && !hasSummaryContent {
                     EmptyHint(
                         text: error,
                         systemImage: "exclamationmark.triangle",
@@ -143,7 +158,7 @@ struct KnowledgeAttachmentScreen: View {
                         action: { Task { await load() } }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if !loading && !hasLoaded && attachments.isEmpty && effectiveSummary.isEmpty {
+                } else if !loading && !hasLoaded && attachments.isEmpty && !hasSummaryContent {
                     EmptyHint(
                         text: "未能完成文档加载",
                         systemImage: "doc.text.magnifyingglass",
@@ -151,7 +166,7 @@ struct KnowledgeAttachmentScreen: View {
                         action: { Task { await load() } }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if !loading && hasLoaded && error == nil && attachments.isEmpty && effectiveSummary.isEmpty {
+                } else if !loading && hasLoaded && error == nil && attachments.isEmpty && !hasSummaryContent {
                     EmptyHint(text: "暂无附件", systemImage: "paperclip")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -165,13 +180,15 @@ struct KnowledgeAttachmentScreen: View {
                                     Spacer()
                                     Button("重试") { Task { await load(quiet: true) } }
                                         .font(.footnote.weight(.medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundColor(C.barAccent)
                                         .frame(minWidth: 44, minHeight: 44)
                                 }
                             }
                             .listRowBackground(C.surface)
                         }
-                        if !effectiveSummary.isEmpty || !effectiveVersion.isEmpty || !effectiveUpdated.isEmpty {
+                        if !effectiveVersion.isEmpty || !effectiveUpdated.isEmpty {
                             Section("文档信息") {
                                 if !effectiveVersion.isEmpty {
                                     workOrderValue("版本号", effectiveVersion.lowercased().hasPrefix("v") ? effectiveVersion : "v\(effectiveVersion)")
@@ -179,11 +196,38 @@ struct KnowledgeAttachmentScreen: View {
                                 if !effectiveUpdated.isEmpty {
                                     workOrderValue("更新日期", effectiveUpdated)
                                 }
-                                if !effectiveSummary.isEmpty {
-                                    Text(effectiveSummary)
-                                        .font(.subheadline)
-                                        .foregroundColor(C.bodyText)
-                                        .textSelection(.enabled)
+                            }
+                            .listRowBackground(C.surface)
+                        }
+                        if !summaryBlocks.isEmpty {
+                            Section {
+                                ForEach(summaryBlocks) { block in
+                                    RichHTMLBlockRow(block: block)
+                                        .listRowSeparator(.hidden)
+                                        .listRowInsets(EdgeInsets(
+                                            top: block.id == 0 ? 10 : 4,
+                                            leading: 16,
+                                            bottom: block.id == summaryBlocks.last?.id ? 10 : 4,
+                                            trailing: 16
+                                        ))
+                                }
+                            } header: {
+                                HStack {
+                                    Text("文档正文")
+                                    Spacer()
+                                    Button {
+                                        Haptics.selection()
+                                        UIPasteboard.general.string = RichHTMLFormatter.plainDocumentText(effectiveSummary)
+                                        showOfflineToast("已复制文档正文")
+                                    } label: {
+                                        Label("复制正文", systemImage: "doc.on.doc")
+                                            .font(.caption.weight(.medium))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .foregroundColor(C.barAccent)
+                                            .textCase(nil)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                             }
                             .listRowBackground(C.surface)
@@ -273,6 +317,7 @@ struct KnowledgeAttachmentScreen: View {
                     .listStyle(.insetGrouped)
                     .hideScrollBackground()
                     .background(C.bg)
+                    .compactFormTopPadding(8)
                     .softScrollEdges(.vertical)
                     .refreshable {
                         let task = Task { await load(quiet: hasLoaded) }
@@ -323,6 +368,10 @@ struct KnowledgeAttachmentScreen: View {
                 attachments = cached.attachments
                 loadedFromCache = true
             }
+            refreshSummaryBlocksIfNeeded()
+        }
+        .onChange(of: summary) { _ in
+            refreshSummaryBlocksIfNeeded()
         }
         .onDisappear {
             openTask?.cancel()
@@ -352,20 +401,39 @@ struct KnowledgeAttachmentScreen: View {
                         loadedFromCache = false
                     }
                 }
+                refreshSummaryBlocksIfNeeded()
                 error = nil
                 downloadError = nil
             }
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("--ui-visual-audit"),
+               (loadedFromCache || !cachedSummaryBlocks.isEmpty) {
+                hasLoaded = true
+                loading = false
+                return
+            }
+            #endif
             await load(quiet: !attachments.isEmpty)
         }
         .background {
             Color.clear.sheet(item: $previewDoc) { doc in
                 DarkAdaptedQuickLookSheet(url: doc.url)
                     .ignoresSafeArea()
+                    .onDisappear {
+                        if let key = doc.pinnedCacheKey {
+                            AttachmentMediaCache.shared.unpinKey(key)
+                        }
+                    }
             }
         }
         .background {
             Color.clear.sheet(item: $shareDoc) { doc in
                 ActivityShareSheet(items: [doc.url])
+                    .onDisappear {
+                        if doc.cleanupOnDismiss {
+                            try? FileManager.default.removeItem(at: doc.url)
+                        }
+                    }
             }
         }
         .background {
@@ -492,13 +560,18 @@ struct KnowledgeAttachmentScreen: View {
         }
     }
 
-    private func presentOrShare(url: URL) {
+    private func presentOrShare(url: URL, item: RemoteAttachmentItem) async {
         if QLPreviewController.canPreview(url as NSURL) {
+            AttachmentMediaCache.shared.pinKey(item.cacheKey)
             downloadError = nil
-            previewDoc = PreviewDoc(url: url)
+            previewDoc = PreviewDoc(url: url, pinnedCacheKey: item.cacheKey)
         } else {
             downloadError = nil
-            shareDoc = PreviewDoc(url: url)
+            if let staged = try? await AttachmentMediaCache.shared.stageTemporaryShareCopy(for: item) {
+                shareDoc = PreviewDoc(url: staged, cleanupOnDismiss: true)
+            } else {
+                shareDoc = PreviewDoc(url: url)
+            }
         }
     }
 
@@ -513,7 +586,7 @@ struct KnowledgeAttachmentScreen: View {
             return
         }
         if let cached = AttachmentMediaCache.shared.cachedFileURL(for: item) {
-            presentOrShare(url: cached)
+            await presentOrShare(url: cached, item: item)
             return
         }
         guard downloadingPath == nil else { return }
@@ -524,7 +597,7 @@ struct KnowledgeAttachmentScreen: View {
             let url = try await AttachmentMediaCache.shared.fetchFile(for: item, priority: URLSessionTask.highPriority)
             if Task.isCancelled { return }
             guard gallerySession == nil && previewDoc == nil && shareDoc == nil else { return }
-            presentOrShare(url: url)
+            await presentOrShare(url: url, item: item)
         } catch {
             if !Task.isCancelled && !(error is CancellationError) {
                 self.downloadError = error.localizedDescription
