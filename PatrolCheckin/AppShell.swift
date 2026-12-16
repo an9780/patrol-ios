@@ -1895,7 +1895,7 @@ struct LoginView: View {
                 .frame(width: formWidth)
                 .padding(.vertical, isCompactHeight ? 10 : 16)
                 // 显式锁死内容宽度等于视口宽度，根治 iOS 15 键盘弹出 + ScrollViewReader.scrollTo 将整张表单向左拉偏裁切的问题
-                .frame(width: viewportWidth, minHeight: viewportHeight, alignment: .center)
+                .frame(minWidth: viewportWidth, maxWidth: viewportWidth, minHeight: viewportHeight, alignment: .center)
             }
             .dismissKeyboardOnDrag()
             .onChange(of: focusedField) { field in
