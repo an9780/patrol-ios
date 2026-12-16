@@ -189,13 +189,16 @@ final class PatrolUITests: XCTestCase {
         XCTAssertTrue(app.buttons["排名统计"].waitForExistence(timeout: 5))
         screenshot("10-anomaly-month-modern")
 
-        // 向下滚动截图展示 pH 小时均值超标卡 & pH 均值达标免报核验区
+        // 向下滚动截图展示单行动作栏卡片 + 底部 pH 小时均值超标卡 & pH 均值达标免报核验区
         app.swipeUp()
         screenshot("10b-anomaly-ph-cards-modern")
+        app.swipeUp()
+        app.swipeUp()
+        screenshot("10c-anomaly-ph-detail-modern")
 
         // 回到顶部并切到「今年报告」：验证无 2,026 逗号、1月-12月柱图、扫描全年卡片、点击高频指标直达
         let yearTab = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "今年报告")).firstMatch
-        for _ in 0..<3 where !yearTab.isHittable { app.swipeDown() }
+        for _ in 0..<6 where !yearTab.isHittable { app.swipeDown() }
         XCTAssertTrue(yearTab.waitForExistence(timeout: 5))
         yearTab.tap()
         let scanYearBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "扫描全年")).firstMatch

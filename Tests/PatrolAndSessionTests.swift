@@ -1571,7 +1571,7 @@ final class PatrolAndSessionTests: XCTestCase {
         XCTAssertTrue(cfg.autoScanEnabled)
         XCTAssertTrue(cfg.alarmAlertEnabled)
         XCTAssertTrue(cfg.liveActivityEnabled)
-        XCTAssertEqual(cfg.flatlineHours, 3)
+        XCTAssertEqual(cfg.flatlineHours, 6)
         XCTAssertFalse(cfg.syncServerAlarms)
         XCTAssertTrue(cfg.inflowOutflowOnly)
         XCTAssertTrue(cfg.ignoreZeroFlowFlatline)

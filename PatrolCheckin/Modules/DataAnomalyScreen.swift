@@ -6108,15 +6108,20 @@ struct DataAnomalyScreen: View {
                         if reduceMotion { rankingSectorID = nil }
                         else { withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { rankingSectorID = nil } }
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 5) {
                             Text("全部厂区")
                                 .font(.caption.weight(allSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             Text("\(plantFilterOptions.count)")
                                 .font(.caption2.weight(.bold).monospacedDigit())
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
                                 .background(allSelected ? Color.white.opacity(0.24) : C.barAccent.opacity(0.12), in: Capsule())
                         }
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(allSelected ? .white : C.text)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 6)
@@ -6134,15 +6139,20 @@ struct DataAnomalyScreen: View {
                             if reduceMotion { rankingSectorID = sec.id }
                             else { withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { rankingSectorID = sec.id } }
                         } label: {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 5) {
                                 Text(sec.shortName.isEmpty ? sec.name : sec.shortName)
                                     .font(.caption.weight(sel ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                 Text("\(sec.plantIDs.count)厂")
                                     .font(.caption2.weight(.bold).monospacedDigit())
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
                                     .background(sel ? Color.white.opacity(0.24) : C.barAccent.opacity(0.12), in: Capsule())
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(sel ? .white : C.text)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 6)
@@ -6970,18 +6980,23 @@ struct DataAnomalyScreen: View {
                                 }
                             }
                         } label: {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 5) {
                                 Text(tag.rawValue)
                                     .font(.caption.weight(selected ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                 Text("\(count)")
                                     .font(.caption2.weight(.bold).monospacedDigit())
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
                                     .background(
                                         selected ? Color.white.opacity(0.24) : chipTint.opacity(0.12),
                                         in: Capsule()
                                     )
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(selected ? .white : C.text)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 6)
@@ -7362,7 +7377,7 @@ struct DataAnomalyScreen: View {
         .padding(.trailing, -5)
         .accessibilityLabel("删除该份异常报告")
 
-        if dynamicTypeSize >= .large {
+        if dynamicTypeSize >= .xxLarge {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     copyButton
@@ -7375,7 +7390,7 @@ struct DataAnomalyScreen: View {
                 }
             }
         } else {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 copyButton
                 curveButton
                 editButton
@@ -9018,8 +9033,12 @@ private struct DataAnomalySettingsSheet: View {
                         Haptics.selection()
                         pendingClearAction = .shortFlatlines(hours: store.config.flatlineHours, count: shortFlatCount)
                     } label: {
-                        HStack {
-                            Label("清理低于 \(store.config.flatlineHours) 小时的旧同值记录", systemImage: "clock.arrow.circlepath")
+                        HStack(spacing: 10) {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.body)
+                                .foregroundStyle(shortFlatCount > 0 ? C.warnOrange : C.sub)
+                                .frame(width: 22)
+                            Text("清理低于 \(store.config.flatlineHours) 小时的旧同值记录")
                                 .foregroundStyle(shortFlatCount > 0 ? C.warnOrange : C.sub)
                             Spacer()
                             Text("\(shortFlatCount) 条")
@@ -9033,8 +9052,13 @@ private struct DataAnomalySettingsSheet: View {
                         Haptics.selection()
                         pendingClearAction = .currentMonth(monthKey: selectedMonthKey, count: monthCount)
                     } label: {
-                        HStack {
-                            Label("清除 \(DataAnomalyRecord.monthTitle(for: selectedMonthKey)) 异常数据", systemImage: "calendar.badge.minus")
+                        HStack(spacing: 10) {
+                            Image(systemName: "calendar.badge.minus")
+                                .font(.body)
+                                .foregroundStyle(monthCount > 0 ? C.dangerRed : C.sub)
+                                .frame(width: 22)
+                            Text("清除 \(DataAnomalyRecord.monthTitle(for: selectedMonthKey)) 异常数据")
+                                .foregroundStyle(monthCount > 0 ? C.dangerRed : C.sub)
                             Spacer()
                             Text("\(monthCount) 条")
                                 .font(.caption.monospacedDigit())
@@ -9047,8 +9071,13 @@ private struct DataAnomalySettingsSheet: View {
                         Haptics.selection()
                         pendingClearAction = .currentScope(count: scopeCount)
                     } label: {
-                        HStack {
-                            Label(scopePlantIDs == nil ? "清空本账号全部异常数据" : "清除「\(scopeLabel)」全部数据", systemImage: "trash")
+                        HStack(spacing: 10) {
+                            Image(systemName: "trash")
+                                .font(.body)
+                                .foregroundStyle(scopeCount > 0 ? C.dangerRed : C.sub)
+                                .frame(width: 22)
+                            Text(scopePlantIDs == nil ? "清空本账号全部异常数据" : "清除「\(scopeLabel)」全部数据")
+                                .foregroundStyle(scopeCount > 0 ? C.dangerRed : C.sub)
                             Spacer()
                             Text("\(scopeCount) 条")
                                 .font(.caption.monospacedDigit())
@@ -9062,8 +9091,13 @@ private struct DataAnomalySettingsSheet: View {
                             Haptics.selection()
                             pendingClearAction = .allAuthorized(count: allAuthCount)
                         } label: {
-                            HStack {
-                                Label("清空本账号全部厂区数据", systemImage: "trash.fill")
+                            HStack(spacing: 10) {
+                                Image(systemName: "trash.fill")
+                                    .font(.body)
+                                    .foregroundStyle(allAuthCount > 0 ? C.dangerRed : C.sub)
+                                    .frame(width: 22)
+                                Text("清空本账号全部厂区数据")
+                                    .foregroundStyle(allAuthCount > 0 ? C.dangerRed : C.sub)
                                 Spacer()
                                 Text("\(allAuthCount) 条")
                                     .font(.caption.monospacedDigit())
