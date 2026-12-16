@@ -5624,14 +5624,15 @@ struct DataAnomalyScreen: View {
             } else {
                 HStack(spacing: 0) {
                     timeSection
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .layoutPriority(1)
+                        .layoutPriority(2)
+                    Spacer(minLength: 4)
                     Rectangle()
                         .fill(C.cardHairline)
                         .frame(width: 0.7, height: 22)
                         .padding(.horizontal, 2)
                     plantSection
-                        .frame(minWidth: 88, maxWidth: showJumpCurrent ? 136 : 162, alignment: .trailing)
+                        .frame(maxWidth: showJumpCurrent ? 136 : 168, alignment: .trailing)
+                        .layoutPriority(1)
                 }
                 .padding(.horizontal, 4)
                 .frame(minHeight: 44)

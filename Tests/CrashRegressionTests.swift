@@ -199,17 +199,18 @@ final class CrashRegressionTests: XCTestCase {
             durMin: Int = 90,
             phCompliant: Bool? = nil
         ) -> DataAnomalyStore.UpsertOutcome {
+            let isPH = SCADALimitPresets.isPHName(pointName)
             let rec = DataAnomalyRecord(
                 id: id, dedupKey: id, kind: kind, source: .autoScan, status: .pending,
                 plantID: plantID, plantName: plantName, pointID: "pt-\(id)", pointName: pointName,
-                unitText: "mg/L", startedAt: date, endedAt: date.addingTimeInterval(Double(durMin) * 60),
-                recoveredAt: date.addingTimeInterval(Double(durMin) * 60), recoveredValue: "10",
-                peakNumeric: 20, violatedUpper: true,
+                unitText: isPH ? "" : "mg/L", startedAt: date, endedAt: date.addingTimeInterval(Double(durMin) * 60),
+                recoveredAt: date.addingTimeInterval(Double(durMin) * 60), recoveredValue: isPH ? "7.05" : "10",
+                peakNumeric: isPH ? 4.8 : 20, violatedUpper: !isPH,
                 hourlyAverage: phCompliant != nil ? (phCompliant == true ? 6.65 : 5.44) : nil,
                 hourlyAverageCompliant: phCompliant,
                 hourlyAverageDetail: phCompliant == true ? "10时均值 6.65（正常，免报）" : (phCompliant == false ? "10时均值 5.44（<6 超标需汇报）" : ""),
                 detectedAt: date, durationMinutes: durMin, sampleCount: 4,
-                observedValue: "峰值 20", thresholdText: "≤15", reason: "", operatorName: "测试"
+                observedValue: isPH ? "谷值 4.8" : "峰值 20", thresholdText: isPH ? "6~9" : "≤15", reason: "", operatorName: "测试"
             )
             return store.upsert(rec, persistImmediately: false)
         }

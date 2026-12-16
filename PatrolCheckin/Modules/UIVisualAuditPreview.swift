@@ -164,6 +164,7 @@ struct UIVisualAuditRootView: View {
         let faultRows: [[String: Any]] = [
             [
                 "id": "flt-101",
+                "abnormityDescription": "1# 提升泵机械密封轻微渗漏，请安排班组排查更换",
                 "title": "1# 提升泵机械密封轻微渗漏，请安排班组排查更换",
                 "status": "待处理",
                 "equipmentname": "1# 进水提升泵",
@@ -173,6 +174,7 @@ struct UIVisualAuditRootView: View {
             ],
             [
                 "id": "flt-102",
+                "abnormityDescription": "好氧池 2# 溶氧仪探头读数漂移，需停池标定清洗",
                 "title": "好氧池 2# 溶氧仪探头读数漂移，需停池标定清洗",
                 "status": "处理中",
                 "equipmentname": "2# 在线溶氧仪",
