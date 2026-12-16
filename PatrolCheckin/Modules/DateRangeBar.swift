@@ -246,8 +246,9 @@ struct BusinessDatePickerSheet: View {
     }
 
     var body: some View {
-        let compactDetent: CGFloat = 332
+        let compactDetent: CGFloat = isValid(draft) ? 266 : 290
         let content = controls
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(C.bg.ignoresSafeArea())
             .tint(C.barAccent)
         if #available(iOS 16.4, *) {
@@ -268,8 +269,8 @@ struct BusinessDatePickerSheet: View {
     private var controls: some View {
         let inner = pickerBody
             .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 6)
+            .padding(.top, 10)
+            .padding(.bottom, 4)
         Group {
             if needsTallSheet {
                 ScrollView { inner }
@@ -316,17 +317,17 @@ struct BusinessDatePickerSheet: View {
                 .labelsHidden()
                 .datePickerStyle(.wheel)
                 .frame(maxWidth: .infinity)
-                .frame(height: verticalSizeClass == .compact ? 166 : 216)
+                .frame(height: verticalSizeClass == .compact ? 162 : 194)
                 .clipped()
-            Text(valid ? " " : invalidMessage)
-                .font(.caption.weight(.medium))
-                .foregroundColor(C.dangerRed)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .opacity(valid ? 0 : 1)
-                .accessibilityHidden(valid)
-                .padding(.top, 2)
-                .animation(.easeOut(duration: 0.18), value: valid)
+            if !valid {
+                Text(invalidMessage)
+                    .font(.caption.weight(.medium))
+                    .foregroundColor(C.dangerRed)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .padding(.top, 2)
+                    .transition(.opacity)
+            }
         }
     }
 

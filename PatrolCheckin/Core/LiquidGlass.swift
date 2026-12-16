@@ -265,11 +265,11 @@ private struct LiquidGlassMediaModifier<S: InsettableShape>: ViewModifier {
 }
 
 /// Controls over vivid brand blue headers / Login gradient:
-/// iOS 26/27 renders optical `.clear` Liquid Glass over Light Mode blue headers and `.regular` dark glass over Dark Mode charcoal headers;
-/// iOS 15–25 renders crisp classic translucent frosting.
+/// Uses a zero-flicker static translucent specular glass surface across ALL iOS versions (15–27)
+/// so NavigationStack push/pop transitions over static blue headers NEVER trigger iOS 26 live
+/// `.glassEffect(.clear)` backdrop re-sampling cyan/white flashes.
 private struct LiquidGlassVividHeaderModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let shape: S
     let interactive: Bool
@@ -279,41 +279,34 @@ private struct LiquidGlassVividHeaderModifier<S: InsettableShape>: ViewModifier 
 
     func body(content: Content) -> some View {
         let isDarkHeader = colorScheme == .dark && !forceVividBackdrop
-        if #available(iOS 26.0, *) {
-            let base: Glass = {
+        let baseFill = isDarkHeader ? min(fillOpacity, 0.12) : fillOpacity
+        let topStroke = reduceTransparency ? 0.45 : (isDarkHeader ? 0.22 : 0.36)
+        let bottomStroke = reduceTransparency ? 0.30 : (isDarkHeader ? 0.08 : 0.14)
+        let styled = content
+            .background {
                 if reduceTransparency {
-                    return Glass.regular.tint(isDarkHeader ? Color(white: 0.22) : Color(hex: 0x1642B8))
+                    shape.fill(isDarkHeader ? Color(white: 0.22) : Color(hex: 0x1642B8))
+                } else {
+                    shape.fill(Color.white.opacity(baseFill))
                 }
-                return isDarkHeader ? .regular : Glass.clear.tint(Color(hex: 0x0B2475).opacity(0.20))
-            }()
-            let configured: Glass = (interactive && isEnabled) ? base.interactive() : base
-            if applyDarkSchemeToContent {
-                content
-                    .environment(\.colorScheme, .dark)
-                    .glassEffect(configured, in: shape)
-            } else {
-                content
-                    .glassEffect(configured, in: shape)
             }
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(topStroke),
+                            Color.white.opacity(bottomStroke)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.75
+                )
+            }
+        if applyDarkSchemeToContent {
+            styled.environment(\.colorScheme, .dark)
         } else {
-            let baseFill = isDarkHeader ? min(fillOpacity, 0.11) : fillOpacity
-            let strokeOpacity = reduceTransparency ? 0.45 : (isDarkHeader ? 0.16 : 0.28)
-            let styled = content
-                .background {
-                    if reduceTransparency {
-                        shape.fill(isDarkHeader ? Color(white: 0.22) : Color(hex: 0x1642B8))
-                    } else {
-                        shape.fill(Color.white.opacity(baseFill))
-                    }
-                }
-                .overlay {
-                    shape.strokeBorder(Color.white.opacity(strokeOpacity), lineWidth: 0.7)
-                }
-            if applyDarkSchemeToContent {
-                styled.environment(\.colorScheme, .dark)
-            } else {
-                styled
-            }
+            styled
         }
     }
 }
@@ -430,7 +423,7 @@ struct HeaderGlassCircleButton: View {
                     .contentShape(Rectangle())
             }
         }
-        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.90))
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.90))
         .opacity(isEnabled ? 1.0 : 0.42)
         .accessibilityLabel(accessibilityLabel)
     }

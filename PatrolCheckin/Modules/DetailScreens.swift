@@ -672,11 +672,13 @@ struct WorkOrderFlowEntry: Identifiable {
     let docFiles: [FlowFileItem]
 
     static func decode(_ response: [String: Any]) -> [Self] {
-        Net.array(response, key: "businessUnitRecords").enumerated().map { index, row in
+        var entries: [Self] = []
+        var indexBySignature: [String: Int] = [:]
+        for row in Net.array(response, key: "businessUnitRecords") {
             var paths = Set<String>()
             let files = Net.array(row, key: "files").compactMap { file -> FlowFileItem? in
                 let rawPath = Net.str(file, "filepath")
-                let path = rawPath.isEmpty ? Net.str(file, "filePath") : rawPath
+                let path = (rawPath.isEmpty ? Net.str(file, "filePath") : rawPath).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !path.isEmpty, paths.insert(path).inserted else { return nil }
                 let rawName = Net.str(file, "filename")
                 let name = rawName.isEmpty ? Net.str(file, "fileName") : rawName
@@ -684,23 +686,9 @@ struct WorkOrderFlowEntry: Identifiable {
                                     filepath: path)
             }
             let nodeName = Net.str(row, "taskName")
+            let recordText = Net.str(row, "record")
+            let timeText = Net.str(row, "insdt")
             let stepTitle = nodeName.isEmpty ? "流程附件" : nodeName
-            var imgs: [RemoteAttachmentItem] = []
-            var docs: [FlowFileItem] = []
-            for file in files {
-                if !file.filepath.isEmpty {
-                    let item = RemoteAttachmentItem(
-                        source: .taskMaterial(path: file.filepath),
-                        filename: file.filename,
-                        subtitle: stepTitle
-                    )
-                    if item.isImage {
-                        imgs.append(item)
-                        continue
-                    }
-                }
-                docs.append(file)
-            }
             let userObj = Net.dict(row["user"])
             let userName: String = {
                 let caption = PlantReadingValue.clean(Net.str(userObj, "caption"))
@@ -711,10 +699,63 @@ struct WorkOrderFlowEntry: Identifiable {
                 if !fromRow.isEmpty { return fromRow }
                 return PlantReadingValue.clean(Net.str(userObj, "id"))
             }()
-            return Self(id: index, node: nodeName, record: Net.str(row, "record"),
-                        user: userName, time: Net.str(row, "insdt"), files: files,
-                        imageItems: imgs, docFiles: docs)
+            let sig = [
+                nodeName.trimmingCharacters(in: .whitespacesAndNewlines),
+                recordText.trimmingCharacters(in: .whitespacesAndNewlines),
+                userName.trimmingCharacters(in: .whitespacesAndNewlines),
+                WorkOrderIssuerInfo.cleanTimestamp(timeText)
+            ].joined(separator: "|")
+            if !sig.replacingOccurrences(of: "|", with: "").isEmpty,
+               let existingIdx = indexBySignature[sig] {
+                var mergedFiles = entries[existingIdx].files
+                var existingPaths = Set(mergedFiles.map(\.filepath))
+                var addedAny = false
+                for f in files where existingPaths.insert(f.filepath).inserted {
+                    mergedFiles.append(f)
+                    addedAny = true
+                }
+                if addedAny {
+                    var imgs: [RemoteAttachmentItem] = []
+                    var docs: [FlowFileItem] = []
+                    for file in mergedFiles {
+                        let item = RemoteAttachmentItem(
+                            source: .workOrder(path: file.filepath, namespace: "taskmaterial"),
+                            filename: file.filename,
+                            subtitle: stepTitle
+                        )
+                        if item.isImage { imgs.append(item) } else { docs.append(file) }
+                    }
+                    let old = entries[existingIdx]
+                    entries[existingIdx] = Self(id: old.id, node: old.node, record: old.record,
+                                                user: old.user, time: old.time, files: mergedFiles,
+                                                imageItems: imgs, docFiles: docs)
+                }
+                continue
+            }
+            var imgs: [RemoteAttachmentItem] = []
+            var docs: [FlowFileItem] = []
+            for file in files {
+                if !file.filepath.isEmpty {
+                    let item = RemoteAttachmentItem(
+                        source: .workOrder(path: file.filepath, namespace: "taskmaterial"),
+                        filename: file.filename,
+                        subtitle: stepTitle
+                    )
+                    if item.isImage {
+                        imgs.append(item)
+                        continue
+                    }
+                }
+                docs.append(file)
+            }
+            if !sig.replacingOccurrences(of: "|", with: "").isEmpty {
+                indexBySignature[sig] = entries.count
+            }
+            entries.append(Self(id: entries.count, node: nodeName, record: recordText,
+                                user: userName, time: timeText, files: files,
+                                imageItems: imgs, docFiles: docs))
         }
+        return entries
     }
 }
 

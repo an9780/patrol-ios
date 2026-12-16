@@ -483,17 +483,7 @@ struct ScheduleListScreen: View {
             dicts: [d, task],
             userDirectory: userDirectory.namesByID
         )
-        let startDate = String(PlantReadingValue.clean(Net.str(d, "stdt")).prefix(10))
-        let endDate = String(PlantReadingValue.clean(Net.str(d, "eddt")).prefix(10))
-        let dateRange: String = {
-            if !startDate.isEmpty && !endDate.isEmpty && startDate != endDate { return "\(startDate) 至 \(endDate)" }
-            return !startDate.isEmpty ? startDate : endDate
-        }()
         let levelInfo = levelBadge(PlantReadingValue.clean(Net.str(d, "adjustmentLevel")))
-        let statusColor: Color = rowStatus == "已完成" ? C.okGreen : (rowStatus == "已驳回" ? C.dangerRed : (rowStatus == "草稿" ? C.sub : C.barAccent))
-        let isClosed = (rowStatus == "已完成" || rowStatus == "已驳回")
-        let taskCreatedAt = PlantReadingValue.clean(Net.str(task, "createTime"))
-        let waitText = isClosed ? "" : WorkOrderIssuerInfo.elapsedDurationText(from: taskCreatedAt.isEmpty ? issuerInfo.time : taskCreatedAt)
         return VStack(alignment: .leading, spacing: 8) {
             Button {
                 guard !rowID.isEmpty else { return }
@@ -508,13 +498,6 @@ struct ScheduleListScreen: View {
                             .foregroundStyle(C.text)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        if !rowStatus.isEmpty {
-                            StatusPill(text: rowStatus, color: statusColor)
-                        }
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                            .accessibilityHidden(true)
                     }
                     if let levelInfo {
                         HStack(spacing: 6) {
@@ -546,27 +529,11 @@ struct ScheduleListScreen: View {
                     selectedRow = SelectedScheduleRow(id: rowID, raw: d, status: rowStatus)
                 } label: {
                     VStack(alignment: .leading, spacing: 3) {
-                        if !resolvedCompany.isEmpty || !dateRange.isEmpty || !waitText.isEmpty {
-                            HStack(spacing: 6) {
-                                if !resolvedCompany.isEmpty {
-                                    Text(resolvedCompany)
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(C.barAccent)
-                                        .lineLimit(1)
-                                }
-                                if !dateRange.isEmpty {
-                                    Text("执行 \(dateRange)")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(C.sub)
-                                        .lineLimit(1)
-                                }
-                                if !waitText.isEmpty {
-                                    Text("已等 \(waitText)")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(C.sub)
-                                        .lineLimit(1)
-                                }
-                            }
+                        if !resolvedCompany.isEmpty {
+                            Text(resolvedCompany)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(C.barAccent)
+                                .lineLimit(1)
                         }
                         if !candidates.isEmpty {
                             Text("待办：" + candidates)

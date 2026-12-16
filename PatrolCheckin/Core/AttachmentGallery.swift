@@ -225,6 +225,8 @@ final class AttachmentMediaCache: ObservableObject {
     let progressDidChange = PassthroughSubject<(key: String, ratio: Double?), Never>()
     /// 流式渐进解码（EXIF 首包 64KB 缩略图 / Progressive JPEG 扫描帧）按 key 精准推送
     let progressivePreviewDidChange = PassthroughSubject<(key: String, image: UIImage), Never>()
+    /// 最终缩略图就绪按 key 广播，确保同图多处渲染瓦片即时清除渐进预览转圈
+    let thumbnailDidLoad = PassthroughSubject<(key: String, image: UIImage), Never>()
     private(set) var progressByKey: [String: Double] = [:]
 
     private final class InFlightDownloadEntry {
@@ -703,6 +705,8 @@ final class AttachmentMediaCache: ObservableObject {
     /// 供单元测试或外部写入后同步登记磁盘缓存
     func storeThumbnail(_ image: UIImage, forKey key: String) {
         thumbCache.setObject(image, forKey: key as NSString, cost: Self.imageMemoryCost(image))
+        previewCache.removeObject(forKey: key as NSString)
+        thumbnailDidLoad.send((key: key, image: image))
     }
 
     /// 下载或读取缓存文件（同路径请求合并 + 高优原位提权无死锁 + 6 路分级并发 + 流式图片渐进预览 + 宽限期复用避免重复 0% 重下）
@@ -1065,6 +1069,7 @@ final class AttachmentMediaCache: ObservableObject {
                 if shouldPersistThumb {
                     thumbCache.setObject(diskThumbHit, forKey: key as NSString, cost: Self.imageMemoryCost(diskThumbHit))
                     previewCache.removeObject(forKey: key as NSString)
+                    thumbnailDidLoad.send((key: key, image: diskThumbHit))
                 }
                 return diskThumbHit
             }
@@ -1096,6 +1101,7 @@ final class AttachmentMediaCache: ObservableObject {
                 if shouldPersistThumb {
                     thumbCache.setObject(decoded, forKey: key as NSString, cost: Self.imageMemoryCost(decoded))
                     previewCache.removeObject(forKey: key as NSString)
+                    thumbnailDidLoad.send((key: key, image: decoded))
                     // 异步持久化 360px 缩略图至磁盘，绝不阻塞 UI 关键路径出图（且避免 180px 胶片条污染 360px 缓存）
                     Task.detached(priority: .utility) {
                         Self.persistThumbnailToDisk(decoded, to: thumbURL)
@@ -1173,6 +1179,7 @@ final class AttachmentMediaCache: ObservableObject {
                     guard let self, self.cacheGeneration == gen, let small else { return }
                     if self.thumbCache.object(forKey: key as NSString) == nil {
                         self.thumbCache.setObject(small, forKey: key as NSString, cost: Self.imageMemoryCost(small))
+                        self.thumbnailDidLoad.send((key: key, image: small))
                     }
                 }
             }
@@ -1816,12 +1823,15 @@ private struct RemotePhotoThumbnailTile: View {
                             }
                             .clipped()
                             .overlay(alignment: .bottomTrailing) {
-                                ProgressView()
-                                    .scaleEffect(0.55)
-                                    .tint(.white)
-                                    .padding(4)
-                                    .background(Color.black.opacity(0.45), in: Circle())
-                                    .padding(5)
+                                // 仅在真实下载进行中才显示角落小转圈；任务取消/结束/其他瓦片已就绪时绝不常驻转圈
+                                if isLoading && !failed {
+                                    ProgressView()
+                                        .scaleEffect(0.55)
+                                        .tint(.white)
+                                        .padding(4)
+                                        .background(Color.black.opacity(0.45), in: Circle())
+                                        .padding(5)
+                                }
                             }
                     } else if failed {
                         VStack(spacing: 4) {
@@ -1881,11 +1891,29 @@ private struct RemotePhotoThumbnailTile: View {
             guard event.key == item.cacheKey, image == nil else { return }
             previewImage = event.image
         }
+        .onReceive(AttachmentMediaCache.shared.thumbnailDidLoad) { event in
+            guard event.key == item.cacheKey else { return }
+            image = event.image
+            previewImage = nil
+            downloadProgress = nil
+            failed = false
+            isLoading = false
+            cancelledWithoutImage = false
+        }
         .onReceive(AttachmentMediaCache.shared.progressDidChange) { event in
             guard event.key == item.cacheKey, image == nil else { return }
             downloadProgress = event.ratio
         }
         .onAppear {
+            if image == nil, let hit = AttachmentMediaCache.shared.cachedThumbnail(for: item) {
+                image = hit
+                previewImage = nil
+                downloadProgress = nil
+                failed = false
+                isLoading = false
+                cancelledWithoutImage = false
+                return
+            }
             // 仅当上次 .task 真正被取消且未出图时才自愈重拉，杜绝首次挂载瞬间自杀重启 .task
             if cancelledWithoutImage && image == nil && !isLoading && !failed
                 && AttachmentMediaCache.shared.cachedThumbnail(for: item) == nil {

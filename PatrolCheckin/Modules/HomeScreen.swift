@@ -380,7 +380,7 @@ struct HomeScreen: View {
                     .padding(.bottom, 4)
 
                 PullRefreshScrollView(
-                    softEdges: colorScheme == .dark ? .vertical : .bottom,
+                    softEdges: [],
                     refresh: {
                         pullRefreshTick += 1
                         if !app.isAggregateUnit {
@@ -637,90 +637,88 @@ struct HomeScreen: View {
     private var plantHeader: some View {
         let canSwitchPlant = app.orgUnits.count > 1 || app.plants.count > 1
         let needsPlantRetry = app.orgUnits.isEmpty && app.plants.isEmpty && !app.loadingPlants
-        return AdaptiveGlassContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                if canSwitchPlant {
-                    Menu {
-                        if !app.orgUnits.isEmpty {
-                            ForEach(app.orgUnits) { node in
-                                Button {
-                                    if app.unit != node.id {
-                                        Haptics.selection()
-                                        app.unit = node.id
-                                    }
-                                } label: {
-                                    let indent = String(repeating: "　", count: min(node.depth, 3))
-                                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                                    let title = "\(indent)\(prefix)\(node.name)"
-                                    if app.unit == node.id { Label(title, systemImage: "checkmark") }
-                                    else { Text(title) }
+        return HStack(spacing: 8) {
+            if canSwitchPlant {
+                Menu {
+                    if !app.orgUnits.isEmpty {
+                        ForEach(app.orgUnits) { node in
+                            Button {
+                                if app.unit != node.id {
+                                    Haptics.selection()
+                                    app.unit = node.id
                                 }
-                            }
-                        } else {
-                            ForEach(app.plants) { plant in
-                                Button {
-                                    if app.unit != plant.id {
-                                        Haptics.selection()
-                                        app.unit = plant.id
-                                    }
-                                } label: {
-                                    if app.unit == plant.id { Label(plant.name, systemImage: "checkmark") }
-                                    else { Text(plant.name) }
-                                }
+                            } label: {
+                                let indent = String(repeating: "　", count: min(node.depth, 3))
+                                let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                let title = "\(indent)\(prefix)\(node.name)"
+                                if app.unit == node.id { Label(title, systemImage: "checkmark") }
+                                else { Text(title) }
                             }
                         }
-                    } label: {
-                        plantPillLabel(interactive: true)
-                    }
-                    .accessibilityLabel("切换厂区")
-                    .accessibilityValue(app.unitName)
-                } else if needsPlantRetry {
-                    Button {
-                        Haptics.selection()
-                        Task { await app.loadPlants() }
-                    } label: {
-                        plantPillLabel(interactive: true, needsRetry: true)
-                    }
-                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
-                    .accessibilityLabel("重新读取厂区")
-                } else {
-                    plantPillLabel(interactive: false)
-                        .accessibilityElement(children: .combine)
-                        .accessibilityLabel("当前厂区 \(app.unitName)")
-                }
-                if !app.isAggregateUnit, let topAggregate = app.topAggregateUnit {
-                    Button {
-                        Haptics.selection()
-                        app.unit = topAggregate.id
-                    } label: {
-                        HeaderGlassPill(subtlePillOnLegacy: true) {
-                            HStack(spacing: 3) {
-                                Image(systemName: "square.grid.2x2")
-                                    .font(.caption2.weight(.semibold))
-                                Text("总览")
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
+                    } else {
+                        ForEach(app.plants) { plant in
+                            Button {
+                                if app.unit != plant.id {
+                                    Haptics.selection()
+                                    app.unit = plant.id
+                                }
+                            } label: {
+                                if app.unit == plant.id { Label(plant.name, systemImage: "checkmark") }
+                                else { Text(plant.name) }
                             }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 36)
                         }
-                        .frame(minHeight: 44)
                     }
-                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
-                    .accessibilityLabel("返回\(topAggregate.name)多厂区总览")
+                } label: {
+                    plantPillLabel(interactive: true)
                 }
-                Spacer(minLength: 0)
-                HeaderGlassCircleButton(
-                    systemName: "mappin.and.ellipse",
-                    accessibilityLabel: "查看厂区位置",
-                    fontSize: 16
-                ) {
-                    app.pushRoot(.pipelineLocation)
+                .accessibilityLabel("切换厂区")
+                .accessibilityValue(app.unitName)
+            } else if needsPlantRetry {
+                Button {
+                    Haptics.selection()
+                    Task { await app.loadPlants() }
+                } label: {
+                    plantPillLabel(interactive: true, needsRetry: true)
                 }
-                .disabled(app.unit.isEmpty)
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+                .accessibilityLabel("重新读取厂区")
+            } else {
+                plantPillLabel(interactive: false)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("当前厂区 \(app.unitName)")
             }
+            if !app.isAggregateUnit, let topAggregate = app.topAggregateUnit {
+                Button {
+                    Haptics.selection()
+                    app.unit = topAggregate.id
+                } label: {
+                    HeaderGlassPill(subtlePillOnLegacy: true) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "square.grid.2x2")
+                                .font(.caption2.weight(.semibold))
+                            Text("总览")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 36)
+                    }
+                    .frame(minHeight: 44)
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+                .accessibilityLabel("返回\(topAggregate.name)多厂区总览")
+            }
+            Spacer(minLength: 0)
+            HeaderGlassCircleButton(
+                systemName: "mappin.and.ellipse",
+                accessibilityLabel: "查看厂区位置",
+                fontSize: 16
+            ) {
+                app.pushRoot(.pipelineLocation)
+            }
+            .disabled(app.unit.isEmpty)
         }
         .padding(.leading, 12)
         .padding(.trailing, 8)

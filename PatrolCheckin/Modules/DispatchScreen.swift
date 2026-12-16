@@ -164,7 +164,7 @@ final class DispatchStore: ObservableObject {
         var byStep: [String: [RemoteAttachmentItem]] = [:]
         for (idx, step) in steps.enumerated() {
             let stepTitle = step.taskName.isEmpty ? "流程附件" : step.taskName
-            let stepKey = step.id.isEmpty ? "step-\(idx)" : step.id
+            let stepKey = "step-\(idx)-\(step.id)"
             let imgs: [RemoteAttachmentItem] = step.files.compactMap { file in
                 guard !file.filepath.isEmpty else { return nil }
                 // 统一使用 .workOrder(namespace: "taskmaterial")，既优先直连又自动兼容 download.do 404 回退
@@ -393,22 +393,55 @@ final class DispatchStore: ObservableObject {
         let recordRows = Net.array(res["businessUnitRecords"])
         UserDirectoryCache.shared.learn(from: [be] + recordRows)
         var out: [FlowStep] = []
+        var indexBySignature: [String: Int] = [:]
         for r in recordRows {
             let u = Net.dict(r["user"])
+            let stepID = Net.str(r, "id")
+            let taskName = Net.str(r, "taskName")
+            let record = Net.str(r, "record")
+            let userName = Net.str(u, "caption")
+            let time = Net.str(r, "insdt")
+            let cleanTime = WorkOrderIssuerInfo.cleanTimestamp(time)
+            var seenPaths = Set<String>()
+            let dedupFiles: [FlowFileItem] = Net.array(r, key: "files").compactMap { rawFile in
+                let rawPath = Net.str(rawFile, "filepath")
+                let path = rawPath.isEmpty ? Net.str(rawFile, "filePath") : rawPath
+                let normPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !normPath.isEmpty, !seenPaths.insert(normPath).inserted { return nil }
+                let rawName = Net.str(rawFile, "filename")
+                let name = rawName.isEmpty ? Net.str(rawFile, "fileName") : rawName
+                return FlowFileItem(id: Net.str(rawFile, "id"), filename: name, filepath: normPath)
+            }
+            // 后端 businessUnitRecords 偶发因多候选/附件联表返回重复审核节点：按语义内容去重并合并唯一附件
+            let signature = [
+                taskName.trimmingCharacters(in: .whitespacesAndNewlines),
+                record.trimmingCharacters(in: .whitespacesAndNewlines),
+                userName.trimmingCharacters(in: .whitespacesAndNewlines),
+                cleanTime
+            ].joined(separator: "|")
+            if !signature.replacingOccurrences(of: "|", with: "").isEmpty,
+               let existingIdx = indexBySignature[signature] {
+                var existingPaths = Set(out[existingIdx].files.map(\.filepath).filter { !$0.isEmpty })
+                for f in dedupFiles {
+                    if f.filepath.isEmpty || existingPaths.insert(f.filepath).inserted {
+                        out[existingIdx].files.append(f)
+                    }
+                }
+                continue
+            }
             var s = FlowStep(
-                id: Net.str(r, "id"),
-                taskName: Net.str(r, "taskName"),
-                record: Net.str(r, "record"),
-                userName: Net.str(u, "caption"),
-                time: Net.str(r, "insdt"),
+                id: stepID,
+                taskName: taskName,
+                record: record,
+                userName: userName,
+                time: time,
                 processid: Net.str(r, "processid"),
                 taskid: Net.str(r, "taskid"),
                 taskdefinitionkey: Net.str(r, "taskdefinitionkey"),
                 type: Net.str(r, "type"))
-            s.files = Net.array(r, key: "files").map {
-                FlowFileItem(id: Net.str($0, "id"),
-                             filename: Net.str($0, "filename"),
-                             filepath: Net.str($0, "filepath"))
+            s.files = dedupFiles
+            if !signature.replacingOccurrences(of: "|", with: "").isEmpty {
+                indexBySignature[signature] = out.count
             }
             out.append(s)
         }
@@ -721,14 +754,6 @@ struct DispatchScreen: View {
         let issuer = order.issuerInfo(userDirectory: userDirectory.namesByID)
         let typeName = PlantReadingValue.clean(Net.str(order.previewOrder, "typeName"))
         let levelInfo = levelBadge(PlantReadingValue.clean(Net.str(order.previewOrder, "adjustmentLevel")))
-        let startDay = String(PlantReadingValue.clean(Net.str(order.previewOrder, "stdt")).prefix(10))
-        let endDay = String(PlantReadingValue.clean(Net.str(order.previewOrder, "eddt")).prefix(10))
-        let dateRange: String = {
-            if !startDay.isEmpty && !endDay.isEmpty && startDay != endDay { return "\(startDay) 至 \(endDay)" }
-            return !startDay.isEmpty ? startDay : endDay
-        }()
-        let taskTime = PlantReadingValue.clean(Net.str(Net.dict(order.rawRow["task"]), "createTime"))
-        let waitText = WorkOrderIssuerInfo.elapsedDurationText(from: taskTime.isEmpty ? issuer.time : taskTime)
         let fileCount = Net.optionalInt(order.previewOrder, "fileCount") ?? Net.array(order.previewOrder, key: "files").count
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -741,56 +766,30 @@ struct DispatchScreen: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if isDeleting {
                     ProgressView().scaleEffect(0.75)
-                } else {
-                    if let levelInfo {
-                        StatusPill(text: levelInfo.text, color: levelInfo.color)
-                    }
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
+                } else if let levelInfo {
+                    StatusPill(text: levelInfo.text, color: levelInfo.color)
                 }
             }
-            if !order.company.isEmpty || !typeName.isEmpty || !dateRange.isEmpty || !waitText.isEmpty || fileCount > 0 {
-                VStack(alignment: .leading, spacing: 5) {
-                    if !order.company.isEmpty || !typeName.isEmpty {
-                        HStack(spacing: 6) {
-                            if !order.company.isEmpty {
-                                Text(order.company)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(C.barAccent)
-                                    .lineLimit(1)
-                            }
-                            if !typeName.isEmpty {
-                                Text(order.company.isEmpty ? typeName : "· \(typeName)")
-                                    .font(.caption)
-                                    .foregroundStyle(C.sub)
-                                    .lineLimit(1)
-                            }
-                        }
+            if !order.company.isEmpty || !typeName.isEmpty || fileCount > 0 {
+                HStack(spacing: 6) {
+                    if !order.company.isEmpty {
+                        Text(order.company)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(C.barAccent)
+                            .lineLimit(1)
                     }
-                    if !dateRange.isEmpty || !waitText.isEmpty || fileCount > 0 {
-                        HStack(spacing: 8) {
-                            if !dateRange.isEmpty {
-                                Text("执行 \(dateRange)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(C.sub)
-                                    .lineLimit(1)
-                            }
-                            if !waitText.isEmpty {
-                                Text("已等 \(waitText)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(C.sub)
-                                    .lineLimit(1)
-                            }
-                            if fileCount > 0 {
-                                Label("\(fileCount)", systemImage: "paperclip")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(C.barAccent)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-                        }
+                    if !typeName.isEmpty {
+                        Text(order.company.isEmpty ? typeName : "· \(typeName)")
+                            .font(.caption)
+                            .foregroundStyle(C.sub)
+                            .lineLimit(1)
+                    }
+                    if fileCount > 0 {
+                        Label("\(fileCount)", systemImage: "paperclip")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(C.barAccent)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }
@@ -1126,7 +1125,7 @@ struct DispatchDetailScreen: View {
                 Text("暂无流程记录").font(.subheadline).foregroundColor(C.sub)
             }
             let keyedSteps: [(index: Int, key: String, step: FlowStep)] = store.steps.enumerated().map { idx, s in
-                (idx, s.id.isEmpty ? "step-\(idx)" : s.id, s)
+                (idx, "step-\(idx)-\(s.id)", s)
             }
             ForEach(keyedSteps, id: \.key) { entry in
                 let index = entry.index

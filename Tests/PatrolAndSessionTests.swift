@@ -1880,7 +1880,7 @@ final class PatrolAndSessionTests: XCTestCase {
             reason: "",
             operatorName: "值班员"
         )
-        XCTAssertEqual(crossDay.leaderBriefText, "12月12日23时出水总磷超标，12月13日1时30分恢复正常")
+        XCTAssertEqual(crossDay.leaderBriefText, "12月12日23时出水总磷超标，12月13日01时30分恢复正常")
 
         // 4. 尚未恢复
         let ongoing = DataAnomalyRecord(
@@ -2463,6 +2463,110 @@ final class PatrolAndSessionTests: XCTestCase {
         store.bindAccountSession(server: server, userID: "leader1", authorizedPlantIDs: ["pA", "pB", "pC"], isMultiPlantLeader: true, loadSynchronously: true)
         XCTAssertEqual(Set(store.records.map(\.plantID)), ["pA", "pC"])
         XCTAssertEqual(store.records.count, 2)
+    }
+
+    @MainActor
+    func testDataAnomalyYearlySummaryLeaderRankingZeroPaddedHoursAndFlowDeduplication() throws {
+        // 1. 凌晨小时补零（01时52分 / 03时53分，不要 3时）
+        var comps = DateComponents()
+        comps.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        comps.year = 2026; comps.month = 12; comps.day = 1; comps.hour = 1; comps.minute = 52
+        let start1 = DataAnomalyRecord.shanghaiCalendar.date(from: comps)!
+        comps.hour = 3; comps.minute = 53
+        let rec1 = DataAnomalyRecord.shanghaiCalendar.date(from: comps)!
+        let earlyText = DataAnomalyRecord.makeLeaderBriefText(
+            kind: .exceedance,
+            pointName: "出水 TN",
+            startedAt: start1,
+            recoveredAt: rec1,
+            durationMinutes: 121
+        )
+        XCTAssertEqual(earlyText, "12月1日01时52分出水总氮超标，03时53分恢复正常")
+
+        // 2. 年度报告总量与领导多厂排名（按月 + 全年）
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("patrol-v140-yearly-rank-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let limitSuite = "patrol.v140.limits.\(UUID().uuidString)"
+        let limitDefaults = UserDefaults(suiteName: limitSuite)!
+        defer { limitDefaults.removePersistentDomain(forName: limitSuite) }
+        let isolatedLimitStore = SCADALimitStore(defaults: limitDefaults, storageKey: "limits", namespaceProvider: { "https://v140.test" })
+        let store = DataAnomalyStore(directory: tempDir, limitStore: isolatedLimitStore)
+        store.bindAccountSession(server: "https://v140.test", userID: "leader-rank", authorizedPlantIDs: ["pA", "pB", "pC"], isMultiPlantLeader: true, loadSynchronously: true)
+
+        func makeRec(id: String, plantID: String, plantName: String, month: Int, day: Int, kind: DataAnomalyRecord.Kind = .exceedance, status: DataAnomalyRecord.Status = .confirmed) -> DataAnomalyRecord {
+            var c = DateComponents()
+            c.timeZone = TimeZone(identifier: "Asia/Shanghai")
+            c.year = 2026; c.month = month; c.day = day; c.hour = 10; c.minute = 0
+            let d = DataAnomalyRecord.shanghaiCalendar.date(from: c)!
+            return DataAnomalyRecord(
+                id: id, dedupKey: id, kind: kind, source: .manual, status: status,
+                plantID: plantID, plantName: plantName, pointID: "pt-\(id)", pointName: "出水 TP",
+                unitText: "mg/L", startedAt: d, endedAt: d.addingTimeInterval(3600),
+                recoveredAt: d.addingTimeInterval(3600), recoveredValue: "0.2 mg/L",
+                peakNumeric: 0.6, violatedUpper: true, detectedAt: d, durationMinutes: 60, sampleCount: 2,
+                observedValue: "峰值 0.6 mg/L", thresholdText: "≤0.5", reason: "", operatorName: "测试"
+            )
+        }
+        // 11月: pB 2份, pA 1份; 12月: pA 3份 (另含1份误报不计入), pB 1份, pC 1份
+        _ = store.upsert(makeRec(id: "r1", plantID: "pB", plantName: "霞洞镇", month: 11, day: 5), persistImmediately: false)
+        _ = store.upsert(makeRec(id: "r2", plantID: "pB", plantName: "霞洞镇", month: 11, day: 9, kind: .flatline), persistImmediately: false)
+        _ = store.upsert(makeRec(id: "r3", plantID: "pA", plantName: "那霍镇", month: 11, day: 12), persistImmediately: false)
+        _ = store.upsert(makeRec(id: "r4", plantID: "pA", plantName: "那霍镇", month: 12, day: 1), persistImmediately: false)
+        _ = store.upsert(makeRec(id: "r5", plantID: "pA", plantName: "那霍镇", month: 12, day: 3), persistImmediately: false)
+        _ = store.upsert(makeRec(id: "r6", plantID: "pA", plantName: "那霍镇", month: 12, day: 5, kind: .flatline), persistImmediately: false)
+        _ = store.upsert(makeRec(id: "r7", plantID: "pA", plantName: "那霍镇", month: 12, day: 6, status: .falsePositive), persistImmediately: false)
+        _ = store.upsert(makeRec(id: "r8", plantID: "pB", plantName: "霞洞镇", month: 12, day: 7), persistImmediately: false)
+        _ = store.upsert(makeRec(id: "r9", plantID: "pC", plantName: "望夫镇", month: 12, day: 8), persistImmediately: false)
+
+        let novSummary = store.monthlySummary(monthKey: "2026-11", plantID: nil)
+        XCTAssertEqual(novSummary.plantRanking.first?.plantID, "pB")
+        XCTAssertEqual(novSummary.plantRanking.first?.total, 2)
+
+        let decSummary = store.monthlySummary(monthKey: "2026-12", plantID: nil)
+        XCTAssertEqual(decSummary.effectiveTotal, 5)
+        XCTAssertEqual(decSummary.plantRanking.first?.plantID, "pA")
+        XCTAssertEqual(decSummary.plantRanking.first?.total, 3)
+
+        let yrSummary = store.yearlySummary(year: 2026, plantID: nil)
+        XCTAssertEqual(yrSummary.effectiveTotal, 8)
+        XCTAssertEqual(yrSummary.plantRanking.map(\.plantID), ["pA", "pB", "pC"])
+        XCTAssertEqual(yrSummary.plantRanking.map(\.total), [4, 3, 1])
+        let m11 = yrSummary.monthlyItems.first { $0.month == 11 }
+        let m12 = yrSummary.monthlyItems.first { $0.month == 12 }
+        XCTAssertEqual(m11?.topPlantName, "霞洞镇")
+        XCTAssertEqual(m11?.topPlantCount, 2)
+        XCTAssertEqual(m12?.topPlantName, "那霍镇")
+        XCTAssertEqual(m12?.topPlantCount, 3)
+
+        // 普通单厂视角只统计本厂今年报告总数
+        let plantASummary = store.yearlySummary(year: 2026, plantID: "pA")
+        XCTAssertEqual(plantASummary.effectiveTotal, 4)
+        XCTAssertEqual(store.records(forYear: 2026, plantID: "pA").filter(\.isEffectiveReport).count, 4)
+
+        // 3. WorkOrderFlowEntry.decode 去重重复的审核节点并合并唯一照片
+        let dupPayload: [String: Any] = [
+            "businessUnitRecords": [
+                [
+                    "id": "same-id", "taskName": "审核", "record": "审核结果为：通过。提交至：谭亮。",
+                    "insdt": "2026-12-16 16:53:00", "user": ["caption": "谭亮"],
+                    "files": [["filepath": "/a/1.jpg", "filename": "1.jpg"], ["filepath": "/a/2.jpg", "filename": "2.jpg"]]
+                ],
+                [
+                    "id": "same-id", "taskName": "审核", "record": "审核结果为：通过。提交至：谭亮。",
+                    "insdt": "2026-12-16 16:53:00", "user": ["caption": "谭亮"],
+                    "files": [["filepath": "/a/1.jpg", "filename": "1.jpg"], ["filepath": "/a/3.jpg", "filename": "3.jpg"]]
+                ],
+                [
+                    "id": "same-id", "taskName": "审核", "record": "审核结果为：通过。提交至：谭亮。",
+                    "insdt": "2026-12-16 16:53:00", "user": ["caption": "谭亮"],
+                    "files": [["filepath": "/a/2.jpg", "filename": "2.jpg"]]
+                ]
+            ]
+        ]
+        let decodedEntries = WorkOrderFlowEntry.decode(dupPayload)
+        XCTAssertEqual(decodedEntries.count, 1)
+        XCTAssertEqual(decodedEntries.first?.files.map(\.filepath), ["/a/1.jpg", "/a/2.jpg", "/a/3.jpg"])
     }
 }
 

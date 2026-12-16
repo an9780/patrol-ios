@@ -217,8 +217,18 @@ struct ProductionBoardScreen: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    private enum FlowDatePreset: String, CaseIterable, Identifiable {
+        case thisMonth = "本月"
+        case days7 = "近7天"
+        case days3 = "近3天"
+        case today = "今日"
+        case custom = "自定义"
+        var id: String { rawValue }
+    }
+
     @ObservedObject private var limitStore = SCADALimitStore.shared
     @State private var kind = ProductionBoardKind.overview
+    @State private var flowDatePreset: FlowDatePreset = .thisMonth
     @State private var start = DateRangeBar.calendar.dateInterval(of: .month, for: Date())?.start ?? Date()
     @State private var end = Date()
     @State private var groups: [ProductionBoardGroup] = []
@@ -246,16 +256,44 @@ struct ProductionBoardScreen: View {
             .padding(.vertical, 6)
             .onChange(of: kind) { _ in Haptics.selection() }
             if kind == .flow {
-                Text("历史曲线与累计差值查询时段")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 2)
-                DateRangeBar(start: $start, end: $end, includesTime: false)
-                    .padding(.bottom, 4)
-                    .onChange(of: start) { _ in validateDateRangeIfFlow() }
-                    .onChange(of: end) { _ in validateDateRangeIfFlow() }
+                VStack(spacing: 4) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(FlowDatePreset.allCases) { preset in
+                                let selected = flowDatePreset == preset
+                                Button {
+                                    Haptics.selection()
+                                    applyFlowDatePreset(preset)
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        if preset == .custom {
+                                            Image(systemName: "calendar")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                        }
+                                        Text(preset.rawValue)
+                                            .font(.caption.weight(selected ? .semibold : .medium))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                    .foregroundStyle(selected ? .white : C.bodyText)
+                                    .padding(.horizontal, 11)
+                                    .frame(minHeight: 30)
+                                    .liquidGlassChip(selected: selected, tint: C.bar, unselectedFill: C.surface)
+                                    .frame(minHeight: 38)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                    }
+                    if flowDatePreset == .custom {
+                        DateRangeBar(start: $start, end: $end, includesTime: false)
+                            .onChange(of: start) { _ in validateDateRangeIfFlow() }
+                            .onChange(of: end) { _ in validateDateRangeIfFlow() }
+                    }
+                }
+                .padding(.bottom, 4)
             }
             List {
                 if !app.unit.isEmpty {
@@ -430,6 +468,31 @@ struct ProductionBoardScreen: View {
                 lastLoadedKey = key
             }
         }
+    }
+
+    private func applyFlowDatePreset(_ preset: FlowDatePreset) {
+        flowDatePreset = preset
+        let cal = DateRangeBar.calendar
+        let now = Date()
+        switch preset {
+        case .thisMonth:
+            start = cal.dateInterval(of: .month, for: now)?.start ?? cal.startOfDay(for: now)
+            end = now
+        case .days7:
+            let todayStart = cal.startOfDay(for: now)
+            start = cal.date(byAdding: .day, value: -6, to: todayStart) ?? todayStart
+            end = now
+        case .days3:
+            let todayStart = cal.startOfDay(for: now)
+            start = cal.date(byAdding: .day, value: -2, to: todayStart) ?? todayStart
+            end = now
+        case .today:
+            start = cal.startOfDay(for: now)
+            end = now
+        case .custom:
+            break
+        }
+        validateDateRangeIfFlow()
     }
 
     private var unitSwitchMenu: some View {

@@ -1093,54 +1093,34 @@ struct AlarmScreen: View {
                 .padding(.bottom, 5)
             }
 
-            let resolvedKeys = snapshot.resolvedKeys
             let hiddenTotal = hiddenStore.hiddenCount
             let showInitialLoading = (store.loading || (store.updatedAt == nil && store.error == nil)) && store.rows.isEmpty
             let items = snapshot.items
-            if !items.isEmpty && (!resolvedKeys.isEmpty || hiddenTotal > 0) {
+            if !items.isEmpty && hiddenTotal > 0 {
                 HStack(spacing: 8) {
-                    if hiddenTotal > 0 {
-                        HStack(spacing: 4) {
-                            Text(snapshot.hiddenInLoadedCount > 0 ? "本页已删 \(snapshot.hiddenInLoadedCount) 条" : "本机已删 \(hiddenTotal) 条")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                            Button("恢复") {
-                                Haptics.selection()
-                                let restoreAction = {
-                                    if !snapshot.hiddenInLoadedKeys.isEmpty {
-                                        hiddenStore.restore(snapshot.hiddenInLoadedKeys)
-                                    } else {
-                                        hiddenStore.restoreAll()
-                                    }
+                    HStack(spacing: 4) {
+                        Text(snapshot.hiddenInLoadedCount > 0 ? "本页已删 \(snapshot.hiddenInLoadedCount) 条" : "本机已删 \(hiddenTotal) 条")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                        Button("恢复") {
+                            Haptics.selection()
+                            let restoreAction = {
+                                if !snapshot.hiddenInLoadedKeys.isEmpty {
+                                    hiddenStore.restore(snapshot.hiddenInLoadedKeys)
+                                } else {
+                                    hiddenStore.restoreAll()
                                 }
-                                if reduceMotion { restoreAction() } else { withAnimation(.easeOut(duration: 0.18)) { restoreAction() } }
-                                app.show(snapshot.hiddenInLoadedKeys.isEmpty ? "已恢复全部已删报警记录" : "已恢复本页删除的报警记录")
                             }
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(C.barAccent)
-                            .frame(minHeight: 32)
-                            .contentShape(Rectangle())
+                            if reduceMotion { restoreAction() } else { withAnimation(.easeOut(duration: 0.18)) { restoreAction() } }
+                            app.show(snapshot.hiddenInLoadedKeys.isEmpty ? "已恢复全部已删报警记录" : "已恢复本页删除的报警记录")
                         }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(C.barAccent)
+                        .frame(minHeight: 32)
+                        .contentShape(Rectangle())
                     }
                     Spacer()
-                    if !resolvedKeys.isEmpty {
-                        Button {
-                            Haptics.selection()
-                            pendingAlert = .clearResolved(keys: resolvedKeys)
-                        } label: {
-                            Label("清理已恢复 (\(resolvedKeys.count))", systemImage: "trash")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(C.sub)
-                                .padding(.horizontal, 9)
-                                .frame(minHeight: 28)
-                                .background(C.surface, in: Capsule())
-                                .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.6))
-                                .frame(minHeight: 34)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.bottom, 2)
@@ -1711,7 +1691,7 @@ struct AlarmScreen: View {
             return shortRec
         }()
         let targetPlantID = rec.unitIDHints.first { !$0.isEmpty } ?? (app.isAggregateUnit ? nil : app.unit)
-        let hasActions = !pointID.isEmpty || (state == "0" && !id.isEmpty) || (!key.isEmpty && key != "|")
+        let hasActions = !pointID.isEmpty || (state == "0" && !id.isEmpty)
 
         return VStack(alignment: .leading, spacing: 8) {
             // 1. 测点主标题 + 报警级别 + 状态胶囊
@@ -1790,7 +1770,7 @@ struct AlarmScreen: View {
             .padding(.vertical, 6)
             .background(C.cardBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
-            // 5. 底部快捷操作（曲线直达报警时段 / 确认报警 / 删除）
+            // 5. 底部快捷操作（仅当可看曲线或待确认报警时显示，避免已恢复记录底部出现空白删除行）
             if hasActions {
                 Divider()
                 HStack(spacing: 8) {
@@ -1798,7 +1778,6 @@ struct AlarmScreen: View {
                         rec: rec,
                         state: state,
                         id: id,
-                        key: key,
                         pointID: pointID,
                         pointName: pointName,
                         plantID: targetPlantID,
@@ -1858,7 +1837,7 @@ struct AlarmScreen: View {
     }
 
     @ViewBuilder
-    private func alarmRowActions(rec: AlarmParsedRecord, state: String, id: String, key: String, pointID: String, pointName: String, plantID: String?, plantName: String) -> some View {
+    private func alarmRowActions(rec: AlarmParsedRecord, state: String, id: String, pointID: String, pointName: String, plantID: String?, plantName: String) -> some View {
         if !pointID.isEmpty {
             Button {
                 Haptics.selection()
@@ -1916,23 +1895,6 @@ struct AlarmScreen: View {
             .disabled(isConfirming)
         }
         Spacer(minLength: 4)
-        if !key.isEmpty && key != "|" {
-            Button {
-                Haptics.selection()
-                pendingAlert = .deleteSingle(key: key)
-            } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 34, height: 34)
-                    .background(C.cardBg, in: Circle())
-                    .frame(minWidth: 42, minHeight: 42)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
-            .padding(.trailing, -4)
-            .accessibilityLabel("删除这条报警记录")
-        }
     }
     private func levelName(_ value: String) -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)

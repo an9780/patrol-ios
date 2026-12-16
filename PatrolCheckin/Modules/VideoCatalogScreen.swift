@@ -1225,7 +1225,7 @@ struct VideoCatalogScreen: View {
                         }
                         .frame(minHeight: 44)
                     }
-                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
                     .accessibilityLabel("四路监控同屏墙")
                 ) : nil,
                 back: { dismiss() }
@@ -1236,6 +1236,24 @@ struct VideoCatalogScreen: View {
             }
             if !recentCameras.isEmpty {
                 recentCamerasBar
+            }
+            if !rows.isEmpty {
+                CameraProbeHeaderView(
+                    progress: reachability.progress,
+                    onlineCount: onlineCnt,
+                    offlineCount: offlineCnt,
+                    loadedCount: rows.count,
+                    visibleCount: visibleRows.count,
+                    totalCount: totalCount,
+                    onRetest: {
+                        Haptics.selection()
+                        reachability.probeCameras(rows, force: true)
+                    }
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, recentCameras.isEmpty ? 2 : 4)
+                .padding(.bottom, 2)
+                .background(C.bg)
             }
             ScrollViewReader { scrollProxy in
             List {
@@ -1350,24 +1368,10 @@ struct VideoCatalogScreen: View {
                         Button("加载更多") { Task { await load(first: false) } }
                             .foregroundStyle(C.barAccent)
                     }
-                } header: {
-                    if !rows.isEmpty {
-                        CameraProbeHeaderView(
-                            progress: reachability.progress,
-                            onlineCount: onlineCnt,
-                            offlineCount: offlineCnt,
-                            loadedCount: rows.count,
-                            visibleCount: visibleRows.count,
-                            totalCount: totalCount,
-                            onRetest: {
-                                Haptics.selection()
-                                reachability.probeCameras(rows, force: true)
-                            }
-                        )
-                    }
                 }
             }
             .listStyle(.insetGrouped)
+            .compactTopListPadding()
             .hideScrollBackground()
             .background(C.bg)
             .softScrollEdges(.vertical)
@@ -1516,17 +1520,17 @@ struct VideoCatalogScreen: View {
                                 .lineLimit(1)
                                 .frame(maxWidth: 164, alignment: .leading)
                         }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 7)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5.5)
                         .liquidGlassChip(selected: false)
-                        .frame(minHeight: 40)
+                        .frame(minHeight: 34)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 2)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 1)
         }
         .background(C.bg)
     }
@@ -8236,6 +8240,17 @@ private struct CameraStreamPlayer: UIViewRepresentable {
     }
 }
 
+private extension View {
+    @ViewBuilder
+    func compactTopListPadding() -> some View {
+        if #available(iOS 17.0, *) {
+            self.contentMargins(.top, 6, for: .scrollContent)
+        } else {
+            self
+        }
+    }
+}
+
 private struct CameraProbeHeaderView: View {
     @ObservedObject var progress: CameraReachabilityProgress
     let onlineCount: Int
@@ -8248,46 +8263,70 @@ private struct CameraProbeHeaderView: View {
     var body: some View {
         HStack(spacing: 6) {
             Text("监控点位")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(C.sub)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
             if progress.isProbing {
                 ProgressView()
-                    .scaleEffect(0.65)
+                    .scaleEffect(0.62)
                     .frame(width: 14, height: 14)
             }
             Spacer(minLength: 4)
             Group {
                 if progress.isProbing && progress.totalProbeCount > 0 {
                     Text("检测 \(progress.probedCount)/\(progress.totalProbeCount) · 在线 \(onlineCount) · 离线 \(offlineCount)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(C.sub)
                 } else if onlineCount > 0 || offlineCount > 0 {
-                    Text("在线 \(onlineCount) · 离线 \(offlineCount)")
+                    HStack(spacing: 8) {
+                        HStack(spacing: 4) {
+                            Circle().fill(C.okGreen).frame(width: 6, height: 6)
+                            Text("在线 \(onlineCount)")
+                                .font(.caption.weight(.medium).monospacedDigit())
+                                .foregroundStyle(C.bodyText)
+                        }
+                        HStack(spacing: 4) {
+                            Circle().fill(C.sub.opacity(0.6)).frame(width: 6, height: 6)
+                            Text("离线 \(offlineCount)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(C.sub)
+                        }
+                    }
                 } else if let totalCount, totalCount > loadedCount {
                     Text("已加载 \(loadedCount) / 共 \(totalCount) 路")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(C.sub)
                 } else {
                     Text("共 \(visibleCount) 路")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(C.sub)
                 }
             }
-            .monospacedDigit()
             .lineLimit(1)
             .minimumScaleFactor(0.82)
             if !progress.isProbing && loadedCount > 0 {
                 Button(action: onRetest) {
-                    Text("重测")
-                        .font(.caption2.weight(.semibold))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(C.barAccent)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(C.barAccent.opacity(0.14), in: Capsule())
-                        .frame(minHeight: 36)
-                        .contentShape(Rectangle())
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("重测")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(C.barAccent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(C.barAccent.opacity(0.13), in: Capsule())
+                    .frame(minHeight: 32)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .textCase(nil)
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
                 .accessibilityLabel("重新检测在线状态")
             }
         }
+        .frame(minHeight: 32)
     }
 }
 
@@ -10059,6 +10098,7 @@ private struct QuadSlotPlayerContainer: View {
     @State private var hasRenderedInAttempt = false
     @State private var hasConfirmedOnceInSession = false
     @State private var currentAttemptUsedPrefetch = false
+    @State private var initialRetryCount = 0
     @State private var autoReconnectCount = 0
     @State private var playRevision = UUID()
     @State private var fallbackTask: Task<Void, Never>?
@@ -10122,6 +10162,19 @@ private struct QuadSlotPlayerContainer: View {
                     let expectedRevision = revision
                     let expectedCamID = camera.id
                     fallbackTask = Task { @MainActor in
+                        await fetchStreamURL(expectedCameraID: expectedCamID, expectedRevision: expectedRevision, skipPrefetchCache: true)
+                    }
+                } else if !hasRenderedInAttempt && receivedBytes == 0 && shouldPlay && initialRetryCount < 1 {
+                    // 0.5) 4 路并发起播时海康 NVR 偶发瞬时拒绝第 3/4 路 RTSP 握手（0 字节报错）-> 静默退避 750ms 重新取新令牌连接一次
+                    initialRetryCount += 1
+                    boundStream = nil
+                    onStatusChanged(.connecting)
+                    fallbackTask?.cancel()
+                    let expectedRevision = revision
+                    let expectedCamID = camera.id
+                    fallbackTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 750_000_000)
+                        guard !Task.isCancelled else { return }
                         await fetchStreamURL(expectedCameraID: expectedCamID, expectedRevision: expectedRevision, skipPrefetchCache: true)
                     }
                 } else if !hasRenderedInAttempt && !useSoftwareFallback && shouldPlay && receivedBytes > 0 {
@@ -10189,12 +10242,13 @@ private struct QuadSlotPlayerContainer: View {
             hasRenderedInAttempt = false
             hasConfirmedOnceInSession = false
             currentAttemptUsedPrefetch = false
+            initialRetryCount = 0
             autoReconnectCount = 0
             boundStream = nil
             onStatusChanged(.connecting)
-            // Stagger NVR RTSP handshakes 2-by-2 during 4-up batch loads to prevent NVR burst throttling
+            // Stagger NVR RTSP handshakes cleanly across 4-up batch loads to prevent Hikvision NVR concurrent setup rejection
             if staggered && slotIndex > 0 {
-                let staggerMs: UInt64 = [0, 180, 580, 760][min(slotIndex, 3)]
+                let staggerMs: UInt64 = [0, 260, 720, 1180][min(slotIndex, 3)]
                 if staggerMs > 0 {
                     do { try await Task.sleep(nanoseconds: staggerMs * 1_000_000) } catch { return }
                     guard !Task.isCancelled else { return }

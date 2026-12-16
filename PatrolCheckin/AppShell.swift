@@ -2647,72 +2647,44 @@ struct BlueHeader: View {
         let effectiveTrailing = (hasTrailing && trailingW > 0) ? (trailingW + 10) : 0
         let measuredSideMax = max(effectiveLeading, effectiveTrailing)
 
-        Group {
-            if useInlineStack {
-                AdaptiveGlassContainer(spacing: 6) {
-                    HStack(spacing: 6) {
-                        leadingView
-                            .fixedSize(horizontal: true, vertical: false)
-                            .layoutPriority(1)
-                            .background(GeometryReader { g in
-                                Color.clear.preference(key: HeaderLeadingWidthKey.self, value: g.size.width)
-                            })
-                            .onPreferenceChange(HeaderLeadingWidthKey.self) { newWidth in
-                                guard abs(leadingW - newWidth) > 0.5 else { return }
-                                leadingW = newWidth
-                                updateLayoutMode(leadingWidth: newWidth, trailingWidth: trailingW, hasLeading: hasLeading, hasTrailing: hasTrailing)
-                            }
-                        titleBlock
-                            .frame(maxWidth: .infinity, alignment: .center)
-                        trailingView
-                            .fixedSize(horizontal: true, vertical: false)
-                            .layoutPriority(1)
-                            .background(GeometryReader { g in
-                                Color.clear.preference(key: HeaderTrailingWidthKey.self, value: g.size.width)
-                            })
-                            .onPreferenceChange(HeaderTrailingWidthKey.self) { newWidth in
-                                guard abs(trailingW - newWidth) > 0.5 else { return }
-                                trailingW = newWidth
-                                updateLayoutMode(leadingWidth: leadingW, trailingWidth: newWidth, hasLeading: hasLeading, hasTrailing: hasTrailing)
-                            }
+        let titleLeadingPad: CGFloat = useInlineStack
+            ? (effectiveLeading > 0 ? (effectiveLeading + 6) : 12)
+            : (measuredSideMax > 0 ? (measuredSideMax + 8) : fallbackPad)
+        let titleTrailingPad: CGFloat = useInlineStack
+            ? (effectiveTrailing > 0 ? (effectiveTrailing + 6) : 12)
+            : (measuredSideMax > 0 ? (measuredSideMax + 8) : fallbackPad)
+
+        ZStack {
+            titleBlock
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.leading, titleLeadingPad)
+                .padding(.trailing, titleTrailingPad)
+            HStack(spacing: 0) {
+                leadingView
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+                    .background(GeometryReader { g in
+                        Color.clear.preference(key: HeaderLeadingWidthKey.self, value: g.size.width)
+                    })
+                    .onPreferenceChange(HeaderLeadingWidthKey.self) { newWidth in
+                        guard abs(leadingW - newWidth) > 0.5 else { return }
+                        leadingW = newWidth
+                        updateLayoutMode(leadingWidth: newWidth, trailingWidth: trailingW, hasLeading: hasLeading, hasTrailing: hasTrailing)
                     }
-                    .padding(.leading, hasLeading ? 0 : 12)
-                    .padding(.trailing, 10)
-                }
-            } else {
-                ZStack {
-                    titleBlock
-                        .padding(.horizontal, measuredSideMax > 0 ? (measuredSideMax + 8) : fallbackPad)
-                    AdaptiveGlassContainer(spacing: 8) {
-                        HStack(spacing: 0) {
-                            leadingView
-                                .fixedSize(horizontal: true, vertical: false)
-                                .layoutPriority(1)
-                                .background(GeometryReader { g in
-                                    Color.clear.preference(key: HeaderLeadingWidthKey.self, value: g.size.width)
-                                })
-                                .onPreferenceChange(HeaderLeadingWidthKey.self) { newWidth in
-                                    guard abs(leadingW - newWidth) > 0.5 else { return }
-                                    leadingW = newWidth
-                                    updateLayoutMode(leadingWidth: newWidth, trailingWidth: trailingW, hasLeading: hasLeading, hasTrailing: hasTrailing)
-                                }
-                            Spacer(minLength: 4)
-                            trailingView
-                                .fixedSize(horizontal: true, vertical: false)
-                                .layoutPriority(1)
-                                .background(GeometryReader { g in
-                                    Color.clear.preference(key: HeaderTrailingWidthKey.self, value: g.size.width)
-                                })
-                                .onPreferenceChange(HeaderTrailingWidthKey.self) { newWidth in
-                                    guard abs(trailingW - newWidth) > 0.5 else { return }
-                                    trailingW = newWidth
-                                    updateLayoutMode(leadingWidth: leadingW, trailingWidth: newWidth, hasLeading: hasLeading, hasTrailing: hasTrailing)
-                                }
-                        }
-                        .padding(.trailing, 10)
+                Spacer(minLength: 4)
+                trailingView
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+                    .background(GeometryReader { g in
+                        Color.clear.preference(key: HeaderTrailingWidthKey.self, value: g.size.width)
+                    })
+                    .onPreferenceChange(HeaderTrailingWidthKey.self) { newWidth in
+                        guard abs(trailingW - newWidth) > 0.5 else { return }
+                        trailingW = newWidth
+                        updateLayoutMode(leadingWidth: leadingW, trailingWidth: newWidth, hasLeading: hasLeading, hasTrailing: hasTrailing)
                     }
-                }
             }
+            .padding(.trailing, 10)
         }
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .frame(minHeight: Self.standardHeight)
@@ -2774,72 +2746,70 @@ struct SearchBlueHeader: View {
     var onClear: (() -> Void)? = nil
 
     var body: some View {
-        AdaptiveGlassContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                HeaderGlassCircleButton(systemName: "chevron.left", accessibilityLabel: "返回", fontSize: 16) {
-                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                    onBack()
-                }
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.85))
-                        .accessibilityHidden(true)
-                    TextField(
-                        placeholder,
-                        text: $text,
-                        prompt: Text(placeholder).foregroundColor(.white.opacity(0.82))
-                    )
-                        .font(.system(size: 15))
-                        .foregroundColor(.white)
-                        .tint(.white)
-                        .disableAutocorrection(true)
-                        .autocapitalization(.none)
-                        .submitLabel(.search)
-                        .onSubmit {
-                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                            onSubmit()
-                        }
-                    if !text.isEmpty {
-                        Button {
-                            text = ""
-                            onClear?()
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.white.opacity(0.85))
-                                .frame(width: 34, height: 34)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清空搜索")
-                    }
-                }
-                .padding(.leading, 12)
-                .padding(.trailing, text.isEmpty ? 12 : 4)
-                .frame(height: 36)
-                .liquidGlassVividHeader(in: Capsule(), interactive: false, fillOpacity: 0.16, applyDarkSchemeToContent: true)
-
-                Button {
-                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                    onSubmit()
-                } label: {
-                    HeaderGlassPill(subtlePillOnLegacy: true) {
-                        Text("搜索")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 36)
-                    }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+        HStack(spacing: 8) {
+            HeaderGlassCircleButton(systemName: "chevron.left", accessibilityLabel: "返回", fontSize: 16) {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                onBack()
             }
-            .padding(.leading, 6)
-            .padding(.trailing, 10)
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .accessibilityHidden(true)
+                TextField(
+                    placeholder,
+                    text: $text,
+                    prompt: Text(placeholder).foregroundColor(.white.opacity(0.82))
+                )
+                    .font(.system(size: 15))
+                    .foregroundColor(.white)
+                    .tint(.white)
+                    .disableAutocorrection(true)
+                    .autocapitalization(.none)
+                    .submitLabel(.search)
+                    .onSubmit {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        onSubmit()
+                    }
+                if !text.isEmpty {
+                    Button {
+                        text = ""
+                        onClear?()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.white.opacity(0.85))
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空搜索")
+                }
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, text.isEmpty ? 12 : 4)
+            .frame(height: 36)
+            .liquidGlassVividHeader(in: Capsule(), interactive: false, fillOpacity: 0.16, applyDarkSchemeToContent: true)
+
+            Button {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                onSubmit()
+            } label: {
+                HeaderGlassPill(subtlePillOnLegacy: true) {
+                    Text("搜索")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 36)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
         }
+        .padding(.leading, 6)
+        .padding(.trailing, 10)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .frame(minHeight: BlueHeader.standardHeight + 4)
         .background(C.headerGradient, ignoresSafeAreaEdges: [.top, .horizontal])
