@@ -484,36 +484,42 @@ struct ScheduleListScreen: View {
             userDirectory: userDirectory.namesByID
         )
         let levelInfo = levelBadge(PlantReadingValue.clean(Net.str(d, "adjustmentLevel")))
+        let accentColor: Color = levelInfo?.color ?? C.barAccent
         return VStack(alignment: .leading, spacing: 8) {
             Button {
                 guard !rowID.isEmpty else { return }
                 selectedRow = SelectedScheduleRow(id: rowID, raw: d, status: rowStatus)
             } label: {
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 8) {
-                        AdaptiveIconBadge(content: .symbol("arrow.triangle.branch"), accent: C.barAccent, size: 24)
+                VStack(alignment: .leading, spacing: 8) {
+                    // 1. 顶部一行对称排布：左侧图标 + 调度类型，右侧直接放置等级标签（消除空荡的右半边与孤立的第二行）
+                    HStack(alignment: .center, spacing: 8) {
+                        AdaptiveIconBadge(content: .symbol("arrow.triangle.branch"), accent: accentColor, size: 24)
                         let cardTitle = PlantReadingValue.clean(Net.str(d, "typeName"))
                         Text(cardTitle.isEmpty ? "工艺调度" : cardTitle)
-                            .font(.subheadline.weight(.semibold))
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(C.text)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    if let levelInfo {
-                        HStack(spacing: 6) {
+                        if let levelInfo {
                             StatusPill(text: levelInfo.text, color: levelInfo.color)
-                            Spacer(minLength: 0)
                         }
                     }
+
+                    // 2. 调度正文（提升行距与阅读舒适度）
                     Text(contents)
-                        .font(.subheadline)
+                        .font(.system(size: 14.5))
                         .foregroundStyle(C.bodyText)
+                        .lineSpacing(2.5)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
 
+                    // 3. 下发人与时间信息条
                     if !issuerInfo.isEmpty {
                         WorkOrderIssuerLine(label: "下发", info: issuerInfo)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(C.cardBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                 }
                 .contentShape(Rectangle())
@@ -523,21 +529,27 @@ struct ScheduleListScreen: View {
 
             Divider()
 
-            HStack(spacing: 8) {
+            // 4. 紧凑清爽底栏：左侧厂区（+ 待办），右侧精巧删除胶囊（保留 44pt 触控区但不撑高卡片）
+            HStack(alignment: .center, spacing: 8) {
                 Button {
                     guard !rowID.isEmpty, !isDeleting else { return }
                     selectedRow = SelectedScheduleRow(id: rowID, raw: d, status: rowStatus)
                 } label: {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 2) {
                         if !resolvedCompany.isEmpty {
-                            Text(resolvedCompany)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(C.barAccent)
-                                .lineLimit(1)
+                            HStack(spacing: 4) {
+                                Image(systemName: "building.2.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(C.barAccent)
+                                Text(resolvedCompany)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(C.barAccent)
+                                    .lineLimit(1)
+                            }
                         }
                         if !candidates.isEmpty {
                             Text("待办：" + candidates)
-                                .font(.caption)
+                                .font(.caption2)
                                 .foregroundStyle(C.sub)
                                 .lineLimit(1)
                         }
@@ -558,7 +570,7 @@ struct ScheduleListScreen: View {
                                 ProgressView().scaleEffect(0.65)
                             } else {
                                 Image(systemName: "trash")
-                                    .font(.caption2.weight(.semibold))
+                                    .font(.system(size: 10.5, weight: .semibold))
                             }
                             Text(isDeleting ? "删除中" : "删除")
                                 .font(.caption2.weight(.semibold))
@@ -567,19 +579,30 @@ struct ScheduleListScreen: View {
                         .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(C.dangerRed)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(C.dangerRed.opacity(0.11), in: Capsule())
-                        .frame(minHeight: 44)
+                        .padding(.vertical, 5.5)
+                        .background(C.dangerRed.opacity(0.10), in: Capsule())
+                        .frame(minHeight: 40)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+                    .padding(.vertical, -5)
                     .disabled(deletingID != nil)
                     .accessibilityLabel("删除调度单")
                 }
             }
         }
-        .padding(14)
-        .elevatedCard(cornerRadius: 14)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
+        .padding(.trailing, 13)
+        .padding(.leading, 16)
+        .overlay(alignment: .leading) {
+            Capsule()
+                .fill(accentColor.opacity(0.88))
+                .frame(width: 3.5)
+                .padding(.vertical, 12)
+                .padding(.leading, 5)
+        }
+        .elevatedCard(cornerRadius: 15)
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
         .contextMenu {

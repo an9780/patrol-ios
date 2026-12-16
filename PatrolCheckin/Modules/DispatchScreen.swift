@@ -754,13 +754,14 @@ struct DispatchScreen: View {
         let issuer = order.issuerInfo(userDirectory: userDirectory.namesByID)
         let typeName = PlantReadingValue.clean(Net.str(order.previewOrder, "typeName"))
         let levelInfo = levelBadge(PlantReadingValue.clean(Net.str(order.previewOrder, "adjustmentLevel")))
+        let accentColor: Color = levelInfo?.color ?? C.barAccent
         let fileCount = Net.optionalInt(order.previewOrder, "fileCount") ?? Net.array(order.previewOrder, key: "files").count
 
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                AdaptiveIconBadge(content: .symbol("arrow.triangle.branch"), accent: C.barAccent, size: 24)
+            HStack(alignment: .center, spacing: 8) {
+                AdaptiveIconBadge(content: .symbol("arrow.triangle.branch"), accent: accentColor, size: 24)
                 Text(order.statusText)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(C.text)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -773,10 +774,15 @@ struct DispatchScreen: View {
             if !order.company.isEmpty || !typeName.isEmpty || fileCount > 0 {
                 HStack(spacing: 6) {
                     if !order.company.isEmpty {
-                        Text(order.company)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(C.barAccent)
-                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Image(systemName: "building.2.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(C.barAccent)
+                            Text(order.company)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(C.barAccent)
+                                .lineLimit(1)
+                        }
                     }
                     if !typeName.isEmpty {
                         Text(order.company.isEmpty ? typeName : "· \(typeName)")
@@ -784,10 +790,14 @@ struct DispatchScreen: View {
                             .foregroundStyle(C.sub)
                             .lineLimit(1)
                     }
+                    Spacer(minLength: 4)
                     if fileCount > 0 {
                         Label("\(fileCount)", systemImage: "paperclip")
-                            .font(.caption2.monospacedDigit())
+                            .font(.caption2.weight(.medium).monospacedDigit())
                             .foregroundStyle(C.barAccent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(C.barAccent.opacity(0.10), in: Capsule())
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                     }
@@ -795,20 +805,33 @@ struct DispatchScreen: View {
             }
             if !order.contents.isEmpty {
                 Text(order.contents)
-                    .font(.subheadline)
+                    .font(.system(size: 14.5))
                     .foregroundStyle(C.bodyText)
+                    .lineSpacing(2.5)
                     .lineLimit(3)
                     .multilineTextAlignment(.leading)
             }
             if !issuer.isEmpty {
-                Divider()
                 WorkOrderIssuerLine(label: "下发", info: issuer)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(C.cardBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
         .opacity(isDeleting ? 0.55 : 1)
-        .padding(14)
+        .padding(.top, 12)
+        .padding(.bottom, 12)
+        .padding(.trailing, 13)
+        .padding(.leading, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .elevatedCard(cornerRadius: 14)
+        .overlay(alignment: .leading) {
+            Capsule()
+                .fill(accentColor.opacity(0.88))
+                .frame(width: 3.5)
+                .padding(.vertical, 12)
+                .padding(.leading, 5)
+        }
+        .elevatedCard(cornerRadius: 15)
         .accessibilityElement(children: .combine)
     }
 }

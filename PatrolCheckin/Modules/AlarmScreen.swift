@@ -997,7 +997,7 @@ struct AlarmScreen: View {
                             }
                             .foregroundStyle(selected ? Color.white : C.bodyText)
                             .padding(.horizontal, 11)
-                            .frame(minHeight: 32)
+                            .frame(minHeight: 30)
                             .background {
                                 if selected {
                                     Capsule()
@@ -1011,7 +1011,7 @@ struct AlarmScreen: View {
                                         )
                                 }
                             }
-                            .frame(minHeight: 40)
+                            .frame(minHeight: 36)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
@@ -1020,15 +1020,15 @@ struct AlarmScreen: View {
                 }
                 .padding(.horizontal, 12)
             }
-            .padding(.top, 6)
-            .padding(.bottom, datePreset == .custom ? 0 : 4)
+            .padding(.top, 5)
+            .padding(.bottom, datePreset == .custom ? 0 : 2)
 
             if datePreset == .custom {
                 DateRangeBar(start: $start, end: $end, includesTime: true)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
-            // 2. 紧凑条件筛选条（厂区 / 类别 / 级别 / 一键重置），告别原先两块臃肿全宽条
+            // 2. 紧凑条件筛选条（厂区 / 类别 / 级别 / 一键重置）
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 7) {
                     if app.orgUnits.count > 1 {
@@ -1048,9 +1048,9 @@ struct AlarmScreen: View {
                             }
                             .foregroundStyle(C.barAccent)
                             .padding(.horizontal, 10)
-                            .frame(minHeight: 32)
+                            .frame(minHeight: 30)
                             .background(C.barAccent.opacity(colorScheme == .dark ? 0.18 : 0.10), in: Capsule())
-                            .frame(minHeight: 38)
+                            .frame(minHeight: 36)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
@@ -1059,9 +1059,9 @@ struct AlarmScreen: View {
                 }
                 .padding(.horizontal, 12)
             }
-            .padding(.bottom, 3)
+            .padding(.bottom, 2)
 
-            // Live KPI status summary & clickable quick-filter strip (replaces cramped 4-segment overflow on 375pt)
+            // Live KPI status summary & clickable quick-filter strip
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 7) {
                     statusKpiChip(title: "全部", count: snapshot.totalVisibleCount, tag: "", tint: C.barAccent)
@@ -1070,9 +1070,9 @@ struct AlarmScreen: View {
                     statusKpiChip(title: "已恢复", count: snapshot.resolvedCount, tag: "2", tint: C.okGreen)
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 2)
+                .padding(.vertical, 1)
             }
-            .padding(.bottom, 5)
+            .padding(.bottom, 4)
 
             // Multi-plant quick filter bar when viewing aggregate org with alarms from >= 2 plants
             if app.isAggregateUnit && snapshot.plantCounts.count >= 2 {
@@ -1693,7 +1693,7 @@ struct AlarmScreen: View {
         let targetPlantID = rec.unitIDHints.first { !$0.isEmpty } ?? (app.isAggregateUnit ? nil : app.unit)
         let hasActions = !pointID.isEmpty || (state == "0" && !id.isEmpty)
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 7) {
             // 1. 测点主标题 + 报警级别 + 状态胶囊
             HStack(alignment: .center, spacing: 6) {
                 Text(headlineTitle)
@@ -1725,16 +1725,17 @@ struct AlarmScreen: View {
                 }
             }
 
-            // 3. 报警详情内容（全宽阅读，无左侧图标挤压）
+            // 3. 报警详情内容（舒展行距 + 全宽阅读）
             if !desc.isEmpty {
                 Text(desc)
-                    .font(.subheadline)
+                    .font(.system(size: 14))
                     .foregroundStyle(C.bodyText)
+                    .lineSpacing(2.5)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            // 4. 发生 / 恢复时间线与持续时长条
+            // 4. 发生 / 恢复时间线与右侧独立时长徽章（清爽对称收口）
             HStack(alignment: .center, spacing: 6) {
                 Image(systemName: recoverTime.isEmpty ? "clock.fill" : "checkmark.circle.fill")
                     .font(.system(size: 11, weight: .semibold))
@@ -1744,33 +1745,36 @@ struct AlarmScreen: View {
                         .font(.caption.weight(.medium).monospacedDigit())
                         .foregroundStyle(C.text)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                    if !durationText.isEmpty {
-                        Text("· \(durationText)")
-                            .font(.caption2.weight(.medium).monospacedDigit())
-                            .foregroundStyle(C.okGreen)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
+                        .minimumScaleFactor(0.84)
                 } else {
                     Text("触发 \(startDisplay)")
                         .font(.caption.weight(.medium).monospacedDigit())
                         .foregroundStyle(C.text)
                         .lineLimit(1)
                 }
-                Spacer(minLength: 2)
+                Spacer(minLength: 4)
                 if !confirmUser.isEmpty {
                     Text("确认 \(confirmUser)")
                         .font(.caption2)
                         .foregroundStyle(C.sub)
                         .lineLimit(1)
                 }
+                if !durationText.isEmpty {
+                    Text(durationText)
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(C.okGreen)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(C.okGreen.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(C.cardBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-            // 5. 底部快捷操作（仅当可看曲线或待确认报警时显示，避免已恢复记录底部出现空白删除行）
+            // 5. 底部快捷操作（仅当可看曲线或待确认报警时显示）
             if hasActions {
                 Divider()
                 HStack(spacing: 8) {
@@ -1789,8 +1793,8 @@ struct AlarmScreen: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, 12)
         .padding(.bottom, hasActions ? 8 : 12)
-        .padding(.trailing, 12)
-        .padding(.leading, 15)
+        .padding(.trailing, 13)
+        .padding(.leading, 16)
         .overlay(alignment: .leading) {
             Capsule()
                 .fill(stateColor.opacity(0.90))
