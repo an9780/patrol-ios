@@ -51,7 +51,7 @@ struct MyScreen: View {
             } else {
                 C.bg.ignoresSafeArea(.container, edges: .bottom)
                 VStack(spacing: 0) {
-                    C.headerTop.frame(height: 220)
+                    C.headerTop.frame(height: isCompactH ? 260 : 380)
                     Spacer(minLength: 0)
                 }
                 .ignoresSafeArea(edges: .top)
@@ -61,7 +61,7 @@ struct MyScreen: View {
                 VStack(spacing: 0) {
                     heroHeader(isCompactH: isCompactH)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background { HeaderArtwork(asset: "moudle_fifth_fg_bg") }
+                        .background { HeaderArtwork(asset: "moudle_fifth_fg_bg", bottomFadeStart: 0.78) }
 
                     VStack(spacing: 12) {
                         profileStatsCard
@@ -99,9 +99,9 @@ struct MyScreen: View {
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "rectangle.portrait.and.arrow.right")
-                                    .font(.system(size: 15, weight: .semibold))
+                                    .font(.subheadline.weight(.semibold))
                                 Text("退出登录")
-                                    .font(.system(size: 16, weight: .semibold))
+                                    .font(.headline)
                             }
                             .foregroundStyle(C.dangerRed)
                             .frame(maxWidth: .infinity, minHeight: 50)
@@ -114,6 +114,7 @@ struct MyScreen: View {
                     }
                     .padding(.horizontal, 12)
                     .background(colorScheme == .dark ? Color.clear : C.bg)
+                    .zIndex(1)
                 }
             }
             .safeAreaInset(edge: .top, spacing: 0) {
@@ -121,6 +122,10 @@ struct MyScreen: View {
                     C.headerTop
                         .frame(height: 1)
                         .background(C.headerTop.ignoresSafeArea(edges: .top))
+                } else if !AppDesignSystem.usesLiquidGlass {
+                    Color(hex: 0x1A1E2B).opacity(0.92)
+                        .frame(height: 1)
+                        .background(Color(hex: 0x1A1E2B).opacity(0.92).ignoresSafeArea(edges: .top))
                 }
             }
             .softScrollEdges(colorScheme == .dark ? .vertical : .bottom)
@@ -165,22 +170,42 @@ struct MyScreen: View {
         HStack(alignment: .center, spacing: 14) {
             monogramAvatar
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text(displayName)
-                        .font(.system(size: 21, weight: .bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
-                    if let badge = heroRoleBadge {
-                        Text(badge)
-                            .font(.caption2.weight(.semibold))
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(displayName)
+                            .font(.title3.bold())
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                        if let badge = heroRoleBadge {
+                            Text(badge)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.22), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6))
+                        }
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Text(displayName)
+                            .font(.system(size: 21, weight: .bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.22), in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6))
+                            .minimumScaleFactor(0.82)
+                        if let badge = heroRoleBadge {
+                            Text(badge)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.22), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6))
+                        }
                     }
                 }
                 if !app.unitName.isEmpty {
@@ -283,7 +308,7 @@ struct MyScreen: View {
     private var profileStatsCard: some View {
         let secondary = secondaryStatInfo
         return Group {
-            if dynamicTypeSize.isAccessibilitySize {
+            if dynamicTypeSize >= .xxLarge {
                 VStack(alignment: .leading, spacing: 12) {
                     profileMetricColumn(
                         icon: "clock.fill",
@@ -340,7 +365,7 @@ struct MyScreen: View {
                     .foregroundStyle(C.sub)
             }
             Text(value)
-                .font(.system(size: 17, weight: .bold, design: .rounded).monospacedDigit())
+                .font(.system(.headline, design: .rounded).bold().monospacedDigit())
                 .foregroundStyle(C.text)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
@@ -371,7 +396,7 @@ struct MyScreen: View {
                 HStack(spacing: 12) {
                     AdaptiveIconBadge(content: .symbol("circle.lefthalf.filled"), accent: C.barAccent, size: 28)
                     Text("外观模式")
-                        .font(.system(size: 16))
+                        .font(.body)
                         .foregroundColor(C.text)
                 }
                 pickerControl
@@ -382,7 +407,7 @@ struct MyScreen: View {
             HStack(spacing: 12) {
                 AdaptiveIconBadge(content: .symbol("circle.lefthalf.filled"), accent: C.barAccent, size: 28)
                 Text("外观模式")
-                    .font(.system(size: 16))
+                    .font(.body)
                     .foregroundColor(C.text)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -398,7 +423,7 @@ struct MyScreen: View {
         HStack(spacing: 12) {
             AdaptiveIconBadge(content: .symbol("speaker.wave.2.fill"), accent: C.barAccent, size: 28)
             Text("报警声音")
-                .font(.system(size: 16))
+                .font(.body)
                 .foregroundColor(C.text)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Toggle("", isOn: $voiceOn)
@@ -418,7 +443,7 @@ struct MyScreen: View {
             HStack(spacing: 12) {
                 AdaptiveIconBadge(content: .symbol("trash.fill"), accent: C.sub, size: 28)
                 Text("清理缓存")
-                    .font(.system(size: 16))
+                    .font(.body)
                     .foregroundColor(C.text)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -427,7 +452,7 @@ struct MyScreen: View {
                         .scaleEffect(0.85)
                 } else {
                     Text(cacheSizeText)
-                        .font(.system(size: 13).monospacedDigit())
+                        .font(.footnote.monospacedDigit())
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(C.sub)
@@ -455,7 +480,7 @@ struct MyScreen: View {
             HStack(spacing: 12) {
                 AdaptiveIconBadge(content: .symbol(systemName), accent: accent, size: 28)
                 Text(title)
-                    .font(.system(size: 16))
+                    .font(.body)
                     .foregroundColor(C.text)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if showArrow {

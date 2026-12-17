@@ -878,6 +878,7 @@ struct HomeScreen: View {
 // MARK: - 高权限多厂区首页总览（对照原版 MainFragment C/B/CE 布局）
 
 private struct HomeAggregateOverview: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let unit: String
     let showsRunOverview: Bool
@@ -1119,10 +1120,12 @@ private struct HomeAggregateOverview: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(C.text)
                 Spacer()
-                if runOverviewError && runOverview == nil {
-                    Button("汇总重试") { Task { await load() } }
+                if runOverviewError {
+                    Button(runOverview == nil ? "汇总重试" : "缓存数据 · 重试") { Task { await load() } }
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(C.barAccent)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                         .buttonStyle(.plain)
                 } else {
                     Text("实时汇总")
@@ -1171,7 +1174,7 @@ private struct HomeAggregateOverview: View {
                     .accessibilityHidden(true)
                 Text(title)
                     .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(C.sub)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }
@@ -1184,6 +1187,7 @@ private struct HomeAggregateOverview: View {
             Text(unit)
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(accent)
+                .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 8)
@@ -1218,57 +1222,91 @@ private struct HomeAggregateOverview: View {
         }()
         let frac = CGFloat(min(max(item.loadRate.isFinite ? item.loadRate : 0, 0), 100) / 100.0)
 
-        let content = VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .center, spacing: 6) {
-                Circle()
-                    .fill(rateColor)
-                    .frame(width: 8, height: 8)
-                    .accessibilityHidden(true)
-
-                Text(item.name)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(C.text)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.84)
-
-                if item.loadRateText != "—" {
-                    HStack(spacing: 3) {
-                        Image(systemName: isOverload ? "exclamationmark.triangle.fill" : (isHighLoad ? "exclamationmark.circle.fill" : (isStopped ? "pause.circle.fill" : "checkmark.circle.fill")))
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .accessibilityHidden(true)
-                        Text(statusLabel)
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(rateColor)
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 2.5)
-                    .background(rateColor.opacity(0.12), in: Capsule())
-                }
-
-                Spacer(minLength: 4)
-
+        let statusPillView: some View = Group {
+            if item.loadRateText != "—" {
                 HStack(spacing: 3) {
-                    Image(systemName: "drop.fill")
-                        .font(.system(size: 9.5))
+                    Image(systemName: isOverload ? "exclamationmark.triangle.fill" : (isHighLoad ? "exclamationmark.circle.fill" : (isStopped ? "pause.circle.fill" : "checkmark.circle.fill")))
+                        .font(.system(size: 9.5, weight: .semibold))
                         .accessibilityHidden(true)
-                    Text(item.flow == "—" ? "—" : "\(item.flow) m³/h")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(item.flowValue > 0 ? C.barAccent : C.sub)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
-                .background((item.flowValue > 0 ? C.barAccent : C.sub).opacity(0.11), in: Capsule())
-
-                if canOpen {
-                    Image(systemName: "chevron.right")
+                    Text(statusLabel)
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+                }
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(rateColor)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(rateColor.opacity(colorScheme == .dark ? 0.16 : 0.09), in: Capsule())
+            }
+        }
+        let flowPillView: some View = HStack(spacing: 3) {
+            Image(systemName: "drop.fill")
+                .font(.system(size: 9.5))
+                .accessibilityHidden(true)
+            Text(item.flow == "—" ? "—" : "\(item.flow) m³/h")
+                .font(.system(size: 12.5, weight: .semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .foregroundStyle(item.flowValue > 0 ? C.barAccent : C.sub)
+        .padding(.horizontal, 7.5)
+        .padding(.vertical, 3.5)
+        .background((item.flowValue > 0 ? C.barAccent : C.sub).opacity(colorScheme == .dark ? 0.16 : 0.10), in: Capsule())
+
+        let designScaleDisplay = Self.formattedDesignScale(item.designScale)
+
+        let content = VStack(alignment: .leading, spacing: 9) {
+            if dynamicTypeSize >= .xxLarge {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .center, spacing: 6) {
+                        Circle()
+                            .fill(rateColor)
+                            .frame(width: 8, height: 8)
+                            .accessibilityHidden(true)
+                        Text(item.name)
+                            .font(.headline)
+                            .foregroundStyle(C.text)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 4)
+                        if canOpen {
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        statusPillView
+                        flowPillView
+                    }
+                }
+            } else {
+                HStack(alignment: .center, spacing: 5) {
+                    Circle()
+                        .fill(rateColor)
+                        .frame(width: 8, height: 8)
                         .accessibilityHidden(true)
+
+                    Text(item.name)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(C.text)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.78)
+
+                    statusPillView
+
+                    Spacer(minLength: 4)
+
+                    flowPillView
+
+                    if canOpen {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
                 }
             }
 
@@ -1285,14 +1323,14 @@ private struct HomeAggregateOverview: View {
             .frame(height: 5)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("运行负荷")
-            .accessibilityValue("\(safeLoadPct)%")
+            .accessibilityValue(item.loadRateText == "—" ? "暂无数据" : "\(safeLoadPct)%")
 
             Group {
                 if dynamicTypeSize >= .xxLarge {
                     VStack(alignment: .leading, spacing: 6) {
                         metricCell("昨日水量", value: item.yesterdayFlow == "—" ? "—" : "\(item.yesterdayFlow) m³")
                         Divider()
-                        metricCell("设计规模", value: item.designScale == "—" ? "—" : "\(item.designScale) m³/日")
+                        metricCell("设计规模", value: designScaleDisplay)
                         Divider()
                         metricCell("运行负荷", value: item.loadRateText == "—" ? "—" : "\(item.loadRateText)%", valueColor: item.loadRateText == "—" ? .primary : rateColor)
                     }
@@ -1300,7 +1338,7 @@ private struct HomeAggregateOverview: View {
                     HStack(spacing: 0) {
                         metricCell("昨日水量", value: item.yesterdayFlow == "—" ? "—" : "\(item.yesterdayFlow) m³")
                         Divider().frame(height: 22).padding(.horizontal, 8)
-                        metricCell("设计规模", value: item.designScale == "—" ? "—" : "\(item.designScale) m³/日")
+                        metricCell("设计规模", value: designScaleDisplay)
                         Divider().frame(height: 22).padding(.horizontal, 8)
                         metricCell(
                             "运行负荷",
@@ -1348,7 +1386,8 @@ private struct HomeAggregateOverview: View {
         VStack(alignment: alignment, spacing: 2) {
             Text(title)
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(C.sub)
+                .lineLimit(1)
             Text(value)
                 .font(.caption.weight(.semibold))
                 .monospacedDigit()
@@ -1358,6 +1397,17 @@ private struct HomeAggregateOverview: View {
         }
         .frame(maxWidth: compactWidth ? nil : .infinity, alignment: alignment == .trailing ? .trailing : .leading)
         .fixedSize(horizontal: compactWidth, vertical: false)
+    }
+
+    private static func formattedDesignScale(_ raw: String) -> String {
+        let cleaned = PlantReadingValue.clean(raw)
+        guard !cleaned.isEmpty else { return "—" }
+        let parts = PlantReadingValue.splitNumberAndUnit(PlantReadingValue.displayValue(cleaned))
+        let u = parts.unit.lowercased()
+        if u.isEmpty || u == "m³/d" || u == "m³/day" || u == "t/d" || u == "吨/日" || u == "m³/日" {
+            return "\(parts.number) m³/日"
+        }
+        return "\(parts.number) \(parts.unit)"
     }
 
     private static func diskKey(unit: String) -> String {
@@ -1518,190 +1568,4 @@ private struct HomeAggregateOverview: View {
         f.dateFormat = "yyyy-MM-dd"
         return f
     }()
-}
-
-// MARK: - 紧凑双列厂区/板块切换弹窗（告别 iOS 原生超长宽大留白 Menu）
-
-struct OrgUnitPickerSheet: View {
-    let orgUnits: [OrgUnit]
-    let plants: [FormOption]
-    let selectedUnitID: String
-    let onSelect: (String) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var query = ""
-
-    private var aggregateUnits: [OrgUnit] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let list = orgUnits.filter { $0.isAggregate }
-        return q.isEmpty ? list : list.filter { $0.name.localizedCaseInsensitiveContains(q) }
-    }
-
-    private var singlePlants: [(id: String, name: String)] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let raw: [(id: String, name: String)] = {
-            let fromOrg = orgUnits.filter { !$0.isAggregate }.map { ($0.id, $0.name) }
-            if !fromOrg.isEmpty { return fromOrg }
-            return plants.map { ($0.id, $0.name) }
-        }()
-        return q.isEmpty ? raw : raw.filter { $0.name.localizedCaseInsensitiveContains(q) }
-    }
-
-    var body: some View {
-        let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
-        let content = StackNavigation(lightStatusBar: false) {
-            VStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    TextField("搜索厂区或板块", text: $query)
-                        .font(.subheadline)
-                        .disableAutocorrection(true)
-                    if !query.isEmpty {
-                        Button { query = "" } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                                .frame(width: 34, height: 34)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.leading, 12)
-                .padding(.trailing, query.isEmpty ? 12 : 4)
-                .frame(minHeight: 38)
-                .adaptiveSearchField()
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
-                .padding(.bottom, 10)
-
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if !aggregateUnits.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("总览 / 板块")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 2)
-                                ForEach(aggregateUnits) { node in
-                                    let isSel = node.id == selectedUnitID
-                                    Button {
-                                        onSelect(node.id)
-                                        dismiss()
-                                    } label: {
-                                        HStack(spacing: 8) {
-                                            Image(systemName: "building.2.fill")
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(isSel ? .white : C.barAccent)
-                                            Text(node.name)
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(isSel ? .white : C.text)
-                                                .lineLimit(1)
-                                            Text(node.levelBadge)
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(isSel ? .white : C.barAccent)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(isSel ? Color.white.opacity(0.22) : C.barAccent.opacity(0.12), in: Capsule())
-                                            Spacer(minLength: 4)
-                                            if isSel {
-                                                Image(systemName: "checkmark")
-                                                    .font(.caption.weight(.bold))
-                                                    .foregroundStyle(.white)
-                                            }
-                                        }
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 10)
-                                        .frame(maxWidth: .infinity, minHeight: 42)
-                                        .background(
-                                            isSel ? C.bar : C.surface,
-                                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                                .strokeBorder(isSel ? Color.clear : C.cardHairline, lineWidth: 0.6)
-                                        )
-                                    }
-                                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.98))
-                                }
-                            }
-                        }
-
-                        if !singlePlants.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("单厂明细（\(singlePlants.count) 座）")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 2)
-                                LazyVGrid(columns: columns, spacing: 8) {
-                                    ForEach(singlePlants, id: \.id) { plant in
-                                        let isSel = plant.id == selectedUnitID
-                                        Button {
-                                            onSelect(plant.id)
-                                            dismiss()
-                                        } label: {
-                                            HStack(spacing: 5) {
-                                                Text(plant.name)
-                                                    .font(.footnote.weight(isSel ? .semibold : .medium))
-                                                    .foregroundStyle(isSel ? .white : C.text)
-                                                    .lineLimit(1)
-                                                    .minimumScaleFactor(0.8)
-                                                Spacer(minLength: 2)
-                                                if isSel {
-                                                    Image(systemName: "checkmark")
-                                                        .font(.caption2.weight(.bold))
-                                                        .foregroundStyle(.white)
-                                                }
-                                            }
-                                            .padding(.horizontal, 11)
-                                            .padding(.vertical, 9)
-                                            .frame(maxWidth: .infinity, minHeight: 40)
-                                            .background(
-                                                isSel ? C.bar : C.surface,
-                                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            )
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                    .strokeBorder(isSel ? Color.clear : C.cardHairline, lineWidth: 0.6)
-                                            )
-                                        }
-                                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-                                    }
-                                }
-                            }
-                        } else if aggregateUnits.isEmpty {
-                            EmptyHint(text: "未找到匹配「\(query)」的厂区", systemImage: "magnifyingglass")
-                                .padding(.top, 24)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 20)
-                }
-                .dismissKeyboardOnDrag()
-            }
-            .background(C.bg.ignoresSafeArea())
-            .navigationTitle("切换厂区")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-            }
-        }
-
-        if #available(iOS 16.0, *) {
-            content
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        } else {
-            content
-                .background(
-                    LegacySheetDetentConfigurator(prefersMedium: true, prefersGrabberVisible: true, cornerRadius: 20)
-                        .frame(width: 0, height: 0)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                )
-        }
-    }
 }

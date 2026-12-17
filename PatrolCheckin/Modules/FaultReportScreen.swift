@@ -267,8 +267,11 @@ struct FaultReportScreen: View {
         }
         .background {
             Color.clear
-                .fullScreenCover(item: $reviewPresentation) { presentation in
-                    let faultCtx = ["故障报障", equipmentName, description]
+                .fullScreenCover(item: $reviewPresentation, onDismiss: {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { presentPendingReviewIfReady() }
+                }) { presentation in
+                    let sectionName = sections.first(where: { $0.id == sectionId })?.name ?? initialSectionName
+                    let faultCtx = ["故障报障", sectionName, equipmentName, description]
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .filter { !$0.isEmpty }
                         .joined(separator: " ")
@@ -519,17 +522,17 @@ struct FaultReportScreen: View {
                                                 .frame(width: 20, height: 20)
                                                 .background(Color.black.opacity(0.76), in: Circle())
                                                 .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.8))
-                                                .frame(width: 28, height: 28, alignment: .center)
+                                                .frame(width: 36, height: 36, alignment: .center)
                                                 .contentShape(Circle())
                                         }
                                         .buttonStyle(.borderless)
-                                        .offset(x: 8, y: -8)
+                                        .offset(x: 10, y: -10)
                                         .accessibilityLabel("删除附件 \(index + 1)")
                                     }
                                 }
-                                .padding(.top, 8)
+                                .padding(.top, 10)
                                 .padding(.bottom, 2)
-                                .padding(.trailing, 8)
+                                .padding(.trailing, 10)
                             }
                         }
                     }
@@ -561,7 +564,7 @@ struct FaultReportScreen: View {
         .compactFormTopPadding(8)
         .softScrollEdges(.bottom)
         .disabled(busy)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .adaptiveBottomSubmitBar {
             let trimmedDesc = description.trimmingCharacters(in: .whitespacesAndNewlines)
             let buttonTitle: String = {
                 if let uploadProgressText { return uploadProgressText }

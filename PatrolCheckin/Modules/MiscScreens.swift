@@ -62,7 +62,9 @@ struct ChangePasswordScreen: View {
                                     case .confirm, .confirmPlain: return showPasswords ? .confirmPlain : .confirm
                                     }
                                 }()
-                                DispatchQueue.main.async { focused = mapped }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                                    focused = mapped
+                                }
                             }
                         } label: {
                             Image(systemName: showPasswords ? "eye.slash" : "eye")
@@ -117,22 +119,23 @@ struct ChangePasswordScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .compactFormTopPadding(8)
-            .softScrollEdges(.vertical)
+            .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
             .onChange(of: oldPwd) { _ in if message != nil && !ok { message = nil } }
             .onChange(of: newPwd) { _ in if message != nil && !ok { message = nil } }
             .onChange(of: confirmPwd) { _ in if message != nil && !ok { message = nil } }
-
-            WorkOrderSubmitBar(
-                title: ok ? "修改成功" : "确认修改",
-                busy: busy,
-                busyTitle: "修改中…",
-                disabled: busy || ok || oldPwd.isEmpty || newPwd.isEmpty || confirmPwd.isEmpty || newPwd != confirmPwd,
-                notice: message,
-                noticeIsError: !ok
-            ) {
-                UIApplication.shared.endEditing()
-                Task { await submit() }
+            .adaptiveBottomSubmitBar {
+                WorkOrderSubmitBar(
+                    title: ok ? "修改成功" : "确认修改",
+                    busy: busy,
+                    busyTitle: "修改中…",
+                    disabled: busy || ok || oldPwd.isEmpty || newPwd.isEmpty || confirmPwd.isEmpty || newPwd != confirmPwd,
+                    notice: message,
+                    noticeIsError: !ok
+                ) {
+                    UIApplication.shared.endEditing()
+                    Task { await submit() }
+                }
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
@@ -715,9 +718,12 @@ struct KnowledgeTreeScreen: View {
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    List {
-                        if let error {
-                            Section {
+                    PullRefreshScrollView(softEdges: .vertical, refresh: {
+                        let task = Task { await load(quiet: true) }
+                        await task.value
+                    }) {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            if let error {
                                 HStack(spacing: 8) {
                                     Text(showingOfflineCache ? "离线模式：正在展示上次缓存的知识分类" : error)
                                         .font(.footnote)
@@ -728,10 +734,11 @@ struct KnowledgeTreeScreen: View {
                                         .foregroundColor(C.barAccent)
                                         .frame(minWidth: 44, minHeight: 44)
                                 }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                             }
-                            .listRowBackground(C.surface)
-                        }
-                        Section {
+
                             Button {
                                 selectedType = CategoryNode(id: "", name: "全部文档", depth: 0, childCount: 0)
                             } label: {
@@ -739,67 +746,84 @@ struct KnowledgeTreeScreen: View {
                                     Image(systemName: "doc.text.magnifyingglass")
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(C.barAccent)
-                                        .frame(width: 20, alignment: .center)
+                                        .frame(width: 22, alignment: .center)
                                     Text("全部文档")
-                                        .foregroundStyle(.primary)
+                                        .font(.body)
+                                        .foregroundStyle(C.text)
                                     Spacer()
                                     Image(systemName: "chevron.right")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.tertiary)
                                 }
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 48)
                                 .contentShape(Rectangle())
                             }
-                        }
-                        .listRowBackground(C.surface)
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+                            .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
 
-                        Section("知识分类") {
-                            if types.isEmpty {
-                                Text("暂无细分知识分类，可点上方查看全部文档")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
-                            ForEach(types) { t in
-                                Button {
-                                    selectedType = t
-                                } label: {
-                                    HStack(spacing: 10) {
-                                        Image(systemName: t.depth == 0 ? "folder.fill" : "folder")
-                                            .font(.subheadline)
-                                            .foregroundStyle(t.depth == 0 ? C.barAccent : C.sub)
-                                            .frame(width: 20, alignment: .center)
-                                        Text(t.name)
-                                            .foregroundStyle(.primary)
-                                        Spacer()
-                                        if t.childCount > 0 {
-                                            Text("\(t.childCount) 子类")
-                                                .font(.caption2.monospacedDigit())
-                                                .foregroundColor(C.sub)
-                                                .lineLimit(1)
-                                                .fixedSize(horizontal: true, vertical: false)
-                                                .padding(.horizontal, 7)
-                                                .padding(.vertical, 2)
-                                                .background(C.cardBg, in: Capsule())
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("知识分类")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(C.sub)
+                                    .padding(.horizontal, 4)
+                                VStack(spacing: 0) {
+                                    if types.isEmpty {
+                                        Text("暂无细分知识分类，可点上方查看全部文档")
+                                            .font(.footnote)
+                                            .foregroundStyle(C.sub)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .padding(14)
+                                    } else {
+                                        ForEach(Array(types.enumerated()), id: \.element.id) { idx, t in
+                                            Button {
+                                                selectedType = t
+                                            } label: {
+                                                HStack(spacing: 10) {
+                                                    Image(systemName: t.depth == 0 ? "folder.fill" : "folder")
+                                                        .font(.subheadline)
+                                                        .foregroundStyle(t.depth == 0 ? C.barAccent : C.sub)
+                                                        .frame(width: 22, alignment: .center)
+                                                    Text(t.name)
+                                                        .font(.body)
+                                                        .foregroundStyle(C.text)
+                                                        .multilineTextAlignment(.leading)
+                                                    Spacer()
+                                                    if t.childCount > 0 {
+                                                        Text("\(t.childCount) 子类")
+                                                            .font(.caption2.monospacedDigit())
+                                                            .foregroundColor(C.sub)
+                                                            .lineLimit(1)
+                                                            .fixedSize(horizontal: true, vertical: false)
+                                                            .padding(.horizontal, 7)
+                                                            .padding(.vertical, 2)
+                                                            .background(C.cardBg, in: Capsule())
+                                                    }
+                                                    Image(systemName: "chevron.right")
+                                                        .font(.caption.weight(.semibold))
+                                                        .foregroundStyle(.tertiary)
+                                                }
+                                                .padding(.leading, 14 + CGFloat(min(t.depth, 4)) * 16)
+                                                .padding(.trailing, 14)
+                                                .padding(.vertical, 12)
+                                                .frame(minHeight: 46)
+                                                .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.99))
+                                            if idx + 1 < types.count {
+                                                Divider().padding(.leading, 46)
+                                            }
                                         }
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.tertiary)
                                     }
-                                    .padding(.leading, CGFloat(min(t.depth, 4)) * 16)
-                                    .contentShape(Rectangle())
                                 }
+                                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                             }
                         }
-                        .listRowBackground(C.surface)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 10)
+                        .padding(.bottom, 22)
                     }
-                    .listStyle(.insetGrouped)
-                    .hideScrollBackground()
                     .background(C.bg)
-                    .compactFormTopPadding(8)
-                    .softScrollEdges(.vertical)
-                    .refreshable {
-                        let task = Task { await load(quiet: true) }
-                        await task.value
-                    }
                 }
             }
         }
@@ -1406,6 +1430,13 @@ struct EquipmentSearchScreen: View {
     @State private var pendingForegroundReload = false
     @State private var searchRequestID = UUID()
     @State private var selectedEquipment: IdentifiableEquipmentRow?
+    @State private var activePickerSheet: EquipmentPickerSheet?
+
+    private enum EquipmentPickerSheet: Identifiable {
+        case unit
+        case equipmentClass
+        var id: Self { self }
+    }
 
     @MainActor
     private static var defaultPage1MemoryCache: [String: (rows: [[String: Any]], total: Int, savedAt: Date)] = [:]
@@ -1452,61 +1483,95 @@ struct EquipmentSearchScreen: View {
                     .padding(.horizontal, 14).padding(.top, 8)
             }
             HStack(spacing: 8) {
-                Menu {
-                    Button { selectClass("") } label: {
-                        if equipmentClass.isEmpty { Label("全部类型", systemImage: "checkmark") }
-                        else { Text("全部类型") }
-                    }
-                    ForEach(classes) { item in
-                        Button { selectClass(item.id) } label: {
-                            if equipmentClass == item.id { Label(item.name, systemImage: "checkmark") }
-                            else { Text(item.name) }
-                        }
-                    }
-                } label: {
-                    HStack {
-                        Text(classes.first { $0.id == equipmentClass }?.name ?? "全部类型")
-                            .font(.subheadline)
-                            .lineLimit(1)
-                        Spacer()
-                        Image(systemName: "chevron.down")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(C.sub)
-                    }
-                    .foregroundColor(.primary)
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 44)
-                    .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+                let classLabel = HStack {
+                    Text(classes.first { $0.id == equipmentClass }?.name ?? "全部类型")
+                        .font(.subheadline)
+                        .lineLimit(1)
+                    Spacer()
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(C.sub)
                 }
+                .foregroundColor(.primary)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
+                .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
 
-                if onSelect == nil && unitOverride.isEmpty && app.orgUnits.count > 1 {
+                if classes.count > 6 {
+                    Button {
+                        UIApplication.shared.endEditing()
+                        Haptics.selection()
+                        activePickerSheet = .equipmentClass
+                    } label: {
+                        classLabel
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+                    .accessibilityLabel("设备类型")
+                    .accessibilityValue(classes.first { $0.id == equipmentClass }?.name ?? "全部类型")
+                } else {
                     Menu {
-                        ForEach(app.orgUnits) { node in
-                            Button {
-                                if app.unit != node.id {
-                                    Haptics.selection()
-                                    app.unit = node.id
-                                }
-                            } label: {
-                                let indent = String(repeating: "　", count: min(node.depth, 3))
-                                let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                                let label = "\(indent)\(prefix)\(node.name)"
-                                if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                                else { Text(label) }
+                        Button { selectClass("") } label: {
+                            if equipmentClass.isEmpty { Label("全部类型", systemImage: "checkmark") }
+                            else { Text("全部类型") }
+                        }
+                        ForEach(classes) { item in
+                            Button { selectClass(item.id) } label: {
+                                if equipmentClass == item.id { Label(item.name, systemImage: "checkmark") }
+                                else { Text(item.name) }
                             }
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Text(app.unitName)
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.caption2.weight(.semibold))
+                        classLabel
+                    }
+                    .accessibilityLabel("设备类型")
+                    .accessibilityValue(classes.first { $0.id == equipmentClass }?.name ?? "全部类型")
+                }
+
+                if onSelect == nil && unitOverride.isEmpty && app.orgUnits.count > 1 {
+                    let unitLabel = HStack(spacing: 4) {
+                        Text(app.unitName)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(C.barAccent)
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: 132, minHeight: 44)
+                    .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+
+                    if app.orgUnits.count > 6 || app.plants.count > 6 {
+                        Button {
+                            UIApplication.shared.endEditing()
+                            Haptics.selection()
+                            activePickerSheet = .unit
+                        } label: {
+                            unitLabel
                         }
-                        .foregroundStyle(C.barAccent)
-                        .padding(.horizontal, 12)
-                        .frame(maxWidth: 132, minHeight: 44)
-                        .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+                        .accessibilityLabel("切换厂区")
+                        .accessibilityValue(app.unitName)
+                    } else {
+                        Menu {
+                            ForEach(app.orgUnits) { node in
+                                Button {
+                                    if app.unit != node.id {
+                                        Haptics.selection()
+                                        app.unit = node.id
+                                    }
+                                } label: {
+                                    let indent = String(repeating: "　", count: min(node.depth, 3))
+                                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                    let label = "\(indent)\(prefix)\(node.name)"
+                                    if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                                    else { Text(label) }
+                                }
+                            }
+                        } label: {
+                            unitLabel
+                        }
+                        .accessibilityLabel("切换厂区")
+                        .accessibilityValue(app.unitName)
                     }
                 }
             }
@@ -1633,6 +1698,31 @@ struct EquipmentSearchScreen: View {
         .push(item: $selectedEquipment) { item in
             EquipmentCardScreen(equipment: item.data)
                 .environmentObject(app)
+        }
+        .sheet(item: $activePickerSheet) { sheet in
+            switch sheet {
+            case .unit:
+                OrgUnitPickerSheet(
+                    orgUnits: app.orgUnits,
+                    plants: app.plants,
+                    selectedUnitID: app.unit
+                ) { nextID in
+                    if app.unit != nextID {
+                        app.unit = nextID
+                    }
+                }
+            case .equipmentClass:
+                let opts = [CompactOptionPickerSheet.Option(id: "", title: "全部类型")]
+                    + classes.map { CompactOptionPickerSheet.Option(id: $0.id, title: $0.name) }
+                CompactOptionPickerSheet(
+                    title: "选择设备类型",
+                    searchPlaceholder: "搜索设备类型",
+                    options: opts,
+                    selectedID: equipmentClass
+                ) { nextID in
+                    selectClass(nextID)
+                }
+            }
         }
         .onAppear {
             isScreenVisible = true

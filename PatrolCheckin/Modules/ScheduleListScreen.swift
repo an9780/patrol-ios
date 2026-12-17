@@ -165,10 +165,12 @@ final class ScheduleListStore: ObservableObject {
 struct ScheduleListScreen: View {
     @EnvironmentObject var app: AppState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @StateObject private var store = ScheduleListStore()
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @State private var keyword = ""
     @State private var appliedKeyword = ""
+    @State private var showUnitPicker = false
     @Environment(\.dismiss) private var dismiss
     private enum Route: Identifiable {
         case create
@@ -222,12 +224,43 @@ struct ScheduleListScreen: View {
     private struct PendingDeleteRow: Identifiable {
         let id: String
         let contents: String
+        let unitID: String
+    }
+
+    @ViewBuilder
+    private var headerUnitPill: some View {
+        HeaderGlassPill(subtlePillOnLegacy: true) {
+            HStack(spacing: 3) {
+                Text(app.unitName)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .frame(maxWidth: 58, alignment: .leading)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .fixedSize()
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+        }
+        .frame(minHeight: 44)
     }
 
     @ViewBuilder
     private var headerTrailing: some View {
         HStack(spacing: 6) {
-            if app.orgUnits.count > 1 {
+            if app.orgUnits.count > 6 || app.plants.count > 6 {
+                Button {
+                    Haptics.selection()
+                    UIApplication.shared.endEditing()
+                    showUnitPicker = true
+                } label: {
+                    headerUnitPill
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+                .accessibilityLabel("切换厂区")
+                .accessibilityValue(app.unitName)
+            } else if app.orgUnits.count > 1 {
                 Menu {
                     ForEach(app.orgUnits) { node in
                         Button {
@@ -244,21 +277,10 @@ struct ScheduleListScreen: View {
                         }
                     }
                 } label: {
-                    HeaderGlassPill(subtlePillOnLegacy: true) {
-                        HStack(spacing: 3) {
-                            Text(app.unitName)
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                        }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                    }
-                    .frame(maxWidth: 84, minHeight: 44)
-                    .clipped()
+                    headerUnitPill
                 }
+                .accessibilityLabel("切换厂区")
+                .accessibilityValue(app.unitName)
             }
             Button {
                 Haptics.selection()
@@ -275,7 +297,7 @@ struct ScheduleListScreen: View {
                 }
                 .frame(minHeight: 44)
             }
-            .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
         }
     }
 
@@ -417,6 +439,19 @@ struct ScheduleListScreen: View {
             isVisible = false
             searchTask?.cancel()
         }
+        .background {
+            Color.clear.sheet(isPresented: $showUnitPicker) {
+                OrgUnitPickerSheet(
+                    orgUnits: app.orgUnits,
+                    plants: app.plants,
+                    selectedUnitID: app.unit
+                ) { chosenID in
+                    if app.unit != chosenID {
+                        app.unit = chosenID
+                    }
+                }
+            }
+        }
         .push(item: $activeRoute) { route in
             switch route {
             case .create:
@@ -515,21 +550,34 @@ struct ScheduleListScreen: View {
                 activeRoute = .detail(SelectedScheduleRow(id: rowID, raw: d, status: rowStatus))
             } label: {
                 VStack(alignment: .leading, spacing: 8) {
-                    // 1. 顶部一行对称排布：左侧图标 + 调度类型，右侧直接放置等级标签（消除空荡的右半边与孤立的第二行）
-                    HStack(alignment: .center, spacing: 8) {
-                        AdaptiveIconBadge(content: .symbol("arrow.triangle.branch"), accent: accentColor, size: 24)
-                        let cardTitle = PlantReadingValue.clean(Net.str(d, "typeName"))
-                        Text(cardTitle.isEmpty ? "工艺调度" : cardTitle)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(C.text)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    // 1. 顶部一行对称排布：大字体或长状态时自动拆行防标题被挤扁
+                    let stackPills = dynamicTypeSize >= .xxLarge || rowStatus.count > 5
+                    let statusColor: Color = rowStatus == "已完成"
+                        ? C.okGreen
+                        : (rowStatus == "已驳回" ? C.dangerRed : (rowStatus == "草稿" ? C.sub : C.barAccent))
+                    let pillsCluster = HStack(spacing: 5) {
                         if !rowStatus.isEmpty {
-                            let statusColor: Color = rowStatus == "已完成" ? C.okGreen : (rowStatus == "已驳回" ? C.dangerRed : C.barAccent)
                             StatusPill(text: rowStatus, color: statusColor)
                         }
                         if let levelInfo {
                             StatusPill(text: levelInfo.text, color: levelInfo.color)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .center, spacing: 8) {
+                            AdaptiveIconBadge(content: .symbol("arrow.triangle.branch"), accent: accentColor, size: 24)
+                            let cardTitle = PlantReadingValue.clean(Net.str(d, "typeName"))
+                            Text(cardTitle.isEmpty ? "工艺调度" : cardTitle)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(C.text)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if !stackPills {
+                                pillsCluster
+                            }
+                        }
+                        if stackPills && (!rowStatus.isEmpty || levelInfo != nil) {
+                            pillsCluster
                         }
                     }
 
@@ -589,9 +637,10 @@ struct ScheduleListScreen: View {
                 .disabled(isDeleting)
 
                 if !rowID.isEmpty {
+                    let rowCompanyID = Net.str(company, "id")
                     Button {
                         Haptics.selection()
-                        activeAlert = .confirmDelete(PendingDeleteRow(id: rowID, contents: contents))
+                        activeAlert = .confirmDelete(PendingDeleteRow(id: rowID, contents: contents, unitID: rowCompanyID))
                     } label: {
                         HStack(spacing: 3) {
                             if isDeleting {
@@ -635,10 +684,11 @@ struct ScheduleListScreen: View {
         .padding(.vertical, 5)
         .contextMenu {
             if !rowID.isEmpty && deletingID == nil {
+                let rowCompanyID = Net.str(company, "id")
                 Button(role: .destructive) {
                     Haptics.selection()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        activeAlert = .confirmDelete(PendingDeleteRow(id: rowID, contents: contents))
+                        activeAlert = .confirmDelete(PendingDeleteRow(id: rowID, contents: contents, unitID: rowCompanyID))
                     }
                 } label: {
                     Label("删除调度单", systemImage: "trash")
@@ -654,7 +704,8 @@ struct ScheduleListScreen: View {
         defer { deletingID = nil }
         do {
             try await DispatchStore.deleteOrder(id: target.id)
-            DispatchStore.invalidateAllCaches(businessId: target.id, unitIDs: [app.unit])
+            let affectedUnits = Array(Set([app.unit, target.unitID].filter { !$0.isEmpty }))
+            DispatchStore.invalidateAllCaches(businessId: target.id, unitIDs: affectedUnits)
             Haptics.success()
             if reduceMotion {
                 store.removeRow(id: target.id)
@@ -678,9 +729,23 @@ struct ScheduleListScreen: View {
     }
 
     private func status(for order: [String: Any]) -> String {
-        DispatchStore.resolveStatus(
+        let explicitTasks: [[String: Any]]?
+        if let rows = Net.objectRows(order["tasks"]) {
+            explicitTasks = rows
+        } else if order["tasks"] is NSNull {
+            explicitTasks = []
+        } else if order["tasks"] == nil && order["task"] == nil
+                    && store.rows.contains(where: { $0["tasks"] != nil }) {
+            // 同批次列表行携带 tasks 字段，但已办结记录在 JSON 序列化时省略了 tasks 键
+            explicitTasks = []
+        } else {
+            explicitTasks = nil
+        }
+        return DispatchStore.resolveStatus(
             rawStatus: Net.str(order, "status"),
-            tasks: Net.objectRows(order["tasks"])
+            tasks: explicitTasks,
+            isEnded: DispatchStore.detectEnded(in: [order]),
+            fallback: Net.str(order, "statusName")
         )
     }
 }

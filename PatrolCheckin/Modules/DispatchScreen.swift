@@ -387,8 +387,39 @@ final class DispatchStore: ObservableObject {
         ]
     }
 
+    /// 识别 Activiti 流程已结束的多种服务端字段（列表与详情共用）。
+    nonisolated static func detectEnded(in dicts: [[String: Any]]) -> Bool {
+        let endTimeKeys = ["endTime", "finishTime", "actEndTime", "procEndTime"]
+        let endFlagKeys = ["isEnd", "processStatus", "procStatus"]
+        let endTokens: Set<String> = ["1", "true", "end", "finished", "completed", "已办结", "已完成", "结束"]
+        for d in dicts where !d.isEmpty {
+            for key in endTimeKeys {
+                if !PlantReadingValue.clean(Net.str(d, key)).isEmpty { return true }
+            }
+            for key in endFlagKeys {
+                let v = PlantReadingValue.clean(Net.str(d, key)).lowercased()
+                if !v.isEmpty && endTokens.contains(v) { return true }
+            }
+        }
+        return false
+    }
+
+    nonisolated private static func isRejectedStep(_ step: FlowStep) -> Bool {
+        let record = PlantReadingValue.clean(step.record)
+        let taskName = PlantReadingValue.clean(step.taskName)
+        if record.contains("不通过") || taskName.contains("驳回") || taskName.contains("退回") {
+            return true
+        }
+        // 避免“审核结果为：通过。审核意见：已按上次驳回意见整改完成”被误判为已驳回
+        if record.contains("审核结果为：通过") || record.contains("审核结果：通过")
+            || record.contains("审核结果为:通过") || record.contains("审核结果:通过") {
+            return false
+        }
+        return record.contains("驳回") || record.contains("退回")
+    }
+
     /// 统一解析调度单状态：SIPAIIS Activiti 流程办结后 `businessEntity.status` 常保持 `"1"` 而 `tasks` 变为空数组，
-    /// 因此优先以活动 `tasks` / 结束标记判定「已完成」，避免已提交通过的调度单一直误显「办理中」。
+    /// 因此优先以明确的终态 / 结束标记 / 活动 `tasks` 判定「已完成」，避免已提交通过的调度单一直误显「办理中」。
     nonisolated static func resolveStatus(
         rawStatus: String,
         tasks: [[String: Any]]?,
@@ -397,9 +428,16 @@ final class DispatchStore: ObservableObject {
         fallback: String = ""
     ) -> String {
         let st = PlantReadingValue.clean(rawStatus)
-        if st == "3" { return "已驳回" }
-        if st == "0" { return "草稿" }
-        if st == "2" { return "已完成" }
+        if st == "3" || st == "已驳回" || st == "已退回" { return "已驳回" }
+        if st == "0" || st == "草稿" { return "草稿" }
+        if st == "2" || st == "已完成" || st == "已办结" { return "已完成" }
+
+        if isEnded {
+            if let last = steps.last, isRejectedStep(last) {
+                return "已驳回"
+            }
+            return "已完成"
+        }
 
         if let tasks {
             if let first = tasks.first {
@@ -407,28 +445,21 @@ final class DispatchStore: ObservableObject {
                 return taskName.isEmpty ? "办理中" : taskName
             }
             // tasks 明确存在且为空数组 -> Activiti 流程已无待办节点，即已办结
-            if let last = steps.last {
-                let text = last.record + last.taskName
-                if text.contains("驳回") || text.contains("退回") || text.contains("不通过") {
-                    return "已驳回"
-                }
-            }
-            return "已完成"
-        }
-
-        if isEnded {
-            if let last = steps.last {
-                let text = last.record + last.taskName
-                if text.contains("驳回") || text.contains("退回") || text.contains("不通过") {
-                    return "已驳回"
-                }
+            if let last = steps.last, isRejectedStep(last) {
+                return "已驳回"
             }
             return "已完成"
         }
 
         let cleanFallback = PlantReadingValue.clean(fallback)
-        if cleanFallback == "已完成" || cleanFallback == "已驳回" {
-            return cleanFallback
+        if cleanFallback == "已完成" || cleanFallback == "已办结" {
+            return "已完成"
+        }
+        if cleanFallback == "已驳回" || cleanFallback == "已退回" {
+            return "已驳回"
+        }
+        if cleanFallback == "草稿" {
+            return "草稿"
         }
         if !st.isEmpty && !st.allSatisfy(\.isNumber) {
             return st
@@ -442,24 +473,23 @@ final class DispatchStore: ObservableObject {
     // MARK: 详情
     @discardableResult
     private func applyDetailPayload(_ raw: Any, id: String, savedAt: Date, persistToDisk: Bool) -> Bool {
-        let res = Net.dict(Net.dict(raw)["result"])
+        let root = Net.dict(raw)
+        let res = Net.dict(root["result"])
         let be = Net.dict(res["businessEntity"])
         guard !be.isEmpty else { return false }
         loadedEntity = be
         contents = Net.str(be, "contents")
         status = Net.str(be, "status")
-        let parsedTasks: [[String: Any]]? = Net.objectRows(res["tasks"]) ?? Net.objectRows(be["tasks"])
+        let parsedTasks: [[String: Any]]?
+        if let rows = Net.objectRows(res["tasks"]) ?? Net.objectRows(be["tasks"]) ?? Net.objectRows(root["tasks"]) {
+            parsedTasks = rows
+        } else if res["tasks"] is NSNull || be["tasks"] is NSNull || root["tasks"] is NSNull {
+            parsedTasks = []
+        } else {
+            parsedTasks = nil
+        }
         detailTasks = parsedTasks
-        let endMarkers = [
-            Net.str(be, "endTime"), Net.str(be, "finishTime"), Net.str(be, "actEndTime"),
-            Net.str(res, "endTime"), Net.str(res, "finishTime")
-        ].map(PlantReadingValue.clean)
-        let isEndFlags = [
-            Net.str(be, "isEnd"), Net.str(res, "isEnd"),
-            Net.str(be, "processStatus"), Net.str(res, "processStatus")
-        ].map { PlantReadingValue.clean($0).lowercased() }
-        detailIsEnded = endMarkers.contains { !$0.isEmpty }
-            || isEndFlags.contains { $0 == "1" || $0 == "true" || $0 == "end" || $0 == "finished" || $0 == "completed" }
+        var ended = Self.detectEnded(in: [be, res, root])
 
         let recordRows = Net.array(res["businessUnitRecords"])
         UserDirectoryCache.shared.learn(from: [be] + recordRows)
@@ -517,6 +547,17 @@ final class DispatchStore: ObservableObject {
             out.append(s)
         }
         steps = out
+        if !ended && (parsedTasks == nil || parsedTasks?.isEmpty == true),
+           let last = out.last,
+           out.allSatisfy({ !$0.isActionable }) {
+            let rec = PlantReadingValue.clean(last.record)
+            let tName = PlantReadingValue.clean(last.taskName)
+            if rec.contains("提交至：结束") || rec.contains("提交至:结束")
+                || rec.contains("流程结束") || tName.hasPrefix("结束") {
+                ended = true
+            }
+        }
+        detailIsEnded = ended
         let built = Self.buildAttachmentItems(from: out)
         cachedAllImageItems = built.all
         cachedStepImagesByStepID = built.byStep
@@ -799,7 +840,9 @@ struct DispatchScreen: View {
         defer { deletingOrderID = nil }
         do {
             try await DispatchStore.deleteOrder(id: order.businessId)
-            DispatchStore.invalidateAllCaches(businessId: order.businessId, unitIDs: [app.unit])
+            let orderUnitID = Net.str(Net.dict(order.previewOrder["targetCompany"]), "id")
+            let affectedUnits = Array(Set([app.unit, orderUnitID].filter { !$0.isEmpty }))
+            DispatchStore.invalidateAllCaches(businessId: order.businessId, unitIDs: affectedUnits)
             Haptics.success()
             if reduceMotion {
                 store.removeOrder(businessId: order.businessId)
@@ -841,7 +884,8 @@ struct DispatchScreen: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 AdaptiveIconBadge(content: .symbol("arrow.triangle.branch"), accent: accentColor, size: 24)
-                Text(order.statusText)
+                let cleanStatusText = PlantReadingValue.clean(order.statusText)
+                Text(cleanStatusText.isEmpty ? (typeName.isEmpty ? "工艺调度" : typeName) : cleanStatusText)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(C.text)
                     .lineLimit(1)
@@ -1110,7 +1154,10 @@ struct DispatchDetailScreen: View {
         defer { deleting = false }
         do {
             try await DispatchStore.deleteOrder(id: orderId)
-            DispatchStore.invalidateAllCaches(businessId: orderId, unitIDs: [app.unit])
+            let loadedUnit = Net.str(Net.dict(store.loadedEntity["targetCompany"]), "id")
+            let previewUnit = Net.str(Net.dict(previewOrder["targetCompany"]), "id")
+            let affectedUnits = Array(Set([app.unit, loadedUnit, previewUnit].filter { !$0.isEmpty }))
+            DispatchStore.invalidateAllCaches(businessId: orderId, unitIDs: affectedUnits)
             Haptics.success()
             app.dispatchRevision += 1
             app.show("调度单已同步删除", style: .success)
@@ -1137,7 +1184,9 @@ struct DispatchDetailScreen: View {
             userDirectory: userDirectory.namesByID
         ).filter { !$0.1.isEmpty }
         let details = store.contents.isEmpty ? previewContents : store.contents
-        let effectiveTasks = store.detailTasks ?? Net.objectRows(previewOrder["tasks"])
+        let effectiveTasks: [[String: Any]]? = (!store.loadedEntity.isEmpty && store.detailIsEnded)
+            ? []
+            : (store.detailTasks ?? Net.objectRows(previewOrder["tasks"]))
         let resolvedStatus = DispatchStore.resolveStatus(
             rawStatus: store.status.isEmpty ? Net.str(previewOrder, "status") : store.status,
             tasks: effectiveTasks,
@@ -1145,16 +1194,30 @@ struct DispatchDetailScreen: View {
             isEnded: store.detailIsEnded,
             fallback: previewStatus
         )
+        let statusPillColor: Color = resolvedStatus == "已完成"
+            ? C.okGreen
+            : (resolvedStatus == "已驳回" ? C.dangerRed : (resolvedStatus == "草稿" ? C.sub : C.barAccent))
         return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("调度信息", systemImage: "doc.text")
-                    .font(.headline)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .foregroundColor(C.text)
-                Spacer(minLength: 6)
-                if !resolvedStatus.isEmpty {
-                    StatusPill(text: resolvedStatus, color: resolvedStatus == "已完成" ? C.okGreen : (resolvedStatus == "已驳回" ? C.dangerRed : C.barAccent))
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("调度信息", systemImage: "doc.text")
+                        .font(.headline)
+                        .foregroundColor(C.text)
+                    if !resolvedStatus.isEmpty {
+                        StatusPill(text: resolvedStatus, color: statusPillColor)
+                    }
+                }
+            } else {
+                HStack {
+                    Label("调度信息", systemImage: "doc.text")
+                        .font(.headline)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundColor(C.text)
+                    Spacer(minLength: 6)
+                    if !resolvedStatus.isEmpty {
+                        StatusPill(text: resolvedStatus, color: statusPillColor)
+                    }
                 }
             }
 

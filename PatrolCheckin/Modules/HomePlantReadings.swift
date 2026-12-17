@@ -221,16 +221,17 @@ struct HomePlantReadings: View {
                     }
                 )
             } else if currentCategory == .equipment {
+                let resolvedUnitName = app.unitName == "正在加载…" ? "" : app.unitName
                 HomePlantEquipmentSection(
                     unit: unit,
                     fallbackHomeEquipment: activeReadings[.equipment] ?? [],
-                    refreshTrigger: refreshTrigger,
+                    refreshTrigger: refreshTrigger + app.foregroundRefresh,
                     isActive: isTabActive
                 ) { device in
                     app.pushRootView {
                         PlantEquipmentDetailScreen(
                             unitID: unit,
-                            unitName: app.unitName,
+                            unitName: resolvedUnitName,
                             device: device
                         )
                     }
@@ -290,25 +291,6 @@ struct HomePlantReadings: View {
             } else if let rows = activeReadings[currentCategory], !rows.isEmpty {
                 if !removalRates.isEmpty {
                     removalRateStrip(removalRates)
-                }
-                let isEquipmentTab = currentCategory == .equipment
-                let eqSummary: (running: Int, stopped: Int, fault: Int)? = {
-                    guard isEquipmentTab else { return nil }
-                    var running = 0, stopped = 0, fault = 0
-                    for r in rows where r.digital {
-                        let parsed = Double(r.value.trimmingCharacters(in: .whitespacesAndNewlines))
-                        let code: Double? = (parsed?.isFinite == true) ? parsed : nil
-                        if PlantReadingIcon.isFaultChannel(r.name) {
-                            if let code, code > 0 { fault += 1 }
-                        } else if let code {
-                            if code > 0 { running += 1 }
-                            else { stopped += 1 }
-                        }
-                    }
-                    return (running + stopped + fault > 0) ? (running, stopped, fault) : nil
-                }()
-                if let s = eqSummary {
-                    equipmentSummaryBar(running: s.running, stopped: s.stopped, fault: s.fault)
                 }
                 let hasLimits = !limitStore.limits.isEmpty
                 LazyVStack(spacing: 0) {
@@ -1013,8 +995,10 @@ struct HomePlantReadings: View {
         let signalRaw = Net.str(item, "signaltype")
         let signal = (signalRaw.isEmpty ? Net.str(item, "signalType") : signalRaw).uppercased()
         let digital = signal == "DI" || signal == "DO"
-        let unit = PlantReadingValue.clean(Net.str(item, "unit"))
-        let value = digital || raw.isEmpty ? raw : PlantReadingValue.withUnit(raw, unit: unit)
+        let unitRaw = ["unit", "parmunit", "parmUnit", "mpunit"]
+            .map { PlantReadingValue.clean(Net.str(item, $0)) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        let value = digital || raw.isEmpty ? raw : PlantReadingValue.withUnit(raw, unit: unitRaw)
         return Reading(pointId: Net.str(item, "mpointId"), name: title, value: value, digital: digital)
     }
 
@@ -1043,24 +1027,40 @@ struct PlantReadingValue: View {
     nonisolated static func normalizeUnit(_ rawUnit: String) -> String {
         var u = rawUnit.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !u.isEmpty else { return "" }
-        u = u.replacingOccurrences(of: "m3", with: "m³", options: .caseInsensitive)
+        u = u.replacingOccurrences(of: "m^3", with: "m³", options: .caseInsensitive)
+            .replacingOccurrences(of: "m3", with: "m³", options: .caseInsensitive)
+            .replacingOccurrences(of: " / ", with: "/")
+            .replacingOccurrences(of: "/ ", with: "/")
+            .replacingOccurrences(of: " /", with: "/")
         let lower = u.lowercased()
         switch lower {
         case "mg/l": return "mg/L"
         case "ug/l", "μg/l": return "μg/L"
         case "g/l": return "g/L"
+        case "ml/l": return "mL/L"
+        case "ntu": return "NTU"
+        case "°c", "℃": return "℃"
         case "kw": return "kW"
         case "kwh", "kw·h", "kw.h": return "kWh"
+        case "kv": return "kV"
+        case "kva": return "kVA"
+        case "a": return "A"
+        case "v": return "V"
         case "mpa": return "MPa"
         case "kpa": return "kPa"
         case "pa": return "Pa"
         case "hz": return "Hz"
         case "mv": return "mV"
         case "us/cm", "μs/cm": return "μS/cm"
+        case "ms/cm": return "mS/cm"
         case "m³/h": return "m³/h"
-        case "m³/d": return "m³/d"
+        case "m³/min": return "m³/min"
+        case "m³/s": return "m³/s"
+        case "nm³/h": return "Nm³/h"
+        case "m³/d", "m³/day": return "m³/d"
         case "l/s": return "L/s"
         case "l/min": return "L/min"
+        case "l/h": return "L/h"
         default:
             return u
         }
@@ -1068,8 +1068,15 @@ struct PlantReadingValue: View {
 
     nonisolated static func withUnit(_ value: String, unit: String) -> String {
         let normalizedUnit = normalizeUnit(unit)
-        let normalizedValue = value.replacingOccurrences(of: "m3", with: "m³", options: .caseInsensitive)
-        guard !normalizedUnit.isEmpty, !normalizedValue.lowercased().hasSuffix(normalizedUnit.lowercased()) else {
+        let normalizedValue = value
+            .replacingOccurrences(of: "m^3", with: "m³", options: .caseInsensitive)
+            .replacingOccurrences(of: "m3", with: "m³", options: .caseInsensitive)
+        guard !normalizedUnit.isEmpty else { return normalizedValue }
+        let existingParts = splitNumberAndUnit(normalizedValue)
+        if !existingParts.unit.isEmpty {
+            return normalizedValue
+        }
+        guard !normalizedValue.lowercased().hasSuffix(normalizedUnit.lowercased()) else {
             return normalizedValue
         }
         return normalizedValue + " " + normalizedUnit
@@ -1110,8 +1117,18 @@ struct PlantReadingValue: View {
     /// Shares `PlantReadingIcon.isFaultChannel` so fault/overheat/e-stop channels NEVER invert polarity.
     nonisolated static func digitalStatus(name: String, value: String) -> (color: Color, active: Bool, label: String) {
         let isFault = PlantReadingIcon.isFaultChannel(name)
-        let parsed = Double(value.trimmingCharacters(in: .whitespacesAndNewlines))
-        let code: Double? = (parsed?.isFinite == true) ? parsed : nil
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code: Double? = {
+            if let parsed = Double(trimmed), parsed.isFinite { return parsed }
+            let lower = trimmed.lowercased()
+            if ["true", "yes", "on", "运行", "运行中", "启动", "开", "开启", "开到位", "故障", "报警", "异常"].contains(lower) {
+                return 1
+            }
+            if ["false", "no", "off", "停止", "已停止", "停机", "关", "关闭", "关到位", "正常", "无故障"].contains(lower) {
+                return 0
+            }
+            return nil
+        }()
         if isFault {
             if let code, code > 0 {
                 let mild = name.contains("警告") || name.contains("需维护") || name.contains("超时")
@@ -1134,7 +1151,7 @@ struct PlantReadingValue: View {
         }
         let num = String(formatted[range])
         let rawUnit = String(formatted[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-        if let first = rawUnit.first, first.isNumber || ["-", "+", ":", "."].contains(first) {
+        if let first = rawUnit.first, first.isNumber || ["-", "+", ":", ".", ",", "/", "~"].contains(first) {
             return (formatted, "")
         }
         return (num, normalizeUnit(rawUnit))
@@ -1485,6 +1502,14 @@ struct PlantReadingIcon: View, Equatable {
         }
         if text.contains("电导") || text.contains("盐度") || containsASCIIWord("ec", in: text) || containsASCIIWord("tds", in: text) {
             return Spec(kind: .conductivity, content: .glyph("EC"), palette: .ocean)
+        }
+
+        // 3.5) 生产看板设计规模 / 负荷率（避免「负荷率」误命中电气闪电图标）
+        if text.contains("设计规模") {
+            return Spec(kind: .waterVolume, content: .symbol("building.2.fill"), palette: .ocean)
+        }
+        if text.contains("负荷率") || text.contains("运行负荷") {
+            return Spec(kind: .pressure, content: .symbol("gauge"), palette: .ocean)
         }
 
         // 4) 仪表与工艺遥测（冷静钢灰克制配色，先检查电/风/温/压/液/频，避免「电度累计量」「风量累计量」误入水量）

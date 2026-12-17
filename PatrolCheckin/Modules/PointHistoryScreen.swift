@@ -2465,7 +2465,7 @@ struct PointHistoryScreen: View {
         return nil
     }
 
-    nonisolated private static func historyRows(_ value: Any) -> [[String: Any]]? {
+    nonisolated static func historyRows(_ value: Any) -> [[String: Any]]? {
         if let rows = Net.objectRows(value) { return rows }
         // 一次查询一个测点。接口直接返回时，最外层按测点分组。
         if let series = value as? [[[String: Any]]], series.count == 1 {

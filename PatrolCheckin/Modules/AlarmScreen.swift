@@ -798,6 +798,7 @@ struct AlarmScreen: View {
     @State private var selectedPoint: AlarmPointTarget?
     @State private var isScreenVisible = false
     @State private var pendingForegroundReload = false
+    @State private var showUnitPicker = false
 
     private static var chartCurveSymbol: String {
         if #available(iOS 16.0, *) { return "chart.xyaxis.line" }
@@ -1269,6 +1270,17 @@ struct AlarmScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
+        .sheet(isPresented: $showUnitPicker) {
+            OrgUnitPickerSheet(
+                orgUnits: app.orgUnits,
+                plants: app.plants,
+                selectedUnitID: app.unit
+            ) { nextID in
+                if app.unit != nextID {
+                    app.unit = nextID
+                }
+            }
+        }
         .push(item: $selectedPoint) { target in
             PointHistoryScreen(
                 pointId: target.pointID,
@@ -1382,42 +1394,59 @@ struct AlarmScreen: View {
         }
     }
 
+    @ViewBuilder
     private func plantMenuButton(fullWidth: Bool) -> some View {
-        Menu {
-            ForEach(app.orgUnits) { node in
-                Button {
-                    if app.unit != node.id {
-                        Haptics.selection()
-                        app.unit = node.id
-                    }
-                } label: {
-                    let indent = String(repeating: "　", count: min(node.depth, 3))
-                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                    let label = "\(indent)\(prefix)\(node.name)"
-                    if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                    else { Text(label) }
-                }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "building.2")
-                    .font(.system(size: 10.5, weight: .semibold))
-                Text(app.unitName)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-            }
-            .foregroundStyle(C.barAccent)
-            .padding(.horizontal, 10)
-            .frame(maxWidth: fullWidth ? 180 : 128, minHeight: 32)
-            .background(C.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.7))
-            .frame(minHeight: 38)
-            .contentShape(Rectangle())
+        let label = HStack(spacing: 4) {
+            Image(systemName: "building.2")
+                .font(.system(size: 10.5, weight: .semibold))
+            Text(app.unitName)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .fixedSize()
         }
-        .accessibilityLabel("切换厂区")
-        .accessibilityValue(app.unitName)
+        .foregroundStyle(C.barAccent)
+        .padding(.horizontal, 10)
+        .frame(maxWidth: fullWidth ? 180 : 128, minHeight: 32)
+        .background(C.surface, in: Capsule())
+        .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.7))
+        .frame(minHeight: 38)
+        .contentShape(Rectangle())
+
+        if app.orgUnits.count > 6 || app.plants.count > 6 {
+            Button {
+                UIApplication.shared.endEditing()
+                Haptics.selection()
+                showUnitPicker = true
+            } label: {
+                label
+            }
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+            .accessibilityLabel("切换厂区")
+            .accessibilityValue(app.unitName)
+        } else {
+            Menu {
+                ForEach(app.orgUnits) { node in
+                    Button {
+                        if app.unit != node.id {
+                            Haptics.selection()
+                            app.unit = node.id
+                        }
+                    } label: {
+                        let indent = String(repeating: "　", count: min(node.depth, 3))
+                        let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                        let itemLabel = "\(indent)\(prefix)\(node.name)"
+                        if app.unit == node.id { Label(itemLabel, systemImage: "checkmark") }
+                        else { Text(itemLabel) }
+                    }
+                }
+            } label: {
+                label
+            }
+            .accessibilityLabel("切换厂区")
+            .accessibilityValue(app.unitName)
+        }
     }
 
     private var categoryPicker: some View {

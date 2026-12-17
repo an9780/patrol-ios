@@ -5483,12 +5483,7 @@ struct DataAnomalyScreen: View {
                             .frame(maxWidth: .infinity, minHeight: 36)
                             .background {
                                 if selected {
-                                    if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
-                                        Capsule()
-                                            .fill(C.bar.opacity(0.88))
-                                            .glassEffect(.regular.tint(C.bar).interactive(), in: Capsule())
-                                            .matchedGeometryEffect(id: "anomalyPeriodThumb", in: periodTabNS)
-                                    } else if #available(iOS 16.0, *) {
+                                    if #available(iOS 16.0, *) {
                                         Capsule()
                                             .fill(C.bar)
                                             .shadow(color: C.bar.opacity(colorScheme == .dark ? 0.25 : 0.22), radius: 4, x: 0, y: 1.5)
@@ -5502,7 +5497,7 @@ struct DataAnomalyScreen: View {
                             }
                             .contentShape(Capsule())
                     }
-                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.97))
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
                     .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
             }
@@ -5975,7 +5970,7 @@ struct DataAnomalyScreen: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(DataAnomalyRecord.monthTitle(for: selectedMonthKey)) 异常月报")
+                    Text("\(DataAnomalyRecord.monthTitle(for: selectedMonthKey)) 异常报告")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(C.text)
                         .lineLimit(1)
@@ -6012,7 +6007,7 @@ struct DataAnomalyScreen: View {
                             Label("复制完整月度统计", systemImage: "list.bullet.rectangle")
                         }
                     } label: {
-                        Label("复制月报", systemImage: "doc.on.doc")
+                        Label("复制报告", systemImage: "doc.on.doc")
                             .font(.caption.weight(.semibold))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
@@ -6532,7 +6527,7 @@ struct DataAnomalyScreen: View {
                         .frame(minHeight: 42)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.96))
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
 
                     ForEach(sectors) { sec in
                         let sel = (rankingSectorID == sec.id)
@@ -6563,7 +6558,7 @@ struct DataAnomalyScreen: View {
                             .frame(minHeight: 42)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.96))
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                     }
                 }
                 .padding(.vertical, 2)
@@ -7444,7 +7439,7 @@ struct DataAnomalyScreen: View {
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.96))
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                         .accessibilityAddTraits(selected ? [.isSelected] : [])
                     }
                 }
@@ -8055,7 +8050,7 @@ private struct DataAnomalyScanControlCard: View {
                     Image(systemName: "calendar")
                         .font(.caption2)
                         .foregroundStyle(C.barAccent)
-                    Text("将分段回溯 \(DataAnomalyRecord.monthTitle(for: selectedMonthKey)) 整月曲线，自动补齐月报中的超标与同值记录")
+                    Text("将分段回溯 \(DataAnomalyRecord.monthTitle(for: selectedMonthKey)) 整月曲线，自动补齐本月报告中的超标与同值记录")
                         .font(.caption2)
                         .foregroundStyle(C.sub)
                         .fixedSize(horizontal: false, vertical: true)
@@ -8369,6 +8364,20 @@ struct CurveAnomalyImportSheet: View {
     @State private var hasRecoverySample: Bool = false
     @State private var recoverSampleIndex: Int = 0
     @State private var manualReason: String = ""
+    @State private var activePicker: CurveImportPickerSheet?
+
+    private enum CurveImportPickerSheet: Identifiable {
+        case plant
+        case startSample
+        case recoverSample
+        var id: Int {
+            switch self {
+            case .plant: return 0
+            case .startSample: return 1
+            case .recoverSample: return 2
+            }
+        }
+    }
 
     private enum ImportMode: String, CaseIterable, Identifiable {
         case auto = "自动识别导入"
@@ -8558,12 +8567,56 @@ struct CurveAnomalyImportSheet: View {
         return "\(DataAnomalyRecord.shortDateTime(s.time))（\(DataAnomalyDetector.formatValue(s.value, unit: unitText))）"
     }
 
+    private func recomputeAutoDetections() {
+        let targetPlantID = effectivePlantID
+        let targetPlantName = effectivePlantName
+        let flowUpper = DataAnomalyStore.shared.config.effectiveOutflowFlowUpperLimit(forPlantID: targetPlantID)
+        let minHours = Double(max(1, DataAnomalyStore.shared.config.flatlineHours))
+        let updated = DataAnomalyDetector.analyzeSeries(
+            samples: samples,
+            pointID: pointID,
+            pointName: pointName,
+            unitText: unitText,
+            plantID: targetPlantID,
+            plantName: targetPlantName,
+            customLimit: activeLimit,
+            flatlineHours: minHours,
+            source: .curveImport,
+            operatorName: operatorName,
+            outflowFlowUpperLimit: flowUpper
+        )
+        detectedRecords = updated
+        selectedIDs = Set(updated.filter { !$0.isPHHourlyExempt }.map(\.id))
+    }
+
     var body: some View {
         StackNavigation(lightStatusBar: false) {
             Form {
                 Section {
                     workOrderValue("测点", pointName)
-                    if plantOptions.count > 1 {
+                    if plantOptions.count > 6 {
+                        Button {
+                            Haptics.selection()
+                            UIApplication.shared.endEditing()
+                            activePicker = .plant
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text("所属厂区")
+                                    .foregroundStyle(C.text)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: 8)
+                                Text(effectivePlantName)
+                                    .foregroundStyle(C.barAccent)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                    } else if plantOptions.count > 1 {
                         Picker("所属厂区", selection: $selectedPlantID) {
                             ForEach(plantOptions, id: \.id) { opt in
                                 Text(opt.name).tag(opt.id)
@@ -8571,25 +8624,7 @@ struct CurveAnomalyImportSheet: View {
                         }
                         .pickerStyle(.menu)
                         .onChange(of: selectedPlantID) { _ in
-                            let targetPlantID = effectivePlantID
-                            let targetPlantName = effectivePlantName
-                            let flowUpper = DataAnomalyStore.shared.config.effectiveOutflowFlowUpperLimit(forPlantID: targetPlantID)
-                            let minHours = Double(max(1, DataAnomalyStore.shared.config.flatlineHours))
-                            let updated = DataAnomalyDetector.analyzeSeries(
-                                samples: samples,
-                                pointID: pointID,
-                                pointName: pointName,
-                                unitText: unitText,
-                                plantID: targetPlantID,
-                                plantName: targetPlantName,
-                                customLimit: activeLimit,
-                                flatlineHours: minHours,
-                                source: .curveImport,
-                                operatorName: operatorName,
-                                outflowFlowUpperLimit: flowUpper
-                            )
-                            detectedRecords = updated
-                            selectedIDs = Set(updated.filter { !$0.isPHHourlyExempt }.map(\.id))
+                            recomputeAutoDetections()
                         }
                     } else if !effectivePlantName.isEmpty {
                         workOrderValue("所属厂区", effectivePlantName)
@@ -8706,24 +8741,75 @@ struct CurveAnomalyImportSheet: View {
                                 .onChange(of: manualKind) { _ in Haptics.selection() }
                             }
 
-                            Picker("异常发生点", selection: startPickerBinding) {
-                                ForEach(Array(pickableSamples.indices), id: \.self) { idx in
-                                    Text(sampleLabel(at: idx)).tag(idx)
+                            if pickableSamples.count > 6 {
+                                Button {
+                                    Haptics.selection()
+                                    UIApplication.shared.endEditing()
+                                    activePicker = .startSample
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text("异常发生点")
+                                            .foregroundStyle(C.text)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                        Spacer(minLength: 8)
+                                        Text(sampleLabel(at: safeStartIndex))
+                                            .font(.footnote.monospacedDigit())
+                                            .foregroundStyle(C.barAccent)
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.borderless)
+                            } else {
+                                Picker("异常发生点", selection: startPickerBinding) {
+                                    ForEach(Array(pickableSamples.indices), id: \.self) { idx in
+                                        Text(sampleLabel(at: idx)).tag(idx)
+                                    }
+                                }
+                                .pickerStyle(.menu)
                             }
-                            .pickerStyle(.menu)
 
                             if canPickRecoverySample {
                                 Toggle("同时导入恢复数据点", isOn: $hasRecoverySample)
                                     .tint(C.bar)
 
                                 if hasRecoverySample {
-                                    Picker("恢复正常点", selection: recoverPickerBinding) {
-                                        ForEach(Array((safeStartIndex + 1)..<pickableSamples.count), id: \.self) { idx in
-                                            Text(sampleLabel(at: idx)).tag(idx)
+                                    let recoveryCount = max(0, pickableSamples.count - (safeStartIndex + 1))
+                                    if recoveryCount > 6 {
+                                        Button {
+                                            Haptics.selection()
+                                            UIApplication.shared.endEditing()
+                                            activePicker = .recoverSample
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                Text("恢复正常点")
+                                                    .foregroundStyle(C.text)
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                                Spacer(minLength: 8)
+                                                Text(sampleLabel(at: safeRecoverIndex))
+                                                    .font(.footnote.monospacedDigit())
+                                                    .foregroundStyle(C.okGreen)
+                                                    .lineLimit(1)
+                                                Image(systemName: "chevron.right")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                            .frame(minHeight: 44)
+                                            .contentShape(Rectangle())
                                         }
+                                        .buttonStyle(.borderless)
+                                    } else {
+                                        Picker("恢复正常点", selection: recoverPickerBinding) {
+                                            ForEach(Array((safeStartIndex + 1)..<pickableSamples.count), id: \.self) { idx in
+                                                Text(sampleLabel(at: idx)).tag(idx)
+                                            }
+                                        }
+                                        .pickerStyle(.menu)
                                     }
-                                    .pickerStyle(.menu)
                                 }
                             } else {
                                 Text("当前已选曲线最后一个采样点，将按「尚未恢复」导入。")
@@ -8747,6 +8833,54 @@ struct CurveAnomalyImportSheet: View {
             .dismissKeyboardOnDrag()
             .navigationTitle("导入曲线异常与恢复")
             .navigationBarTitleDisplayMode(.inline)
+            .background {
+                Color.clear.sheet(item: $activePicker) { sheet in
+                    switch sheet {
+                    case .plant:
+                        OrgUnitPickerSheet(
+                            orgUnits: [],
+                            plants: plantOptions.map { FormOption(id: $0.id, name: $0.name) },
+                            selectedUnitID: selectedPlantID,
+                            title: "选择所属厂区",
+                            plantSectionTitle: "可选厂区"
+                        ) { chosenID in
+                            selectedPlantID = chosenID
+                            recomputeAutoDetections()
+                        }
+                    case .startSample:
+                        let opts = pickableSamples.indices.map { idx in
+                            CompactOptionPickerSheet.Option(id: String(idx), title: sampleLabel(at: idx))
+                        }
+                        CompactOptionPickerSheet(
+                            title: "选择异常发生点",
+                            searchPlaceholder: "搜索时间或数值",
+                            options: opts,
+                            selectedID: String(safeStartIndex),
+                            twoColumns: false
+                        ) { chosenID in
+                            if let idx = Int(chosenID) {
+                                startPickerBinding.wrappedValue = idx
+                            }
+                        }
+                    case .recoverSample:
+                        let range = (safeStartIndex + 1)..<pickableSamples.count
+                        let opts = range.map { idx in
+                            CompactOptionPickerSheet.Option(id: String(idx), title: sampleLabel(at: idx))
+                        }
+                        CompactOptionPickerSheet(
+                            title: "选择恢复正常点",
+                            searchPlaceholder: "搜索时间或数值",
+                            options: opts,
+                            selectedID: String(safeRecoverIndex),
+                            twoColumns: false
+                        ) { chosenID in
+                            if let idx = Int(chosenID) {
+                                recoverPickerBinding.wrappedValue = idx
+                            }
+                        }
+                    }
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -8987,6 +9121,7 @@ struct AddManualAnomalySheet: View {
     @State private var recoveredValue: String = ""
     @State private var thresholdText: String
     @State private var reason = ""
+    @State private var showPlantPicker = false
 
     private let commonPoints = ["出水 COD", "出水氨氮", "出水总磷", "出水总氮", "出水 pH", "出水流量", "进水 COD", "进水氨氮"]
 
@@ -9041,7 +9176,29 @@ struct AddManualAnomalySheet: View {
         StackNavigation(lightStatusBar: false) {
             Form {
                 Section("异常基本信息") {
-                    if plantOptions.count > 1 {
+                    if plantOptions.count > 6 {
+                        Button {
+                            Haptics.selection()
+                            UIApplication.shared.endEditing()
+                            showPlantPicker = true
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text("所属厂区")
+                                    .foregroundStyle(C.text)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: 8)
+                                Text(resolvedPlantName)
+                                    .foregroundStyle(C.barAccent)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                    } else if plantOptions.count > 1 {
                         Picker("所属厂区", selection: $plantID) {
                             ForEach(plantOptions, id: \.id) { opt in
                                 Text(opt.name).tag(opt.id)
@@ -9155,6 +9312,19 @@ struct AddManualAnomalySheet: View {
             .dismissKeyboardOnDrag()
             .navigationTitle("登记数据异常报告")
             .navigationBarTitleDisplayMode(.inline)
+            .background {
+                Color.clear.sheet(isPresented: $showPlantPicker) {
+                    OrgUnitPickerSheet(
+                        orgUnits: [],
+                        plants: plantOptions.map { FormOption(id: $0.id, name: $0.name) },
+                        selectedUnitID: plantID,
+                        title: "选择所属厂区",
+                        plantSectionTitle: "可选厂区"
+                    ) { chosenID in
+                        plantID = chosenID
+                    }
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -9207,7 +9377,7 @@ struct AddManualAnomalySheet: View {
         Haptics.success()
         switch outcome {
         case .inserted:
-            app.show("已记入数据异常月报", style: .success)
+            app.show("已记入数据异常报告", style: .success)
         case .updated:
             app.show("已合并更新对应异常报告", style: .success)
         case .unchanged:
@@ -10051,7 +10221,7 @@ private struct AnomalyScopePickerSheet: View {
         } else {
             content
                 .background(
-                    LegacySheetDetentConfigurator(prefersMedium: false, prefersGrabberVisible: true, cornerRadius: 20)
+                    LegacySheetDetentConfigurator(prefersMedium: true, prefersGrabberVisible: true, cornerRadius: 20)
                         .frame(width: 0, height: 0)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)

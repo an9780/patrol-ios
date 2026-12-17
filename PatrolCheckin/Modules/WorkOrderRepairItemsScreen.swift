@@ -227,10 +227,10 @@ struct WorkOrderRepairItemsScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .compactFormTopPadding(8)
-            .softScrollEdges(.vertical)
+            .softScrollEdges(.bottom)
             .disabled(saving)
             .dismissKeyboardOnDrag()
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+            .adaptiveBottomSubmitBar {
                 WorkOrderSubmitBar(
                     title: "保存登记",
                     busy: saving,

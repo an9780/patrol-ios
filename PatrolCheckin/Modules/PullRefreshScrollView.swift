@@ -74,11 +74,12 @@ struct PullRefreshScrollView<Content: View>: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
             } else {
-                // iOS 15 fallback: SwiftUI ScrollView `.refreshable` requires iOS 16+, so attach UIRefreshControl cleanly
+                // iOS 15 fallback: SwiftUI ScrollView `.refreshable` requires iOS 16+, so attach UIRefreshControl cleanly,
+                // lock horizontal width & offset so focused TextFields never trigger iOS 15 horizontal scroll shift,
                 // and strictly clip scroll bounds so content / background NEVER spills upward over segmented controls.
                 GeometryReader { viewport in
-                    ScrollView {
-                        page(height: max(1, viewport.size.height + 1))
+                    ScrollView(.vertical) {
+                        page(width: max(1, viewport.size.width), height: max(1, viewport.size.height + 1))
                             .background(RefreshControlHost(updatedAt: updatedAt, refresh: refresh))
                     }
                     .clipped()
@@ -93,9 +94,10 @@ struct PullRefreshScrollView<Content: View>: View {
         }
     }
 
-    private func page(height: CGFloat) -> some View {
+    private func page(width: CGFloat, height: CGFloat) -> some View {
         VStack(spacing: 0, content: content)
-            .frame(maxWidth: .infinity, minHeight: height, alignment: centerShortContent ? .center : .top)
+            .frame(width: width, alignment: centerShortContent ? .center : .top)
+            .frame(minHeight: height, alignment: centerShortContent ? .center : .top)
     }
 }
 
@@ -163,8 +165,11 @@ private struct RefreshControlHost: UIViewRepresentable {
     final class Coordinator: NSObject {
         private let control = UIRefreshControl()
         private weak var scroll: UIScrollView?
+        private var offsetObservation: NSKeyValueObservation?
+        private var isClampingHorizontal = false
         private var previousBounces = true
         private var previousAlwaysBounce = false
+        private var previousAlwaysBounceHorizontal = false
         private var previousClipsToBounds = true
         private var task: Task<Void, Never>?
         private var activeToken: UUID?
@@ -189,12 +194,26 @@ private struct RefreshControlHost: UIViewRepresentable {
                 scroll = view
                 previousBounces = view.bounces
                 previousAlwaysBounce = view.alwaysBounceVertical
+                previousAlwaysBounceHorizontal = view.alwaysBounceHorizontal
                 previousClipsToBounds = view.clipsToBounds
                 control.addTarget(self, action: #selector(pulled), for: .valueChanged)
+                offsetObservation = view.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
+                    guard let self, !self.isClampingHorizontal else { return }
+                    let pt = sv.contentOffset
+                    guard abs(pt.x) > 0.5 else { return }
+                    self.isClampingHorizontal = true
+                    sv.contentOffset = CGPoint(x: 0, y: pt.y)
+                    self.isClampingHorizontal = false
+                }
             }
             view.bounces = true
             view.alwaysBounceVertical = true
+            view.alwaysBounceHorizontal = false
+            view.isDirectionalLockEnabled = true
             view.clipsToBounds = true
+            if abs(view.contentOffset.x) > 0.5 {
+                view.contentOffset = CGPoint(x: 0, y: view.contentOffset.y)
+            }
             if view.refreshControl !== control { view.refreshControl = control }
             if pendingEndRefreshing && view.window != nil {
                 pendingEndRefreshing = false
@@ -204,6 +223,8 @@ private struct RefreshControlHost: UIViewRepresentable {
         }
 
         func detach() {
+            offsetObservation?.invalidate()
+            offsetObservation = nil
             task?.cancel()
             task = nil
             activeToken = nil
@@ -215,6 +236,7 @@ private struct RefreshControlHost: UIViewRepresentable {
                 scroll?.refreshControl = nil
                 scroll?.bounces = previousBounces
                 scroll?.alwaysBounceVertical = previousAlwaysBounce
+                scroll?.alwaysBounceHorizontal = previousAlwaysBounceHorizontal
                 scroll?.clipsToBounds = previousClipsToBounds
             }
             scroll = nil

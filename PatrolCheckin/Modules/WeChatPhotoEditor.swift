@@ -1919,6 +1919,54 @@ struct WeChatPhotoEditorView: View {
         UIColor(red: 0.18, green: 0.44, blue: 0.96, alpha: 1),
         UIColor(red: 0.65, green: 0.34, blue: 0.92, alpha: 1)
     ]
+    private static let quickRangeRegex = try? NSRegularExpression(
+        pattern: #"(\d{1,3})\s*(?:分钟|分|min)?\s*(?:到|至|-+|~)\s*(\d{1,3})\s*(?:分钟|分|min)"#,
+        options: [.caseInsensitive]
+    )
+    private static let quickCadenceRegex = try? NSRegularExpression(
+        pattern: #"每\s*(\d{1,2})\s*(?:分钟|分|min)[^。；\n]{0,20}?(?:拍到|到|至|共)\s*(\d{1,3})\s*(?:分钟|分|min)"#,
+        options: [.caseInsensitive]
+    )
+    private static let quickListMinRegex = try? NSRegularExpression(
+        pattern: #"((?:\d{1,3}\s*[、,，/]\s*)+\d{1,3})\s*(?:分钟|分|min)"#,
+        options: [.caseInsensitive]
+    )
+    private static let quickSingleMinRegex = try? NSRegularExpression(
+        pattern: #"(\d{1,3})\s*(?:分钟|min)(?!\s*(?:内|后|前|左右|以内|以上|以下|一张|一拍|一次|间隔))"#,
+        options: [.caseInsensitive]
+    )
+    private static let quickSVNumRegex = try? NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9])SV\s*(?!0\d)(\d{1,3})(?![A-Za-z0-9])"#,
+        options: [.caseInsensitive]
+    )
+    private static let quickBareSVRegex = try? NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9])SV(?![A-Za-z0-9])"#,
+        options: [.caseInsensitive]
+    )
+    private static let quickHourRegex = try? NSRegularExpression(
+        pattern: #"(\d{1,2})\s*(?:小时|(?<![A-Za-z])h(?:r|rs|our|ours)?(?![A-Za-z]))"#,
+        options: [.caseInsensitive]
+    )
+
+    private nonisolated static func containsWordToken(_ token: String, in upper: String) -> Bool {
+        var searchStart = upper.startIndex
+        while let range = upper.range(of: token, range: searchStart..<upper.endIndex) {
+            let beforeOK: Bool = {
+                guard range.lowerBound > upper.startIndex else { return true }
+                let prev = upper[upper.index(before: range.lowerBound)]
+                return !(prev.isASCII && (prev.isLetter || prev.isNumber))
+            }()
+            let afterOK: Bool = {
+                guard range.upperBound < upper.endIndex else { return true }
+                let next = upper[range.upperBound]
+                return !(next.isASCII && (next.isLetter || next.isNumber))
+            }()
+            if beforeOK && afterOK { return true }
+            searchStart = range.upperBound
+        }
+        return false
+    }
+
     /// 根据当前下发的工单/调度内容动态生成文字快捷标签（不再堆砌无关固定词条）。
     nonisolated static func suggestedQuickChips(for rawContext: String) -> [String] {
         let trimmed = rawContext.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1946,20 +1994,51 @@ struct WeChatPhotoEditorView: View {
         let nsText = text as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
         var minuteMarks: Set<Int> = []
+        var hasExplicitSeriesPattern = false
 
-        if let rangeRegex = try? NSRegularExpression(pattern: #"(\d{1,3})\s*(?:到|至|-|~)\s*(\d{1,3})\s*(?:分钟|分|min)"#, options: [.caseInsensitive]) {
+        if let rangeRegex = quickRangeRegex {
             for match in rangeRegex.matches(in: text, options: [], range: fullRange) {
                 guard match.numberOfRanges >= 3,
                       let startVal = Int(nsText.substring(with: match.range(at: 1))),
                       let endVal = Int(nsText.substring(with: match.range(at: 2))),
                       startVal >= 0, endVal > startVal, (endVal - startVal) <= 15 else { continue }
+                hasExplicitSeriesPattern = true
                 for m in startVal...endVal {
-                    minuteMarks.insert(m)
+                    if m > 0 { minuteMarks.insert(m) }
                 }
             }
         }
 
-        if let singleMinRegex = try? NSRegularExpression(pattern: #"(\d{1,3})\s*(?:分钟|min)(?!\s*(?:一张|一拍|一次|间隔))"#, options: [.caseInsensitive]) {
+        if let cadenceRegex = quickCadenceRegex {
+            for match in cadenceRegex.matches(in: text, options: [], range: fullRange) {
+                guard match.numberOfRanges >= 3,
+                      let step = Int(nsText.substring(with: match.range(at: 1))),
+                      let limit = Int(nsText.substring(with: match.range(at: 2))),
+                      step > 0, limit >= step, (limit / step) <= 12 else { continue }
+                hasExplicitSeriesPattern = true
+                var current = step
+                while current <= limit {
+                    minuteMarks.insert(current)
+                    current += step
+                }
+            }
+        }
+
+        if let listRegex = quickListMinRegex {
+            for match in listRegex.matches(in: text, options: [], range: fullRange) {
+                guard match.numberOfRanges >= 2 else { continue }
+                let groupStr = nsText.substring(with: match.range(at: 1))
+                let parts = groupStr.components(separatedBy: CharacterSet(charactersIn: "、,，/ "))
+                    .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                    .filter { $0 > 0 && $0 <= 720 }
+                if parts.count >= 2 {
+                    hasExplicitSeriesPattern = true
+                    for p in parts { minuteMarks.insert(p) }
+                }
+            }
+        }
+
+        if let singleMinRegex = quickSingleMinRegex {
             for match in singleMinRegex.matches(in: text, options: [], range: fullRange) {
                 guard match.numberOfRanges >= 2,
                       let val = Int(nsText.substring(with: match.range(at: 1))),
@@ -1968,16 +2047,20 @@ struct WeChatPhotoEditorView: View {
             }
         }
 
-        let isSVOrder = upper.contains("SV") || text.contains("沉降比") || text.contains("沉降")
-        if let svRegex = try? NSRegularExpression(pattern: #"SV\s*(\d{1,3})"#, options: [.caseInsensitive]) {
+        var hasSVNumber = false
+        if let svRegex = quickSVNumRegex {
             for match in svRegex.matches(in: text, options: [], range: fullRange) {
                 guard match.numberOfRanges >= 2,
                       let val = Int(nsText.substring(with: match.range(at: 1))),
                       val > 0 && val <= 720 else { continue }
+                hasSVNumber = true
                 minuteMarks.insert(val)
             }
         }
-        if isSVOrder, let hourRegex = try? NSRegularExpression(pattern: #"(\d{1,2})\s*(?:小时|h)"#, options: [.caseInsensitive]) {
+        let hasBareSV = quickBareSVRegex?.firstMatch(in: text, options: [], range: fullRange) != nil
+        let isSVOrder = hasSVNumber || hasBareSV || text.contains("沉降比") || text.contains("沉降")
+
+        if isSVOrder, let hourRegex = quickHourRegex {
             for match in hourRegex.matches(in: text, options: [], range: fullRange) {
                 guard match.numberOfRanges >= 2,
                       let hrs = Int(nsText.substring(with: match.range(at: 1))),
@@ -1991,11 +2074,12 @@ struct WeChatPhotoEditorView: View {
                 minuteMarks.insert(m)
             }
         }
-        if !minuteMarks.isEmpty {
+        // 仅当明确为 SV / 时间序列（区间、节拍、多时间点）时输出时间刻度，避免「请10分钟内上报故障」误劫持其他工单标签
+        if !minuteMarks.isEmpty && (isSVOrder || hasExplicitSeriesPattern || minuteMarks.count >= 2) {
             for m in minuteMarks.sorted() {
                 appendChip("\(m)分钟")
             }
-            return chips
+            return Array(chips.prefix(12))
         }
 
         // 2. 清洗 / 探头 / 花篮头 / 冷凝水 / 格栅等点位维护类调度
@@ -2007,7 +2091,7 @@ struct WeChatPhotoEditorView: View {
             } else if text.contains("花篮") {
                 appendChip("花篮头")
             }
-            if text.contains("污泥探头") || text.contains("MLSS探头") || text.contains("污泥浓度探头") {
+            if text.contains("污泥探头") || upper.contains("MLSS探头") || text.contains("污泥浓度探头") {
                 appendChip("污泥探头")
             }
             if text.contains("溶解氧") || upper.contains("DO探头") {
@@ -2036,20 +2120,27 @@ struct WeChatPhotoEditorView: View {
             for label in ["脱泥前", "脱泥中", "脱泥后", "泥饼状态", "污泥浓度", "称重记录"] {
                 appendChip(label)
             }
-        } else if text.contains("污泥浓度") || upper.contains("MLSS") {
+        } else if text.contains("污泥浓度") || containsWordToken("MLSS", in: upper) {
             for label in ["污泥浓度", "曝气池取样", "仪表读数"] {
                 appendChip(label)
             }
         }
 
-        // 4. 药剂投加 / 加药类调度
-        if text.contains("药剂") || text.contains("加药") || text.contains("投加") || upper.contains("PAC") || upper.contains("PAM") || text.contains("碳源") || text.contains("次氯酸钠") || text.contains("除磷") || text.contains("乙酸钠") {
-            if upper.contains("PAC") { appendChip("PAC投加") }
-            if upper.contains("PAM") { appendChip("PAM投加") }
+        // 4. 药剂投加 / 加药 / 消毒类调度
+        let hasPAC = containsWordToken("PAC", in: upper)
+        let hasPAM = containsWordToken("PAM", in: upper)
+        let hasNonUVDisinfect = text.contains("消毒") && !text.contains("紫外")
+        if text.contains("药剂") || text.contains("加药") || text.contains("投加") || hasPAC || hasPAM || text.contains("碳源") || text.contains("次氯酸钠") || text.contains("除磷") || text.contains("乙酸钠") || hasNonUVDisinfect {
+            if hasPAC { appendChip("PAC投加") }
+            if hasPAM { appendChip("PAM投加") }
             if text.contains("碳源") || text.contains("乙酸钠") { appendChip("碳源投加") }
-            if text.contains("次氯酸钠") || text.contains("消毒") { appendChip("次氯酸钠") }
+            if text.contains("次氯酸钠") || hasNonUVDisinfect { appendChip("次氯酸钠") }
             if text.contains("除磷") { appendChip("除磷投加") }
             for label in ["加药前", "加药后", "加药桶液位"] {
+                appendChip(label)
+            }
+        } else if text.contains("紫外") && text.contains("消毒") {
+            for label in ["紫外消毒", "运行状态", "仪表读数"] {
                 appendChip(label)
             }
         }
@@ -2059,29 +2150,31 @@ struct WeChatPhotoEditorView: View {
             if text.contains("进水") { appendChip("进水取样") }
             if text.contains("出水") { appendChip("出水取样") }
             if !text.contains("进水") && !text.contains("出水") { appendChip("现场取样") }
-            if upper.contains("COD") { appendChip("COD") }
-            if text.contains("氨氮") || upper.contains("NH4") { appendChip("氨氮") }
-            if text.contains("总氮") || upper.contains("TN") { appendChip("总氮") }
-            if text.contains("总磷") || upper.contains("TP") { appendChip("总磷") }
-            if upper.contains("PH") { appendChip("pH") }
+            if containsWordToken("COD", in: upper) { appendChip("COD") }
+            if text.contains("氨氮") || containsWordToken("NH4", in: upper) { appendChip("氨氮") }
+            if text.contains("总氮") || containsWordToken("TN", in: upper) { appendChip("总氮") }
+            if text.contains("总磷") || containsWordToken("TP", in: upper) { appendChip("总磷") }
+            if containsWordToken("PH", in: upper) { appendChip("pH") }
             appendChip("仪表读数")
         }
 
-        // 6. 常规保养 / 故障维修工单
+        // 6. 常规保养 / 故障维修 / 异常处置 / 巡检排查工单
         if chips.isEmpty {
             if text.contains("保养") || text.contains("维保") {
                 for label in ["保养前", "保养中", "保养后"] { appendChip(label) }
             } else if text.contains("故障") || text.contains("报障") || text.contains("维修") || text.contains("检修") || text.contains("缺陷") {
                 for label in ["故障现场", "维修中", "维修后", "配件更换"] { appendChip(label) }
+            } else if text.contains("异常") || text.contains("超标") || text.contains("处置") || text.contains("整改") {
+                for label in ["异常现场", "处置中", "整改后", "恢复正常"] { appendChip(label) }
+            } else if text.contains("巡检") || text.contains("点检") || text.contains("排查") || text.contains("检查") {
+                for label in ["现场情况", "运行正常", "异常记录", "整改后"] { appendChip(label) }
             }
         }
 
         return Array(chips.prefix(12))
     }
 
-    private var dynamicQuickChips: [String] {
-        Self.suggestedQuickChips(for: orderContext)
-    }
+    private let contextualQuickChips: [String]
 
     private let sv30QuickWatermarks = [
         "SV30 · 1分钟", "SV30 · 2分钟", "SV30 · 3分钟", "SV30 · 4分钟", "SV30 · 5分钟",
@@ -2212,6 +2305,7 @@ struct WeChatPhotoEditorView: View {
         self.standardByteCount = standardByteCount
         self.plantNameOverride = plantNameOverride
         self.orderContext = orderContext
+        self.contextualQuickChips = Self.suggestedQuickChips(for: orderContext)
         self.onCancel = onCancel
         self.onFinish = onFinish
         let maxSide: CGFloat = 2048
@@ -2313,6 +2407,7 @@ struct WeChatPhotoEditorView: View {
                         .animation(.easeOut(duration: 0.16), value: draggingOverlayToTrash)
                 }
             }
+            .ignoresSafeArea(.keyboard)
 
             // 拖拽文字/贴纸时的底部红色删除区
             if draggingOverlayToTrash {
@@ -4789,21 +4884,23 @@ struct WeChatPhotoEditorView: View {
     // MARK: - 升级版文字输入浮层（实时字号滑块 + 多行输入 + 4 风格 + 10 色 + 水务高频词 & 时间戳）
 
     @ViewBuilder
-    private var adaptiveDraftTextField: some View {
+    private func adaptiveDraftTextField(darkForeground: Bool, placeholder: String) -> some View {
         let compactHeight = verticalSizeClass == .compact
         let previewFontSize = max(16, min(compactHeight ? 30 : 46, (compactHeight ? 22 : 28) * draftTextScale))
         let alignment: TextAlignment = draftTextStyle == .engineeringCard ? .leading : .center
         if #available(iOS 16.0, *) {
-            TextField("输入文字（或点下方快捷标签）", text: $draftText, axis: .vertical)
+            TextField(placeholder, text: $draftText, axis: .vertical)
                 .lineLimit(1...(compactHeight ? 2 : 4))
                 .font(.system(size: previewFontSize, weight: .bold))
                 .multilineTextAlignment(alignment)
+                .focused($textFieldFocused)
+                .environment(\.colorScheme, darkForeground ? .light : .dark)
         } else {
             ZStack(alignment: draftTextStyle == .engineeringCard ? .topLeading : .center) {
                 if draftText.isEmpty {
-                    Text("输入文字（或点下方快捷标签）")
-                        .font(.system(size: min(22, previewFontSize), weight: .bold))
-                        .foregroundColor(.white.opacity(0.45))
+                    Text(placeholder)
+                        .font(.system(size: min(20, previewFontSize), weight: .bold))
+                        .foregroundColor(darkForeground ? Color.black.opacity(0.42) : Color.white.opacity(0.45))
                         .multilineTextAlignment(alignment)
                         .allowsHitTesting(false)
                 }
@@ -4812,6 +4909,7 @@ struct WeChatPhotoEditorView: View {
                     .multilineTextAlignment(alignment)
                     .hideScrollBackground()
                     .frame(minHeight: compactHeight ? 44 : 64, maxHeight: compactHeight ? 84 : 150)
+                    .focused($textFieldFocused)
             }
         }
     }
@@ -4819,42 +4917,26 @@ struct WeChatPhotoEditorView: View {
     private var textInputOverlay: some View {
         let chosenColor = palette.indices.contains(draftTextColorIndex) ? palette[draftTextColorIndex] : .systemRed
         let darkFg = Self.isLightColor(chosenColor) && (draftTextStyle == .solidPill || draftTextStyle == .softPill)
+        let isNearBlackText = (draftTextStyle == .plain || draftTextStyle == .outlined) && draftTextColorIndex == 1
         let compactHeight = verticalSizeClass == .compact
-        return ZStack {
-            Color.black.opacity(reduceTransparency ? 0.92 : 0.78).ignoresSafeArea()
+        let contextualChips = contextualQuickChips
+        let placeholderText = contextualChips.isEmpty ? "输入文字" : "输入文字（或点下方快捷标签）"
+        return GeometryReader { overlayGeo in
+            let veryCompact = compactHeight && overlayGeo.size.height < 310
+            ZStack {
+                Color.black.opacity(reduceTransparency ? 0.92 : 0.78).ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                AdaptiveGlassContainer(spacing: 10) {
-                    HStack {
-                        Button {
-                            UIApplication.shared.endEditing()
-                            showTextInput = false
-                        } label: {
-                            Text("取消")
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 15)
-                                .frame(height: 38)
-                                .liquidGlassMedia(
-                                    in: Capsule(),
-                                    tint: Color.black.opacity(0.36),
-                                    interactive: true,
-                                    fallbackFill: Color.black.opacity(0.58)
-                                )
-                        }
-                        .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
-
-                        Spacer()
-
-                        if !draftText.isEmpty {
+                VStack(spacing: 0) {
+                    AdaptiveGlassContainer(spacing: 10) {
+                        HStack {
                             Button {
-                                Haptics.selection()
-                                draftText = ""
+                                UIApplication.shared.endEditing()
+                                showTextInput = false
                             } label: {
-                                Text("清空")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundColor(.white.opacity(0.88))
-                                    .padding(.horizontal, 12)
+                                Text("取消")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 15)
                                     .frame(height: 38)
                                     .liquidGlassMedia(
                                         in: Capsule(),
@@ -4864,239 +4946,306 @@ struct WeChatPhotoEditorView: View {
                                     )
                             }
                             .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
-                        }
 
-                        EditorConfirmGlassCapsule(title: "完成", enabled: true) {
-                            commitTextInput()
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, compactHeight ? 6 : 10)
+                            Spacer()
 
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack {
-                        Spacer(minLength: compactHeight ? 4 : 12)
-                        adaptiveDraftTextField
-                            .foregroundColor(
-                                draftTextStyle == .engineeringCard
-                                    ? .white
-                                    : ((draftTextStyle == .plain || draftTextStyle == .outlined)
-                                        ? Color(uiColor: chosenColor)
-                                        : (darkFg ? .black : .white))
-                            )
-                            .padding(.leading, draftTextStyle == .engineeringCard ? 22 : 16)
-                            .padding(.trailing, 16)
-                            .padding(.vertical, compactHeight ? 6 : 10)
-                            .background {
-                                if draftTextStyle == .engineeringCard {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(Color.black.opacity(0.72))
-                                        .overlay(alignment: .leading) {
-                                            Capsule()
-                                                .fill(C.bar)
-                                                .frame(width: 4)
-                                                .padding(.vertical, 8)
-                                                .padding(.leading, 8)
-                                        }
-                                } else if draftTextStyle == .solidPill {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(Color(uiColor: chosenColor))
-                                } else if draftTextStyle == .softPill {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(Color(uiColor: chosenColor).opacity(0.66))
-                                } else if draftTextStyle == .outlined {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(Color.white.opacity(0.06))
-                                }
-                            }
-                            .overlay {
-                                if draftTextStyle == .engineeringCard {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .stroke(Color.white.opacity(0.28), lineWidth: 1)
-                                } else if draftTextStyle == .outlined {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .stroke(
-                                            Self.isLightColor(chosenColor) ? Color.black.opacity(0.85) : Color.white.opacity(0.82),
-                                            lineWidth: 1.5
-                                        )
-                                }
-                            }
-                            .shadow(color: (draftTextStyle == .plain || draftTextStyle == .outlined) ? Color.black.opacity(0.85) : .clear, radius: 3, x: 0, y: 1.2)
-                            .padding(.horizontal, 24)
-                            .focused($textFieldFocused)
-                            .onAppear {
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                                    textFieldFocused = true
-                                }
-                            }
-                        Spacer(minLength: compactHeight ? 4 : 12)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: compactHeight ? 48 : 72)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                // 输入期实时字号滑块（落地即是你想要的字号！）
-                HStack(spacing: 8) {
-                    Text("小")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundColor(.white.opacity(0.8))
-                    Slider(
-                        value: Binding(
-                            get: { Double(draftTextScale) },
-                            set: { draftTextScale = CGFloat($0) }
-                        ),
-                        in: Double(Self.minTextScale)...Double(Self.maxTextScale)
-                    )
-                    .tint(.white)
-                    Text("大")
-                        .font(.caption.weight(.bold))
-                        .foregroundColor(.white)
-                    Text("\(Int(round(draftTextScale * 100)))%")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .foregroundColor(.white.opacity(0.85))
-                        .frame(width: 38, alignment: .trailing)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, compactHeight ? 4 : 6)
-                .liquidGlassMedia(
-                    in: Capsule(),
-                    tint: Color.black.opacity(0.42),
-                    interactive: false,
-                    fallbackFill: Color.black.opacity(0.72)
-                )
-                .padding(.horizontal, 14)
-                .padding(.bottom, compactHeight ? 5 : 8)
-
-                // 随当前工单/调度内容动态生成的文字快捷标签（无相关工单时不展示无关固定词条）
-                let contextualChips = dynamicQuickChips
-                if !contextualChips.isEmpty {
-                    let currentTrimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(contextualChips, id: \.self) { chip in
-                                let isSelected = currentTrimmed == chip
+                            if !draftText.isEmpty {
                                 Button {
                                     Haptics.selection()
-                                    if currentTrimmed.isEmpty || contextualChips.contains(currentTrimmed) {
-                                        draftText = chip
-                                    } else {
-                                        draftText += " " + chip
-                                    }
+                                    draftText = ""
                                 } label: {
-                                    Text(chip)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundColor(.white)
+                                    Text("清空")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundColor(.white.opacity(0.88))
                                         .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
+                                        .frame(height: 38)
                                         .liquidGlassMedia(
                                             in: Capsule(),
-                                            tint: isSelected ? C.bar.opacity(0.68) : Color.black.opacity(0.36),
+                                            tint: Color.black.opacity(0.36),
                                             interactive: true,
-                                            fallbackFill: isSelected ? C.bar.opacity(0.92) : Color.white.opacity(0.18)
-                                        )
-                                        .overlay(
-                                            Capsule().stroke(
-                                                isSelected ? Color.white.opacity(0.65) : Color.white.opacity(0.22),
-                                                lineWidth: isSelected ? 1.0 : 0.6
-                                            )
+                                            fallbackFill: Color.black.opacity(0.58)
                                         )
                                 }
-                                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
+                                .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.92))
                             }
 
+                            EditorConfirmGlassCapsule(title: "完成", enabled: true) {
+                                commitTextInput()
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, compactHeight ? 6 : 10)
+
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack {
+                            Spacer(minLength: compactHeight ? 4 : 12)
+                            adaptiveDraftTextField(darkForeground: darkFg, placeholder: placeholderText)
+                                .foregroundColor(
+                                    draftTextStyle == .engineeringCard
+                                        ? .white
+                                        : ((draftTextStyle == .plain || draftTextStyle == .outlined)
+                                            ? Color(uiColor: chosenColor)
+                                            : (darkFg ? .black : .white))
+                                )
+                                .padding(.leading, draftTextStyle == .engineeringCard ? 22 : 16)
+                                .padding(.trailing, 16)
+                                .padding(.vertical, compactHeight ? 6 : 10)
+                                .background {
+                                    if draftTextStyle == .engineeringCard {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Color.black.opacity(0.72))
+                                            .overlay(alignment: .leading) {
+                                                Capsule()
+                                                    .fill(C.bar)
+                                                    .frame(width: 4)
+                                                    .padding(.vertical, 8)
+                                                    .padding(.leading, 8)
+                                            }
+                                    } else if draftTextStyle == .solidPill {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Color(uiColor: chosenColor))
+                                    } else if draftTextStyle == .softPill {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Color(uiColor: chosenColor).opacity(0.66))
+                                    } else if draftTextStyle == .outlined {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(isNearBlackText ? Color.white.opacity(0.18) : Color.white.opacity(0.06))
+                                    } else if isNearBlackText {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Color.white.opacity(0.14))
+                                    }
+                                }
+                                .overlay {
+                                    if draftTextStyle == .engineeringCard {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(Color.white.opacity(0.28), lineWidth: 1)
+                                    } else if draftTextStyle == .outlined {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(
+                                                Self.isLightColor(chosenColor) ? Color.black.opacity(0.85) : Color.white.opacity(0.82),
+                                                lineWidth: 1.5
+                                            )
+                                    }
+                                }
+                                .shadow(
+                                    color: (draftTextStyle == .plain || draftTextStyle == .outlined)
+                                        ? (isNearBlackText ? Color.white.opacity(0.65) : Color.black.opacity(0.85))
+                                        : .clear,
+                                    radius: 3, x: 0, y: 1.2
+                                )
+                                .padding(.horizontal, 24)
+                                .onAppear {
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                                        textFieldFocused = true
+                                    }
+                                }
+                            Spacer(minLength: compactHeight ? 4 : 12)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: compactHeight ? 44 : 72)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    // 输入期实时字号滑块（极矮横屏自动收起以防挤扁输入框）
+                    if !veryCompact {
+                        HStack(spacing: 8) {
+                            Text("小")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.white.opacity(0.8))
+                            Slider(
+                                value: Binding(
+                                    get: { Double(draftTextScale) },
+                                    set: { draftTextScale = CGFloat($0) }
+                                ),
+                                in: Double(Self.minTextScale)...Double(Self.maxTextScale)
+                            )
+                            .tint(.white)
+                            Text("大")
+                                .font(.caption.weight(.bold))
+                                .foregroundColor(.white)
+                            Text("\(Int(round(draftTextScale * 100)))%")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .foregroundColor(.white.opacity(0.85))
+                                .frame(width: 38, alignment: .trailing)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, compactHeight ? 4 : 6)
+                        .liquidGlassMedia(
+                            in: Capsule(),
+                            tint: Color.black.opacity(0.42),
+                            interactive: false,
+                            fallbackFill: Color.black.opacity(0.72)
+                        )
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, compactHeight ? 5 : 8)
+                    }
+
+                    // 随当前工单/调度内容动态生成的文字快捷标签（单层外部玻璃托盘，不嵌套多颗玻璃；无工单时仅保留轻量“时间”快捷按钮）
+                    if !contextualChips.isEmpty {
+                        let currentTrimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(contextualChips, id: \.self) { chip in
+                                    let isSelected = currentTrimmed == chip
+                                    Button {
+                                        Haptics.selection()
+                                        if currentTrimmed.isEmpty || contextualChips.contains(currentTrimmed) {
+                                            draftText = chip
+                                        } else {
+                                            draftText += " " + chip
+                                        }
+                                    } label: {
+                                        Text(chip)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .foregroundColor(.white)
+                                            .padding(.horizontal, 12)
+                                            .frame(minHeight: 36)
+                                            .background(
+                                                isSelected ? C.bar.opacity(0.92) : Color.white.opacity(0.14),
+                                                in: Capsule()
+                                            )
+                                            .overlay(
+                                                Capsule().strokeBorder(
+                                                    isSelected ? Color.white.opacity(0.68) : Color.white.opacity(0.18),
+                                                    lineWidth: isSelected ? 1.0 : 0.6
+                                                )
+                                            )
+                                            .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+                                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                                }
+
+                                Button {
+                                    Haptics.selection()
+                                    let ts = Self.currentTimestampText()
+                                    draftText = draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? ts : "\(draftText)\n\(ts)"
+                                } label: {
+                                    Label("时间", systemImage: "clock.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .foregroundColor(.white.opacity(0.94))
+                                        .padding(.horizontal, 11)
+                                        .frame(minHeight: 36)
+                                        .background(Color.white.opacity(0.12), in: Capsule())
+                                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                        }
+                        .clipShape(Capsule())
+                        .liquidGlassMedia(
+                            in: Capsule(),
+                            tint: Color.black.opacity(0.36),
+                            interactive: false,
+                            fallbackFill: Color.black.opacity(0.62)
+                        )
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, compactHeight ? 5 : 8)
+                    } else if !veryCompact {
+                        HStack {
+                            Spacer()
                             Button {
                                 Haptics.selection()
                                 let ts = Self.currentTimestampText()
                                 draftText = draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? ts : "\(draftText)\n\(ts)"
                             } label: {
-                                Label("时间", systemImage: "clock.fill")
+                                Label("插入时间", systemImage: "clock.fill")
                                     .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundColor(.white.opacity(0.94))
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 36)
                                     .liquidGlassMedia(
                                         in: Capsule(),
                                         tint: Color.black.opacity(0.36),
                                         interactive: true,
-                                        fallbackFill: Color.white.opacity(0.14)
+                                        fallbackFill: Color.black.opacity(0.60)
                                     )
                             }
-                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
+                            .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
                         }
                         .padding(.horizontal, 14)
+                        .padding(.bottom, compactHeight ? 5 : 8)
                     }
-                    .padding(.bottom, compactHeight ? 5 : 9)
-                }
 
-                // 文字风格切换（纯字 / 描边 / 实底 / 柔底）+ 10 色色板
-                HStack(spacing: 10) {
-                    Button {
-                        Haptics.selection()
-                        draftTextStyle = draftTextStyle.next
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: draftTextStyle.iconName)
-                                .font(.system(size: 16, weight: .semibold))
-                            Text(draftTextStyle.label)
-                                .font(.caption2.weight(.semibold))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(C.bar.opacity(0.85), in: Capsule())
-                    }
-                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
-                    .layoutPriority(1)
-                    .accessibilityLabel("切换文字样式，当前\(draftTextStyle.label)")
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 2) {
-                            ForEach(Array(palette.enumerated()), id: \.offset) { idx, col in
-                                let isActive = idx == draftTextColorIndex
-                                Button {
-                                    Haptics.selection()
-                                    draftTextColorIndex = idx
-                                } label: {
-                                    ZStack {
-                                        if isActive {
-                                            Circle()
-                                                .stroke(activeAccent, lineWidth: 2)
-                                                .frame(width: 29, height: 29)
-                                        }
-                                        Circle()
-                                            .fill(Color(uiColor: col))
-                                            .frame(width: isActive ? 22 : 19, height: isActive ? 22 : 19)
-                                            .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1))
-                                            .overlay(
-                                                Circle().stroke(Color.white, lineWidth: isActive ? 2.0 : 1)
-                                            )
-                                    }
-                                    .frame(width: 32, height: 32)
-                                    .contentShape(Circle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(paletteNames.indices.contains(idx) ? paletteNames[idx] : "颜色 \(idx + 1)")
-                                .accessibilityAddTraits(isActive ? .isSelected : [])
+                    // 文字风格切换（纯字 / 描边 / 实底 / 柔底）+ 10 色色板
+                    HStack(spacing: 10) {
+                        Button {
+                            Haptics.selection()
+                            draftTextStyle = draftTextStyle.next
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: draftTextStyle.iconName)
+                                    .font(.system(size: 16, weight: .semibold))
+                                Text(draftTextStyle.label)
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 11)
+                            .frame(minHeight: 36)
+                            .background(C.bar.opacity(0.88), in: Capsule())
+                            .contentShape(Capsule())
                         }
-                        .padding(.vertical, 1)
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
+                        .layoutPriority(1)
+                        .accessibilityLabel("切换文字样式，当前\(draftTextStyle.label)")
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 2) {
+                                ForEach(Array(palette.enumerated()), id: \.offset) { idx, col in
+                                    let isActive = idx == draftTextColorIndex
+                                    Button {
+                                        Haptics.selection()
+                                        draftTextColorIndex = idx
+                                    } label: {
+                                        ZStack {
+                                            if isActive {
+                                                Circle()
+                                                    .stroke(activeAccent, lineWidth: 2)
+                                                    .frame(width: 29, height: 29)
+                                            }
+                                            Circle()
+                                                .fill(Color(uiColor: col))
+                                                .frame(width: isActive ? 22 : 19, height: isActive ? 22 : 19)
+                                                .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1))
+                                                .overlay(
+                                                    Circle().stroke(Color.white, lineWidth: isActive ? 2.0 : 1)
+                                                )
+                                        }
+                                        .frame(width: 36, height: 36)
+                                        .contentShape(Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(paletteNames.indices.contains(idx) ? paletteNames[idx] : "颜色 \(idx + 1)")
+                                    .accessibilityAddTraits(isActive ? .isSelected : [])
+                                }
+                            }
+                            .padding(.vertical, 1)
+                        }
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, compactHeight ? 4 : 6)
+                    .liquidGlassMedia(
+                        in: Capsule(),
+                        tint: Color.black.opacity(0.32),
+                        interactive: false,
+                        fallbackFill: Color.black.opacity(0.56)
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, compactHeight ? 6 : 12)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, compactHeight ? 5 : 8)
-                .liquidGlassMedia(
-                    in: Capsule(),
-                    tint: Color.black.opacity(0.32),
-                    interactive: false,
-                    fallbackFill: Color.black.opacity(0.56)
-                )
-                .padding(.horizontal, 14)
-                .padding(.bottom, compactHeight ? 6 : 12)
             }
         }
     }
@@ -5974,6 +6123,6 @@ struct WeChatPhotoEditorView: View {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         guard color.getRed(&r, green: &g, blue: &b, alpha: &a) else { return false }
         let luminance = 0.299 * r + 0.587 * g + 0.114 * b
-        return luminance > 0.72
+        return luminance > 0.62
     }
 }

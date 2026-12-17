@@ -170,9 +170,12 @@ struct KnowledgeAttachmentScreen: View {
                     EmptyHint(text: "暂无附件", systemImage: "paperclip")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    List {
-                        if let error {
-                            Section {
+                    PullRefreshScrollView(softEdges: .vertical, refresh: {
+                        let task = Task { await load(quiet: hasLoaded) }
+                        await task.value
+                    }) {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            if let error {
                                 HStack(spacing: 8) {
                                     Text(showingOfflineCache ? "离线模式：已缓存附件可直接打开" : error)
                                         .font(.footnote)
@@ -185,70 +188,88 @@ struct KnowledgeAttachmentScreen: View {
                                         .foregroundColor(C.barAccent)
                                         .frame(minWidth: 44, minHeight: 44)
                                 }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                             }
-                            .listRowBackground(C.surface)
-                        }
-                        if !effectiveVersion.isEmpty || !effectiveUpdated.isEmpty {
-                            Section("文档信息") {
-                                if !effectiveVersion.isEmpty {
-                                    workOrderValue("版本号", effectiveVersion.lowercased().hasPrefix("v") ? effectiveVersion : "v\(effectiveVersion)")
-                                }
-                                if !effectiveUpdated.isEmpty {
-                                    workOrderValue("更新日期", effectiveUpdated)
-                                }
-                            }
-                            .listRowBackground(C.surface)
-                        }
-                        if !summaryBlocks.isEmpty {
-                            Section {
-                                ForEach(summaryBlocks) { block in
-                                    RichHTMLBlockRow(block: block)
-                                        .listRowSeparator(.hidden)
-                                        .listRowInsets(EdgeInsets(
-                                            top: block.id == 0 ? 10 : 4,
-                                            leading: 16,
-                                            bottom: block.id == summaryBlocks.last?.id ? 10 : 4,
-                                            trailing: 16
-                                        ))
-                                }
-                            } header: {
-                                HStack {
-                                    Text("文档正文")
-                                    Spacer()
-                                    Button {
-                                        Haptics.selection()
-                                        UIPasteboard.general.string = RichHTMLFormatter.plainDocumentText(effectiveSummary)
-                                        showOfflineToast("已复制文档正文")
-                                    } label: {
-                                        Label("复制正文", systemImage: "doc.on.doc")
-                                            .font(.caption.weight(.medium))
-                                            .lineLimit(1)
-                                            .fixedSize(horizontal: true, vertical: false)
-                                            .foregroundColor(C.barAccent)
-                                            .textCase(nil)
+                            if !effectiveVersion.isEmpty || !effectiveUpdated.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("文档信息")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(C.sub)
+                                        .padding(.horizontal, 4)
+                                    VStack(spacing: 0) {
+                                        if !effectiveVersion.isEmpty {
+                                            workOrderValue("版本号", effectiveVersion.lowercased().hasPrefix("v") ? effectiveVersion : "v\(effectiveVersion)")
+                                                .padding(.horizontal, 14)
+                                                .padding(.vertical, 11)
+                                        }
+                                        if !effectiveVersion.isEmpty && !effectiveUpdated.isEmpty {
+                                            Divider().padding(.leading, 14)
+                                        }
+                                        if !effectiveUpdated.isEmpty {
+                                            workOrderValue("更新日期", effectiveUpdated)
+                                                .padding(.horizontal, 14)
+                                                .padding(.vertical, 11)
+                                        }
                                     }
-                                    .buttonStyle(.plain)
+                                    .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                                 }
                             }
-                            .listRowBackground(C.surface)
-                        }
-                        if !imageItems.isEmpty {
-                            Section("图片附件（\(imageItems.count)）") {
-                                AttachmentThumbnailGrid(
-                                    items: imageItems,
-                                    onTap: { tapped in
-                                        AttachmentMediaCache.shared.prewarmFullImage(for: tapped)
-                                        let fallbackIdx = imageItems.firstIndex(where: { $0.id == tapped.id }) ?? 0
-                                        gallerySession = AttachmentGallerySession.make(items: imageItems, tapped: tapped)
-                                            ?? AttachmentGallerySession(items: imageItems, initialIndex: fallbackIdx)
+                            if !summaryBlocks.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text("文档正文")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(C.sub)
+                                        Spacer()
+                                        Button {
+                                            Haptics.selection()
+                                            UIPasteboard.general.string = RichHTMLFormatter.plainDocumentText(effectiveSummary)
+                                            showOfflineToast("已复制文档正文")
+                                        } label: {
+                                            Label("复制正文", systemImage: "doc.on.doc")
+                                                .font(.caption.weight(.medium))
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                                .foregroundColor(C.barAccent)
+                                                .frame(minHeight: 32)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
                                     }
-                                )
-                                .padding(.vertical, 4)
+                                    .padding(.horizontal, 4)
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        ForEach(summaryBlocks) { block in
+                                            RichHTMLBlockRow(block: block)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 12)
+                                    .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                                }
                             }
-                            .listRowBackground(C.surface)
-                        }
-                        if !attachments.isEmpty {
-                            Section {
+                            if !imageItems.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("图片附件（\(imageItems.count)）")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(C.sub)
+                                        .padding(.horizontal, 4)
+                                    AttachmentThumbnailGrid(
+                                        items: imageItems,
+                                        onTap: { tapped in
+                                            AttachmentMediaCache.shared.prewarmFullImage(for: tapped)
+                                            let fallbackIdx = imageItems.firstIndex(where: { $0.id == tapped.id }) ?? 0
+                                            gallerySession = AttachmentGallerySession.make(items: imageItems, tapped: tapped)
+                                                ?? AttachmentGallerySession(items: imageItems, initialIndex: fallbackIdx)
+                                        }
+                                    )
+                                    .padding(12)
+                                    .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                                }
+                            }
+                            if !attachments.isEmpty {
                                 Button {
                                     guard !cachingAll else { return }
                                     batchCacheTask?.cancel()
@@ -279,50 +300,67 @@ struct KnowledgeAttachmentScreen: View {
                                         }
                                         Spacer()
                                     }
-                                    .padding(.vertical, 2)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 12)
+                                    .contentShape(Rectangle())
                                 }
+                                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                                 .disabled(cachingAll)
+                                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                             }
-                            .listRowBackground(C.surface)
-                        }
-                        if !docAttachments.isEmpty {
-                            Section(imageItems.isEmpty ? "文档附件" : "文档附件（\(docAttachments.count)）") {
-                                ForEach(docAttachments) { file in
-                                    let item = remoteItem(for: file)
-                                    let spec = iconSpec(for: file.name, fallbackPath: file.path)
-                                    KnowledgeDocAttachmentRow(
-                                        item: item,
-                                        title: file.name,
-                                        fallbackSizeBytes: file.sizeBytes,
-                                        iconSymbol: spec.symbol,
-                                        iconColor: spec.color,
-                                        isDownloadingThis: downloadingPath == file.path,
-                                        isDisabled: downloadingPath != nil && downloadingPath != file.path,
-                                        onTap: {
-                                            guard downloadingPath != file.path else { return }
-                                            openTask?.cancel()
-                                            openTask = Task { await open(file) }
+                            if !docAttachments.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(imageItems.isEmpty ? "文档附件" : "文档附件（\(docAttachments.count)）")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(C.sub)
+                                        .padding(.horizontal, 4)
+                                    VStack(spacing: 0) {
+                                        ForEach(Array(docAttachments.enumerated()), id: \.element.id) { idx, file in
+                                            let item = remoteItem(for: file)
+                                            let spec = iconSpec(for: file.name, fallbackPath: file.path)
+                                            KnowledgeDocAttachmentRow(
+                                                item: item,
+                                                title: file.name,
+                                                fallbackSizeBytes: file.sizeBytes,
+                                                iconSymbol: spec.symbol,
+                                                iconColor: spec.color,
+                                                isDownloadingThis: downloadingPath == file.path,
+                                                isDisabled: downloadingPath != nil && downloadingPath != file.path,
+                                                onTap: {
+                                                    guard downloadingPath != file.path else { return }
+                                                    openTask?.cancel()
+                                                    openTask = Task { await open(file) }
+                                                }
+                                            )
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 10)
+                                            if idx + 1 < docAttachments.count {
+                                                Divider().padding(.leading, 56)
+                                            }
                                         }
-                                    )
+                                    }
+                                    .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                                }
+                            } else if attachments.isEmpty && !loading {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("附件")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(C.sub)
+                                        .padding(.horizontal, 4)
+                                    Text("该文档暂无附件")
+                                        .font(.subheadline)
+                                        .foregroundStyle(C.sub)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(14)
+                                        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                                 }
                             }
-                            .listRowBackground(C.surface)
-                        } else if attachments.isEmpty && !loading {
-                            Section("附件") {
-                                Text("该文档暂无附件").foregroundStyle(.secondary)
-                            }
-                            .listRowBackground(C.surface)
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.top, 10)
+                        .padding(.bottom, 22)
                     }
-                    .listStyle(.insetGrouped)
-                    .hideScrollBackground()
                     .background(C.bg)
-                    .compactFormTopPadding(8)
-                    .softScrollEdges(.vertical)
-                    .refreshable {
-                        let task = Task { await load(quiet: hasLoaded) }
-                        await task.value
-                    }
                 }
             }
         }

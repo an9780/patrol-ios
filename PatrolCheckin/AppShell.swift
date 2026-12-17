@@ -1570,6 +1570,7 @@ struct LoginView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var keyboard = KeyboardVisibilityObserver.shared
     @State private var password = ""
     @State private var passwordFromKeychain = false
     @State private var showPassword = false
@@ -1585,7 +1586,7 @@ struct LoginView: View {
     @State private var requestedPreview: LoginPreview?
 
     var body: some View {
-        let isCompactHeight = verticalSizeClass == .compact
+        let isCompactHeight = verticalSizeClass == .compact || keyboard.isVisible
         GeometryReader { geometry in
             loginScrollContent(
                 viewportWidth: max(1, geometry.size.width),
@@ -1715,6 +1716,7 @@ struct LoginView: View {
             .listStyle(.insetGrouped)
             .hideScrollBackground()
             .background(C.bg)
+            .compactFormTopPadding(8)
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1909,23 +1911,45 @@ struct LoginView: View {
     }
 
     private func loginLogoHeader(isCompactHeight: Bool) -> some View {
-        let logoSide: CGFloat = isCompactHeight ? 48 : 64
-        return VStack(spacing: isCompactHeight ? 8 : 12) {
-            Image("moudle_ipatrol_logo")
-                .resizable()
-                .scaledToFit()
-                .frame(width: logoSide, height: logoSide)
-                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
-                )
-                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
-                .accessibilityHidden(true)
-            Text("运营管理")
-                .font(.title2.weight(.semibold))
-                .foregroundColor(.white)
-                .accessibilityAddTraits(.isHeader)
+        let logoSide: CGFloat = isCompactHeight ? 36 : 64
+        return Group {
+            if isCompactHeight {
+                HStack(spacing: 10) {
+                    Image("moudle_ipatrol_logo")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: logoSide, height: logoSide)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+                        )
+                        .shadow(color: .black.opacity(0.16), radius: 6, y: 2)
+                        .accessibilityHidden(true)
+                    Text("运营管理")
+                        .font(.title3.weight(.semibold))
+                        .foregroundColor(.white)
+                        .accessibilityAddTraits(.isHeader)
+                }
+            } else {
+                VStack(spacing: 12) {
+                    Image("moudle_ipatrol_logo")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: logoSide, height: logoSide)
+                        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+                        )
+                        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                        .accessibilityHidden(true)
+                    Text("运营管理")
+                        .font(.title2.weight(.semibold))
+                        .foregroundColor(.white)
+                        .accessibilityAddTraits(.isHeader)
+                }
+            }
         }
     }
 
@@ -1976,7 +2000,8 @@ struct LoginView: View {
                     .tint(.white)
                     .submitLabel(.next)
                     .focused($focusedField, equals: .account)
-                    .onSubmit { focusedField = .password }
+                    .onSubmit { focusedField = showPassword ? .passwordPlain : .password }
+                    .frame(minWidth: 0, maxWidth: .infinity)
                 if !app.recentAccounts.isEmpty {
                     Menu {
                         ForEach(app.recentAccounts, id: \.self) { account in
@@ -2026,6 +2051,7 @@ struct LoginView: View {
                     .focused($focusedField, equals: .passwordPlain)
                     .opacity(showPassword ? 1 : 0)
                     .allowsHitTesting(showPassword)
+                    .disabled(!showPassword)
                     .accessibilityHidden(!showPassword)
                     .onSubmit {
                         guard canLogin else { return }
@@ -2044,6 +2070,7 @@ struct LoginView: View {
                     .focused($focusedField, equals: .password)
                     .opacity(showPassword ? 0 : 1)
                     .allowsHitTesting(!showPassword)
+                    .disabled(showPassword)
                     .accessibilityHidden(showPassword)
                     .onSubmit {
                         guard canLogin else { return }
@@ -2051,6 +2078,7 @@ struct LoginView: View {
                         Task { await app.login(password: password) }
                     }
                 }
+                .frame(minWidth: 0, maxWidth: .infinity)
 
                 if !passwordFromKeychain {
                     Button {
@@ -2058,7 +2086,9 @@ struct LoginView: View {
                         showPassword.toggle()
                         if wasFocused {
                             let nextField: LoginField = showPassword ? .passwordPlain : .password
-                            DispatchQueue.main.async { focusedField = nextField }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                                focusedField = nextField
+                            }
                         }
                     } label: {
                         Image(systemName: showPassword ? "eye.slash" : "eye")
@@ -2166,17 +2196,22 @@ private struct LoginVerticalScrollLock: UIViewRepresentable {
     final class ProbeView: UIView {
         private weak var observedScrollView: UIScrollView?
         private var offsetObservation: NSKeyValueObservation?
+        private var isClamping = false
 
         deinit {
+            detach()
+        }
+
+        func detach() {
             offsetObservation?.invalidate()
+            offsetObservation = nil
+            observedScrollView = nil
         }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
             if window == nil {
-                offsetObservation?.invalidate()
-                offsetObservation = nil
-                observedScrollView = nil
+                detach()
             } else {
                 attachIfNeeded()
             }
@@ -2199,9 +2234,13 @@ private struct LoginVerticalScrollLock: UIViewRepresentable {
                         sv.showsHorizontalScrollIndicator = false
                         sv.isDirectionalLockEnabled = true
                         offsetObservation = sv.observe(\.contentOffset, options: [.new]) { [weak self] _, change in
-                            guard let pt = change.newValue, abs(pt.x) > 0.5 else { return }
-                            DispatchQueue.main.async {
-                                self?.clampHorizontalOffset()
+                            guard let self, !self.isClamping, let pt = change.newValue, abs(pt.x) > 0.5 else { return }
+                            if Thread.isMainThread {
+                                self.clampHorizontalOffset()
+                            } else {
+                                DispatchQueue.main.async {
+                                    self.clampHorizontalOffset()
+                                }
                             }
                         }
                     }
@@ -2213,13 +2252,13 @@ private struct LoginVerticalScrollLock: UIViewRepresentable {
         }
 
         private func clampHorizontalOffset() {
-            guard let sv = observedScrollView else { return }
+            guard !isClamping, let sv = observedScrollView else { return }
+            isClamping = true
+            defer { isClamping = false }
             if sv.alwaysBounceHorizontal { sv.alwaysBounceHorizontal = false }
             if sv.showsHorizontalScrollIndicator { sv.showsHorizontalScrollIndicator = false }
             if abs(sv.contentOffset.x) > 0.5 {
-                var offset = sv.contentOffset
-                offset.x = 0
-                sv.setContentOffset(offset, animated: false)
+                sv.contentOffset = CGPoint(x: 0, y: sv.contentOffset.y)
             }
         }
     }
@@ -2233,6 +2272,10 @@ private struct LoginVerticalScrollLock: UIViewRepresentable {
 
     func updateUIView(_ uiView: ProbeView, context: Context) {
         uiView.attachIfNeeded()
+    }
+
+    static func dismantleUIView(_ uiView: ProbeView, coordinator: ()) {
+        uiView.detach()
     }
 }
 
@@ -3032,11 +3075,73 @@ private struct HeaderTrailingWidthKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
+private struct HeaderTitleWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+@available(iOS 16.0, *)
+private struct BlueHeaderLayout: Layout {
+    let minHeight: CGFloat
+    let trailingMargin: CGFloat = 10
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let w = proposal.width ?? 390
+        guard subviews.count == 3 else {
+            return CGSize(width: w, height: minHeight)
+        }
+        let leadSize = subviews[0].sizeThatFits(ProposedViewSize(width: nil, height: proposal.height))
+        let trailSize = subviews[2].sizeThatFits(ProposedViewSize(width: nil, height: proposal.height))
+        let leftBound = leadSize.width > 0.5 ? (leadSize.width + 8) : 12
+        let rightBound = trailSize.width > 0.5 ? (w - trailSize.width - trailingMargin - 8) : (w - 12)
+        let avail = max(44, rightBound - leftBound)
+        let titleSize = subviews[1].sizeThatFits(ProposedViewSize(width: avail, height: proposal.height))
+        let h = max(minHeight, leadSize.height, trailSize.height, titleSize.height)
+        return CGSize(width: w, height: h)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 3 else { return }
+        let leadSize = subviews[0].sizeThatFits(ProposedViewSize(width: nil, height: bounds.height))
+        let trailSize = subviews[2].sizeThatFits(ProposedViewSize(width: nil, height: bounds.height))
+        let titleIdeal = subviews[1].sizeThatFits(.unspecified)
+
+        subviews[0].place(
+            at: CGPoint(x: bounds.minX, y: bounds.midY),
+            anchor: .leading,
+            proposal: ProposedViewSize(width: leadSize.width, height: bounds.height)
+        )
+        subviews[2].place(
+            at: CGPoint(x: bounds.maxX - trailingMargin, y: bounds.midY),
+            anchor: .trailing,
+            proposal: ProposedViewSize(width: trailSize.width, height: bounds.height)
+        )
+
+        let leftBound = leadSize.width > 0.5 ? (leadSize.width + 8) : 12
+        let rightBound = trailSize.width > 0.5 ? (bounds.width - trailSize.width - trailingMargin - 8) : (bounds.width - 12)
+        let avail = max(44, rightBound - leftBound)
+        let titleW = min(ceil(titleIdeal.width) + 1, avail)
+        let minCenter = leftBound + titleW * 0.5
+        let maxCenter = rightBound - titleW * 0.5
+        let centerX: CGFloat
+        if minCenter <= maxCenter {
+            centerX = min(max(bounds.width * 0.5, minCenter), maxCenter)
+        } else {
+            centerX = (leftBound + rightBound) * 0.5
+        }
+        subviews[1].place(
+            at: CGPoint(x: bounds.minX + centerX, y: bounds.midY),
+            anchor: .center,
+            proposal: ProposedViewSize(width: titleW, height: bounds.height)
+        )
+    }
+}
+
 struct BlueHeader: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var leadingW: CGFloat = 0
     @State private var trailingW: CGFloat = 0
-    @State private var useInlineStack: Bool = false
+    @State private var titleIdealW: CGFloat = 0
     let title: String
     var subtitle: String? = nil
     var leading: AnyView? = nil
@@ -3048,82 +3153,93 @@ struct BlueHeader: View {
         return 44
     }
 
-    private func updateLayoutMode(leadingWidth: CGFloat, trailingWidth: CGFloat, hasLeading: Bool, hasTrailing: Bool) {
-        let effectiveL = hasLeading ? leadingWidth : 0
-        let effectiveT = (hasTrailing && trailingWidth > 0) ? (trailingWidth + 10) : 0
-        let total = effectiveL + effectiveT
-        let sideMax = max(effectiveL, effectiveT)
-        let bothSides = hasLeading && hasTrailing
-        // 短标题（如「调度单」「工单处理」等 <=4 字）优先保持屏幕正中，避免右侧双按钮把标题顶偏到左侧
-        let isShortTitle = title.count <= 4
-        let sideEnter: CGFloat = isShortTitle
-            ? (bothSides ? 164 : 172)
-            : (bothSides ? 114 : 146)
-        let sideExit: CGFloat = sideEnter - 14
-        let totalEnter: CGFloat = isShortTitle ? 252 : 196
-        let totalExit: CGFloat = totalEnter - 22
-        if !useInlineStack && (total > totalEnter || sideMax > sideEnter) {
-            useInlineStack = true
-        } else if useInlineStack && total < totalExit && sideMax < sideExit {
-            useInlineStack = false
-        }
-    }
-
     var body: some View {
         let hasLeading = back != nil || leading != nil
         let hasTrailing = trailing != nil
-        let fallbackPad: CGFloat = (hasLeading && hasTrailing) ? 98 : ((hasLeading || hasTrailing) ? 62 : 20)
-        // 右侧包含 .padding(.trailing, 10) 与安全间距 8pt，避免 375pt 屏上标题贴撞右侧玻璃胶囊
-        let effectiveLeading = hasLeading ? leadingW : 0
-        let effectiveTrailing = (hasTrailing && trailingW > 0) ? (trailingW + 10) : 0
-        let measuredSideMax = max(effectiveLeading, effectiveTrailing)
 
-        let titleLeadingPad: CGFloat = useInlineStack
-            ? (effectiveLeading > 0 ? (effectiveLeading + 6) : 12)
-            : (measuredSideMax > 0 ? (measuredSideMax + 8) : fallbackPad)
-        let titleTrailingPad: CGFloat = useInlineStack
-            ? (effectiveTrailing > 0 ? (effectiveTrailing + 6) : 12)
-            : (measuredSideMax > 0 ? (measuredSideMax + 8) : fallbackPad)
-
-        ZStack {
-            titleBlock
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.leading, titleLeadingPad)
-                .padding(.trailing, titleTrailingPad)
-            HStack(spacing: 0) {
-                leadingView
-                    .fixedSize(horizontal: true, vertical: false)
-                    .layoutPriority(1)
-                    .background(GeometryReader { g in
-                        Color.clear.preference(key: HeaderLeadingWidthKey.self, value: g.size.width)
-                    })
-                    .onPreferenceChange(HeaderLeadingWidthKey.self) { newWidth in
-                        guard abs(leadingW - newWidth) > 0.5 else { return }
-                        leadingW = newWidth
-                        updateLayoutMode(leadingWidth: newWidth, trailingWidth: trailingW, hasLeading: hasLeading, hasTrailing: hasTrailing)
+        Group {
+            if #available(iOS 16.0, *) {
+                BlueHeaderLayout(minHeight: Self.standardHeight) {
+                    Group {
+                        if hasLeading {
+                            leadingView
+                        } else {
+                            Color.clear.frame(width: 0, height: 0)
+                        }
                     }
-                Spacer(minLength: 4)
-                trailingView
-                    .fixedSize(horizontal: true, vertical: false)
-                    .layoutPriority(1)
-                    .background(GeometryReader { g in
-                        Color.clear.preference(key: HeaderTrailingWidthKey.self, value: g.size.width)
-                    })
-                    .onPreferenceChange(HeaderTrailingWidthKey.self) { newWidth in
-                        guard abs(trailingW - newWidth) > 0.5 else { return }
-                        trailingW = newWidth
-                        updateLayoutMode(leadingWidth: leadingW, trailingWidth: newWidth, hasLeading: hasLeading, hasTrailing: hasTrailing)
+                    titleBlock
+                    Group {
+                        if hasTrailing {
+                            trailingView
+                        } else {
+                            Color.clear.frame(width: 0, height: 0)
+                        }
                     }
+                }
+            } else {
+                // iOS 15 同步精确几何居中钳制：短标题居中不漂移，宽按钮自动以最小偏移避让且绝不截断
+                HStack(spacing: 0) {
+                    leadingView
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
+                        .background(GeometryReader { g in
+                            Color.clear.preference(key: HeaderLeadingWidthKey.self, value: g.size.width)
+                        })
+                    Spacer(minLength: 4)
+                    trailingView
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
+                        .background(GeometryReader { g in
+                            Color.clear.preference(key: HeaderTrailingWidthKey.self, value: g.size.width)
+                        })
+                }
+                .padding(.trailing, 10)
+                .frame(minHeight: Self.standardHeight)
+                .background(
+                    titleBlock
+                        .fixedSize(horizontal: true, vertical: false)
+                        .hidden()
+                        .background(GeometryReader { g in
+                            Color.clear.preference(key: HeaderTitleWidthKey.self, value: g.size.width)
+                        })
+                )
+                .overlay {
+                    GeometryReader { geo in
+                        let w = max(1, geo.size.width)
+                        let effL = hasLeading ? leadingW : 0
+                        let effT = (hasTrailing && trailingW > 0) ? (trailingW + 10) : 0
+                        let leftBound: CGFloat = effL > 0.5 ? (effL + 8) : 12
+                        let rightBound: CGFloat = effT > 0.5 ? (w - effT - 8) : (w - 12)
+                        let avail = max(44, rightBound - leftBound)
+                        let idealW = titleIdealW > 0.5 ? (ceil(titleIdealW) + 1) : avail
+                        let titleW = min(idealW, avail)
+                        let minCenter = leftBound + titleW * 0.5
+                        let maxCenter = rightBound - titleW * 0.5
+                        let centerX: CGFloat = minCenter <= maxCenter
+                            ? min(max(w * 0.5, minCenter), maxCenter)
+                            : (leftBound + rightBound) * 0.5
+                        titleBlock
+                            .frame(width: titleW, alignment: .center)
+                            .position(x: centerX, y: geo.size.height * 0.5)
+                    }
+                    .allowsHitTesting(false)
+                }
+                .onPreferenceChange(HeaderLeadingWidthKey.self) { newWidth in
+                    if abs(leadingW - newWidth) > 0.5 { leadingW = newWidth }
+                }
+                .onPreferenceChange(HeaderTrailingWidthKey.self) { newWidth in
+                    if abs(trailingW - newWidth) > 0.5 { trailingW = newWidth }
+                }
+                .onPreferenceChange(HeaderTitleWidthKey.self) { newWidth in
+                    if abs(titleIdealW - newWidth) > 0.5 { titleIdealW = newWidth }
+                }
+                .onChange(of: hasLeading) { present in
+                    if !present { leadingW = 0 }
+                }
+                .onChange(of: hasTrailing) { present in
+                    if !present { trailingW = 0 }
+                }
             }
-            .padding(.trailing, 10)
-        }
-        .onChange(of: hasLeading) { present in
-            if !present { leadingW = 0 }
-            updateLayoutMode(leadingWidth: present ? leadingW : 0, trailingWidth: trailingW, hasLeading: present, hasTrailing: hasTrailing)
-        }
-        .onChange(of: hasTrailing) { present in
-            if !present { trailingW = 0 }
-            updateLayoutMode(leadingWidth: leadingW, trailingWidth: present ? trailingW : 0, hasLeading: hasLeading, hasTrailing: present)
         }
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .frame(minHeight: Self.standardHeight)

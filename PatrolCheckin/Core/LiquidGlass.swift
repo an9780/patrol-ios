@@ -272,9 +272,10 @@ private struct LiquidGlassMediaModifier<S: InsettableShape>: ViewModifier {
 
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
-            let base: Glass = reduceTransparency ? Glass.regular.tint(Color(white: 0.14)) : .regular
             let resolvedTint: Color = tint ?? Color.black.opacity(0.55)
-            let tinted: Glass = reduceTransparency ? base : base.tint(resolvedTint)
+            let tinted: Glass = reduceTransparency
+                ? Glass.regular.tint(tint ?? Color(white: 0.14))
+                : Glass.regular.tint(resolvedTint)
             let configured: Glass = (interactive && isEnabled) ? tinted.interactive() : tinted
             content
                 .glassEffect(configured, in: shape)
@@ -962,10 +963,8 @@ final class KeyboardVisibilityObserver: NSObject, ObservableObject {
         let duration = userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double
         // Always hop asynchronously to MainActor instead of calling `MainActor.assumeIsolated`,
         // which triggers EXC_BREAKPOINT (SIGTRAP) on iOS 15–16 UIKit NotificationCenter callbacks.
-        DispatchQueue.main.async { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.handleKeyboard(endFrame: endFrame, duration: duration, defaultVisible: defaultVisible)
-            }
+        Task { @MainActor [weak self] in
+            self?.handleKeyboard(endFrame: endFrame, duration: duration, defaultVisible: defaultVisible)
         }
     }
 
@@ -1167,15 +1166,47 @@ struct WorkOrderSubmitBar: View {
             }
             .background {
                 if reduceTransparency {
-                    C.surface.ignoresSafeArea(edges: .bottom)
+                    C.surface.ignoresSafeArea(.container, edges: .bottom)
                 } else {
                     ZStack {
                         Rectangle().fill(.regularMaterial)
                         Rectangle().fill(C.surface.opacity(colorScheme == .dark ? 0.30 : 0.24))
                     }
-                    .ignoresSafeArea(edges: .bottom)
+                    .ignoresSafeArea(.container, edges: .bottom)
                 }
             }
+        }
+    }
+}
+
+extension View {
+    /// Dual-generation bottom submit bar docking:
+    /// - iOS 16–27: native `.safeAreaInset(edge: .bottom, spacing: 0)` for smooth scroll-under & iOS 26 Liquid Glass floating scrim.
+    /// - iOS 15: direct `VStack(spacing: 0)` sibling below `Form`/`List` so `UITableView` keyboard insets & conditional mount NEVER hide bottom fields or buttons.
+    @ViewBuilder
+    func adaptiveBottomSubmitBar<Bar: View>(@ViewBuilder _ bar: () -> Bar) -> some View {
+        if #available(iOS 16.0, *) {
+            self.safeAreaInset(edge: .bottom, spacing: 0) {
+                bar()
+            }
+        } else {
+            VStack(spacing: 0) {
+                self
+                bar()
+            }
+        }
+    }
+
+    /// Form-safe `.refreshable`: enabled on iOS 16+ (`UICollectionView`-backed `Form`);
+    /// disabled on iOS 15 (`UITableView`-backed `Form`) where `UIRefreshControl` + `tableHeaderView` triggers vertical bouncing loops.
+    @ViewBuilder
+    func formRefreshable(_ action: @escaping @Sendable () async -> Void) -> some View {
+        if #available(iOS 16.0, *) {
+            self.refreshable {
+                await action()
+            }
+        } else {
+            self
         }
     }
 }
@@ -1532,6 +1563,15 @@ private struct LegacyScrollBackgroundClearer: UIViewRepresentable {
 
         func clearNearestScrollBackground() {
             guard window != nil, !pendingPass else { return }
+            let cached = clearedTables.allObjects
+            if !cached.isEmpty, cached.allSatisfy({ view in
+                guard view.window === window else { return false }
+                if let t = view as? UITableView { return t.backgroundColor == .clear && t.backgroundView == nil }
+                if let c = view as? UICollectionView { return c.backgroundColor == .clear && c.backgroundView == nil }
+                return view.backgroundColor == .clear
+            }) {
+                return
+            }
             pendingPass = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -1539,7 +1579,8 @@ private struct LegacyScrollBackgroundClearer: UIViewRepresentable {
                 guard self.window != nil else { return }
                 var ancestor: UIView? = self.superview
                 var depth = 0
-                while let view = ancestor, depth < 6 {
+                while let view = ancestor, depth < 5 {
+                    if view is UIWindow { break }
                     if self.clearAllMatching(in: view, maxDepth: 4) {
                         return
                     }
@@ -1662,9 +1703,21 @@ struct LegacyCompactListTopPaddingBridge: UIViewRepresentable {
 
         private func walk(_ view: UIView, depth: Int) -> Bool {
             if let table = view as? UITableView {
-                if adjustedTable !== table || table.sectionHeaderTopPadding > 0 || (table.tableHeaderView?.frame.height ?? 99) > topPadding + 1 {
-                    table.sectionHeaderTopPadding = 0
-                    table.tableHeaderView = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: max(1, topPadding)))
+                // Only adjust grouped/insetGrouped tables WITHOUT UIRefreshControl; mutating tableHeaderView on a
+                // refreshable iOS 15 UITableView destabilizes UIRefreshControl adjustedContentInset and causes dancing loops.
+                guard table.style == .grouped || table.style == .insetGrouped else { return false }
+                guard table.refreshControl == nil else { return true }
+                if adjustedTable !== table {
+                    let targetH = max(1, topPadding)
+                    let targetW = max(1, table.bounds.width)
+                    UIView.performWithoutAnimation {
+                        if table.sectionHeaderTopPadding != 0 {
+                            table.sectionHeaderTopPadding = 0
+                        }
+                        if (table.tableHeaderView?.frame.height ?? 99) > targetH + 0.5 || table.tableHeaderView == nil {
+                            table.tableHeaderView = UIView(frame: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+                        }
+                    }
                     adjustedTable = table
                 }
                 return true
@@ -1676,24 +1729,31 @@ struct LegacyCompactListTopPaddingBridge: UIViewRepresentable {
             return false
         }
 
+        private func performAdjustment() -> Bool {
+            guard window != nil else { return false }
+            if let existing = adjustedTable, existing.window === window {
+                return true
+            }
+            var ancestor: UIView? = superview
+            var depth = 0
+            while let view = ancestor, depth < 4 {
+                if view is UIWindow { break }
+                if walk(view, depth: 4) { return true }
+                ancestor = view.superview
+                depth += 1
+            }
+            return false
+        }
+
         func adjustNearestList() {
-            guard window != nil, !pendingPass else { return }
+            guard window != nil else { return }
+            if performAdjustment() { return }
+            guard !pendingPass else { return }
             pendingPass = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.pendingPass = false
-                guard self.window != nil else { return }
-                if let existing = self.adjustedTable, existing.window === self.window {
-                    if existing.sectionHeaderTopPadding > 0 { existing.sectionHeaderTopPadding = 0 }
-                    return
-                }
-                var ancestor: UIView? = self.superview
-                var depth = 0
-                while let view = ancestor, depth < 6 {
-                    if self.walk(view, depth: 4) { return }
-                    ancestor = view.superview
-                    depth += 1
-                }
+                _ = self.performAdjustment()
             }
         }
     }

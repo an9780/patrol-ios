@@ -5,6 +5,7 @@ struct EquipmentCardScreen: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @ObservedObject private var limitStore = SCADALimitStore.shared
     let equipment: [String: Any]
@@ -114,11 +115,13 @@ struct EquipmentCardScreen: View {
     private var resolvedEquipmentPoints: [ParsedEquipmentPoint] {
         let primary = Self.extractMeasurementPoints(from: [detail, equipment])
         let sourceRows = primary.isEmpty ? fallbackPoints : primary
+        let eqName = field("equipmentname")
+        let isTransformer = eqName.contains("变压器") || eqName.contains("變壓器")
         var seen = Set<String>()
         var out: [ParsedEquipmentPoint] = []
         for (idx, row) in sourceRows.enumerated() {
             guard let pt = Self.parseMeasurementPoint(row, index: idx) else { continue }
-            guard FormOption.showsProcessItem(pt.name) else { continue }
+            guard isTransformer || FormOption.showsProcessItem(pt.name) else { continue }
             let dedupKey = pt.pointID.isEmpty ? pt.name : pt.pointID
             guard seen.insert(dedupKey).inserted else { continue }
             out.append(pt)
@@ -206,8 +209,14 @@ struct EquipmentCardScreen: View {
                 HistoryDetailScreen(record: item.record, abnormal: false)
                     .environmentObject(app)
             case .point(let pt):
-                PointHistoryScreen(pointId: pt.id, pointName: pt.name, unit: pt.unit)
-                    .environmentObject(app)
+                PointHistoryScreen(
+                    pointId: pt.id,
+                    pointName: pt.name,
+                    unit: pt.unit,
+                    plantId: reportTargetUnitId.isEmpty ? nil : reportTargetUnitId,
+                    plantName: reportTargetUnitName.isEmpty ? nil : reportTargetUnitName
+                )
+                .environmentObject(app)
             }
         }
         .task(id: [equipmentId, String(app.foregroundRefresh), String(app.faultListRevision)]) {
@@ -219,6 +228,7 @@ struct EquipmentCardScreen: View {
                 maintainRecords = []
                 parts = []
                 fallbackPoints = []
+                pointQuery = ""
                 loadingDetail = true
                 hasLoadedDetail = false
                 hasLoadedRecords = false
@@ -269,7 +279,7 @@ struct EquipmentCardScreen: View {
                         .font(.footnote)
                         .foregroundColor(C.sub)
                     Spacer()
-                    Button("重试") { Task { await loadDetail() } }
+                    Button("重试") { Task { await reload(forceRefresh: true) } }
                         .font(.footnote.weight(.medium))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
@@ -893,6 +903,7 @@ struct EquipmentCardScreen: View {
         let unit: String
         let digital: Bool
         let bizTag: String
+        var valueMeaning: String = ""
     }
 
     nonisolated static func extractMeasurementPoints(from containers: [[String: Any]]) -> [[String: Any]] {
@@ -924,19 +935,25 @@ struct EquipmentCardScreen: View {
     nonisolated static func parseMeasurementPoint(_ rawRow: [String: Any], index: Int) -> ParsedEquipmentPoint? {
         // 兼容后台嵌套 `mPoint`（对象或 JSON 字符串）与平铺测点行两种结构
         var merged = rawRow
+        var nestedDict: [String: Any] = [:]
         if let nested = rawRow["mPoint"] ?? rawRow["mpoint"] {
-            let nestedDict: [String: Any]
             if let d = nested as? [String: Any] {
                 nestedDict = d
             } else if let s = nested as? String,
                       let data = s.data(using: .utf8),
                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 nestedDict = obj
-            } else {
-                nestedDict = [:]
             }
-            for (k, v) in nestedDict where merged[k] == nil {
-                merged[k] = v
+            for (k, v) in nestedDict {
+                let existingEmpty: Bool = {
+                    guard let cur = merged[k] else { return true }
+                    if cur is NSNull { return true }
+                    if let str = cur as? String, PlantReadingValue.clean(str).isEmpty { return true }
+                    return false
+                }()
+                if existingEmpty {
+                    merged[k] = v
+                }
             }
         }
         func firstStr(_ keys: [String]) -> String {
@@ -949,14 +966,38 @@ struct EquipmentCardScreen: View {
         }
         let name = firstStr(["parmname", "parmName", "mpointName", "mpointname", "pointName", "pointname", "name"])
         guard !name.isEmpty else { return nil }
-        let pid = firstStr(["id", "mpointId", "mpointid", "pointId", "pointid", "mpointcode"])
-        let reading = firstStr(["parmvalue", "parmValue", "mpvalue", "mpValue", "value", "currentValue", "curValue", "realValue"])
+        let nestedID = PlantReadingValue.clean(Net.str(nestedDict, "id"))
+        let pid: String = {
+            let explicit = firstStr(["mpointId", "mPointId", "mpointid", "pointId", "pointid", "measurePointId"])
+            if !explicit.isEmpty { return explicit }
+            if !nestedID.isEmpty { return nestedID }
+            return firstStr(["id", "mpointcode"])
+        }()
+        let rawReading = firstStr(["parmvalue", "parmValue", "mpvalue", "mpValue", "value", "currentValue", "curValue", "realValue"])
+        let reading: String = {
+            let lower = rawReading.lowercased()
+            if lower == "true" { return "1" }
+            if lower == "false" { return "0" }
+            return rawReading
+        }()
         let rawUnit = firstStr(["unit", "parmunit", "parmUnit", "mpunit"])
         let signal = firstStr(["signalType", "signaltype", "signal_type", "dataType"]).uppercased()
         let valueMeaning = firstStr(["valuemeaning", "valueMeaning"])
         let bizType = firstStr(["biztype", "bizType", "mpointType"]).uppercased()
+        let lowerName = name.lowercased()
+        let analogKeywords = [
+            "频率", "电流", "液位", "流量", "温度", "压力", "时间", "累计", "开度",
+            "浓度", "溶解氧", "功率", "电压", "ph", "cod", "氨氮", "总磷", "总氮", "浊度"
+        ]
+        let digitalKeywords = [
+            "运行", "停止", "停机", "故障", "报警", "告警", "远程", "就地", "本地",
+            "手动", "自动", "开到位", "关到位", "启停", "状态"
+        ]
+        let looksAnalog = analogKeywords.contains { lowerName.contains($0) }
+        let looksDigitalName = !looksAnalog && digitalKeywords.contains { lowerName.contains($0) }
+        let isBinaryReading = ["0", "1", "0.0", "1.0", "0.00", "1.00"].contains(reading)
         let isDigitalSignal = signal == "DI" || signal == "DO" || signal == "开关量" || signal == "状态量"
-            || (signal.isEmpty && !valueMeaning.isEmpty && ["0", "1", "true", "false"].contains(reading.lowercased()))
+            || (signal.isEmpty && rawUnit.isEmpty && ((!valueMeaning.isEmpty && isBinaryReading) || (looksDigitalName && (reading.isEmpty || isBinaryReading))))
         let stableID = pid.isEmpty ? "pt-\(index)-\(name)" : "\(pid)-\(index)"
         let bizTag: String = {
             if bizType.contains("EQP") || bizType == "E" { return "Eqp" }
@@ -970,30 +1011,33 @@ struct EquipmentCardScreen: View {
             reading: reading,
             unit: rawUnit,
             digital: isDigitalSignal,
-            bizTag: bizTag
+            bizTag: bizTag,
+            valueMeaning: valueMeaning
         )
     }
 
     nonisolated static func matchesEquipmentName(pointName: String, equipmentName: String) -> Bool {
-        func normalize(_ s: String) -> String {
-            s.lowercased()
-                .replacingOccurrences(of: " ", with: "")
-                .replacingOccurrences(of: "＃", with: "#")
-                .replacingOccurrences(of: "号", with: "#")
-                .replacingOccurrences(of: "-", with: "")
-                .replacingOccurrences(of: "_", with: "")
+        let cleanPt = PlantReadingValue.clean(pointName)
+        let cleanEq = PlantReadingValue.clean(equipmentName)
+        guard !cleanPt.isEmpty, cleanEq.count >= 2 else { return false }
+
+        let ptBase = PlantEquipmentAggregator.extractDeviceName(from: cleanPt)
+        let ptKey = PlantEquipmentAggregator.normalizedDeviceKey(ptBase)
+        let eqKey = PlantEquipmentAggregator.normalizedDeviceKey(cleanEq)
+        guard !ptKey.isEmpty, !eqKey.isEmpty else { return false }
+        if ptKey == eqKey { return true }
+
+        // 若两端都带设备编号，严格要求编号完全一致（杜绝 1# 误匹配 11#）
+        let ptParts = ptKey.split(separator: "#", maxSplits: 1).map(String.init)
+        let eqParts = eqKey.split(separator: "#", maxSplits: 1).map(String.init)
+        if ptParts.count == 2 && eqParts.count == 2 {
+            guard ptParts[1] == eqParts[1] else { return false }
+            let pBody = ptParts[0]
+            let eBody = eqParts[0]
+            return pBody.count >= 2 && eBody.count >= 2 && (pBody.contains(eBody) || eBody.contains(pBody))
         }
-        let pt = normalize(pointName)
-        let eq = normalize(equipmentName)
-        guard !pt.isEmpty, eq.count >= 2 else { return false }
-        if pt.contains(eq) { return true }
-        // 处理“出水提升泵1#”与“1#出水提升泵”前后编号互换的常见 SCADA 命名习惯
-        if let hashIdx = eq.firstIndex(of: "#") {
-            let suffixNum = String(eq[eq.index(before: max(eq.index(after: eq.startIndex), hashIdx))...hashIdx])
-            let base = eq.replacingOccurrences(of: suffixNum, with: "")
-            if base.count >= 2 && pt.contains(base) && pt.contains(suffixNum) {
-                return true
-            }
+        if ptParts.count == 1 && eqParts.count == 1 {
+            return ptKey.count >= 2 && eqKey.count >= 2 && (ptKey.contains(eqKey) || eqKey.contains(ptKey))
         }
         return false
     }
@@ -1031,7 +1075,7 @@ struct EquipmentCardScreen: View {
 
             if points.isEmpty {
                 listStatus(
-                    loading: ((loadingDetail && !hasLoadedDetail) || loadingFallbackPoints) && allPoints.isEmpty,
+                    loading: ((loadingDetail && !hasLoadedDetail) || loadingFallbackPoints || (hasLoadedDetail && !hasLoadedFallbackPoints && detailError == nil)) && allPoints.isEmpty,
                     error: allPoints.isEmpty ? detailError : nil,
                     empty: q.isEmpty ? "暂无测量点" : "未找到匹配「\(q)」的测量点",
                     onRetry: allPoints.isEmpty ? { Task { await reload(forceRefresh: true) } } : nil
@@ -1048,13 +1092,17 @@ struct EquipmentCardScreen: View {
                         let violation = hasLimits ? limitStore.evaluate(valueText: display, digital: digital, pointID: id, name: name) : nil
                         let row = readingRow(name, violation: violation, showDivider: idx < points.count - 1) {
                             HStack(spacing: 6) {
-                                PlantReadingValue(
-                                    name: name,
-                                    value: display,
-                                    digital: digital,
-                                    valueColor: violation != nil ? C.dangerRed : C.bodyText,
-                                    numberWeight: violation != nil ? .bold : .medium
-                                )
+                                if digital {
+                                    digitalIndicator(for: item)
+                                } else {
+                                    PlantReadingValue(
+                                        name: name,
+                                        value: display,
+                                        digital: false,
+                                        valueColor: violation != nil ? C.dangerRed : C.bodyText,
+                                        numberWeight: violation != nil ? .bold : .medium
+                                    )
+                                }
                                 if !id.isEmpty {
                                     Image(systemName: "chevron.right")
                                         .font(.caption2.weight(.semibold))
@@ -1083,34 +1131,118 @@ struct EquipmentCardScreen: View {
         }
     }
 
-    private func readingRow<Reading: View>(_ name: String, violation: SCADALimitViolation? = nil, showDivider: Bool = true, @ViewBuilder reading: () -> Reading) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                PlantReadingIcon(name: name, size: 28).equatable()
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(name)
-                        .font(.system(size: 14.5, weight: violation != nil ? .semibold : .regular))
-                        .foregroundColor(violation != nil ? C.dangerRed : C.bodyText)
-                    if let violation {
-                        Text(violation.detailText)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.80)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(C.dangerRedSolid, in: Capsule())
+    private func digitalIndicator(for item: ParsedEquipmentPoint) -> some View {
+        let parsed = PlantEquipmentAggregator.parseDigitalValue(item.reading)
+        let isOn = parsed.map { $0 > 0.5 }
+        let name = item.name
+        let isFault = name.contains("故障") || name.contains("报警") || name.contains("告警") || name.contains("异常")
+        let labelText: String = {
+            guard let isOn else {
+                return item.reading.isEmpty ? "—" : item.reading
+            }
+            if !item.valueMeaning.isEmpty {
+                let parts = item.valueMeaning
+                    .replacingOccurrences(of: "；", with: ";")
+                    .replacingOccurrences(of: "，", with: ",")
+                    .split { $0 == ";" || $0 == "," || $0 == "/" }
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                for part in parts {
+                    let kv = part.split(separator: ":", maxSplits: 1)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    if kv.count == 2 {
+                        let keyOn = (kv[0] == "1" || kv[0].lowercased() == "true")
+                        let keyOff = (kv[0] == "0" || kv[0].lowercased() == "false")
+                        if isOn && keyOn && !kv[1].isEmpty { return kv[1] }
+                        if !isOn && keyOff && !kv[1].isEmpty { return kv[1] }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                reading()
-                    .layoutPriority(1)
+            }
+            if isFault { return isOn ? "故障" : "正常" }
+            if name.contains("远程") || name.contains("就地") || name.contains("本地") {
+                return (name.contains("就地") || name.contains("本地")) && !name.contains("远程")
+                    ? (isOn ? "就地" : "远程")
+                    : (isOn ? "远程" : "就地")
+            }
+            if name.contains("自动") || name.contains("手动") {
+                return name.contains("手动") && !name.contains("自动")
+                    ? (isOn ? "手动" : "自动")
+                    : (isOn ? "自动" : "手动")
+            }
+            if name.contains("开到位") { return isOn ? "开到位" : "未到位" }
+            if name.contains("关到位") { return isOn ? "关到位" : "未到位" }
+            if name.contains("停止") && !name.contains("运行") { return isOn ? "停止" : "运行" }
+            return isOn ? "运行" : "停止"
+        }()
+        let dotColor: Color = {
+            guard let isOn else { return Color(uiColor: .systemGray3) }
+            if isFault { return isOn ? C.dangerRed : C.okGreen }
+            if name.contains("远程") || name.contains("就地") || name.contains("自动") || name.contains("手动") {
+                return isOn ? C.barAccent : Color(uiColor: .systemGray3)
+            }
+            if name.contains("关到位") || (name.contains("停止") && !name.contains("运行")) {
+                return isOn ? Color(uiColor: .systemGray3) : C.okGreen
+            }
+            return isOn ? C.okGreen : Color(uiColor: .systemGray3)
+        }()
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 8.5, height: 8.5)
+            Text(labelText)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(isFault && isOn == true ? C.dangerRed : (dotColor == C.okGreen ? C.okGreen : C.sub))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    private func readingRow<Reading: View>(_ name: String, violation: SCADALimitViolation? = nil, showDivider: Bool = true, @ViewBuilder reading: () -> Reading) -> some View {
+        let isLargeText = dynamicTypeSize >= .xxLarge
+        let labelBlock = VStack(alignment: .leading, spacing: 3) {
+            Text(name)
+                .font(.system(size: 14.5, weight: violation != nil ? .semibold : .regular))
+                .foregroundColor(violation != nil ? C.dangerRed : C.bodyText)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+            if let violation {
+                Text(violation.detailText)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .lineLimit(isLargeText ? 2 : 1)
+                    .minimumScaleFactor(0.80)
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(C.dangerRedSolid, in: Capsule())
+            }
+        }
+        return VStack(spacing: 0) {
+            Group {
+                if isLargeText {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 10) {
+                            PlantReadingIcon(name: name, size: 28).equatable()
+                            labelBlock
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        HStack {
+                            Spacer(minLength: 38)
+                            reading()
+                        }
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        PlantReadingIcon(name: name, size: 28).equatable()
+                        labelBlock
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        reading()
+                            .layoutPriority(1)
+                    }
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .frame(minHeight: 44)
-            .background(violation != nil ? C.dangerRed.opacity(0.11) : Color.clear)
+            .background(violation != nil ? C.dangerRed.opacity(colorScheme == .dark ? 0.15 : 0.08) : Color.clear)
             if showDivider {
                 Divider().padding(.leading, 50)
             }
@@ -1154,34 +1286,45 @@ struct EquipmentCardScreen: View {
 
     private func reload(includeRecords: Bool? = nil, forceRefresh: Bool = false) async {
         let shouldLoadRecords = includeRecords ?? (tab == 1 || hasLoadedRecords)
+        async let users: Void = userDirectory.ensureLoaded()
+        async let spareParts: Void = loadParts(forceRefresh: forceRefresh)
         if app.isAggregateUnit && reportTargetUnitId.isEmpty {
-            // selectEquipmentById.do 仅需 equipmentId，可立即与设备详情并发；仅维保记录等待详情解析出真实 unitId
-            async let users: Void = userDirectory.ensureLoaded()
-            async let spareParts: Void = loadParts(forceRefresh: forceRefresh)
             await loadDetail(forceRefresh: forceRefresh)
             guard !Task.isCancelled else { return }
+            let needsFallback = Self.extractMeasurementPoints(from: [detail, equipment]).isEmpty
             if shouldLoadRecords {
                 async let repair: Void = loadRecords(forceRefresh: forceRefresh)
-                _ = await (repair, spareParts, users)
+                if needsFallback {
+                    async let fallback: Void = loadFallbackPoints(forceRefresh: forceRefresh)
+                    _ = await (repair, fallback, spareParts, users)
+                } else {
+                    _ = await (repair, spareParts, users)
+                }
+            } else if needsFallback {
+                async let fallback: Void = loadFallbackPoints(forceRefresh: forceRefresh)
+                _ = await (fallback, spareParts, users)
             } else {
                 _ = await (spareParts, users)
             }
         } else {
             if shouldLoadRecords {
-                async let card: Void = loadDetail(forceRefresh: forceRefresh)
                 async let repair: Void = loadRecords(forceRefresh: forceRefresh)
-                async let spareParts: Void = loadParts(forceRefresh: forceRefresh)
-                async let users: Void = userDirectory.ensureLoaded()
-                _ = await (card, repair, spareParts, users)
+                await loadDetail(forceRefresh: forceRefresh)
+                if !Task.isCancelled && Self.extractMeasurementPoints(from: [detail, equipment]).isEmpty {
+                    async let fallback: Void = loadFallbackPoints(forceRefresh: forceRefresh)
+                    _ = await (fallback, repair, spareParts, users)
+                } else {
+                    _ = await (repair, spareParts, users)
+                }
             } else {
-                async let card: Void = loadDetail(forceRefresh: forceRefresh)
-                async let spareParts: Void = loadParts(forceRefresh: forceRefresh)
-                async let users: Void = userDirectory.ensureLoaded()
-                _ = await (card, spareParts, users)
+                await loadDetail(forceRefresh: forceRefresh)
+                if !Task.isCancelled && Self.extractMeasurementPoints(from: [detail, equipment]).isEmpty {
+                    async let fallback: Void = loadFallbackPoints(forceRefresh: forceRefresh)
+                    _ = await (fallback, spareParts, users)
+                } else {
+                    _ = await (spareParts, users)
+                }
             }
-        }
-        if !Task.isCancelled && Self.extractMeasurementPoints(from: [detail, equipment]).isEmpty {
-            await loadFallbackPoints(forceRefresh: forceRefresh)
         }
         if !Task.isCancelled {
             updatedAt = Date()
@@ -1235,12 +1378,30 @@ struct EquipmentCardScreen: View {
 
         let targetUnit = reportTargetUnitId.isEmpty ? app.unit : reportTargetUnitId
         let eqName = field("equipmentname")
-        let sectionCode = [
+        var sectionCode = [
             field("processSection", "code"),
             field("processSection", "sectionCode"),
             field("processSectionCode"),
             field("processSection", "id")
         ].first { !$0.isEmpty } ?? ""
+
+        func rowEquipmentMatches(_ row: [String: Any]) -> Bool {
+            let nestedMP: [String: Any] = {
+                if let d = (row["mPoint"] ?? row["mpoint"]) as? [String: Any] { return d }
+                if let s = (row["mPoint"] ?? row["mpoint"]) as? String,
+                   let data = s.data(using: .utf8),
+                   let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { return d }
+                return [:]
+            }()
+            let candidates = [
+                Net.str(row, "equipmentId"), Net.str(row, "equipmentid"),
+                Net.str(row, "equId"), Net.str(row, "equid"),
+                Net.str(Net.dict(row["equipment"]), "id"),
+                Net.str(nestedMP, "equipmentId"), Net.str(nestedMP, "equipmentid"),
+                Net.str(nestedMP, "equId"), Net.str(nestedMP, "equid")
+            ].map(PlantReadingValue.clean)
+            return candidates.contains(equipmentId)
+        }
 
         // 1) 首选按设备 ID 直查测量点接口（兼容不同部署版本的服务端）
         var found: [[String: Any]] = []
@@ -1256,16 +1417,11 @@ struct EquipmentCardScreen: View {
         if found.isEmpty, !targetUnit.isEmpty,
            let raw = try? await Net.shared.query(
                "SIPAIIS_DataCenter/work/mpoint/getlist.do",
-               ["equipmentId": equipmentId, "equId": equipmentId, "unitId": targetUnit, "bizId": targetUnit,
+               ["equipmentId": equipmentId, "equId": equipmentId, "unitId": targetUnit, "bizId": targetUnit, "bizid": targetUnit,
                 "page": "1", "rows": "100", "sort": "ParmName", "order": "asc"]
            ) {
             let rows = extractRows(raw)
-            let matchedByID = rows.filter { row in
-                let rEq = PlantReadingValue.clean(Net.str(row, "equipmentId"))
-                let rEq2 = PlantReadingValue.clean(Net.str(row, "equId"))
-                let rEq3 = PlantReadingValue.clean(Net.str(Net.dict(row["equipment"]), "id"))
-                return rEq == equipmentId || rEq2 == equipmentId || rEq3 == equipmentId
-            }
+            let matchedByID = rows.filter { rowEquipmentMatches($0) }
             if !matchedByID.isEmpty {
                 found = matchedByID
             } else if !eqName.isEmpty {
@@ -1277,20 +1433,58 @@ struct EquipmentCardScreen: View {
         }
         guard !Task.isCancelled, fallbackPointsRequestID == reqID else { return }
 
-        // 3) 若该设备有所属工艺段与设备名称，回退从该工艺段实时测点中精准关联本设备测点
-        if found.isEmpty, !targetUnit.isEmpty, !sectionCode.isEmpty, !eqName.isEmpty,
+        // 若工艺段编码为空或仅为 UUID，尝试通过 ProcessSectionStore 按工艺段名称或 ID 反查真实 sectionCode
+        let needsLiveEnrichment = !found.isEmpty && found.allSatisfy { row in
+            Self.parseMeasurementPoint(row, index: 0)?.reading.isEmpty ?? true
+        }
+        if (found.isEmpty || needsLiveEnrichment), !targetUnit.isEmpty {
+            let rawSectionID = field("processSection", "id")
+            let secName = resolvedSectionName
+            if sectionCode.isEmpty || sectionCode == rawSectionID {
+                let loadedSections = (try? await ProcessSectionStore.shared.load(unitId: targetUnit, forceRefresh: false))
+                    ?? ProcessSectionStore.shared.peekCached(unitId: targetUnit)?.value
+                    ?? []
+                if let matched = loadedSections.first(where: {
+                    (!rawSectionID.isEmpty && $0.id == rawSectionID)
+                    || (!secName.isEmpty && $0.name == secName)
+                }), !matched.code.isEmpty {
+                    sectionCode = matched.code
+                }
+            }
+        }
+        guard !Task.isCancelled, fallbackPointsRequestID == reqID else { return }
+
+        // 3) 若尚未找到测点，或 Step 2 返回的静态测点表缺少实时读数，从该工艺段实时测点补充/匹配
+        if (found.isEmpty || needsLiveEnrichment), !targetUnit.isEmpty, !sectionCode.isEmpty, !eqName.isEmpty,
            let raw = try? await Net.shared.query(
                "SIPAIIS_DataCenter/work/processSection/getMPointByProcessSection4APP.do",
                ["bizid": targetUnit, "processSectionCode": sectionCode,
                 "page": "1", "rows": "100", "sort": "ParmName", "signaltype": ""]
            ) {
             let rows = extractRows(raw)
-            found = rows.filter { row in
-                let rEq = PlantReadingValue.clean(Net.str(row, "equipmentId"))
-                let rEq2 = PlantReadingValue.clean(Net.str(row, "equId"))
-                if rEq == equipmentId || rEq2 == equipmentId { return true }
+            let liveMatched = rows.filter { row in
+                if rowEquipmentMatches(row) { return true }
                 guard let pt = Self.parseMeasurementPoint(row, index: 0) else { return false }
                 return Self.matchesEquipmentName(pointName: pt.name, equipmentName: eqName)
+            }
+            if !liveMatched.isEmpty {
+                if found.isEmpty {
+                    found = liveMatched
+                } else {
+                    // 用实时读数覆盖 Step 2 静态行中的同测点 ID / 名称条目
+                    var liveByID: [String: [String: Any]] = [:]
+                    var liveByName: [String: [String: Any]] = [:]
+                    for row in liveMatched {
+                        if let pt = Self.parseMeasurementPoint(row, index: 0) {
+                            if !pt.pointID.isEmpty { liveByID[pt.pointID] = row }
+                            liveByName[pt.name] = row
+                        }
+                    }
+                    found = found.map { existing in
+                        guard let pt = Self.parseMeasurementPoint(existing, index: 0) else { return existing }
+                        return (!pt.pointID.isEmpty ? liveByID[pt.pointID] : nil) ?? liveByName[pt.name] ?? existing
+                    }
+                }
             }
         }
         guard !Task.isCancelled, fallbackPointsRequestID == reqID else { return }
@@ -1355,11 +1549,24 @@ struct EquipmentCardScreen: View {
                 "SIPAIIS_Equipment/equipment/doview4Id.do", ["id": equipmentId])
             try Task.checkCancellation()
             guard detailRequestID == reqID else { return }
-            let root = Net.dict(raw)
-            let result = Net.dict(root["result"])
-            let dataDict = Net.dict(root["data"])
-            let siblingPoints = Self.extractMeasurementPoints(from: [result, root, dataDict])
-            let payloads: [Any?] = [root["rows"], result["rows"], root["result"], root["data"], raw]
+            func decodeDict(_ value: Any?) -> [String: Any] {
+                let d = Net.dict(value)
+                if !d.isEmpty { return d }
+                if let s = value as? String,
+                   let data = s.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    return obj
+                }
+                return [:]
+            }
+            let root = decodeDict(raw)
+            let result = decodeDict(root["result"])
+            let dataDict = decodeDict(root["data"])
+            let resultEq = decodeDict(result["equipment"])
+            let resultData = decodeDict(result["data"])
+            let rootEq = decodeDict(root["equipment"])
+            let siblingPoints = Self.extractMeasurementPoints(from: [result, root, dataDict, resultEq, resultData, rootEq])
+            let payloads: [Any?] = [root["rows"], result["rows"], resultEq, resultData, rootEq, result, dataDict, raw]
             for payload in payloads {
                 var row = Net.array(payload).first ?? Net.dict(payload)
                 let returnedId = value(row, "id")

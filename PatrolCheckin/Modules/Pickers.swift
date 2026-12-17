@@ -415,6 +415,7 @@ struct PhotoGrid: View {
     }
 
     @Binding var photos: [UploadPhotoDraft]
+    var orderContext: String = ""
     @State private var showCameraPicker = false
     @State private var showLibraryPicker = false
     @State private var importingCount = 0
@@ -557,6 +558,7 @@ struct PhotoGrid: View {
                 drafts: presentation.drafts,
                 initialIndex: presentation.initialIndex,
                 confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
+                orderContext: orderContext,
                 onUpdate: { updated in
                     if presentation.mode == .browseExisting {
                         photos = updated
@@ -599,6 +601,414 @@ struct PhotoGrid: View {
               let batch = pendingBatchReview, !batch.isEmpty else { return }
         pendingBatchReview = nil
         reviewPresentation = ReviewPresentation(mode: .confirmBatch, drafts: batch, initialIndex: 0)
+    }
+}
+
+// MARK: - 紧凑双列厂区/板块切换弹窗（告别 iOS 原生超长宽大留白 Menu，全系统 iOS 15–27 & 375pt–440pt 适配）
+
+struct OrgUnitPickerSheet: View {
+    let orgUnits: [OrgUnit]
+    let plants: [FormOption]
+    let selectedUnitID: String
+    var title: String = "切换厂区"
+    var plantSectionTitle: String = "单厂明细"
+    let onSelect: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var query = ""
+
+    private var aggregateUnits: [OrgUnit] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let list = orgUnits.filter { $0.isAggregate }
+        return q.isEmpty ? list : list.filter {
+            $0.name.localizedCaseInsensitiveContains(q)
+                || $0.levelBadge.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    private var singlePlants: [(id: String, name: String)] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw: [(id: String, name: String)] = {
+            let fromOrg = orgUnits.filter { !$0.isAggregate }.map { ($0.id, $0.name) }
+            let source = fromOrg.isEmpty ? plants.map { ($0.id, $0.name) } : fromOrg
+            var seen = Set<String>()
+            var deduped: [(id: String, name: String)] = []
+            for item in source where !item.id.isEmpty && seen.insert(item.id).inserted {
+                deduped.append(item)
+            }
+            return deduped
+        }()
+        return q.isEmpty ? raw : raw.filter { $0.name.localizedCaseInsensitiveContains(q) }
+    }
+
+    var body: some View {
+        let useSingleColumn = dynamicTypeSize.isAccessibilitySize || dynamicTypeSize >= .xxLarge
+        let columns = useSingleColumn
+            ? [GridItem(.flexible(), spacing: 8)]
+            : [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+        let content = StackNavigation(lightStatusBar: false) {
+            VStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    TextField(aggregateUnits.isEmpty ? "搜索厂区" : "搜索厂区或板块", text: $query)
+                        .font(.subheadline)
+                        .submitLabel(.search)
+                        .disableAutocorrection(true)
+                    if !query.isEmpty {
+                        Button { query = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 40, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索")
+                    }
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, query.isEmpty ? 12 : 4)
+                .frame(minHeight: 40)
+                .adaptiveSearchField()
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if !aggregateUnits.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("总览 / 板块")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(C.sub)
+                                        .padding(.horizontal, 2)
+                                    ForEach(aggregateUnits) { node in
+                                        let isSel = node.id == selectedUnitID
+                                        Button {
+                                            UIApplication.shared.endEditing()
+                                            Haptics.selection()
+                                            onSelect(node.id)
+                                            dismiss()
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                Image(systemName: "building.2.fill")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(isSel ? .white : C.barAccent)
+                                                    .accessibilityHidden(true)
+                                                Text(node.name)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(isSel ? .white : C.text)
+                                                    .lineLimit(1)
+                                                    .minimumScaleFactor(0.85)
+                                                Text(node.levelBadge)
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(isSel ? .white : C.barAccent)
+                                                    .lineLimit(1)
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(isSel ? Color.white.opacity(0.22) : C.barAccent.opacity(0.12), in: Capsule())
+                                                Spacer(minLength: 4)
+                                                if isSel {
+                                                    Image(systemName: "checkmark")
+                                                        .font(.caption.weight(.bold))
+                                                        .foregroundStyle(.white)
+                                                }
+                                            }
+                                            .padding(.leading, 12 + CGFloat(min(node.depth, 2)) * 10)
+                                            .padding(.trailing, 12)
+                                            .padding(.vertical, 10)
+                                            .frame(maxWidth: .infinity, minHeight: 44)
+                                            .background(
+                                                isSel ? C.bar : C.surface,
+                                                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                            )
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                                    .strokeBorder(isSel ? Color.clear : C.cardHairline, lineWidth: 0.6)
+                                            )
+                                            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                        }
+                                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.98))
+                                        .accessibilityAddTraits(isSel ? .isSelected : [])
+                                        .id(node.id)
+                                    }
+                                }
+                            }
+
+                            if !singlePlants.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("\(plantSectionTitle)（\(singlePlants.count) 座）")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(C.sub)
+                                        .padding(.horizontal, 2)
+                                    LazyVGrid(columns: columns, spacing: 8) {
+                                        ForEach(singlePlants, id: \.id) { plant in
+                                            let isSel = plant.id == selectedUnitID
+                                            Button {
+                                                UIApplication.shared.endEditing()
+                                                Haptics.selection()
+                                                onSelect(plant.id)
+                                                dismiss()
+                                            } label: {
+                                                HStack(spacing: 5) {
+                                                    Text(plant.name)
+                                                        .font(.footnote.weight(isSel ? .semibold : .medium))
+                                                        .foregroundStyle(isSel ? .white : C.text)
+                                                        .lineLimit(2)
+                                                        .multilineTextAlignment(.leading)
+                                                        .minimumScaleFactor(0.78)
+                                                    Spacer(minLength: 2)
+                                                    if isSel {
+                                                        Image(systemName: "checkmark")
+                                                            .font(.caption2.weight(.bold))
+                                                            .foregroundStyle(.white)
+                                                    }
+                                                }
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 8)
+                                                .frame(maxWidth: .infinity, minHeight: 44)
+                                                .background(
+                                                    isSel ? C.bar : C.surface,
+                                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                )
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                        .strokeBorder(isSel ? Color.clear : C.cardHairline, lineWidth: 0.6)
+                                                )
+                                                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            }
+                                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                                            .accessibilityAddTraits(isSel ? .isSelected : [])
+                                            .id(plant.id)
+                                        }
+                                    }
+                                }
+                            } else if aggregateUnits.isEmpty {
+                                EmptyHint(text: "未找到匹配「\(query)」的厂区", systemImage: "magnifyingglass")
+                                    .padding(.top, 24)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 20)
+                    }
+                    .softScrollEdges(.vertical)
+                    .dismissKeyboardOnDrag()
+                    .onAppear {
+                        if !selectedUnitID.isEmpty {
+                            DispatchQueue.main.async {
+                                proxy.scrollTo(selectedUnitID, anchor: .center)
+                            }
+                        }
+                    }
+                }
+            }
+            .background(C.bg.ignoresSafeArea())
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") {
+                        UIApplication.shared.endEditing()
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .tint(C.barAccent)
+        .keyboardDoneToolbar()
+
+        if #available(iOS 16.4, *) {
+            content
+                .presentationDetents([.fraction(0.62), .large])
+                .presentationDragIndicator(.visible)
+                .presentationBackground(C.bg)
+        } else if #available(iOS 16.0, *) {
+            content
+                .presentationDetents([.fraction(0.62), .large])
+                .presentationDragIndicator(.visible)
+        } else {
+            content
+                .background(
+                    LegacySheetDetentConfigurator(prefersMedium: true, prefersGrabberVisible: true, cornerRadius: 20)
+                        .frame(width: 0, height: 0)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                )
+        }
+    }
+}
+
+/// 通用紧凑搜索选择器（用于 6 项以上的工艺段、设备类型、监视范围、异常时间点等动态列表，告别超长 Menu）
+struct CompactOptionPickerSheet: View {
+    struct Option: Identifiable, Hashable {
+        let id: String
+        let title: String
+        var subtitle: String? = nil
+    }
+
+    let title: String
+    let searchPlaceholder: String
+    let options: [Option]
+    let selectedID: String
+    var twoColumns: Bool = true
+    let onSelect: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var query = ""
+
+    private var filtered: [Option] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return options }
+        return options.filter {
+            $0.title.localizedCaseInsensitiveContains(q)
+                || ($0.subtitle?.localizedCaseInsensitiveContains(q) ?? false)
+        }
+    }
+
+    var body: some View {
+        let useSingle = !twoColumns || dynamicTypeSize.isAccessibilitySize || dynamicTypeSize >= .xxLarge
+        let cols = useSingle
+            ? [GridItem(.flexible(), spacing: 8)]
+            : [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+        let content = StackNavigation(lightStatusBar: false) {
+            VStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    TextField(searchPlaceholder, text: $query)
+                        .font(.subheadline)
+                        .submitLabel(.search)
+                        .disableAutocorrection(true)
+                    if !query.isEmpty {
+                        Button { query = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 40, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索")
+                    }
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, query.isEmpty ? 12 : 4)
+                .frame(minHeight: 40)
+                .adaptiveSearchField()
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        if filtered.isEmpty {
+                            EmptyHint(text: "未找到匹配「\(query)」的选项", systemImage: "magnifyingglass")
+                                .padding(.top, 24)
+                        } else {
+                            LazyVGrid(columns: cols, spacing: 8) {
+                                ForEach(filtered) { opt in
+                                    let isSel = opt.id == selectedID
+                                    Button {
+                                        UIApplication.shared.endEditing()
+                                        Haptics.selection()
+                                        onSelect(opt.id)
+                                        dismiss()
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(opt.title)
+                                                    .font(.footnote.weight(isSel ? .semibold : .medium))
+                                                    .foregroundStyle(isSel ? .white : C.text)
+                                                    .lineLimit(2)
+                                                    .multilineTextAlignment(.leading)
+                                                    .minimumScaleFactor(0.8)
+                                                if let sub = opt.subtitle, !sub.isEmpty {
+                                                    Text(sub)
+                                                        .font(.caption2.monospacedDigit())
+                                                        .foregroundStyle(isSel ? .white.opacity(0.85) : C.sub)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                            Spacer(minLength: 2)
+                                            if isSel {
+                                                Image(systemName: "checkmark")
+                                                    .font(.caption2.weight(.bold))
+                                                    .foregroundStyle(.white)
+                                            }
+                                        }
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 9)
+                                        .frame(maxWidth: .infinity, minHeight: 44)
+                                        .background(
+                                            isSel ? C.bar : C.surface,
+                                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(isSel ? Color.clear : C.cardHairline, lineWidth: 0.6)
+                                        )
+                                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    }
+                                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                                    .accessibilityAddTraits(isSel ? .isSelected : [])
+                                    .id(opt.id)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 20)
+                        }
+                    }
+                    .softScrollEdges(.vertical)
+                    .dismissKeyboardOnDrag()
+                    .onAppear {
+                        if !selectedID.isEmpty {
+                            DispatchQueue.main.async {
+                                proxy.scrollTo(selectedID, anchor: .center)
+                            }
+                        }
+                    }
+                }
+            }
+            .background(C.bg.ignoresSafeArea())
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") {
+                        UIApplication.shared.endEditing()
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .tint(C.barAccent)
+        .keyboardDoneToolbar()
+
+        if #available(iOS 16.4, *) {
+            content
+                .presentationDetents([.fraction(0.62), .large])
+                .presentationDragIndicator(.visible)
+                .presentationBackground(C.bg)
+        } else if #available(iOS 16.0, *) {
+            content
+                .presentationDetents([.fraction(0.62), .large])
+                .presentationDragIndicator(.visible)
+        } else {
+            content
+                .background(
+                    LegacySheetDetentConfigurator(prefersMedium: true, prefersGrabberVisible: true, cornerRadius: 20)
+                        .frame(width: 0, height: 0)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                )
+        }
     }
 }
 

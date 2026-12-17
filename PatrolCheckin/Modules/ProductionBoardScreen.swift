@@ -200,6 +200,7 @@ struct ProductionBoardGroup: Identifiable, Codable, Sendable {
         let name: String
         let unit: String
         let isTotalizer: Bool
+        var isResettingCounter: Bool = false
     }
 
     struct PeriodFlowCalculation: Equatable, Sendable {
@@ -212,8 +213,8 @@ struct ProductionBoardGroup: Identifiable, Codable, Sendable {
         let isEstimatedFromInstantFlow: Bool
     }
 
-    /// 优先挑选厂区真实总累计水量表底测点，次选累计测点，最后回退到出水瞬时流量做梯形积分。
-    static func pickPeriodFlowPoint(from groups: [Self]) -> FlowPointCandidate? {
+    /// 优先挑选厂区真实总累计水量表底测点，次选累计测点，再选瞬时流量积分，最后才回退日/月清零计数器。
+    static func pickPeriodFlowPoint(from groups: [Self], preferInstantOverResetting: Bool = false) -> FlowPointCandidate? {
         let prioritizedGroups = groups.sorted { a, b in
             let aIsPointList = (a.title == "厂区水量测点" || a.title == "当前水量")
             let bIsPointList = (b.title == "厂区水量测点" || b.title == "当前水量")
@@ -234,16 +235,24 @@ struct ProductionBoardGroup: Identifiable, Codable, Sendable {
         }
 
         if let outTotal = rows.first(where: { $0.label.contains("出水") && $0.label.contains("累计") && !isResettingCounter($0.label) }) {
-            return FlowPointCandidate(pointID: outTotal.id, name: outTotal.label, unit: outTotal.unit.isEmpty ? "m³" : outTotal.unit, isTotalizer: true)
+            return FlowPointCandidate(pointID: outTotal.id, name: outTotal.label, unit: outTotal.unit.isEmpty ? "m³" : outTotal.unit, isTotalizer: true, isResettingCounter: false)
         }
         if let anyTotal = rows.first(where: { $0.label.contains("总累计") && !isResettingCounter($0.label) }) {
-            return FlowPointCandidate(pointID: anyTotal.id, name: anyTotal.label, unit: anyTotal.unit.isEmpty ? "m³" : anyTotal.unit, isTotalizer: true)
+            return FlowPointCandidate(pointID: anyTotal.id, name: anyTotal.label, unit: anyTotal.unit.isEmpty ? "m³" : anyTotal.unit, isTotalizer: true, isResettingCounter: false)
         }
         if let anyCum = rows.first(where: { $0.label.contains("累计") && !isResettingCounter($0.label) }) {
-            return FlowPointCandidate(pointID: anyCum.id, name: anyCum.label, unit: anyCum.unit.isEmpty ? "m³" : anyCum.unit, isTotalizer: true)
+            return FlowPointCandidate(pointID: anyCum.id, name: anyCum.label, unit: anyCum.unit.isEmpty ? "m³" : anyCum.unit, isTotalizer: true, isResettingCounter: false)
+        }
+        if preferInstantOverResetting {
+            if let outInstant = rows.first(where: { $0.label.contains("出水") && ($0.label.contains("瞬时") || $0.label.contains("流量")) }) {
+                return FlowPointCandidate(pointID: outInstant.id, name: outInstant.label, unit: outInstant.unit.isEmpty ? "m³/h" : outInstant.unit, isTotalizer: false)
+            }
+            if let anyInstant = rows.first(where: { $0.label.contains("瞬时") || $0.label.contains("流量") }) {
+                return FlowPointCandidate(pointID: anyInstant.id, name: anyInstant.label, unit: anyInstant.unit.isEmpty ? "m³/h" : anyInstant.unit, isTotalizer: false)
+            }
         }
         if let anyLabeledCum = rows.first(where: { $0.label.contains("累计") }) {
-            return FlowPointCandidate(pointID: anyLabeledCum.id, name: anyLabeledCum.label, unit: anyLabeledCum.unit.isEmpty ? "m³" : anyLabeledCum.unit, isTotalizer: true)
+            return FlowPointCandidate(pointID: anyLabeledCum.id, name: anyLabeledCum.label, unit: anyLabeledCum.unit.isEmpty ? "m³" : anyLabeledCum.unit, isTotalizer: true, isResettingCounter: isResettingCounter(anyLabeledCum.label))
         }
         if let outInstant = rows.first(where: { $0.label.contains("出水") && ($0.label.contains("瞬时") || $0.label.contains("流量")) }) {
             return FlowPointCandidate(pointID: outInstant.id, name: outInstant.label, unit: outInstant.unit.isEmpty ? "m³/h" : outInstant.unit, isTotalizer: false)
@@ -317,16 +326,19 @@ struct ProductionBoardGroup: Identifiable, Codable, Sendable {
             .filter { $0.value.isFinite && $0.value >= 0 }
             .sorted { $0.date < $1.date }
         guard let first = valid.first, let last = valid.last, valid.count >= 2 else { return nil }
-        let normalizedUnit = unit.lowercased().replacingOccurrences(of: " ", with: "")
+        let u = unit.lowercased()
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "m3", with: "m³")
+        let isLiter = u.hasPrefix("l/") || u.hasPrefix("升/")
         let perHourFactor: Double
-        if normalizedUnit.contains("l/s") {
-            perHourFactor = 3.6
-        } else if normalizedUnit.contains("/s") {
-            perHourFactor = 3600.0
-        } else if normalizedUnit.contains("/min") || normalizedUnit.contains("/m") && !normalizedUnit.contains("m³") && !normalizedUnit.contains("m3") {
-            perHourFactor = 60.0
+        if u.contains("/s") {
+            perHourFactor = isLiter ? 3.6 : 3600.0
+        } else if u.contains("/min") || u.hasSuffix("/m") {
+            perHourFactor = isLiter ? 0.06 : 60.0
+        } else if u.contains("/d") || u.contains("/日") {
+            perHourFactor = (isLiter ? 0.001 : 1.0) / 24.0
         } else {
-            perHourFactor = 1.0 // 默认 m³/h
+            perHourFactor = isLiter ? 0.001 : 1.0 // 默认 m³/h
         }
         var total = 0.0
         for i in 1..<valid.count {
@@ -350,6 +362,7 @@ struct ProductionBoardGroup: Identifiable, Codable, Sendable {
 struct ProductionBoardScreen: View {
     var embedded = false
     var isTabActive: Bool = true
+    var onRequestUnitPicker: (() -> Void)? = nil
 
     private struct BoardCacheEntry: Codable {
         let groups: [ProductionBoardGroup]
@@ -378,8 +391,10 @@ struct ProductionBoardScreen: View {
     }
 
     private struct PeriodFlowStats: Equatable {
+        let unitID: String
         let pointID: String
         let pointName: String
+        let pointUnit: String
         let fromDay: String
         let throughDay: String
         let dayCount: Int
@@ -391,6 +406,12 @@ struct ProductionBoardScreen: View {
         let endTime: Date
         let sampleCount: Int
         let isEstimatedFromInstantFlow: Bool
+        let truncatedTo14Days: Bool
+    }
+
+    private struct CachedPeriodFlow {
+        let stats: PeriodFlowStats
+        let savedAt: Date
     }
 
     @ObservedObject private var limitStore = SCADALimitStore.shared
@@ -399,6 +420,7 @@ struct ProductionBoardScreen: View {
     @State private var start = DateRangeBar.calendar.dateInterval(of: .month, for: Date())?.start ?? Date()
     @State private var end = Date()
     @State private var groups: [ProductionBoardGroup] = []
+    @State private var loadedUnit = ""
     @State private var loading = false
     @State private var message: String?
     @State private var snapshot = false
@@ -411,7 +433,7 @@ struct ProductionBoardScreen: View {
     @State private var periodFlowEmpty = false
     @State private var periodFlowLoadID = UUID()
     @State private var periodFlowRetryNonce = 0
-    @State private var periodFlowCache: [String: PeriodFlowStats] = [:]
+    @State private var periodFlowCache: [String: CachedPeriodFlow] = [:]
     @State private var showUnitPicker = false
 
     var body: some View {
@@ -472,6 +494,8 @@ struct ProductionBoardScreen: View {
                     }
                 }
                 .padding(.bottom, 4)
+                .background(C.bg)
+                .zIndex(5)
             }
             PullRefreshScrollView(
                 softEdges: .vertical,
@@ -520,7 +544,13 @@ struct ProductionBoardScreen: View {
                         .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                     }
 
-                    if kind == .flow && !app.isAggregateUnit && !app.unit.isEmpty {
+                    let hasPeriodFlowContent = fromDay > throughDay
+                        || (periodFlowStats?.unitID == app.unit)
+                        || loadingPeriodFlow
+                        || periodFlowError != nil
+                        || periodFlowEmpty
+                        || (loading && groups.isEmpty)
+                    if kind == .flow && !app.isAggregateUnit && !app.unit.isEmpty && hasPeriodFlowContent {
                         periodFlowCard
                     }
 
@@ -533,7 +563,12 @@ struct ProductionBoardScreen: View {
                             Text(message)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
-                            Button("重试") { Task { await load() } }
+                            Button("重试") {
+                                Task {
+                                    let ok = await load(forceRefresh: true)
+                                    if ok && self.message == nil { lastLoadedKey = currentTaskKey }
+                                }
+                            }
                                 .buttonStyle(.bordered)
                                 .tint(C.barAccent)
                         }
@@ -545,7 +580,12 @@ struct ProductionBoardScreen: View {
                             Text(kind == .flow ? "当前厂区暂无水量数据" : "当前厂区暂无\(kind.rawValue)数据")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
-                            Button("重试") { Task { await load() } }
+                            Button("重试") {
+                                Task {
+                                    let ok = await load(forceRefresh: true)
+                                    if ok && self.message == nil { lastLoadedKey = currentTaskKey }
+                                }
+                            }
                                 .buttonStyle(.bordered)
                                 .tint(C.barAccent)
                         }
@@ -606,6 +646,7 @@ struct ProductionBoardScreen: View {
                                     }
                                 }
                             }
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                             .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                         }
                     }
@@ -663,15 +704,25 @@ struct ProductionBoardScreen: View {
             if let memHit = DiskSWRCache.shared.peekMemory(BoardCacheEntry.self, namespace: ns, key: cacheKey, freshTTL: 60),
                !memHit.value.groups.isEmpty {
                 groups = memHit.value.groups
+                loadedUnit = app.unit
                 snapshot = memHit.value.snapshot
             } else if !app.isAggregateUnit,
                       let readings = HomePlantReadings.cachedMemoryReadings(unit: app.unit, maxAge: 300) {
                 let fallback = ProductionBoardGroup.snapshot(readings, kind: kind)
                 if !fallback.isEmpty {
                     groups = fallback
+                    loadedUnit = app.unit
                     snapshot = true
                 }
             }
+        }
+        .onChange(of: app.unit) { _ in
+            periodFlowLoadID = UUID()
+            periodFlowStats = nil
+            periodFlowError = nil
+            periodFlowEmpty = false
+            loadingPeriodFlow = false
+            loadedUnit = ""
         }
         .task(id: [app.unit, kind.rawValue, String(app.foregroundRefresh), String(!embedded || isTabActive)]) {
             if embedded && !isTabActive { return }
@@ -684,7 +735,7 @@ struct ProductionBoardScreen: View {
                 lastLoadedKey = key
             }
         }
-        .task(id: "\(app.unit)|\(kind == .flow)|\(fromDay)|\(throughDay)|\(primaryFlowCandidate?.pointID ?? "")|\(periodFlowRetryNonce)|\(String(!embedded || isTabActive))") {
+        .task(id: "\(app.unit)|\(loadedUnit)|\(loading)|\(kind == .flow)|\(fromDay)|\(throughDay)|\(primaryFlowCandidate?.pointID ?? "")|\(app.foregroundRefresh)|\(periodFlowRetryNonce)|\(String(!embedded || isTabActive))") {
             if embedded && !isTabActive { return }
             guard kind == .flow && !app.isAggregateUnit && !app.unit.isEmpty else { return }
             await loadPeriodFlow(forceRefresh: false)
@@ -692,7 +743,16 @@ struct ProductionBoardScreen: View {
     }
 
     private var primaryFlowCandidate: ProductionBoardGroup.FlowPointCandidate? {
-        ProductionBoardGroup.pickPeriodFlowPoint(from: groups)
+        guard loadedUnit == app.unit else { return nil }
+        return ProductionBoardGroup.pickPeriodFlowPoint(from: groups, preferInstantOverResetting: selectedDayCount > 1)
+    }
+
+    private var periodFlowBizIDs: [String] {
+        [app.unit, Net.shared.bizid]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .reduce(into: [String]()) { acc, id in
+                if !id.isEmpty && !acc.contains(id) { acc.append(id) }
+            }
     }
 
     private var selectedDayCount: Int {
@@ -717,16 +777,35 @@ struct ProductionBoardScreen: View {
     }
 
     private func formattedBoardRow(_ row: ProductionBoardGroup.Row) -> ProductionBoardGroup.Row {
-        guard kind == .overview || kind == .flow else { return row }
         let parts = PlantReadingValue.splitNumberAndUnit(row.value)
-        guard parts.unit.isEmpty, Double(parts.number) != nil else { return row }
+        guard Double(parts.number) != nil else { return row }
+        if row.label == "设计规模" {
+            let u = parts.unit.lowercased()
+            if u.isEmpty || u == "m³/d" || u == "m³/day" || u == "t/d" || u == "吨/日" || u == "m³/日" {
+                return ProductionBoardGroup.Row(id: row.id, label: row.label, value: "\(parts.number) m³/日", pointID: row.pointID)
+            }
+            return row
+        }
+        guard parts.unit.isEmpty else { return row }
         let inferredUnit: String
         switch row.label {
-        case "设计规模": inferredUnit = "m³/日"
         case "负荷率": inferredUnit = "%"
         case "昨日水量", "本月累计水量": inferredUnit = "m³"
-        case "实时流量", "瞬时流量": inferredUnit = "m³/h"
-        default: inferredUnit = ""
+        case "实时流量", "瞬时流量", "出水流量": inferredUnit = "m³/h"
+        case "出水 COD", "出水氨氮", "出水总氮", "出水总磷": inferredUnit = "mg/L"
+        case "出水 pH": inferredUnit = ""
+        default:
+            if kind == .flow {
+                if row.label.contains("累计") || row.label.contains("水量") {
+                    inferredUnit = "m³"
+                } else if row.label.contains("瞬时") || row.label.contains("流量") {
+                    inferredUnit = "m³/h"
+                } else {
+                    inferredUnit = ""
+                }
+            } else {
+                inferredUnit = ""
+            }
         }
         guard !inferredUnit.isEmpty else { return row }
         let nextVal = inferredUnit == "%" ? "\(parts.number)%" : "\(parts.number) \(inferredUnit)"
@@ -751,7 +830,7 @@ struct ProductionBoardScreen: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(14)
-                } else if loadingPeriodFlow && periodFlowStats == nil {
+                } else if (loadingPeriodFlow || (loading && groups.isEmpty)) && periodFlowStats?.unitID != app.unit {
                     HStack(spacing: 10) {
                         ProgressView()
                         VStack(alignment: .leading, spacing: 2) {
@@ -760,24 +839,30 @@ struct ProductionBoardScreen: View {
                                 .foregroundStyle(C.text)
                             Text(periodRangeLabel)
                                 .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(C.sub)
                         }
                         Spacer()
                     }
                     .padding(14)
-                } else if let stats = periodFlowStats {
+                } else if let stats = periodFlowStats, stats.unitID == app.unit {
+                    let statsRangeText = stats.fromDay == stats.throughDay ? stats.fromDay : "\(stats.fromDay) ~ \(stats.throughDay)"
+                    let titleText: String = {
+                        if stats.truncatedTo14Days { return "近14天估算水量" }
+                        if stats.isEstimatedFromInstantFlow { return "时段估算水量" }
+                        return stats.dayCount == 1 ? "当日累计水量" : "时段累计水量"
+                    }()
                     Button {
                         Haptics.selection()
                         let iv = historyInterval
                         if embedded {
                             app.pushRootView {
-                                PointHistoryScreen(pointId: stats.pointID, pointName: stats.pointName, unit: "m³", initialInterval: iv)
+                                PointHistoryScreen(pointId: stats.pointID, pointName: stats.pointName, unit: stats.pointUnit, initialInterval: iv)
                             }
                         } else {
                             selectedHistory = HistoryTarget(
                                 pointID: stats.pointID,
                                 label: stats.pointName,
-                                unit: "m³",
+                                unit: stats.pointUnit,
                                 interval: iv
                             )
                         }
@@ -787,21 +872,25 @@ struct ProductionBoardScreen: View {
                                 AdaptiveIconBadge(content: .symbol("drop.fill"), accent: C.barAccent, size: 30, cornerRatio: 0.30)
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
-                                        Text(stats.isEstimatedFromInstantFlow ? "时段估算水量" : "时段累计水量")
+                                        Text(titleText)
                                             .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(C.sub)
+                                            .lineLimit(1)
                                         if loadingPeriodFlow {
                                             ProgressView()
                                                 .scaleEffect(0.7)
                                         }
                                     }
-                                    Text(periodRangeLabel)
+                                    Text(statsRangeText)
                                         .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(C.sub)
+                                        .lineLimit(1)
                                 }
                                 Spacer(minLength: 4)
-                                Text("共 \(stats.dayCount) 天")
-                                    .font(.caption2.weight(.semibold))
+                                Text(stats.truncatedTo14Days ? "近 14 天" : "共 \(stats.dayCount) 天")
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(C.barAccent)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
@@ -816,18 +905,37 @@ struct ProductionBoardScreen: View {
                                     .font(.system(size: 27, weight: .bold, design: .rounded).monospacedDigit())
                                     .foregroundStyle(C.barAccent)
                                     .lineLimit(1)
-                                    .minimumScaleFactor(0.72)
+                                    .minimumScaleFactor(0.68)
                                 Text("m³")
                                     .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(C.sub)
+                                    .fixedSize(horizontal: true, vertical: false)
                                 Spacer(minLength: 8)
-                                VStack(alignment: .trailing, spacing: 1) {
-                                    Text("日均水量")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                    Text("\(formattedVolume(stats.dailyAverage)) m³/日")
-                                        .font(.footnote.weight(.semibold).monospacedDigit())
-                                        .foregroundStyle(C.text)
+                                if stats.dayCount > 1 {
+                                    VStack(alignment: .trailing, spacing: 1) {
+                                        Text("日均水量")
+                                            .font(.caption2)
+                                            .foregroundStyle(C.sub)
+                                        Text("\(formattedVolume(stats.dailyAverage)) m³/日")
+                                            .font(.footnote.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(C.text)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.8)
+                                    }
+                                    .layoutPriority(1)
+                                } else {
+                                    let elapsedHours = max(1.0, stats.endTime.timeIntervalSince(stats.startTime) / 3600.0)
+                                    VStack(alignment: .trailing, spacing: 1) {
+                                        Text("小时均值")
+                                            .font(.caption2)
+                                            .foregroundStyle(C.sub)
+                                        Text("\(formattedVolume(stats.totalVolume / elapsedHours)) m³/h")
+                                            .font(.footnote.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(C.text)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.8)
+                                    }
+                                    .layoutPriority(1)
                                 }
                             }
 
@@ -836,24 +944,26 @@ struct ProductionBoardScreen: View {
                             HStack(spacing: 6) {
                                 Text(stats.pointName)
                                     .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(C.sub)
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
                                 if let sVal = stats.startReading, let eVal = stats.endReading {
-                                    Text("表底 \(formattedVolume(sVal)) → \(formattedVolume(eVal))")
+                                    Text("表底 \(formattedVolume(sVal)) → \(formattedVolume(eVal)) \(stats.pointUnit)")
                                         .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(C.sub)
                                         .lineLimit(1)
                                         .minimumScaleFactor(0.75)
+                                        .layoutPriority(1)
                                 } else {
-                                    Text("有效采样 \(stats.sampleCount) 条")
+                                    Text(stats.truncatedTo14Days ? "瞬时积分最长14天 · \(stats.sampleCount) 条" : "有效采样 \(stats.sampleCount) 条")
                                         .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(C.sub)
+                                        .lineLimit(1)
                                 }
                             }
                             Text("实际数据起止：\(Self.shortDateTimeFormat.string(from: stats.startTime)) ~ \(Self.shortDateTimeFormat.string(from: stats.endTime))")
                                 .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(C.sub)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.8)
                         }
@@ -865,7 +975,7 @@ struct ProductionBoardScreen: View {
                     HStack(spacing: 8) {
                         Text(err)
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(C.sub)
                             .lineLimit(2)
                         Spacer(minLength: 6)
                         Button("重试") {
@@ -873,13 +983,16 @@ struct ProductionBoardScreen: View {
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(C.barAccent)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                     }
-                    .padding(14)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
                 } else if periodFlowEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("所选时段（\(periodRangeLabel)）暂无历史水量记录")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(C.sub)
                         if let cand = primaryFlowCandidate {
                             Button("查看「\(cand.name)」历史曲线") {
                                 let iv = historyInterval
@@ -893,6 +1006,8 @@ struct ProductionBoardScreen: View {
                             }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(C.barAccent)
+                            .frame(minHeight: 36)
+                            .contentShape(Rectangle())
                         }
                     }
                     .padding(14)
@@ -914,7 +1029,10 @@ struct ProductionBoardScreen: View {
             loadingPeriodFlow = false
             return
         }
-        guard let candidate = primaryFlowCandidate else {
+        if periodFlowStats?.unitID != unit {
+            periodFlowStats = nil
+        }
+        guard loadedUnit == unit, let candidate = primaryFlowCandidate else {
             if !loading {
                 periodFlowStats = nil
                 periodFlowEmpty = !groups.isEmpty
@@ -923,9 +1041,13 @@ struct ProductionBoardScreen: View {
             }
             return
         }
+        let todayStr = Self.dateFormat.string(from: Date())
+        let ttl: TimeInterval = through >= todayStr ? 60 : 600
         let cacheKey = "\(unit)|\(candidate.pointID)|\(from)|\(through)"
-        if !forceRefresh, let cached = periodFlowCache[cacheKey] {
-            periodFlowStats = cached
+        if !forceRefresh,
+           let cached = periodFlowCache[cacheKey],
+           Date().timeIntervalSince(cached.savedAt) < ttl {
+            periodFlowStats = cached.stats
             periodFlowError = nil
             periodFlowEmpty = false
             loadingPeriodFlow = false
@@ -937,7 +1059,7 @@ struct ProductionBoardScreen: View {
         loadingPeriodFlow = true
         periodFlowError = nil
         periodFlowEmpty = false
-        if periodFlowStats?.pointID != candidate.pointID {
+        if periodFlowStats?.pointID != candidate.pointID || periodFlowStats?.unitID != unit {
             periodFlowStats = nil
         }
         defer {
@@ -946,34 +1068,34 @@ struct ProductionBoardScreen: View {
 
         let iv = historyInterval
         let dayCount = selectedDayCount
+        let bizIDs = periodFlowBizIDs
+        let truncated14 = !candidate.isTotalizer && dayCount > 14
         do {
             var samples: [(date: Date, value: Double)] = []
-            if candidate.isTotalizer && dayCount > 14 {
-                // 超长区间采用首尾 3 天边界并发快查，毫秒级出表底差值
+            if candidate.isTotalizer && !candidate.isResettingCounter && dayCount > 14 {
                 let span = min(3 * 86_400.0, iv.duration * 0.5)
                 let startWindow = DateInterval(start: iv.start, end: min(iv.end, iv.start.addingTimeInterval(span)))
                 let endWindow = DateInterval(start: max(iv.start, iv.end.addingTimeInterval(-span)), end: iv.end)
-                async let headRows = Self.fetchHistorySamples(bizID: unit, pointID: candidate.pointID, window: startWindow)
-                async let tailRows = Self.fetchHistorySamples(bizID: unit, pointID: candidate.pointID, window: endWindow)
+                async let headRows = Self.fetchHistorySamples(bizIDs: bizIDs, pointID: candidate.pointID, window: startWindow)
+                async let tailRows = Self.fetchHistorySamples(bizIDs: bizIDs, pointID: candidate.pointID, window: endWindow)
                 let (h, t) = try await (headRows, tailRows)
-                if !h.isEmpty && !t.isEmpty {
+                if h.contains(where: { $0.value > 0 }) && t.contains(where: { $0.value > 0 }) {
                     samples = h + t
                 } else {
-                    // 若起始日尚未投运，回退拉取整段边界样本
-                    samples = try await Self.fetchHistorySamples(bizID: unit, pointID: candidate.pointID, window: iv)
+                    samples = try await Self.fetchHistorySamples(bizIDs: bizIDs, pointID: candidate.pointID, window: iv)
                 }
             } else {
                 let queryWindow: DateInterval
-                if !candidate.isTotalizer && dayCount > 14 {
+                if truncated14 {
                     queryWindow = DateInterval(start: max(iv.start, iv.end.addingTimeInterval(-14 * 86_400)), end: iv.end)
                 } else {
                     queryWindow = iv
                 }
-                samples = try await Self.fetchHistorySamples(bizID: unit, pointID: candidate.pointID, window: queryWindow)
+                samples = try await Self.fetchHistorySamples(bizIDs: bizIDs, pointID: candidate.pointID, window: queryWindow)
             }
 
             try Task.checkCancellation()
-            guard periodFlowLoadID == reqID else { return }
+            guard periodFlowLoadID == reqID, app.unit == unit else { return }
 
             let calc: ProductionBoardGroup.PeriodFlowCalculation?
             if candidate.isTotalizer {
@@ -986,79 +1108,68 @@ struct ProductionBoardScreen: View {
                 periodFlowEmpty = true
                 return
             }
-            let effectiveSpanDays = max(1.0, max(Double(dayCount), calc.endTime.timeIntervalSince(calc.startTime) / 86_400.0))
+
+            let unitLower = candidate.unit.lowercased()
+            let volumeScale: Double = {
+                guard candidate.isTotalizer else { return 1.0 }
+                if candidate.unit.contains("万") { return 10_000.0 }
+                if unitLower == "l" || candidate.unit == "升" { return 0.001 }
+                return 1.0
+            }()
+            let scaledVolume = calc.volume * volumeScale
+
+            let effectiveDayCount = truncated14 ? 14 : dayCount
             let actualSpanDays = max(1.0, calc.endTime.timeIntervalSince(calc.startTime) / 86_400.0)
-            let denomDays = actualSpanDays < Double(dayCount) * 0.5 ? actualSpanDays : effectiveSpanDays
+            let denomDays: Double = {
+                if truncated14 {
+                    return min(14.0, max(1.0, actualSpanDays))
+                }
+                let effectiveSpan = max(1.0, max(Double(effectiveDayCount), actualSpanDays))
+                return actualSpanDays < Double(effectiveDayCount) * 0.5 ? actualSpanDays : effectiveSpan
+            }()
+
             let stats = PeriodFlowStats(
+                unitID: unit,
                 pointID: candidate.pointID,
                 pointName: candidate.name,
+                pointUnit: candidate.unit,
                 fromDay: from,
                 throughDay: through,
-                dayCount: dayCount,
-                totalVolume: calc.volume,
-                dailyAverage: calc.volume / max(1.0, denomDays),
+                dayCount: effectiveDayCount,
+                totalVolume: scaledVolume,
+                dailyAverage: scaledVolume / max(1.0, denomDays),
                 startReading: calc.startReading,
                 endReading: calc.endReading,
                 startTime: calc.startTime,
                 endTime: calc.endTime,
                 sampleCount: calc.sampleCount,
-                isEstimatedFromInstantFlow: calc.isEstimatedFromInstantFlow
+                isEstimatedFromInstantFlow: calc.isEstimatedFromInstantFlow,
+                truncatedTo14Days: truncated14
             )
-            periodFlowCache[cacheKey] = stats
+            if periodFlowCache.count >= 64 {
+                periodFlowCache.removeAll()
+            }
+            periodFlowCache[cacheKey] = CachedPeriodFlow(stats: stats, savedAt: Date())
             periodFlowStats = stats
             periodFlowEmpty = false
             periodFlowError = nil
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && periodFlowLoadID == reqID {
-                periodFlowStats = nil
-                periodFlowError = "时段水量查询失败：\(error.localizedDescription)"
+                if forceRefresh,
+                   let existing = periodFlowStats,
+                   existing.unitID == unit && existing.fromDay == from && existing.throughDay == through {
+                    app.show("时段水量刷新失败：\(error.localizedDescription)", style: .warning)
+                } else {
+                    periodFlowStats = nil
+                    periodFlowError = "时段水量查询失败：\(error.localizedDescription)"
+                }
             }
         }
     }
 
-    private static func fetchHistorySamples(bizID: String, pointID: String, window: DateInterval) async throws -> [(date: Date, value: Double)] {
-        let raw = try await Net.shared.query(
-            "SIPAIIS_DataCenter/work/mpoint/getHistory.do",
-            [
-                "bizId": bizID,
-                "ids": pointID,
-                "sort": "insdt",
-                "order": "desc",
-                "sdt": timestampFormat.string(from: window.start),
-                "edt": timestampFormat.string(from: window.end)
-            ]
-        )
-        try Task.checkCancellation()
-        let dict = Net.dict(raw)
-        let code = Net.str(dict, "code")
-        if !code.isEmpty && code != "1" && code != "0" && code != "200" {
-            throw APIError.message(Net.message(raw, fallback: "历史水量读取失败"))
-        }
-        let rows: [[String: Any]] = {
-            if let arr = Net.objectRows(dict["rows"] ?? dict["result"] ?? dict["data"]) { return arr }
-            if let arr = Net.objectRows(raw) { return arr }
-            let sub = Net.dict(dict["result"] ?? dict["data"])
-            return Net.objectRows(sub["rows"] ?? sub["list"] ?? sub["data"]) ?? []
-        }()
-        var out: [(date: Date, value: Double)] = []
-        out.reserveCapacity(rows.count)
-        for row in rows {
-            let dtStr = Net.str(row, "insdt").isEmpty ? (Net.str(row, "tm").isEmpty ? Net.str(row, "time") : Net.str(row, "tm")) : Net.str(row, "insdt")
-            guard let date = PointHistoryScreen.parseHistoryDateString(dtStr) else { continue }
-            let rawVal = row["mpvalue"] ?? row["value"] ?? row["val"] ?? row["parmvalue"] ?? row["v"]
-            let num: Double? = {
-                if let n = rawVal as? NSNumber { return n.doubleValue }
-                if let s = rawVal as? String {
-                    let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return Double(t) ?? SCADALimitStore.parseNumericValue(t)
-                }
-                return nil
-            }()
-            if let num, num.isFinite {
-                out.append((date: date, value: num))
-            }
-        }
-        return out
+    private static func fetchHistorySamples(bizIDs: [String], pointID: String, window: DateInterval) async throws -> [(date: Date, value: Double)] {
+        let series = try await PointHistoryScreen.fetchSeries(pointID: pointID, bizIDs: bizIDs, window: window)
+        return series.map { (date: $0.time, value: $0.value) }
     }
 
     private func applyFlowDatePreset(_ preset: FlowDatePreset) {
@@ -1104,10 +1215,14 @@ struct ProductionBoardScreen: View {
         }
         .frame(minHeight: 44)
 
-        if app.orgUnits.count > 6 {
+        if app.orgUnits.count > 6 || app.plants.count > 6 {
             Button {
                 Haptics.selection()
-                showUnitPicker = true
+                if let onRequestUnitPicker {
+                    onRequestUnitPicker()
+                } else {
+                    showUnitPicker = true
+                }
             } label: {
                 pillLabel
             }
@@ -1264,6 +1379,7 @@ struct ProductionBoardScreen: View {
             if let memHit = DiskSWRCache.shared.peekMemory(BoardCacheEntry.self, namespace: ns, key: cacheKey, freshTTL: 60),
                !memHit.value.groups.isEmpty {
                 groups = memHit.value.groups
+                loadedUnit = unit
                 snapshot = memHit.value.snapshot
                 hydratedFromCache = true
                 if memHit.isFresh {
@@ -1274,12 +1390,14 @@ struct ProductionBoardScreen: View {
             } else {
                 // 切换页签或厂区未命中内存热缓存时立即清旧列表并展示加载态，避免旧页签指标闪现
                 groups = []
+                loadedUnit = ""
                 snapshot = false
                 loading = true
                 if let hit = await DiskSWRCache.shared.load(BoardCacheEntry.self, namespace: ns, key: cacheKey, freshTTL: 60),
                    !hit.value.groups.isEmpty {
                     guard loadID == id else { return false }
                     groups = hit.value.groups
+                    loadedUnit = unit
                     snapshot = hit.value.snapshot
                     hydratedFromCache = true
                     if hit.isFresh {
@@ -1355,6 +1473,7 @@ struct ProductionBoardScreen: View {
                 let flowReadings = plantReadings?[.flow] ?? []
                 if !visualGroups.isEmpty {
                     groups = ProductionBoardGroup.enrichFlowGroups(visualGroups, with: flowReadings)
+                    loadedUnit = unit
                     snapshot = false
                     persistIfNonEmpty()
                     return true
@@ -1363,6 +1482,7 @@ struct ProductionBoardScreen: View {
                     let fallback = ProductionBoardGroup.snapshot(readings, kind: .flow)
                     if !fallback.isEmpty {
                         groups = fallback
+                        loadedUnit = unit
                         snapshot = true
                         persistIfNonEmpty()
                         return true
@@ -1372,6 +1492,7 @@ struct ProductionBoardScreen: View {
                     throw visualError
                 }
                 groups = []
+                loadedUnit = unit
                 snapshot = false
                 return true
             }
@@ -1439,30 +1560,19 @@ struct ProductionBoardScreen: View {
         try Task.checkCancellation()
         guard loadID == id else { return }
         groups = ProductionBoardGroup.snapshot(readings, kind: kind)
+        loadedUnit = unit
         snapshot = !groups.isEmpty
     }
 
-    private static let dateFormat: DateFormatter = {
-        let format = DateFormatter()
+    private static let dateFormat = LockedDateFormatter { format in
         format.locale = Locale(identifier: "en_US_POSIX")
         format.timeZone = TimeZone(identifier: "Asia/Shanghai")
         format.dateFormat = "yyyy-MM-dd"
-        return format
-    }()
+    }
 
-    private static let timestampFormat: DateFormatter = {
-        let format = DateFormatter()
-        format.locale = Locale(identifier: "en_US_POSIX")
-        format.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        format.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return format
-    }()
-
-    private static let shortDateTimeFormat: DateFormatter = {
-        let format = DateFormatter()
+    private static let shortDateTimeFormat = LockedDateFormatter { format in
         format.locale = Locale(identifier: "en_US_POSIX")
         format.timeZone = TimeZone(identifier: "Asia/Shanghai")
         format.dateFormat = "MM-dd HH:mm"
-        return format
-    }()
+    }
 }

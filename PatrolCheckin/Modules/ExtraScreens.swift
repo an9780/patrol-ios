@@ -87,9 +87,15 @@ struct ScheduleCreateScreen: View {
     @State private var busy = false
     @State private var message: String?
     @State private var reviewerLoadFailed = false
-    @State private var showReviewerSheet = false
+    @State private var activeSheet: ActiveSheet?
     @State private var reviewerQuery = ""
     @State private var confirmDiscard = false
+
+    private enum ActiveSheet: Identifiable {
+        case reviewer
+        case plant
+        var id: Self { self }
+    }
 
     private var reviewer: String { selectedReviewer ?? app.currentUserOption?.id ?? "" }
 
@@ -120,7 +126,7 @@ struct ScheduleCreateScreen: View {
             })
             Form {
                 Section("基本设置") {
-                    optionsRow("调度厂区", options: plants, selection: $plant)
+                    plantPickerRow
                     optionsRow("调度类型", options: types, selection: $type)
                     optionsRow("调度等级", options: Self.levelOptions, selection: $level)
                 }
@@ -166,7 +172,7 @@ struct ScheduleCreateScreen: View {
             .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
             .disabled(busy)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+            .adaptiveBottomSubmitBar {
                 let needsReload = plants.isEmpty || types.isEmpty || reviewers.isEmpty || reviewerLoadFailed
                 let canShowRetry = message != nil && needsReload && !loadingOptions
                 WorkOrderSubmitBar(
@@ -208,8 +214,21 @@ struct ScheduleCreateScreen: View {
             }
         }
         .onAppear { applyCachedOptionsIfAvailable() }
-        .sheet(isPresented: $showReviewerSheet) {
-            reviewerPickerSheet
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .reviewer:
+                reviewerPickerSheet
+            case .plant:
+                OrgUnitPickerSheet(
+                    orgUnits: [],
+                    plants: plants,
+                    selectedUnitID: plant,
+                    title: "选择调度厂区",
+                    plantSectionTitle: "调度厂区"
+                ) { nextID in
+                    plant = nextID
+                }
+            }
         }
         .task(id: app.unit) {
             if loadedUnit == app.unit && !plants.isEmpty && !types.isEmpty { return }
@@ -238,12 +257,65 @@ struct ScheduleCreateScreen: View {
         }
     }
 
+    @ViewBuilder
+    private var plantPickerRow: some View {
+        if plants.count > 6 {
+            let selectedName = plants.first { $0.id == plant }?.name
+            Button {
+                UIApplication.shared.endEditing()
+                Haptics.selection()
+                activeSheet = .plant
+            } label: {
+                Group {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("调度厂区").foregroundStyle(C.text)
+                            HStack(spacing: 4) {
+                                Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
+                                    .foregroundStyle(selectedName == nil ? C.sub : C.barAccent)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            Text("调度厂区")
+                                .foregroundStyle(C.text)
+                                .fixedSize(horizontal: true, vertical: false)
+                            Spacer(minLength: 8)
+                            Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
+                                .foregroundStyle(selectedName == nil ? C.sub : C.barAccent)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(plants.isEmpty)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("调度厂区")
+            .accessibilityValue(selectedName ?? "未选择")
+        } else {
+            optionsRow("调度厂区", options: plants, selection: $plant)
+        }
+    }
+
     private var reviewerPickerRow: some View {
         let selectedName = reviewerOptions.first { $0.id == reviewer }?.name
         return Button {
+            UIApplication.shared.endEditing()
             Haptics.selection()
             reviewerQuery = ""
-            showReviewerSheet = true
+            activeSheet = .reviewer
         } label: {
             HStack(spacing: 8) {
                 Text("审核人")
@@ -303,7 +375,7 @@ struct ScheduleCreateScreen: View {
                     Button {
                         Haptics.selection()
                         selectedReviewer = option.id
-                        showReviewerSheet = false
+                        activeSheet = nil
                     } label: {
                         HStack {
                             Text(option.name).foregroundStyle(C.text)
@@ -328,7 +400,7 @@ struct ScheduleCreateScreen: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { showReviewerSheet = false }
+                    Button("取消") { activeSheet = nil }
                 }
             }
         }

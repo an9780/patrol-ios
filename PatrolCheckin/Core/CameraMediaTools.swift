@@ -82,8 +82,8 @@ private final class CameraAudioSessionWorker: @unchecked Sendable {
             let session = AVAudioSession.sharedInstance()
             do {
                 try session.setActive(false, options: .notifyOthersOnDeactivation)
-            } catch let nsErr as NSError where nsErr.code == AVAudioSession.ErrorCode.isBusy.rawValue && attempt < 3 {
-                queue.asyncAfter(deadline: .now() + .milliseconds(180)) { [weak self] in
+            } catch let nsErr as NSError where nsErr.code == AVAudioSession.ErrorCode.isBusy.rawValue && attempt < 6 {
+                queue.asyncAfter(deadline: .now() + .milliseconds(200)) { [weak self] in
                     guard self != nil else { return }
                     deactivateWithRetry(attempt: attempt + 1)
                 }

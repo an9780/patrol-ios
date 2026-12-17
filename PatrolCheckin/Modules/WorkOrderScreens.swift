@@ -154,7 +154,7 @@ struct FaultDetailScreen: View {
             .compactFormTopPadding(8)
             .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+            .adaptiveBottomSubmitBar {
                 WorkOrderSubmitBar(
                     title: "生成缺陷",
                     busy: busy,
@@ -163,6 +163,7 @@ struct FaultDetailScreen: View {
                     notice: message,
                     noticeIsError: true
                 ) {
+                    UIApplication.shared.endEditing()
                     Task { await createDefect() }
                 }
             }
@@ -710,7 +711,7 @@ struct FaultAuditScreen: View {
             .background(C.bg)
             .compactFormTopPadding(8)
             .softScrollEdges(.bottom)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+            .adaptiveBottomSubmitBar {
                 if showsForm && mayEdit { workflowSubmitBar }
             }
         }
@@ -790,11 +791,24 @@ struct FaultAuditScreen: View {
             }
         }
         .background {
-            Color.clear.fullScreenCover(item: $reviewPresentation) { presentation in
+            Color.clear.fullScreenCover(item: $reviewPresentation, onDismiss: {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                    presentPendingReviewIfReady()
+                }
+            }) { presentation in
                 let detailRecord = Net.dict(detail["maintenanceDetail"])
                 let entityRecord = Net.dict(order.raw["businessEntity"])
+                let sectionDict = Net.dict(detailRecord["processSection"]).isEmpty
+                    ? Net.dict(entityRecord["processSection"])
+                    : Net.dict(detailRecord["processSection"])
+                var seenWorkOrderCtx = Set<String>()
                 let workOrderCtx = [
                     order.title,
+                    Net.str(detailRecord, "equipmentNames"),
+                    Net.str(detailRecord, "equipmentName"),
+                    Net.str(entityRecord, "equipmentNames"),
+                    Net.str(sectionDict, "sname"),
+                    Net.str(sectionDict, "name"),
                     Net.str(detailRecord, "problemcontent"),
                     Net.str(detailRecord, "contents"),
                     Net.str(detailRecord, "content"),
@@ -802,7 +816,7 @@ struct FaultAuditScreen: View {
                     Net.str(entityRecord, "contents"),
                     title
                 ].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                 .filter { !$0.isEmpty }
+                 .filter { !$0.isEmpty && seenWorkOrderCtx.insert($0).inserted }
                  .joined(separator: " ")
                 WeChatPhotoReviewSheet(
                     mode: presentation.mode,
@@ -882,6 +896,7 @@ struct FaultAuditScreen: View {
             notice: actionError,
             noticeIsError: true
         ) {
+            UIApplication.shared.endEditing()
             Task {
                 if canClaim { await act(receiver: nil) }
                 else { await submitWorkflow() }
@@ -2517,8 +2532,9 @@ struct MaintainDetailScreen: View {
             }
             .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+            .adaptiveBottomSubmitBar {
                 workOrderSubmit("新增保养明细", busy: false) {
+                    UIApplication.shared.endEditing()
                     activeRoute = .fill
                 }
             }
@@ -2923,7 +2939,7 @@ private struct MaintainResultScreen: View {
             .softScrollEdges(.bottom)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+            .adaptiveBottomSubmitBar {
                 let emptyResult = result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 WorkOrderSubmitBar(
                     title: "提交保养结果",
@@ -2932,6 +2948,7 @@ private struct MaintainResultScreen: View {
                     notice: error,
                     noticeIsError: true
                 ) {
+                    UIApplication.shared.endEditing()
                     Task { await submit() }
                 }
             }
@@ -3088,7 +3105,7 @@ struct MaintainFillScreen: View {
             .softScrollEdges(.bottom)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+            .adaptiveBottomSubmitBar {
                 WorkOrderSubmitBar(
                     title: "提交保养明细",
                     busy: busy,
@@ -3096,6 +3113,7 @@ struct MaintainFillScreen: View {
                     notice: error,
                     noticeIsError: true
                 ) {
+                    UIApplication.shared.endEditing()
                     Task { await submit() }
                 }
             }
@@ -3174,10 +3192,11 @@ private struct LabeledContentRow<Content: View>: View {
         } else {
             HStack(spacing: 8) {
                 Text(title)
-                    .layoutPriority(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .lineLimit(2)
-                Spacer(minLength: 8)
-                content().multilineTextAlignment(.trailing)
+                content()
+                    .multilineTextAlignment(.trailing)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
             }
         }
     }

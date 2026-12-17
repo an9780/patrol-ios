@@ -140,34 +140,7 @@ struct ScheduleAuditScreen: View {
         VStack(spacing: 0) {
             BlueHeader(
                 title: "调度审核",
-                trailing: (!previewOnly && !businessId.isEmpty) ? AnyView(
-                    Button {
-                        Haptics.selection()
-                        activeAlert = .confirmDelete
-                    } label: {
-                        HeaderGlassPill {
-                            HStack(spacing: 4) {
-                                if deleting {
-                                    ProgressView().tint(.white).scaleEffect(0.75)
-                                } else {
-                                    Image(systemName: "trash")
-                                        .font(.caption.weight(.semibold))
-                                }
-                                Text(deleting ? "删除中" : "删除")
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                        }
-                        .frame(minHeight: 44)
-                    }
-                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
-                    .disabled(busy || deleting)
-                    .accessibilityLabel("删除调度单")
-                ) : nil,
+                trailing: headerTrailingView,
                 back: {
                     guard !busy && !deleting else { return }
                     if !previewOnly && hasDraftInput {
@@ -204,11 +177,13 @@ struct ScheduleAuditScreen: View {
             .background(C.bg)
             .compactFormTopPadding(8)
             .softScrollEdges(.bottom)
-            .refreshable {
+            .formRefreshable {
                 if !previewOnly && !busy && !deleting { await load(forceRefresh: true) }
             }
-            if !loading && loadError == nil {
-                submitBar
+            .adaptiveBottomSubmitBar {
+                if !loading && loadError == nil {
+                    submitBar
+                }
             }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
@@ -273,14 +248,16 @@ struct ScheduleAuditScreen: View {
                 .fullScreenCover(item: $reviewPresentation, onDismiss: {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { presentPendingReviewIfReady() }
                 }) { presentation in
+                    var seenCtx = Set<String>()
                     let orderCtx = [
                         Net.str(order, "contents"),
                         Net.str(previewOrder, "contents"),
                         previewContents,
                         Net.str(order, "typeName"),
+                        Net.str(previewOrder, "typeName"),
                         Net.str(task, "name")
                     ].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                     .filter { !$0.isEmpty }
+                     .filter { !$0.isEmpty && seenCtx.insert($0).inserted }
                      .joined(separator: " ")
                     WeChatPhotoReviewSheet(
                         mode: presentation.mode,
@@ -348,6 +325,73 @@ struct ScheduleAuditScreen: View {
         }
     }
 
+    private var orderCompanyUnitID: String {
+        let loadedUnit = PlantReadingValue.clean(Net.str(Net.dict(order["targetCompany"]), "id"))
+        if !loadedUnit.isEmpty { return loadedUnit }
+        let previewUnit = PlantReadingValue.clean(Net.str(Net.dict(previewOrder["targetCompany"]), "id"))
+        if !previewUnit.isEmpty { return previewUnit }
+        return app.unit
+    }
+
+    private var headerTrailingView: AnyView? {
+        let canDelete = !previewOnly && !businessId.isEmpty
+        let needsLegacyRefresh: Bool = {
+            if #available(iOS 16.0, *) { return false }
+            return !previewOnly
+        }()
+        guard canDelete || needsLegacyRefresh else { return nil }
+        return AnyView(
+            HStack(spacing: 6) {
+                if needsLegacyRefresh {
+                    Button {
+                        Haptics.selection()
+                        Task { if !busy && !deleting { await load(forceRefresh: true) } }
+                    } label: {
+                        HeaderGlassPill(subtlePillOnLegacy: true) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                        }
+                        .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+                    .disabled(busy || deleting || loading)
+                    .accessibilityLabel("刷新审核信息")
+                }
+                if canDelete {
+                    Button {
+                        Haptics.selection()
+                        activeAlert = .confirmDelete
+                    } label: {
+                        HeaderGlassPill {
+                            HStack(spacing: 4) {
+                                if deleting {
+                                    ProgressView().tint(.white).scaleEffect(0.75)
+                                } else {
+                                    Image(systemName: "trash")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                Text(deleting ? "删除中" : "删除")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                        }
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+                    .disabled(busy || deleting)
+                    .accessibilityLabel("删除调度单")
+                }
+            }
+        )
+    }
+
     private func deleteOrder() async {
         guard !deleting, !busy, !businessId.isEmpty else { return }
         let startedAt = Date()
@@ -355,11 +399,11 @@ struct ScheduleAuditScreen: View {
         defer { deleting = false }
         do {
             try await DispatchStore.deleteOrder(id: businessId)
-            DispatchStore.invalidateAllCaches(businessId: businessId, unitIDs: [app.unit])
+            let affectedUnits = Array(Set([app.unit, orderCompanyUnitID].filter { !$0.isEmpty }))
             Haptics.success()
             Self.auditDetailCache.removeValue(forKey: Self.detailCacheKey(taskId: taskId))
             DiskSWRCache.shared.remove(namespace: DiskSWRCache.currentNamespace(), key: "schedule_audit|\(taskId)")
-            DispatchStore.invalidateAllCaches(businessId: businessId, unitIDs: [app.unit])
+            DispatchStore.invalidateAllCaches(businessId: businessId, unitIDs: affectedUnits)
             app.dispatchRevision += 1
             app.show("调度单已同步删除", style: .success)
             if let onDeleted {
@@ -653,17 +697,17 @@ struct ScheduleAuditScreen: View {
                                             .frame(width: 20, height: 20)
                                             .background(Color.black.opacity(0.76), in: Circle())
                                             .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.8))
-                                            .frame(width: 28, height: 28, alignment: .center)
+                                            .frame(width: 36, height: 36, alignment: .center)
                                             .contentShape(Circle())
                                     }
                                     .buttonStyle(.borderless)
-                                    .offset(x: 8, y: -8)
+                                    .offset(x: 10, y: -10)
                                     .accessibilityLabel("删除第 \(index + 1) 张附件")
                                 }
                             }
-                            .padding(.top, 8)
+                            .padding(.top, 10)
                             .padding(.bottom, 2)
-                            .padding(.trailing, 8)
+                            .padding(.trailing, 10)
                         }
                     }
                 }
@@ -705,6 +749,7 @@ struct ScheduleAuditScreen: View {
                 : (users.first { $0.id == id }?.name ?? userDirectory.namesByID[id] ?? id)
         }
         return Button {
+            UIApplication.shared.endEditing()
             userQuery = ""
             selecting = selection
         } label: {
@@ -787,8 +832,9 @@ struct ScheduleAuditScreen: View {
             .background(C.bg)
             .softScrollEdges(.vertical)
             .dismissKeyboardOnDrag()
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+            .adaptiveBottomSubmitBar {
                 workOrderSubmit("完成（\(selected.wrappedValue.count)）", busy: false) {
+                    UIApplication.shared.endEditing()
                     selecting = nil
                 }
             }
@@ -891,6 +937,12 @@ struct ScheduleAuditScreen: View {
                     )
                     loading = false
                     loadError = nil
+                    hydrateIssuerInBackgroundIfNeeded(
+                        entity: decoded.order,
+                        metadata: decoded.task,
+                        capturedWorkTasks: decoded.workTasks,
+                        cacheKey: cacheKey
+                    )
                     if hit.isFresh { return }
                 }
             }
@@ -939,26 +991,12 @@ struct ScheduleAuditScreen: View {
             loading = false
 
             // Only fetch showView.do asynchronously in background if issuer person/time is still unresolved
-            let mergedData = previewOrder.merging(entity) { p, l in
-                if l is NSNull || (l as? String)?.isEmpty == true { return p }
-                return l
-            }
-            let currentIssuer = WorkOrderIssuerInfo.resolve(dicts: [mergedData, metadata], userDirectory: userDirectory.namesByID)
-            if currentIssuer.person.isEmpty || currentIssuer.time.isEmpty {
-                let capturedWorkTasks = workTasks
-                Task {
-                    if let viewRaw = await loadViewRecordsQuietly(), !Task.isCancelled {
-                        let viewResult = Net.dict(Net.dict(viewRaw)["result"])
-                        let decodedFlow = WorkOrderFlowEntry.decode(viewResult)
-                        flow = decodedFlow
-                        Self.auditDetailCache[cacheKey] = CachedAuditEntry(
-                            task: metadata, order: entity, workTasks: capturedWorkTasks, flow: decodedFlow, savedAt: Date()
-                        )
-                        let viewRecords = Net.array(viewResult, key: "businessUnitRecords")
-                        userDirectory.learn(from: [Net.dict(viewResult["businessEntity"])] + viewRecords)
-                    }
-                }
-            }
+            hydrateIssuerInBackgroundIfNeeded(
+                entity: entity,
+                metadata: metadata,
+                capturedWorkTasks: workTasks,
+                cacheKey: cacheKey
+            )
         } catch {
             if !Task.isCancelled && !(error is CancellationError) {
                 if task.isEmpty {
@@ -990,22 +1028,49 @@ struct ScheduleAuditScreen: View {
         }
     }
 
+    private func hydrateIssuerInBackgroundIfNeeded(
+        entity: [String: Any],
+        metadata: [String: Any],
+        capturedWorkTasks: [[String: Any]],
+        cacheKey: String
+    ) {
+        let mergedData = previewOrder.merging(entity) { p, l in
+            if l is NSNull || (l as? String)?.isEmpty == true { return p }
+            return l
+        }
+        let currentIssuer = WorkOrderIssuerInfo.resolve(dicts: [mergedData, metadata], userDirectory: userDirectory.namesByID)
+        guard currentIssuer.person.isEmpty || currentIssuer.time.isEmpty else { return }
+        Task {
+            if let viewRaw = await loadViewRecordsQuietly(), !Task.isCancelled {
+                let viewResult = Net.dict(Net.dict(viewRaw)["result"])
+                let decodedFlow = WorkOrderFlowEntry.decode(viewResult)
+                flow = decodedFlow
+                Self.auditDetailCache[cacheKey] = CachedAuditEntry(
+                    task: metadata, order: entity, workTasks: capturedWorkTasks, flow: decodedFlow, savedAt: Date()
+                )
+                let viewRecords = Net.array(viewResult, key: "businessUnitRecords")
+                userDirectory.learn(from: [Net.dict(viewResult["businessEntity"])] + viewRecords)
+            }
+        }
+    }
+
     private func loadTypeNames() async {
-        if let cachedTypes = ScheduleOptionsCache.shared.entry(for: app.unit)?.types, !cachedTypes.isEmpty {
+        let unitForDict = orderCompanyUnitID
+        if let cachedTypes = ScheduleOptionsCache.shared.entry(for: unitForDict)?.types, !cachedTypes.isEmpty {
             for opt in cachedTypes where !opt.id.isEmpty && !opt.name.isEmpty {
                 typeNames[opt.id] = opt.name
             }
             return
         }
         let ns = DiskSWRCache.currentNamespace()
-        let dictKey = "dict|Business_ProcessAdjustment|\(app.unit)"
+        let dictKey = "dict|Business_ProcessAdjustment|\(unitForDict)"
         if let hit = await DiskSWRCache.shared.load([String: String].self, namespace: ns, key: dictKey, freshTTL: 12 * 3600) {
             typeNames = hit.value
             if hit.isFresh { return }
         }
         do {
             let raw = try await Net.shared.query("SIPAIIS_Base/base/dict/data.do",
-                ["dictType": "Business_ProcessAdjustment", "unitId": app.unit], background: true)
+                ["dictType": "Business_ProcessAdjustment", "unitId": unitForDict], background: true)
             var map: [String: String] = [:]
             for row in Net.array(raw, key: "result") {
                 let value = Net.str(row, "value")
@@ -1133,7 +1198,8 @@ struct ScheduleAuditScreen: View {
             Haptics.success()
             Self.auditDetailCache.removeValue(forKey: Self.detailCacheKey(taskId: taskId))
             DiskSWRCache.shared.remove(namespace: DiskSWRCache.currentNamespace(), key: "schedule_audit|\(taskId)")
-            DispatchStore.invalidateAllCaches(businessId: businessId, unitIDs: [app.unit])
+            let affectedUnits = Array(Set([app.unit, orderCompanyUnitID].filter { !$0.isEmpty }))
+            DispatchStore.invalidateAllCaches(businessId: businessId, unitIDs: affectedUnits)
             app.dispatchRevision += 1
             app.show("调度审核已提交")
             onSubmitted()

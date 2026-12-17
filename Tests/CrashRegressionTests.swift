@@ -731,4 +731,97 @@ final class CrashRegressionTests: XCTestCase {
         XCTAssertEqual(summary.events[1].timestamp, tStop)
         XCTAssertGreaterThan(summary.totalOnSeconds, 3 * 3600, "累计运行应约 3 小时 25 分")
     }
+
+    func testAuditRegressionsPhotoChipsBoardUnitsDispatchAndEquipment() throws {
+        // 1. WeChatPhotoEditorView 词条匹配防误报与周期/枚举展开
+        XCTAssertFalse(
+            WeChatPhotoEditorView.suggestedQuickChips(for: "导出CSV报表并检查10Hz与SV01状态").contains("30分钟"),
+            "CSV / SV01 不得误触发 SV30 沉降比词条"
+        )
+        XCTAssertFalse(
+            WeChatPhotoEditorView.suggestedQuickChips(for: "请10分钟内上报鼓风机故障").contains("10分钟"),
+            "“10分钟内”限期短语不得劫持故障工单为沉降比分钟词条"
+        )
+        XCTAssertEqual(
+            WeChatPhotoEditorView.suggestedQuickChips(for: "SV30每2分钟拍一张，拍到10分钟"),
+            ["2分钟", "4分钟", "6分钟", "8分钟", "10分钟"]
+        )
+        XCTAssertEqual(
+            WeChatPhotoEditorView.suggestedQuickChips(for: "请拍SV30沉降比，5、10、30分钟各拍一张"),
+            ["5分钟", "10分钟", "30分钟"]
+        )
+
+        // 2. ProductionBoard 瞬时流量多单位积分系数（L/min, L/h, m³/m, m³/d）
+        let t0 = shanghaiDate(year: 2026, month: 12, day: 16, hour: 8, minute: 0)
+        let t1 = t0.addingTimeInterval(3600) // 1 小时
+        // 1000 L/min = 60 m³/h -> 1 小时 60 m³
+        let lpm = try XCTUnwrap(ProductionBoardGroup.computeIntegratedInstantFlow(samples: [(t0, 1000.0), (t1, 1000.0)], unit: "L/min"))
+        XCTAssertEqual(lpm.volume, 60.0, accuracy: 0.01)
+        // 2000 L/h = 2 m³/h -> 1 小时 2 m³
+        let lph = try XCTUnwrap(ProductionBoardGroup.computeIntegratedInstantFlow(samples: [(t0, 2000.0), (t1, 2000.0)], unit: "L/h"))
+        XCTAssertEqual(lph.volume, 2.0, accuracy: 0.01)
+        // 1 m³/m = 60 m³/h -> 1 小时 60 m³
+        let m3m = try XCTUnwrap(ProductionBoardGroup.computeIntegratedInstantFlow(samples: [(t0, 1.0), (t1, 1.0)], unit: "m³/m"))
+        XCTAssertEqual(m3m.volume, 60.0, accuracy: 0.01)
+        // 2400 m³/d = 100 m³/h -> 1 小时 100 m³
+        let m3d = try XCTUnwrap(ProductionBoardGroup.computeIntegratedInstantFlow(samples: [(t0, 2400.0), (t1, 2400.0)], unit: "m³/d"))
+        XCTAssertEqual(m3d.volume, 100.0, accuracy: 0.01)
+
+        // 3. DispatchStore 终态优先与审核通过含“驳回”字样防误判
+        let passAfterRejectStep = FlowStep(
+            id: "s1", taskName: "审核", record: "审核结果为：通过。审核意见：已按上次驳回意见整改完成",
+            userName: "审核员", time: "2026-12-17 10:00:00",
+            processid: "p1", taskid: "", taskdefinitionkey: "", type: ""
+        )
+        XCTAssertEqual(
+            DispatchStore.resolveStatus(
+                rawStatus: "1",
+                tasks: [["name": "残余旧待办"]],
+                steps: [passAfterRejectStep],
+                isEnded: true
+            ),
+            "已完成",
+            "isEnded=true 时必须优先判定已完成，且通过意见中提及“驳回”不得误判已驳回"
+        )
+        let realRejectStep = FlowStep(
+            id: "s2", taskName: "审核", record: "审核结果为：不通过。请补充现场照片",
+            userName: "审核员", time: "2026-12-17 10:05:00",
+            processid: "p1", taskid: "", taskdefinitionkey: "", type: ""
+        )
+        XCTAssertEqual(
+            DispatchStore.resolveStatus(rawStatus: "1", tasks: [], steps: [realRejectStep], isEnded: false),
+            "已驳回"
+        )
+        XCTAssertTrue(DispatchStore.detectEnded(in: [["procEndTime": "2026-12-17 10:00:00"]]))
+        XCTAssertTrue(DispatchStore.detectEnded(in: [["processStatus": "completed"]]))
+
+        // 4. PlantEquipmentHub 阀门独立聚合、带修饰前缀设备合并、模拟量不误判运行状态、0分钟格式化 & 编号精准匹配
+        let eqRaw: [[String: Any]] = [
+            ["id": "v1-open", "parmname": "排泥电动阀开到位", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "v1-close", "parmname": "排泥电动阀关到位", "parmvalue": "0", "signaltype": "DI"],
+            ["id": "b1-run", "parmname": "罗茨鼓风机1#运行", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "b1-hz", "parmname": "B402_IN_1_鼓风机1（运行频率）", "parmvalue": "42.5", "unit": "Hz", "signaltype": "AI"],
+            ["id": "b1-hr", "parmname": "鼓风机1#累计运行时间", "parmvalue": "1230", "unit": "h", "signaltype": "AI"]
+        ]
+        let parsedPts = eqRaw.compactMap { PlantEquipmentAggregator.parseRawSectionPoint($0, sectionCode: "sec-1", sectionName: "生化区") }
+        let hzPt = try XCTUnwrap(parsedPts.first(where: { $0.id == "b1-hz" }))
+        XCTAssertNotEqual(hzPt.role, .run, "运行频率属于模拟量，不得误归类为运行开关量")
+        let hrPt = try XCTUnwrap(parsedPts.first(where: { $0.id == "b1-hr" }))
+        XCTAssertNotEqual(hrPt.role, .run, "累计运行时间属于模拟量，不得误归类为运行开关量")
+
+        let secGroups = PlantEquipmentAggregator.aggregate(sectionPoints: [
+            (sectionCode: "sec-1", sectionName: "生化区", points: parsedPts)
+        ])
+        XCTAssertEqual(secGroups.count, 1)
+        let devices = secGroups[0].devices
+        XCTAssertTrue(devices.contains(where: { $0.name.contains("排泥电动阀") }), "纯阀门开/关到位设备应独立聚合展示")
+        let blowerMatches = devices.filter { $0.name.contains("鼓风机") }
+        XCTAssertEqual(blowerMatches.count, 1, "罗茨鼓风机1# 与 鼓风机1（运行频率）/累计运行时间 应合并到同一设备卡片")
+        XCTAssertEqual(PlantEquipmentAggregator.formatDuration(seconds: 0), "0分钟")
+
+        // EquipmentCardScreen 测点设备编号精准匹配：1# 不得误匹配 11#，10# 正常互换匹配
+        XCTAssertFalse(EquipmentCardScreen.matchesEquipmentName(pointName: "11#提升泵运行", equipmentName: "1#提升泵"))
+        XCTAssertTrue(EquipmentCardScreen.matchesEquipmentName(pointName: "提升泵10#运行", equipmentName: "10#提升泵"))
+        XCTAssertTrue(EquipmentCardScreen.matchesEquipmentName(pointName: "B402_IN_1_鼓风机2（频率反馈）", equipmentName: "罗茨鼓风机2#"))
+    }
 }

@@ -372,6 +372,7 @@ struct FaultScreen: View {
     @State private var lastObservedUnit = ""
     @State private var tabLoadTask: Task<Void, Never>?
     @State private var showDispatchComposeSheet = false
+    @State private var showUnitPicker = false
 
     private func openFaultReport() {
         Haptics.selection()
@@ -446,40 +447,57 @@ struct FaultScreen: View {
                 AdaptiveGlassContainer(spacing: 6) {
                     HStack(spacing: 0) {
                         if app.orgUnits.count > 1 {
-                            Menu {
-                                ForEach(app.orgUnits) { node in
-                                    Button {
-                                        if app.unit != node.id {
-                                            Haptics.selection()
-                                            app.unit = node.id
-                                        }
-                                    } label: {
-                                        let indent = String(repeating: "　", count: min(node.depth, 3))
-                                        let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                                        let label = "\(indent)\(prefix)\(node.name)"
-                                        if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                                        else { Text(label) }
-                                    }
+                            let unitPill = HeaderGlassPill(subtlePillOnLegacy: true) {
+                                HStack(spacing: 3) {
+                                    Text(app.unitName)
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .fixedSize()
+                                        .accessibilityHidden(true)
                                 }
-                            } label: {
-                                HeaderGlassPill(subtlePillOnLegacy: true) {
-                                    HStack(spacing: 3) {
-                                        Text(app.unitName)
-                                            .font(.caption.weight(.medium))
-                                            .lineLimit(1)
-                                        Image(systemName: "chevron.down")
-                                            .font(.system(size: 9, weight: .semibold))
-                                            .accessibilityHidden(true)
-                                    }
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 6)
-                                }
-                                .frame(maxWidth: 118, minHeight: 44, alignment: .leading)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
                             }
-                            .accessibilityLabel("切换厂区")
-                            .accessibilityValue(app.unitName)
-                            .padding(.leading, 10)
+                            .frame(maxWidth: 118, minHeight: 44, alignment: .leading)
+
+                            if app.orgUnits.count > 6 || app.plants.count > 6 {
+                                Button {
+                                    UIApplication.shared.endEditing()
+                                    Haptics.selection()
+                                    showUnitPicker = true
+                                } label: {
+                                    unitPill
+                                }
+                                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+                                .accessibilityLabel("切换厂区")
+                                .accessibilityValue(app.unitName)
+                                .padding(.leading, 10)
+                            } else {
+                                Menu {
+                                    ForEach(app.orgUnits) { node in
+                                        Button {
+                                            if app.unit != node.id {
+                                                Haptics.selection()
+                                                app.unit = node.id
+                                            }
+                                        } label: {
+                                            let indent = String(repeating: "　", count: min(node.depth, 3))
+                                            let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                            let label = "\(indent)\(prefix)\(node.name)"
+                                            if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                                            else { Text(label) }
+                                        }
+                                    }
+                                } label: {
+                                    unitPill
+                                }
+                                .accessibilityLabel("切换厂区")
+                                .accessibilityValue(app.unitName)
+                                .padding(.leading, 10)
+                            }
                         }
 
                         Spacer(minLength: 8)
@@ -500,7 +518,7 @@ struct FaultScreen: View {
                                 }
                                 .frame(minHeight: 44)
                             }
-                            .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
                             .accessibilityLabel("历史记录")
 
                             headerComposeAction
@@ -658,6 +676,19 @@ struct FaultScreen: View {
         .background(C.bg, ignoresSafeAreaEdges: .bottom)
         .hideSystemNavBar()
         .dismissKeyboardOnDrag()
+        .background {
+            Color.clear.sheet(isPresented: $showUnitPicker) {
+                OrgUnitPickerSheet(
+                    orgUnits: app.orgUnits,
+                    plants: app.plants,
+                    selectedUnitID: app.unit
+                ) { nextID in
+                    if app.unit != nextID {
+                        app.unit = nextID
+                    }
+                }
+            }
+        }
         .confirmationDialog("新增工单", isPresented: $showDispatchComposeSheet, titleVisibility: .visible) {
             Button("异常上报") {
                 Task { @MainActor in

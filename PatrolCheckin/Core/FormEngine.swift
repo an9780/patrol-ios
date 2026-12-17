@@ -375,7 +375,7 @@ struct FormView: View {
         .dismissKeyboardOnDrag()
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationPopGuard(disableEdgePop: store.submitting || importingPhotoCount > 0 || hasDraftInput)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .adaptiveBottomSubmitBar {
             WorkOrderSubmitBar(
                 title: importingPhotoCount > 0 ? "照片导入中…" : submitTitle,
                 busy: store.submitting,
@@ -446,10 +446,21 @@ struct FormView: View {
                 .fullScreenCover(item: $reviewPresentation, onDismiss: {
                     DispatchQueue.main.async { presentPendingReviewIfReady() }
                 }) { presentation in
-                    let formOrderCtx = store.values.values
-                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { !$0.isEmpty }
-                        .joined(separator: " ")
+                    var seenCtx = Set<String>()
+                    let formOrderCtx = fields.compactMap { field -> String? in
+                        let rawVal = store.value(field.key).trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !rawVal.isEmpty else { return nil }
+                        if field.kind == .picker {
+                            let pool = store.options[field.key] ?? field.options
+                            if let matched = pool.first(where: { $0.id == rawVal })?.name.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !matched.isEmpty {
+                                return matched
+                            }
+                        }
+                        return rawVal
+                    }
+                    .filter { !$0.isEmpty && seenCtx.insert($0).inserted }
+                    .joined(separator: " ")
                     WeChatPhotoReviewSheet(
                         mode: presentation.mode,
                         drafts: presentation.drafts,

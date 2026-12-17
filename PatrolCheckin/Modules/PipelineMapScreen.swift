@@ -358,6 +358,8 @@ struct PipelineMapScreen: View {
     @State private var plantDatum: PlantCoordinateDatum = .wgs84
     @State private var navTarget: MapNavigationTarget?
     @State private var showNavChooser = false
+    @State private var showUnitPicker = false
+    @State private var pendingUnitAfterPicker: String?
     @State private var legendHeight: CGFloat = 50
 
     private struct LegendHeightKey: PreferenceKey {
@@ -669,12 +671,38 @@ struct PipelineMapScreen: View {
             }
         }
         .background {
-            Color.clear.fullScreenCover(item: $activePhotoReview) { batch in
+            Color.clear.sheet(isPresented: $showUnitPicker, onDismiss: {
+                if let nextID = pendingUnitAfterPicker {
+                    pendingUnitAfterPicker = nil
+                    runOrConfirmDiscardPhotos {
+                        Haptics.selection()
+                        app.unit = nextID
+                    }
+                }
+            }) {
+                OrgUnitPickerSheet(
+                    orgUnits: app.orgUnits,
+                    plants: app.plants,
+                    selectedUnitID: activeUnit
+                ) { nextID in
+                    if app.unit != nextID {
+                        pendingUnitAfterPicker = nextID
+                    }
+                }
+            }
+        }
+        .background {
+            Color.clear.fullScreenCover(item: $activePhotoReview, onDismiss: {
+                DispatchQueue.main.async {
+                    presentPendingPhotoReviewIfReady()
+                }
+            }) { batch in
                 WeChatPhotoReviewSheet(
                     mode: .confirmBatch,
                     drafts: batch.drafts,
                     initialIndex: 0,
                     confirmTitle: "上传",
+                    orderContext: ["管网巡检", selectedFeature?.name ?? ""].filter { !$0.isEmpty }.joined(separator: " "),
                     onConfirm: { confirmed in
                         activePhotoReview = nil
                         guard !confirmed.isEmpty else { return }
@@ -799,43 +827,59 @@ struct PipelineMapScreen: View {
     private var headerTrailing: some View {
         HStack(spacing: 4) {
             if app.orgUnits.count > 1 {
-                Menu {
-                    ForEach(app.orgUnits) { node in
-                        Button {
-                            if app.unit != node.id {
-                                runOrConfirmDiscardPhotos {
-                                    Haptics.selection()
-                                    app.unit = node.id
-                                }
-                            }
-                        } label: {
-                            let indent = String(repeating: "　", count: min(node.depth, 3))
-                            let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                            let label = "\(indent)\(prefix)\(node.name)"
-                            if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                            else { Text(label) }
-                        }
+                let unitPill = HeaderGlassPill(subtlePillOnLegacy: true) {
+                    HStack(spacing: 2) {
+                        Text(activePlant)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                            .frame(maxWidth: 64, alignment: .trailing)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .fixedSize()
+                            .accessibilityHidden(true)
                     }
-                } label: {
-                    HeaderGlassPill(subtlePillOnLegacy: true) {
-                        HStack(spacing: 2) {
-                            Text(activePlant)
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                                .frame(maxWidth: 82, alignment: .trailing)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                                .accessibilityHidden(true)
-                        }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 9)
-                        .frame(minHeight: 34)
-                    }
-                    .frame(maxWidth: 108, minHeight: 44, alignment: .trailing)
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 9)
+                    .frame(minHeight: 34)
                 }
-                .accessibilityLabel("切换厂区")
-                .accessibilityValue(activePlant)
-                .disabled(isBusyWithSubmission)
+                .frame(minHeight: 44)
+
+                if app.orgUnits.count > 6 || app.plants.count > 6 {
+                    Button {
+                        Haptics.selection()
+                        showUnitPicker = true
+                    } label: {
+                        unitPill
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+                    .accessibilityLabel("切换厂区")
+                    .accessibilityValue(activePlant)
+                    .disabled(isBusyWithSubmission)
+                } else {
+                    Menu {
+                        ForEach(app.orgUnits) { node in
+                            Button {
+                                if app.unit != node.id {
+                                    runOrConfirmDiscardPhotos {
+                                        Haptics.selection()
+                                        app.unit = node.id
+                                    }
+                                }
+                            } label: {
+                                let indent = String(repeating: "　", count: min(node.depth, 3))
+                                let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                let label = "\(indent)\(prefix)\(node.name)"
+                                if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                                else { Text(label) }
+                            }
+                        }
+                    } label: {
+                        unitPill
+                    }
+                    .accessibilityLabel("切换厂区")
+                    .accessibilityValue(activePlant)
+                    .disabled(isBusyWithSubmission)
+                }
             }
             HeaderGlassCircleButton(systemName: "arrow.clockwise", accessibilityLabel: "刷新管网", fontSize: 14, hitWidth: 44) {
                 Task {

@@ -72,6 +72,7 @@ struct DateRangeBar: View {
                 .accessibilityHidden(true)
 
             Button {
+                UIApplication.shared.endEditing()
                 Haptics.selection()
                 editing = .start
             } label: {
@@ -94,6 +95,7 @@ struct DateRangeBar: View {
                 .accessibilityHidden(true)
 
             Button {
+                UIApplication.shared.endEditing()
                 Haptics.selection()
                 editing = .end
             } label: {
@@ -121,6 +123,7 @@ struct DateRangeBar: View {
     private func stackedButton(_ boundary: Boundary, value: Date) -> some View {
         let text = Self.display(value, includesTime: includesTime)
         return Button {
+            UIApplication.shared.endEditing()
             Haptics.selection()
             editing = boundary
         } label: {
@@ -200,6 +203,7 @@ struct BusinessDateButton: View {
     var body: some View {
         let value = date.map { DateRangeBar.display($0, includesTime: includesTime) } ?? "点击选择"
         Button {
+            UIApplication.shared.endEditing()
             Haptics.selection()
             showing = true
         } label: {
@@ -257,71 +261,129 @@ private struct TopRoundedCornersShape: Shape {
     }
 }
 
+private struct LegacyDrawerContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 1 { value = next }
+    }
+}
+
 private struct LegacyBottomDrawerContainer<Content: View>: View {
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     let content: () -> Content
     let onFinishDismiss: () -> Void
     @State private var appeared = false
     @State private var dragOffset: CGFloat = 0
     @State private var dismissing = false
+    @State private var dismissWorkItem: DispatchWorkItem?
+    @State private var measuredContentHeight: CGFloat = 0
 
     private func triggerDismiss() {
         guard !dismissing else { return }
         dismissing = true
+        dismissWorkItem?.cancel()
         withAnimation(.easeInOut(duration: 0.20)) {
             appeared = false
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.21) {
+        let work = DispatchWorkItem {
             onFinishDismiss()
         }
+        dismissWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.21, execute: work)
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            Color.black
-                .opacity(appeared ? 0.34 : 0.001)
-                .ignoresSafeArea()
-                .onTapGesture { triggerDismiss() }
+        GeometryReader { geo in
+            let maxDrawerH = max(240, geo.size.height * (verticalSizeClass == .compact ? 0.88 : 0.78))
+            let needsScroll = measuredContentHeight > maxDrawerH - 22
+            let offscreenY = max(380, geo.size.height)
+            let drawerMaxW: CGFloat = verticalSizeClass == .compact ? min(geo.size.width, 520) : .infinity
 
-            VStack(spacing: 0) {
-                Capsule()
-                    .fill(Color.secondary.opacity(0.38))
-                    .frame(width: 38, height: 5)
-                    .padding(.top, 8)
-                    .padding(.bottom, 2)
-                content()
-                    .environment(\.legacyBottomSheetDismiss, triggerDismiss)
-            }
-            .frame(maxWidth: .infinity)
-            .background(
-                C.bg
-                    .clipShape(TopRoundedCornersShape(radius: 20))
-                    .ignoresSafeArea(edges: .bottom)
-            )
-            .shadow(color: Color.black.opacity(0.18), radius: 16, y: -4)
-            .offset(y: appeared ? max(0, dragOffset) : 360)
-            .gesture(
-                DragGesture(minimumDistance: 8)
-                    .onChanged { value in
-                        if value.translation.height > 0 {
-                            dragOffset = value.translation.height
-                        }
+            ZStack(alignment: .bottom) {
+                Color.black
+                    .opacity(appeared ? 0.34 : 0.001)
+                    .ignoresSafeArea()
+                    .onTapGesture { triggerDismiss() }
+
+                VStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        Capsule()
+                            .fill(Color.secondary.opacity(0.38))
+                            .frame(width: 38, height: 5)
+                            .padding(.top, 8)
+                            .padding(.bottom, 4)
                     }
-                    .onEnded { value in
-                        if value.translation.height > 64 || value.predictedEndTranslation.height > 120 {
-                            triggerDismiss()
-                        } else {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                dragOffset = 0
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                    .gesture(dismissDragGesture)
+
+                    Group {
+                        if needsScroll {
+                            ScrollView(.vertical, showsIndicators: true) {
+                                measuredInner
                             }
+                            .frame(height: max(180, maxDrawerH - 22))
+                        } else {
+                            measuredInner
                         }
                     }
-            )
+                }
+                .frame(maxWidth: drawerMaxW)
+                .background(
+                    C.bg
+                        .clipShape(TopRoundedCornersShape(radius: 20))
+                        .ignoresSafeArea(edges: [.bottom, .horizontal])
+                )
+                .shadow(color: Color.black.opacity(0.18), radius: 16, y: -4)
+                .offset(y: appeared ? max(0, dragOffset) : offscreenY)
+                .allowsHitTesting(!dismissing)
+                .simultaneousGesture(dismissDragGesture, including: needsScroll ? .subviews : .all)
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .bottom)
         }
         .onAppear {
             withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
                 appeared = true
             }
         }
+        .onDisappear {
+            dismissWorkItem?.cancel()
+            dismissWorkItem = nil
+        }
+    }
+
+    private var measuredInner: some View {
+        content()
+            .environment(\.legacyBottomSheetDismiss, triggerDismiss)
+            .background(
+                GeometryReader { contentGeo in
+                    Color.clear.preference(key: LegacyDrawerContentHeightKey.self, value: contentGeo.size.height)
+                }
+            )
+            .onPreferenceChange(LegacyDrawerContentHeightKey.self) { h in
+                if abs(measuredContentHeight - h) > 1 {
+                    measuredContentHeight = h
+                }
+            }
+    }
+
+    private var dismissDragGesture: some Gesture {
+        DragGesture(minimumDistance: 8)
+            .onChanged { value in
+                if value.translation.height > 0 {
+                    dragOffset = value.translation.height
+                }
+            }
+            .onEnded { value in
+                if value.translation.height > 64 || value.predictedEndTranslation.height > 120 {
+                    triggerDismiss()
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        dragOffset = 0
+                    }
+                }
+            }
     }
 }
 
@@ -330,6 +392,13 @@ private final class LegacyTransparentHostingController<Content: View>: UIHosting
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        view.isOpaque = false
+        view.backgroundColor = .clear
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        view.isOpaque = false
         view.backgroundColor = .clear
     }
 
@@ -347,8 +416,10 @@ private struct LegacyModalBottomSheetHost<Item: Identifiable, SheetContent: View
 
     final class Coordinator {
         weak var presentedVC: UIViewController?
+        weak var dismissingVC: UIViewController?
+        var clearExternalDismiss: (() -> Void)?
         var presentedID: AnyHashable?
-        var isDismissingProgrammatically = false
+        var pendingPresent: (() -> Void)?
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -362,77 +433,207 @@ private struct LegacyModalBottomSheetHost<Item: Identifiable, SheetContent: View
 
     func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
         let coordinator = context.coordinator
+        let colorScheme = context.environment.colorScheme
+        let uiStyle: UIUserInterfaceStyle = colorScheme == .dark ? .dark : .light
+
         if let currentItem = item {
             let newID = AnyHashable(currentItem.id)
-            if coordinator.presentedVC != nil && coordinator.presentedID == newID {
+            if let existing = coordinator.presentedVC, coordinator.presentedID == newID {
+                if existing.overrideUserInterfaceStyle != uiStyle {
+                    existing.overrideUserInterfaceStyle = uiStyle
+                }
                 return
             }
-            if let existing = coordinator.presentedVC {
-                coordinator.isDismissingProgrammatically = true
-                existing.dismiss(animated: false) {
-                    coordinator.isDismissingProgrammatically = false
+
+            UIApplication.shared.endEditing()
+
+            let presentNew: () -> Void = { [weak uiViewController, weak coordinator] in
+                guard let uiViewController, let coordinator else { return }
+                guard let latestItem = self.item, AnyHashable(latestItem.id) == newID else { return }
+
+                let capturedContent = self.content(latestItem)
+                final class WeakModalBox {
+                    weak var modal: LegacyTransparentHostingController<AnyView>?
                 }
-                coordinator.presentedVC = nil
-                coordinator.presentedID = nil
-            }
-            guard let host = Self.topPresenter(from: uiViewController) else { return }
-            let capturedContent = content(currentItem)
-            let dismissAction: () -> Void = { [weak coordinator] in
-                guard let coordinator else { return }
-                if let vc = coordinator.presentedVC {
-                    coordinator.isDismissingProgrammatically = true
-                    vc.dismiss(animated: false) {
-                        coordinator.isDismissingProgrammatically = false
+                let modalBox = WeakModalBox()
+                let dismissAction: () -> Void = { [weak coordinator] in
+                    guard let coordinator else { return }
+                    guard let targetModal = modalBox.modal, coordinator.presentedVC === targetModal else {
+                        if let cur = self.item, AnyHashable(cur.id) == newID {
+                            self.item = nil
+                        }
+                        return
                     }
+                    targetModal.onExternalDismiss = nil
+                    coordinator.clearExternalDismiss = nil
                     coordinator.presentedVC = nil
                     coordinator.presentedID = nil
-                }
-                if self.item != nil {
-                    self.item = nil
-                }
-            }
-            let drawer = LegacyBottomDrawerContainer(content: { capturedContent }, onFinishDismiss: dismissAction)
-            let modal = LegacyTransparentHostingController(rootView: drawer)
-            modal.modalPresentationStyle = .overFullScreen
-            modal.modalTransitionStyle = .crossDissolve
-            modal.onExternalDismiss = { [weak coordinator] in
-                guard let coordinator, !coordinator.isDismissingProgrammatically else { return }
-                coordinator.presentedVC = nil
-                coordinator.presentedID = nil
-                DispatchQueue.main.async {
-                    if self.item != nil {
+                    coordinator.dismissingVC = targetModal
+                    let finishCleanup = { [weak coordinator] in
+                        if coordinator?.dismissingVC === targetModal {
+                            coordinator?.dismissingVC = nil
+                        }
+                        let pending = coordinator?.pendingPresent
+                        coordinator?.pendingPresent = nil
+                        pending?()
+                    }
+                    if let presenter = targetModal.presentingViewController {
+                        presenter.dismiss(animated: false, completion: finishCleanup)
+                    } else {
+                        finishCleanup()
+                    }
+                    if let cur = self.item, AnyHashable(cur.id) == newID {
                         self.item = nil
                     }
                 }
+                let drawer = AnyView(
+                    LegacyBottomDrawerContainer(content: { capturedContent }, onFinishDismiss: dismissAction)
+                        .environment(\.colorScheme, colorScheme)
+                )
+                let modal = LegacyTransparentHostingController(rootView: drawer)
+                modalBox.modal = modal
+                modal.overrideUserInterfaceStyle = uiStyle
+                modal.modalPresentationStyle = .overFullScreen
+                modal.modalTransitionStyle = .crossDissolve
+                modal.onExternalDismiss = { [weak coordinator, weak modal] in
+                    guard let coordinator, let modal, coordinator.presentedVC === modal else { return }
+                    coordinator.presentedVC = nil
+                    coordinator.presentedID = nil
+                    coordinator.clearExternalDismiss = nil
+                    DispatchQueue.main.async {
+                        if let cur = self.item, AnyHashable(cur.id) == newID {
+                            self.item = nil
+                        }
+                    }
+                }
+                coordinator.presentedVC = modal
+                coordinator.presentedID = newID
+                coordinator.clearExternalDismiss = { [weak modal] in modal?.onExternalDismiss = nil }
+
+                func attemptPresent(retriesLeft: Int) {
+                    guard coordinator.presentedVC === modal else { return }
+                    guard let host = Self.topPresenter(from: uiViewController),
+                          host.viewIfLoaded?.window != nil,
+                          !host.isBeingDismissed else {
+                        if retriesLeft > 0 {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                attemptPresent(retriesLeft: retriesLeft - 1)
+                            }
+                        } else {
+                            modal.onExternalDismiss = nil
+                            if coordinator.presentedVC === modal {
+                                coordinator.presentedVC = nil
+                                coordinator.presentedID = nil
+                                coordinator.clearExternalDismiss = nil
+                            }
+                            if let cur = self.item, AnyHashable(cur.id) == newID {
+                                self.item = nil
+                            }
+                        }
+                        return
+                    }
+                    if let activePresented = host.presentedViewController {
+                        if activePresented.isBeingDismissed, retriesLeft > 0 {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                attemptPresent(retriesLeft: retriesLeft - 1)
+                            }
+                        } else if retriesLeft > 0 {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                attemptPresent(retriesLeft: retriesLeft - 1)
+                            }
+                        } else {
+                            modal.onExternalDismiss = nil
+                            if coordinator.presentedVC === modal {
+                                coordinator.presentedVC = nil
+                                coordinator.presentedID = nil
+                                coordinator.clearExternalDismiss = nil
+                            }
+                            if let cur = self.item, AnyHashable(cur.id) == newID {
+                                self.item = nil
+                            }
+                        }
+                        return
+                    }
+                    if let tc = host.transitionCoordinator {
+                        tc.animate(alongsideTransition: nil) { _ in
+                            attemptPresent(retriesLeft: max(0, retriesLeft - 1))
+                        }
+                        return
+                    }
+                    host.present(modal, animated: false)
+                }
+
+                DispatchQueue.main.async {
+                    attemptPresent(retriesLeft: 8)
+                }
             }
-            coordinator.presentedVC = modal
-            coordinator.presentedID = newID
-            DispatchQueue.main.async {
-                guard coordinator.presentedVC === modal, host.presentedViewController == nil else { return }
-                host.present(modal, animated: false)
+
+            if let existing = coordinator.presentedVC {
+                coordinator.clearExternalDismiss?()
+                coordinator.clearExternalDismiss = nil
+                coordinator.presentedVC = nil
+                coordinator.presentedID = nil
+                coordinator.dismissingVC = existing
+                coordinator.pendingPresent = presentNew
+                if let presenter = existing.presentingViewController {
+                    presenter.dismiss(animated: false) { [weak coordinator, weak existing] in
+                        if coordinator?.dismissingVC === existing {
+                            coordinator?.dismissingVC = nil
+                        }
+                        let next = coordinator?.pendingPresent
+                        coordinator?.pendingPresent = nil
+                        next?()
+                    }
+                } else {
+                    coordinator.dismissingVC = nil
+                    let next = coordinator.pendingPresent
+                    coordinator.pendingPresent = nil
+                    next?()
+                }
+            } else if coordinator.dismissingVC != nil {
+                coordinator.pendingPresent = presentNew
+            } else {
+                presentNew()
             }
         } else if let existing = coordinator.presentedVC {
-            coordinator.isDismissingProgrammatically = true
-            existing.dismiss(animated: false) {
-                coordinator.isDismissingProgrammatically = false
-            }
+            coordinator.pendingPresent = nil
+            coordinator.clearExternalDismiss?()
+            coordinator.clearExternalDismiss = nil
             coordinator.presentedVC = nil
             coordinator.presentedID = nil
+            coordinator.dismissingVC = existing
+            if let presenter = existing.presentingViewController {
+                presenter.dismiss(animated: false) { [weak coordinator, weak existing] in
+                    if coordinator?.dismissingVC === existing {
+                        coordinator?.dismissingVC = nil
+                    }
+                    let next = coordinator?.pendingPresent
+                    coordinator?.pendingPresent = nil
+                    next?()
+                }
+            } else {
+                coordinator.dismissingVC = nil
+            }
+        } else {
+            coordinator.pendingPresent = nil
         }
     }
 
     static func dismantleUIViewController(_ uiViewController: UIViewController, coordinator: Coordinator) {
+        coordinator.pendingPresent = nil
+        coordinator.clearExternalDismiss?()
+        coordinator.clearExternalDismiss = nil
         if let existing = coordinator.presentedVC {
-            coordinator.isDismissingProgrammatically = true
-            existing.dismiss(animated: false)
             coordinator.presentedVC = nil
             coordinator.presentedID = nil
+            existing.presentingViewController?.dismiss(animated: false)
         }
     }
 
     private static func topPresenter(from anchor: UIViewController) -> UIViewController? {
-        var top: UIViewController? = anchor.view.window?.rootViewController ?? anchor
-        while let next = top?.presentedViewController, !next.isBeingDismissed {
+        guard let root = anchor.viewIfLoaded?.window?.rootViewController else { return nil }
+        var top: UIViewController = root
+        while let next = top.presentedViewController, !next.isBeingDismissed {
             top = next
         }
         return top
@@ -440,7 +641,7 @@ private struct LegacyModalBottomSheetHost<Item: Identifiable, SheetContent: View
 }
 
 extension View {
-    /// 统一日期/时间滚轮弹窗容器：iOS 16+ 使用原生精准 `.presentationDetents([.height(242)])`，
+    /// 统一日期/时间滚轮弹窗容器：iOS 16+ 使用原生精准 `.presentationDetents`，
     /// iOS 15 使用等高透明底部抽屉，彻底杜绝 iOS 15 弹出全屏/半屏大块空白。
     @ViewBuilder
     func businessDatePickerSheet<Item: Identifiable, Content: View>(
@@ -491,6 +692,7 @@ struct BusinessDatePickerSheet: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var draft: Date
+    @State private var hasCommitted = false
 
     private func closeSheet() {
         if let legacyBottomSheetDismiss {
@@ -512,30 +714,47 @@ struct BusinessDatePickerSheet: View {
         _draft = State(initialValue: date)
     }
 
-    private var needsTallSheet: Bool {
-        verticalSizeClass == .compact || dynamicTypeSize >= .xLarge
+    private var needsFullScrollSheet: Bool {
+        verticalSizeClass == .compact || dynamicTypeSize.isAccessibilitySize
+    }
+
+    @available(iOS 16.0, *)
+    private var resolvedDetents: Set<PresentationDetent> {
+        if dynamicTypeSize.isAccessibilitySize {
+            return [.large]
+        }
+        if verticalSizeClass == .compact {
+            return [.fraction(0.88)]
+        }
+        if dynamicTypeSize >= .xLarge {
+            return [.height(298)]
+        }
+        return [.height(262)]
     }
 
     var body: some View {
-        // Tight detent matching actual header (36pt) + wheel (178pt) + minimal breathing room;
-        // iOS automatically accounts for bottom safe area / floating card chrome outside .height(...).
-        let compactDetent: CGFloat = 242
         let content = controls
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(C.bg.ignoresSafeArea())
             .tint(C.barAccent)
         if #available(iOS 16.4, *) {
             content
-                .presentationDetents(needsTallSheet ? [.large] : [.height(compactDetent)])
+                .presentationDetents(resolvedDetents)
                 .presentationDragIndicator(.visible)
                 .presentationBackground(C.bg)
         } else if #available(iOS 16.0, *) {
             content
-                .presentationDetents(needsTallSheet ? [.large] : [.height(compactDetent)])
+                .presentationDetents(resolvedDetents)
                 .presentationDragIndicator(.visible)
         } else {
             // iOS 15 宿主在 LegacyBottomDrawerContainer 内：按滚轮自然高度紧贴渲染，零底部大块空白
-            controls
+            pickerBody
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 8)
+                .environment(\.calendar, DateRangeBar.calendar)
+                .environment(\.timeZone, DateRangeBar.zone)
+                .environment(\.locale, Locale(identifier: "zh_CN"))
                 .frame(maxWidth: .infinity)
                 .tint(C.barAccent)
         }
@@ -545,10 +764,10 @@ struct BusinessDatePickerSheet: View {
     private var controls: some View {
         let inner = pickerBody
             .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 4)
+            .padding(.top, 14)
+            .padding(.bottom, 6)
         Group {
-            if needsTallSheet {
+            if needsFullScrollSheet {
                 ScrollView { inner }
             } else {
                 inner
@@ -561,12 +780,10 @@ struct BusinessDatePickerSheet: View {
 
     private var pickerBody: some View {
         let valid = isValid(draft)
-        let wheelHeight: CGFloat = {
-            if verticalSizeClass == .compact { return valid ? 156 : 138 }
-            return valid ? 178 : 156
-        }()
-        return VStack(spacing: 2) {
-            if dynamicTypeSize.isAccessibilitySize {
+        // 保持滚轮高度稳定，校验提示出现时不挤压滚轮导致手指拖拽跳动
+        let wheelHeight: CGFloat = verticalSizeClass == .compact ? 154 : 178
+        return VStack(spacing: 4) {
+            if dynamicTypeSize >= .xxLarge {
                 Text(title)
                     .font(.headline)
                     .foregroundStyle(C.text)
@@ -597,7 +814,8 @@ struct BusinessDatePickerSheet: View {
                 Text(invalidMessage)
                     .font(.caption2.weight(.semibold))
                     .foregroundColor(C.dangerRed)
-                    .lineLimit(1)
+                    .lineLimit(dynamicTypeSize >= .xLarge ? 2 : 1)
+                    .multilineTextAlignment(.center)
                     .minimumScaleFactor(0.85)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 3)
@@ -641,6 +859,8 @@ struct BusinessDatePickerSheet: View {
 
     private func confirmButton(valid: Bool) -> some View {
         Button("确定") {
+            guard !hasCommitted else { return }
+            hasCommitted = true
             Haptics.selection()
             let calendar = DateRangeBar.calendar
             let value = includesTime ? calendar.dateInterval(of: .minute, for: draft)?.start ?? draft

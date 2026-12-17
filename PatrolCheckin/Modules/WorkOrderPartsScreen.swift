@@ -128,16 +128,28 @@ struct WorkOrderPartsScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "设备备件", back: {
-                guard !saving else { return }
-                focusedField = nil
-                UIApplication.shared.endEditing()
-                if hasDraftInput {
-                    activeAlert = .discardDraft
-                } else {
-                    dismiss()
+            BlueHeader(
+                title: "设备备件",
+                trailing: {
+                    if #available(iOS 16.0, *) { return nil }
+                    guard let selectedEquipment = equipment else { return nil }
+                    return AnyView(
+                        HeaderGlassCircleButton(systemName: "arrow.clockwise", accessibilityLabel: "刷新备件") {
+                            Task { await load(selectedEquipment.id, quiet: true, forceRefresh: true) }
+                        }
+                    )
+                }(),
+                back: {
+                    guard !saving else { return }
+                    focusedField = nil
+                    UIApplication.shared.endEditing()
+                    if hasDraftInput {
+                        activeAlert = .discardDraft
+                    } else {
+                        dismiss()
+                    }
                 }
-            })
+            )
             Form {
                 Section("设备") {
                     Button {
@@ -201,9 +213,9 @@ struct WorkOrderPartsScreen: View {
             .background(C.bg)
             .compactFormTopPadding(8)
             .softScrollEdges(.bottom)
-            .refreshable { if let equipment { await load(equipment.id, quiet: true, forceRefresh: true) } }
+            .formRefreshable { if let equipment { await load(equipment.id, quiet: true, forceRefresh: true) } }
             .dismissKeyboardOnDrag()
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+            .adaptiveBottomSubmitBar {
                 if let equipment {
                     let showingInlineLoadError = !hasLoaded && parts.isEmpty && !loading && error != nil
                     WorkOrderSubmitBar(

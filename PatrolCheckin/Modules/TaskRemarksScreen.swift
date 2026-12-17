@@ -85,6 +85,7 @@ struct TaskRemarksDialog: View {
                     }
                     .frame(minWidth: geo.size.width, maxWidth: geo.size.width, minHeight: geo.size.height)
                 }
+                .clipped()
             }
         }
         .accessibilityAddTraits(.isModal)

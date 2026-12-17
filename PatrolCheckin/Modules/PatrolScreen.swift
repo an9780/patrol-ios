@@ -721,6 +721,7 @@ struct PatrolScreen: View {
     @State private var selectedShiftID: String?
     @State private var lastLoadedKey = ""
     @State private var pendingReloadKey: String?
+    @State private var showUnitPicker = false
 
     var body: some View {
         Group {
@@ -757,6 +758,17 @@ struct PatrolScreen: View {
     private var taskList: some View {
         content
             .hideSystemNavBar()
+            .sheet(isPresented: $showUnitPicker) {
+                OrgUnitPickerSheet(
+                    orgUnits: app.orgUnits,
+                    plants: app.plants,
+                    selectedUnitID: app.unit
+                ) { nextID in
+                    if app.unit != nextID {
+                        app.unit = nextID
+                    }
+                }
+            }
             .push(item: $selectedShiftID) { id in
                 PatrolDetailScreen(store: store, shiftId: id)
                     .id(id)
@@ -781,37 +793,54 @@ struct PatrolScreen: View {
                        trailing: AnyView(
                            HStack(spacing: 4) {
                                if !store.demonstration && app.orgUnits.count > 1 {
-                                   Menu {
-                                       ForEach(app.orgUnits) { node in
-                                           Button {
-                                               if app.unit != node.id {
-                                                   Haptics.selection()
-                                                   app.unit = node.id
+                                   let unitPill = HeaderGlassPill(subtlePillOnLegacy: true) {
+                                       HStack(spacing: 2) {
+                                           Text(app.unitName)
+                                               .font(.caption.weight(.medium))
+                                               .lineLimit(1)
+                                               .frame(maxWidth: 64, alignment: .trailing)
+                                           Image(systemName: "chevron.down")
+                                               .font(.system(size: 9, weight: .semibold))
+                                               .fixedSize()
+                                               .accessibilityHidden(true)
+                                       }
+                                       .foregroundColor(.white)
+                                       .padding(.horizontal, 9)
+                                       .padding(.vertical, 6)
+                                   }
+                                   .frame(minHeight: 44)
+
+                                   if app.orgUnits.count > 6 || app.plants.count > 6 {
+                                       Button {
+                                           Haptics.selection()
+                                           showUnitPicker = true
+                                       } label: {
+                                           unitPill
+                                       }
+                                       .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+                                       .accessibilityLabel("切换厂区")
+                                       .accessibilityValue(app.unitName)
+                                   } else {
+                                       Menu {
+                                           ForEach(app.orgUnits) { node in
+                                               Button {
+                                                   if app.unit != node.id {
+                                                       Haptics.selection()
+                                                       app.unit = node.id
+                                                   }
+                                               } label: {
+                                                   let indent = String(repeating: "　", count: min(node.depth, 3))
+                                                   let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                                   let label = "\(indent)\(prefix)\(node.name)"
+                                                   if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                                                   else { Text(label) }
                                                }
-                                           } label: {
-                                               let indent = String(repeating: "　", count: min(node.depth, 3))
-                                               let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                                               let label = "\(indent)\(prefix)\(node.name)"
-                                               if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                                               else { Text(label) }
                                            }
+                                       } label: {
+                                           unitPill
                                        }
-                                   } label: {
-                                       HeaderGlassPill(subtlePillOnLegacy: true) {
-                                           let shortUnit = app.unitName.count > 6 ? String(app.unitName.prefix(6)) + "…" : app.unitName
-                                           HStack(spacing: 2) {
-                                               Text(shortUnit)
-                                                   .font(.caption.weight(.medium))
-                                                   .lineLimit(1)
-                                               Image(systemName: "chevron.down")
-                                                   .font(.system(size: 9, weight: .semibold))
-                                           }
-                                           .foregroundColor(.white)
-                                           .padding(.horizontal, 9)
-                                           .padding(.vertical, 6)
-                                       }
-                                       .frame(maxWidth: 112, minHeight: 44)
-                                       .clipped()
+                                       .accessibilityLabel("切换厂区")
+                                       .accessibilityValue(app.unitName)
                                    }
                                }
                                if store.loading {
@@ -835,76 +864,79 @@ struct PatrolScreen: View {
                 .padding(.vertical, 8)
                 .background(C.bg)
 
-            // 列表
-            TimelineView(.everyMinute) { clock in
-                List {
-                    if (store.loading || store.updatedAt == nil) && store.shifts.isEmpty && store.error == nil {
-                        WorkOrderSkeletonList(horizontalPadding: 0, topPadding: 4)
-                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(shiftListRowBackground)
-                    } else if visibleShifts.isEmpty {
-                        let emptySymbol: String = {
-                            if store.error != nil { return "exclamationmark.triangle" }
-                            if #available(iOS 16.0, *) { return "checklist" }
-                            return "list.bullet.rectangle"
-                        }()
-                        EmptyHint(
-                            text: store.error ?? "暂无任务",
-                            systemImage: emptySymbol,
-                            isError: store.error != nil,
-                            actionTitle: store.error != nil ? "重试" : nil,
-                            action: store.error != nil ? {
-                                Task { await loadForCurrentKey("\(app.unit)|\(app.date)", forceRefresh: true) }
-                            } : nil
-                        )
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 24)
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(shiftListRowBackground)
-                    } else if let error = store.error {
-                        HStack(spacing: 8) {
-                            Text(error).font(.footnote).foregroundColor(C.errorText)
-                            Spacer(minLength: 4)
-                            Button("重试") {
-                                Task { await loadForCurrentKey("\(app.unit)|\(app.date)", forceRefresh: true) }
+            // 列表（采用 PullRefreshScrollView + LazyVStack，消除 iOS 15 List + TimelineView 刷新跳动）
+            PullRefreshScrollView(
+                updatedAt: store.updatedAt,
+                centerShortContent: visibleShifts.isEmpty && !((store.loading || store.updatedAt == nil) && store.shifts.isEmpty && store.error == nil),
+                softEdges: .vertical,
+                refresh: { await refreshTasks() }
+            ) {
+                if (store.loading || store.updatedAt == nil) && store.shifts.isEmpty && store.error == nil {
+                    WorkOrderSkeletonList(horizontalPadding: 12, topPadding: 6)
+                } else if visibleShifts.isEmpty {
+                    let emptySymbol: String = {
+                        if store.error != nil { return "exclamationmark.triangle" }
+                        if #available(iOS 16.0, *) { return "checklist" }
+                        return "list.bullet.rectangle"
+                    }()
+                    EmptyHint(
+                        text: store.error ?? "暂无任务",
+                        systemImage: emptySymbol,
+                        isError: store.error != nil,
+                        actionTitle: store.error != nil ? "重试" : nil,
+                        action: store.error != nil ? {
+                            Task { await loadForCurrentKey("\(app.unit)|\(app.date)", forceRefresh: true) }
+                        } : nil
+                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
+                } else {
+                    LazyVStack(spacing: 12) {
+                        if let error = store.error {
+                            HStack(spacing: 8) {
+                                Text(error).font(.footnote).foregroundColor(C.errorText)
+                                Spacer(minLength: 4)
+                                Button("重试") {
+                                    Task { await loadForCurrentKey("\(app.unit)|\(app.date)", forceRefresh: true) }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .buttonStyle(.bordered)
                             }
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .buttonStyle(.bordered)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(C.dangerRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        } else if didPullToRefresh, let updatedAt = store.updatedAt {
+                            HStack {
+                                Text("上次更新 " + updatedAt.formatted(.dateTime.hour().minute()))
+                                    .font(.footnote).foregroundColor(C.sub)
+                                    .monospacedDigit()
+                                    .accessibilityIdentifier("patrol-last-refresh")
+                                Spacer()
+                            }
+                            .padding(.horizontal, 2)
                         }
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(shiftListRowBackground)
-                    } else if didPullToRefresh, let updatedAt = store.updatedAt {
-                        Text("上次更新 " + updatedAt.formatted(.dateTime.hour().minute()))
-                            .font(.footnote).foregroundColor(C.sub)
-                            .monospacedDigit()
-                            .accessibilityIdentifier("patrol-last-refresh")
-                            .listRowInsets(EdgeInsets(top: 2, leading: 14, bottom: 2, trailing: 14))
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(shiftListRowBackground)
-                    }
-                    ForEach(visibleShifts) { shift in
-                        Button { selectedShiftID = shift.id } label: {
-                            shiftCard(shift, phase: shift.phase(at: clock.date))
-                                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        TimelineView(.everyMinute) { clock in
+                            LazyVStack(spacing: 12) {
+                                ForEach(visibleShifts) { shift in
+                                    Button { selectedShiftID = shift.id } label: {
+                                        shiftCard(shift, phase: shift.phase(at: clock.date))
+                                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    }
+                                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+                                    .accessibilityIdentifier("shift-" + shift.id)
+                                }
+                            }
                         }
-                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
-                        .accessibilityIdentifier("shift-" + shift.id)
-                        .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(shiftListRowBackground)
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 6)
+                    .padding(.bottom, 16)
                 }
-                .listStyle(.plain)
-                .hideScrollBackground()
-                .softScrollEdges(.vertical)
-                .transaction { $0.animation = nil }
-                .refreshable { await refreshTasks() }
-                .accessibilityIdentifier("patrol-task-list")
-                .background(C.bg)
             }
+            .accessibilityIdentifier("patrol-task-list")
+            .background(C.bg)
         }
         .background(C.bg, ignoresSafeAreaEdges: .bottom)
     }
@@ -1218,12 +1250,17 @@ struct PatrolDetailScreen: View {
                 }
             }
             .background {
-                Color.clear.fullScreenCover(item: $activePhotoReview) { batch in
+                Color.clear.fullScreenCover(item: $activePhotoReview, onDismiss: {
+                    DispatchQueue.main.async {
+                        presentPendingPhotoReviewIfReady()
+                    }
+                }) { batch in
                     WeChatPhotoReviewSheet(
                         mode: .confirmBatch,
                         drafts: batch.drafts,
                         initialIndex: 0,
                         confirmTitle: "上传",
+                        orderContext: [shift?.name ?? "", "巡检"].filter { !$0.isEmpty }.joined(separator: " "),
                         onConfirm: { confirmed in
                             activePhotoReview = nil
                             guard !confirmed.isEmpty else { return }
