@@ -7564,6 +7564,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
         private var pollWorkItem: DispatchWorkItem?
         private var timeoutTask: Task<Void, Never>?
         private var pictureConfirmed = false
+        private var playStartedAt: Date?
         private var firstBytesReceivedAt: Date?
         private var firstDecodedAt: Date?
         private var receivedBytes = 0
@@ -7837,6 +7838,7 @@ private struct CameraStreamPlayer: UIViewRepresentable {
             let revision = session.revision
             activeRevision = revision
             pictureConfirmed = false
+            playStartedAt = Date()
             firstBytesReceivedAt = nil
             firstDecodedAt = nil
             receivedBytes = 0
@@ -8657,7 +8659,8 @@ private struct QuadCameraWallScreen: View {
                         pendingCloseAction = nil
                         closeFailsafeTask?.cancel()
                         closeFailsafeTask = nil
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
+                        // 给系统横转竖动画留足 220ms 稳态时间，避免下方监控目录页短暂横着闪现
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
                             action()
                         }
                         return
@@ -8745,6 +8748,7 @@ private struct QuadCameraWallScreen: View {
             pendingCloseAction = nil
             wallDismissing = true
             UIApplication.shared.isIdleTimerDisabled = false
+            QuadWallStopRegistry.shared.stopAllImmediately()
             CameraAudioSessionCoordinator.shared.endVideoSession(token: audioToken)
             CameraAudioSessionCoordinator.shared.unregister(token: audioToken)
             AppOrientationDelegate.returnToPortrait()
@@ -8832,11 +8836,11 @@ private struct QuadCameraWallScreen: View {
                     staggered: slotStaggerEnabled[index],
                     allowOfflineProbe: slotAllowOfflineProbe[index],
                     zoomCycleToken: zoomCycleTokens[index],
-                    // 仅在真正进入后台时销毁 4 路 VLC；控制中心/通知横幅等短暂 .inactive 保持连流静音，回归零重连
-                    shouldPlay: !wallDismissing && scenePhase != .background && slots[index] != nil && !hiddenByExpand,
+                    // 退场旋转期间保持画面定格不提前黑屏；仅在后台、空槽或单路放大隐藏时暂停，真正退出由 onDisappear 后台释放
+                    shouldPlay: scenePhase != .background && slots[index] != nil && !hiddenByExpand,
                     isFocused: selectedSlot == index,
                     isExpanded: isExpanded,
-                    isUnmuted: unmutedSlot == index && !hiddenByExpand && scenePhase == .active,
+                    isUnmuted: !wallDismissing && unmutedSlot == index && !hiddenByExpand && scenePhase == .active,
                     fillStretch: fillStretch,
                     showControls: (!wideLayout || showHUD) && !isRotating && !wallDismissing,
                     wideLayout: wideLayout,
@@ -9799,8 +9803,13 @@ private struct QuadCameraWallScreen: View {
     }
 
     private func refreshAllSlots() {
-        for i in 0..<4 where slots[i] != nil {
-            slotStaggerEnabled[i] = true
+        // 智能刷新：若已有正常播放中的通道且仅部分通道卡在连接中/离线，只重连异常通道，绝不打断已出图画面
+        let stalledIndices = (0..<4).filter { slots[$0] != nil && !playingFlags[$0] }
+        let targetIndices = stalledIndices.isEmpty
+            ? (0..<4).filter { slots[$0] != nil }
+            : stalledIndices
+        for (offset, i) in targetIndices.enumerated() {
+            slotStaggerEnabled[i] = offset > 0
             slotAllowOfflineProbe[i] = true
             slotRevisions[i] = UUID()
         }
@@ -9844,18 +9853,19 @@ private struct QuadCameraWallScreen: View {
         closeFailsafeTask?.cancel()
         pickingSlot = nil
         pickerQuery = ""
+        unmutedSlot = nil
         wallDismissing = true
         isRotating = true
         UIApplication.shared.isIdleTimerDisabled = false
-        // 仅当手机端窗口当前真实处于横屏时才等待竖屏几何动画就位；已在竖屏或分屏 iPad 上直接秒关，零 460~650ms 黑屏空等
+        // 仅当手机端窗口当前真实处于横屏时才等待竖屏几何动画就位；已在竖屏或分屏 iPad 上直接秒关
         let needsLandscapeSettle = (UIDevice.current.userInterfaceIdiom == .phone)
             && (latestWindowLandscape || AppOrientationDelegate.isAnySceneLandscape)
         if needsLandscapeSettle {
             pendingCloseAction = action
             AppOrientationDelegate.returnToPortrait()
             let settleMs: UInt64 = {
-                if #available(iOS 16.0, *) { return 460 }
-                return 650
+                if #available(iOS 16.0, *) { return 480 }
+                return 620
             }()
             closeFailsafeTask = Task { @MainActor in
                 do { try await Task.sleep(nanoseconds: settleMs * 1_000_000) } catch { return }
@@ -10087,6 +10097,14 @@ private struct QuadSlotTileView: View {
 
                         if showTopRightButtons {
                             HStack(spacing: 0) {
+                                if !model.status.isPlaying {
+                                    tileIconButton(
+                                        systemName: "arrow.clockwise",
+                                        active: false,
+                                        label: "重连此画面",
+                                        action: onRetry
+                                    )
+                                }
                                 tileIconButton(
                                     systemName: isUnmuted ? "speaker.wave.2.fill" : "speaker.slash.fill",
                                     active: isUnmuted,
@@ -10294,16 +10312,17 @@ private struct QuadSlotPlayerContainer: View {
                     fallbackTask = Task { @MainActor in
                         await fetchStreamURL(expectedCameraID: expectedCamID, expectedRevision: expectedRevision, skipPrefetchCache: true)
                     }
-                } else if !hasRenderedInAttempt && receivedBytes == 0 && shouldPlay && initialRetryCount < 1 {
-                    // 0.5) 4 路并发起播时海康 NVR 偶发瞬时拒绝第 3/4 路 RTSP 握手（0 字节报错）-> 静默退避 750ms 重新取新令牌连接一次
+                } else if !hasRenderedInAttempt && receivedBytes == 0 && shouldPlay && initialRetryCount < 2 {
+                    // 0.5) 4 路并发起播或刚退墙重进时 NVR 偶发拒绝/拖慢某路 RTSP 握手（0 字节）-> 渐进退避快速取新令牌重连（最多 2 次）
                     initialRetryCount += 1
+                    let backoffNs: UInt64 = initialRetryCount == 1 ? 500_000_000 : 1_100_000_000
                     boundStream = nil
                     onStatusChanged(.connecting)
                     fallbackTask?.cancel()
                     let expectedRevision = revision
                     let expectedCamID = camera.id
                     fallbackTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 750_000_000)
+                        try? await Task.sleep(nanoseconds: backoffNs)
                         guard !Task.isCancelled else { return }
                         await fetchStreamURL(expectedCameraID: expectedCamID, expectedRevision: expectedRevision, skipPrefetchCache: true)
                     }
@@ -10775,6 +10794,7 @@ private struct QuadSlotVLCView: UIViewRepresentable {
         private var thumbWorkItem: DispatchWorkItem?
         private var timeoutTask: Task<Void, Never>?
         private var pictureConfirmed = false
+        private var playStartedAt: Date?
         private var firstBytesReceivedAt: Date?
         private var firstDecodedAt: Date?
         private var currentMuted = true
@@ -10814,6 +10834,7 @@ private struct QuadSlotVLCView: UIViewRepresentable {
         private func start(url: URL, revision: UUID, softwareDecode: Bool) {
             guard let host = hostView else { return }
             pictureConfirmed = false
+            playStartedAt = Date()
             firstBytesReceivedAt = nil
             firstDecodedAt = nil
             receivedBytes = 0
@@ -10891,7 +10912,7 @@ private struct QuadSlotVLCView: UIViewRepresentable {
             }
 
             timeoutTask = Task { @MainActor [weak self] in
-                do { try await Task.sleep(nanoseconds: 10_500_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: 8_500_000_000) } catch { return }
                 guard let self, self.activeRevision == revision, !self.pictureConfirmed else { return }
                 let bytesSeen = self.receivedBytes
                 self.stopActive()
@@ -10926,14 +10947,22 @@ private struct QuadSlotVLCView: UIViewRepresentable {
                         (self.firstDecodedAt.map { now.timeIntervalSince($0) >= 0.25 } ?? false)
                     )
                     if !self.pictureConfirmed {
+                        if self.receivedBytes == 0,
+                           let startedAt = self.playStartedAt,
+                           now.timeIntervalSince(startedAt) >= 4.5 {
+                            // 4.5 秒仍 0 字节说明本次 RTSP 握手已被 NVR 丢弃/占满，立刻中断重连，不等 10+ 秒死等
+                            self.stopActive()
+                            self.onFailure?(revision, "连接超时", 0)
+                            return
+                        }
                         if self.receivedBytes >= 16_384 && self.firstBytesReceivedAt == nil {
                             self.firstBytesReceivedAt = now
                         }
-                        // 硬解模式下只要已收包且 3.0s 仍未真实出图（不论 decoded==0 还是硬解黑帧卡死），立即切软解重连
+                        // 硬解模式下只要已收包且 2.6s 仍未真实出图（不论 decoded==0 还是硬解黑帧卡死），立即切软解重连
                         if !self.effectiveSoftware && !self.requestedSoftware,
                            let firstAt = self.firstBytesReceivedAt,
                            !displayed,
-                           now.timeIntervalSince(firstAt) >= 3.0 {
+                           now.timeIntervalSince(firstAt) >= 2.6 {
                             let bytesSeen = self.receivedBytes
                             self.stopActive()
                             self.onFailure?(revision, "正在切换解码模式…", bytesSeen)
@@ -11080,6 +11109,7 @@ private struct QuadSlotVLCView: UIViewRepresentable {
             timeoutTask = nil
             activeRevision = nil
             pictureConfirmed = false
+            playStartedAt = nil
             receivedBytes = 0
             stallTicks = 0
             activeStopFlag?.markStopped()

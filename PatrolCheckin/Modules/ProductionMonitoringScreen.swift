@@ -734,8 +734,11 @@ struct ProductionMonitoringScreen: View {
                 .accessibilityValue(selectedSignalTitle)
             }
             .padding(.horizontal, 12)
+            .padding(.top, 2)
             .padding(.bottom, 8)
             .disabled(!sectionsLoaded)
+            Divider()
+                .opacity(0.45)
 
             if !allAlerts.isEmpty {
                 SCADALimitAlarmBanner(alerts: allAlerts) { alert in
@@ -973,8 +976,11 @@ struct ProductionMonitoringScreen: View {
             .accessibilityLabel("监视范围")
             .accessibilityValue(selectedGroupTitle)
             .padding(.horizontal, 12)
+            .padding(.top, 2)
             .padding(.bottom, 8)
             .disabled(groups.isEmpty)
+            Divider()
+                .opacity(0.45)
             .onChange(of: group) { newGroup in
                 guard !groups.isEmpty, !newGroup.isEmpty, loadedGroupsUnit == app.unit else { return }
                 MonitoringSelectionStore.saveGroup(newGroup, for: app.unit, userID: Net.shared.userid)

@@ -4991,10 +4991,15 @@ struct WeChatPhotoEditorView: View {
                                         .foregroundColor(.white)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 6)
-                                        .background(isSelected ? C.bar.opacity(0.92) : Color.white.opacity(0.16), in: Capsule())
+                                        .liquidGlassMedia(
+                                            in: Capsule(),
+                                            tint: isSelected ? C.bar.opacity(0.68) : Color.black.opacity(0.36),
+                                            interactive: true,
+                                            fallbackFill: isSelected ? C.bar.opacity(0.92) : Color.white.opacity(0.18)
+                                        )
                                         .overlay(
                                             Capsule().stroke(
-                                                isSelected ? Color.white.opacity(0.65) : Color.white.opacity(0.24),
+                                                isSelected ? Color.white.opacity(0.65) : Color.white.opacity(0.22),
                                                 lineWidth: isSelected ? 1.0 : 0.6
                                             )
                                         )
@@ -5009,10 +5014,15 @@ struct WeChatPhotoEditorView: View {
                             } label: {
                                 Label("时间", systemImage: "clock.fill")
                                     .font(.caption.weight(.semibold))
-                                    .foregroundColor(.white.opacity(0.92))
-                                    .padding(.horizontal, 10)
+                                    .foregroundColor(.white.opacity(0.94))
+                                    .padding(.horizontal, 11)
                                     .padding(.vertical, 6)
-                                    .background(Color.white.opacity(0.12), in: Capsule())
+                                    .liquidGlassMedia(
+                                        in: Capsule(),
+                                        tint: Color.black.opacity(0.36),
+                                        interactive: true,
+                                        fallbackFill: Color.white.opacity(0.14)
+                                    )
                             }
                             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
                         }

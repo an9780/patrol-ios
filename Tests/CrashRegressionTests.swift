@@ -587,13 +587,13 @@ final class CrashRegressionTests: XCTestCase {
 
         let first = try XCTUnwrap(EquipmentCardScreen.parseMeasurementPoint(rows[0], index: 0))
         XCTAssertEqual(first.name, "PAC加药泵启停")
-        XCTAssertEqual(first.rawValue, "0")
-        XCTAssertFalse(first.isDigital)
+        XCTAssertEqual(first.reading, "0")
+        XCTAssertFalse(first.digital)
 
         let second = try XCTUnwrap(EquipmentCardScreen.parseMeasurementPoint(rows[1], index: 1))
         XCTAssertEqual(second.name, "PAC加药泵运行")
-        XCTAssertEqual(second.rawValue, "1")
-        XCTAssertTrue(second.isDigital)
+        XCTAssertEqual(second.reading, "1")
+        XCTAssertTrue(second.digital)
 
         XCTAssertTrue(EquipmentCardScreen.matchesEquipmentName(pointName: "1#出水提升泵运行", equipmentName: "出水提升泵 1#"))
         XCTAssertFalse(EquipmentCardScreen.matchesEquipmentName(pointName: "2#出水提升泵运行", equipmentName: "出水提升泵 1#"))
