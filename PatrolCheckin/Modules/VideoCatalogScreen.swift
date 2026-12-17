@@ -564,42 +564,62 @@ private struct CameraRowThumbnail: View {
                 Image(uiImage: thumb)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 64, height: 36)
+                    .frame(width: 120, height: 68)
                     .clipped()
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.6)
                     )
                     .overlay(alignment: .topLeading) {
                         if isFavorite {
                             Image(systemName: "star.fill")
-                                .font(.system(size: 8.5, weight: .bold))
+                                .font(.system(size: 9.5, weight: .bold))
                                 .foregroundStyle(.white)
-                                .padding(3)
+                                .padding(4)
                                 .background(C.warnOrangeSolid, in: Circle())
-                                .padding(3)
+                                .padding(5)
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if onlineState != false {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(5)
+                                .background(Color.black.opacity(0.52), in: Circle())
+                                .padding(5)
                         }
                     }
             } else {
-                Image(systemName: isFavorite ? "star.circle.fill" : "video.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(isFavorite ? C.warnOrange : C.barAccent)
-                    .frame(width: 64, height: 36)
-                    .background(
-                        (isFavorite ? C.warnOrange : C.barAccent).opacity(0.12),
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    )
+                VStack(spacing: 4) {
+                    Image(systemName: isFavorite ? "star.circle.fill" : (onlineState == false ? "video.slash.fill" : "video.fill"))
+                        .font(.title3)
+                        .foregroundStyle(isFavorite ? C.warnOrange : (onlineState == false ? C.sub : C.barAccent))
+                    Text(onlineState == false ? "暂不可用" : "点击预览")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(onlineState == false ? C.sub : C.barAccent.opacity(0.85))
+                        .lineLimit(1)
+                }
+                .frame(width: 120, height: 68)
+                .background(
+                    (isFavorite ? C.warnOrange : (onlineState == false ? C.sub : C.barAccent)).opacity(0.11),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder((isFavorite ? C.warnOrange : (onlineState == false ? C.sub : C.barAccent)).opacity(0.16), lineWidth: 0.6)
+                )
             }
             if let onlineState {
                 Circle()
                     .fill(onlineState ? C.okGreen : C.sub)
-                    .frame(width: 9, height: 9)
-                    .overlay(Circle().stroke(C.surface, lineWidth: 1.5))
+                    .frame(width: 10, height: 10)
+                    .overlay(Circle().stroke(C.surface, lineWidth: 1.8))
                     .offset(x: 2, y: 2)
             }
         }
-        .opacity(onlineState == false ? 0.72 : 1.0)
+        .opacity(onlineState == false ? 0.78 : 1.0)
     }
 }
 
@@ -1280,92 +1300,77 @@ struct VideoCatalogScreen: View {
                             systemImage: "video.slash"
                         )
                     } else {
-                        LazyVStack(spacing: 0) {
-                            ForEach(Array(visibleRows.enumerated()), id: \.element.id) { idx, camera in
+                        LazyVStack(spacing: 10) {
+                            ForEach(Array(visibleRows.enumerated()), id: \.element.id) { _, camera in
                                 let fav = isFavorite(camera)
                                 let onlineState = cameraOnlineState(camera)
-                                VStack(spacing: 0) {
-                                    HStack(spacing: 10) {
-                                        Button {
-                                            openCamera(camera)
-                                        } label: {
-                                            HStack(spacing: 12) {
-                                                CameraRowThumbnail(camera: camera, isFavorite: fav, onlineState: onlineState)
-                                                VStack(alignment: .leading, spacing: 2) {
-                                                    Text(camera.title)
-                                                        .font(.subheadline.weight(.medium))
-                                                        .foregroundStyle(onlineState == false ? .secondary : .primary)
-                                                        .multilineTextAlignment(.leading)
-                                                    HStack(spacing: 6) {
-                                                        if let plantLabel = cameraPlantName(camera), activeOrgUnit?.isAggregate == true {
-                                                            Text(plantLabel)
-                                                                .font(.caption)
-                                                                .foregroundStyle(.secondary)
-                                                                .lineLimit(1)
+                                HStack(spacing: 10) {
+                                    Button {
+                                        openCamera(camera)
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            CameraRowThumbnail(camera: camera, isFavorite: fav, onlineState: onlineState)
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                Text(camera.title)
+                                                    .font(.system(size: 15.5, weight: .semibold))
+                                                    .foregroundStyle(onlineState == false ? .secondary : C.text)
+                                                    .lineLimit(2)
+                                                    .multilineTextAlignment(.leading)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                                HStack(spacing: 6) {
+                                                    if let onlineState {
+                                                        HStack(spacing: 3) {
+                                                            Image(systemName: onlineState ? "checkmark.circle.fill" : "wifi.slash")
+                                                                .font(.system(size: 9.5, weight: .semibold))
+                                                            Text(onlineState ? "在线" : "离线")
+                                                                .font(.caption2.weight(.semibold))
                                                         }
-                                                        if let onlineState {
-                                                            HStack(spacing: 3) {
-                                                                Image(systemName: onlineState ? "checkmark.circle.fill" : "wifi.slash")
-                                                                    .font(.system(size: 9, weight: .semibold))
-                                                                Text(onlineState ? "在线" : "离线")
-                                                                    .font(.caption2.weight(.semibold))
-                                                            }
+                                                        .lineLimit(1)
+                                                        .fixedSize(horizontal: true, vertical: false)
+                                                        .foregroundStyle(onlineState ? C.okGreen : C.sub)
+                                                        .padding(.horizontal, 7)
+                                                        .padding(.vertical, 2.5)
+                                                        .background((onlineState ? C.okGreen : C.sub).opacity(0.13), in: Capsule())
+                                                    } else if reachability.isProbing(camera) {
+                                                        Text("检测中")
+                                                            .font(.caption2.weight(.medium))
                                                             .lineLimit(1)
                                                             .fixedSize(horizontal: true, vertical: false)
-                                                            .foregroundStyle(onlineState ? C.okGreen : C.sub)
-                                                            .padding(.horizontal, 6)
-                                                            .padding(.vertical, 1.5)
-                                                            .background((onlineState ? C.okGreen : C.sub).opacity(0.12), in: Capsule())
-                                                        } else if reachability.isProbing(camera) {
-                                                            Text("检测中")
-                                                                .font(.caption2.weight(.medium))
-                                                                .lineLimit(1)
-                                                                .fixedSize(horizontal: true, vertical: false)
-                                                                .foregroundStyle(.secondary)
-                                                                .padding(.horizontal, 6)
-                                                                .padding(.vertical, 1.5)
-                                                                .background(Color.secondary.opacity(0.10), in: Capsule())
-                                                        }
+                                                            .foregroundStyle(.secondary)
+                                                            .padding(.horizontal, 7)
+                                                            .padding(.vertical, 2.5)
+                                                            .background(Color.secondary.opacity(0.10), in: Capsule())
+                                                    }
+                                                    if let plantLabel = cameraPlantName(camera), activeOrgUnit?.isAggregate == true {
+                                                        Text(plantLabel)
+                                                            .font(.caption)
+                                                            .foregroundStyle(.secondary)
+                                                            .lineLimit(1)
                                                     }
                                                 }
-                                                Spacer(minLength: 4)
                                             }
-                                            .padding(.vertical, 8)
+                                            Spacer(minLength: 2)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        toggleFavorite(camera)
+                                    } label: {
+                                        Image(systemName: fav ? "star.fill" : "star")
+                                            .font(.system(size: 17, weight: .medium))
+                                            .foregroundStyle(fav ? C.warnOrange : Color.secondary.opacity(0.6))
+                                            .frame(width: 40, height: 44)
                                             .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-
-                                        Button {
-                                            toggleFavorite(camera)
-                                        } label: {
-                                            Image(systemName: fav ? "star.fill" : "star")
-                                                .font(.subheadline)
-                                                .foregroundStyle(fav ? C.warnOrange : Color.secondary.opacity(0.65))
-                                                .frame(width: 44, height: 44)
-                                                .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel(fav ? "取消收藏" : "收藏置顶")
-
-                                        Button {
-                                            openCamera(camera)
-                                        } label: {
-                                            Image(systemName: "chevron.right")
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(.tertiary)
-                                                .frame(width: 20, height: 44, alignment: .trailing)
-                                                .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityHidden(true)
                                     }
-                                    .padding(.horizontal, 14)
-
-                                    if idx + 1 < visibleRows.count {
-                                        Divider()
-                                            .padding(.leading, 84)
-                                    }
+                                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.9))
+                                    .accessibilityLabel(fav ? "取消收藏" : "收藏置顶")
                                 }
+                                .padding(.leading, 12)
+                                .padding(.trailing, 8)
+                                .padding(.vertical, 11)
+                                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.045, shadowRadius: 6, shadowY: 2)
                                 .id(camera.id)
                                 .onAppear {
                                     if hasMore && !busy && error == nil && camera.id == visibleRows.last?.id {
@@ -1374,9 +1379,9 @@ struct VideoCatalogScreen: View {
                                 }
                             }
                         }
-                        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.035, shadowRadius: 5, shadowY: 2)
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 12)
                         .padding(.top, 6)
+                        .padding(.bottom, 10)
 
                         if busy {
                             ProgressView()

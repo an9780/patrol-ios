@@ -435,7 +435,7 @@ struct FaultScreen: View {
         VStack(spacing: 0) {
             // ── 标题栏：顶部渐变 + 统一液态玻璃容器（厂区切换 + 历史 + 精简撰写上报入口）──
             ZStack {
-                Text("异常处理")
+                Text("工单处理")
                     .font(.system(size: 17.5, weight: .semibold))
                     .foregroundColor(.white)
                     .lineLimit(1)

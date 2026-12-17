@@ -90,7 +90,7 @@ struct HomePlantReadings: View {
     }
 
     private var tabTitles: [String] {
-        showsAnomalyTab ? Category.allCases.map(\.title) + ["月报"] : Category.allCases.map(\.title)
+        showsAnomalyTab ? Category.allCases.map(\.title) + ["异常"] : Category.allCases.map(\.title)
     }
 
     private var isAnomalyTabSelected: Bool {

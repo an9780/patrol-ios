@@ -59,23 +59,13 @@ struct MyScreen: View {
             }
             ScrollView {
                 VStack(spacing: 0) {
-                    ZStack(alignment: .topLeading) {
-                        monogramAvatar
-                            .padding(.leading, 16)
-                            .padding(.top, isCompactH ? 8 : 14)
-                    }
-                    .frame(
-                        maxWidth: .infinity,
-                        minHeight: isCompactH
-                            ? (colorScheme == .dark ? 68 : 76)
-                            : (colorScheme == .dark ? 78 : 86),
-                        alignment: .topLeading
-                    )
-                    .background { HeaderArtwork(asset: "moudle_fifth_fg_bg") }
+                    heroHeader(isCompactH: isCompactH)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background { HeaderArtwork(asset: "moudle_fifth_fg_bg") }
 
                     VStack(spacing: 12) {
-                        profileCard
-                            .padding(.top, colorScheme == .dark ? 0 : -10)
+                        profileStatsCard
+                            .padding(.top, colorScheme == .dark ? 0 : -14)
 
                         VStack(spacing: 0) {
                             menuRow("关于软件", systemName: "info.circle.fill", accent: C.barAccent, showArrow: true) {
@@ -171,31 +161,86 @@ struct MyScreen: View {
         }
     }
 
+    private func heroHeader(isCompactH: Bool) -> some View {
+        HStack(alignment: .center, spacing: 14) {
+            monogramAvatar
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text(displayName)
+                        .font(.system(size: 21, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                    if let badge = heroRoleBadge {
+                        Text(badge)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.22), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6))
+                    }
+                }
+                if !app.unitName.isEmpty {
+                    HStack(spacing: 5) {
+                        Image(systemName: app.isAggregateUnit ? "building.2.fill" : "building.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(app.unitName)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .foregroundStyle(Color.white.opacity(0.92))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(colorScheme == .dark ? 0.12 : 0.16), in: Capsule())
+                }
+            }
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, isCompactH ? 10 : 16)
+        .padding(.bottom, colorScheme == .dark ? (isCompactH ? 14 : 18) : (isCompactH ? 22 : 28))
+    }
+
+    private var heroRoleBadge: String? {
+        if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
+            return badge
+        }
+        if app.plants.count > 1 {
+            return "管辖 \(app.plants.count) 厂"
+        }
+        return "厂区运维"
+    }
+
     private var monogramAvatar: some View {
         ZStack {
             Circle()
                 .fill(
                     LinearGradient(
                         colors: colorScheme == .dark
-                            ? [C.bar.opacity(0.45), C.bar.opacity(0.22)]
-                            : [Color.white.opacity(0.28), Color.white.opacity(0.14)],
+                            ? [C.bar.opacity(0.55), C.bar.opacity(0.28)]
+                            : [Color.white.opacity(0.32), Color.white.opacity(0.16)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
             Circle()
-                .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.24 : 0.45), lineWidth: 1)
+                .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.30 : 0.55), lineWidth: 1.2)
             if avatarInitial.isEmpty {
                 Image(systemName: "person.fill")
-                    .font(.system(size: 22, weight: .semibold))
+                    .font(.system(size: 24, weight: .semibold))
                     .foregroundStyle(.white)
             } else {
                 Text(avatarInitial)
-                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                    .font(.system(size: 24, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
             }
         }
-        .frame(width: 52, height: 52)
+        .frame(width: 58, height: 58)
+        .shadow(color: Color.black.opacity(0.14), radius: 6, y: 2)
         .accessibilityHidden(true)
     }
 
@@ -204,67 +249,109 @@ struct MyScreen: View {
             .replacingOccurrences(of: "T", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty || cleaned.hasPrefix("1900-") || cleaned.hasPrefix("0000-") { return "—" }
-        return cleaned.count > 19 ? String(cleaned.prefix(19)) : cleaned
+        return cleaned.count > 16 ? String(cleaned.prefix(16)) : cleaned
     }
 
-    private var profileBadges: some View {
-        HStack(spacing: 6) {
-            if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
-                StatusPill(text: badge, color: C.barAccent)
-            }
-            if app.plants.count > 1 {
-                StatusPill(text: "管辖 \(app.plants.count) 厂", color: C.sub)
-            }
+    private var loginDurationPrimary: String {
+        let raw = app.totalLoginHours.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return "—" }
+        if let hours = Double(raw), hours.isFinite, hours >= 48 {
+            let days = Int(floor(hours / 24.0))
+            return "\(days) 天"
         }
+        return "\(raw) 小时"
     }
 
-    private var profileCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if dynamicTypeSize >= .xLarge {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(displayName)
-                        .font(.title3.weight(.bold))
-                        .foregroundColor(C.text)
-                    profileBadges
+    private var loginDurationDetail: String? {
+        let raw = app.totalLoginHours.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, let hours = Double(raw), hours.isFinite, hours >= 48 else { return nil }
+        return "累计 \(raw) 小时"
+    }
+
+    private var secondaryStatInfo: (icon: String, accent: Color, title: String, value: String, subtitle: String?) {
+        let last = formattedLastLogin
+        if last != "—" {
+            return ("calendar.badge.clock", C.okGreen, "上次登录", last, nil)
+        }
+        if app.plants.count > 1 {
+            return ("building.2.fill", Color(hex: 0x6366F1), "管辖规模", "\(app.plants.count) 座厂区", app.isAggregateUnit ? "多厂区汇总权限" : "可切换全部厂区")
+        }
+        let account = app.user.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ("person.crop.circle.badge.checkmark", C.okGreen, "当前账号", account.isEmpty ? "已登录" : account, "本厂运维权限")
+    }
+
+    private var profileStatsCard: some View {
+        let secondary = secondaryStatInfo
+        return Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 12) {
+                    profileMetricColumn(
+                        icon: "clock.fill",
+                        accent: C.barAccent,
+                        title: "累计在岗",
+                        value: loginDurationPrimary,
+                        subtitle: loginDurationDetail
+                    )
+                    Divider()
+                    profileMetricColumn(
+                        icon: secondary.icon,
+                        accent: secondary.accent,
+                        title: secondary.title,
+                        value: secondary.value,
+                        subtitle: secondary.subtitle
+                    )
                 }
             } else {
-                HStack(spacing: 8) {
-                    Text(displayName)
-                        .font(.title3.weight(.bold))
-                        .foregroundColor(C.text)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                    profileBadges
+                HStack(spacing: 12) {
+                    profileMetricColumn(
+                        icon: "clock.fill",
+                        accent: C.barAccent,
+                        title: "累计在岗",
+                        value: loginDurationPrimary,
+                        subtitle: loginDurationDetail
+                    )
+                    Rectangle()
+                        .fill(Color(uiColor: .separator).opacity(0.55))
+                        .frame(width: 0.7, height: 38)
+                    profileMetricColumn(
+                        icon: secondary.icon,
+                        accent: secondary.accent,
+                        title: secondary.title,
+                        value: secondary.value,
+                        subtitle: secondary.subtitle
+                    )
                 }
             }
-            if !app.unitName.isEmpty {
-                Label(app.unitName, systemImage: app.isAggregateUnit ? "building.2" : "building")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(C.barAccent)
-            }
-            Divider().padding(.vertical, 2)
-            profileStatRow(label: "登录时长", value: app.totalLoginHours.isEmpty ? "—" : "\(app.totalLoginHours) 小时")
-            profileStatRow(label: "上次登录", value: formattedLastLogin)
         }
-        .padding(.vertical, 14)
+        .padding(.vertical, 13)
         .padding(.horizontal, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.05, shadowRadius: 7, shadowY: 2)
     }
 
-    @ViewBuilder
-    private func profileStatRow(label: String, value: String) -> some View {
-        if dynamicTypeSize.isAccessibilitySize {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(label).font(.caption).foregroundStyle(C.sub)
-                Text(value).font(.footnote.monospacedDigit()).foregroundStyle(C.bodyText)
+    private func profileMetricColumn(icon: String, accent: Color, title: String, value: String, subtitle: String?) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(accent)
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(C.sub)
             }
-        } else {
-            HStack(spacing: 12) {
-                Text(label).font(.caption).foregroundStyle(C.sub)
-                Text(value).font(.footnote.monospacedDigit()).foregroundStyle(C.bodyText)
+            Text(value)
+                .font(.system(size: 17, weight: .bold, design: .rounded).monospacedDigit())
+                .foregroundStyle(C.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(C.sub)
+                    .lineLimit(1)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder

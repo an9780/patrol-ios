@@ -242,7 +242,6 @@ struct ProductionMonitoringScreen: View {
     @State private var sectionsLoaded = false
     @State private var sectionsAreFresh = false
     @State private var inFlightCentralKey = ""
-    @State private var searchText = ""
     @State private var centralCache: [String: [Reading]] = [:]
     @State private var groupCache: [String: [FormOption]] = [:]
     @State private var lastLoadedAllFilter: PointFilter?
@@ -251,24 +250,6 @@ struct ProductionMonitoringScreen: View {
     @State private var lastLoadedUnit = ""
     @State private var loadedGroupsUnit = ""
     @State private var loadedSectionsUnit = ""
-
-    private var filteredCentralPoints: [Reading] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return centralPoints }
-        return centralPoints.filter { $0.name.localizedCaseInsensitiveContains(q) }
-    }
-
-    private var filteredAllPoints: [Reading] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return points }
-        return points.filter { $0.name.localizedCaseInsensitiveContains(q) }
-    }
-
-    private var filteredSections: [FormOption] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return sections }
-        return sections.filter { $0.name.localizedCaseInsensitiveContains(q) }
-    }
 
     private func limitAlerts(for list: [Reading]) -> [SCADALimitAlarmBanner.AlertItem] {
         list.compactMap { point in
@@ -442,33 +423,6 @@ struct ProductionMonitoringScreen: View {
                 )
             )
             MonitoringTabs(titles: ["集控监视", "所有点"], selection: $tab)
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                TextField("快速筛选测点名称（如 COD、氨氮、提升泵）", text: $searchText)
-                    .font(.system(size: 14))
-                    .submitLabel(.search)
-                    .disableAutocorrection(true)
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清除筛选")
-                }
-            }
-            .padding(.leading, 12)
-            .padding(.trailing, searchText.isEmpty ? 12 : 0)
-            .frame(minHeight: 44)
-            .adaptiveSearchField()
-            .padding(.horizontal, 12)
-            .padding(.bottom, 6)
             let activeLimitAlerts: [SCADALimitAlarmBanner.AlertItem] = {
                 if tab == 0 { return loadedGroupsUnit == app.unit ? limitAlerts(for: centralPoints) : [] }
                 return loadedSectionsUnit == app.unit ? limitAlerts(for: points) : []
@@ -525,7 +479,6 @@ struct ProductionMonitoringScreen: View {
             let rememberedGroup = MonitoringSelectionStore.savedGroup(for: unitKey, userID: Net.shared.userid)
             let rememberedSection = MonitoringSelectionStore.savedSection(for: unitKey, userID: Net.shared.userid)
             if unitChanged {
-                searchText = ""
                 lastLoadedAllFilter = nil
                 lastLoadedCentralKey = ""
                 loadedCentralGroupKey = ""
@@ -803,12 +756,10 @@ struct ProductionMonitoringScreen: View {
                         Text("请选择工艺段查看测点")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
-                        if filteredSections.isEmpty {
+                        if sections.isEmpty {
                             EmptyHint(
-                                text: "未找到匹配「\(searchText)」的工艺段",
-                                systemImage: "magnifyingglass",
-                                actionTitle: "清除筛选",
-                                action: { searchText = "" }
+                                text: "暂无工艺段",
+                                systemImage: "square.grid.2x2"
                             )
                         } else {
                             let chipCols = dynamicTypeSize >= .xxLarge
@@ -818,7 +769,7 @@ struct ProductionMonitoringScreen: View {
                                 columns: chipCols,
                                 spacing: 8
                             ) {
-                                ForEach(filteredSections) { sec in
+                                ForEach(sections) { sec in
                                     Button {
                                         Haptics.selection()
                                         sectionCode = sec.id
@@ -878,12 +829,10 @@ struct ProductionMonitoringScreen: View {
                         )
                         .listRowBackground(C.bg)
                         .listRowSeparator(.hidden)
-                    } else if sectionsLoaded && filteredAllPoints.isEmpty && !loading {
+                    } else if sectionsLoaded && points.isEmpty && !loading {
                         EmptyHint(
-                            text: searchText.isEmpty ? "暂无测点" : "未找到匹配「\(searchText)」的测点",
-                            systemImage: "waveform.path.ecg",
-                            actionTitle: searchText.isEmpty ? nil : "清除筛选",
-                            action: searchText.isEmpty ? nil : { searchText = "" }
+                            text: "暂无测点",
+                            systemImage: "waveform.path.ecg"
                         )
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 24)
@@ -908,10 +857,10 @@ struct ProductionMonitoringScreen: View {
                         .listRowBackground(C.bg)
                         .listRowSeparator(.hidden)
                     }
-                    ForEach(filteredAllPoints) { point in
+                    ForEach(points) { point in
                         readingLink(point)
                             .onAppear {
-                                if searchText.isEmpty && more && !loading && error == nil && point.id == points.last?.id {
+                                if more && !loading && error == nil && point.id == points.last?.id {
                                     Task { await load(page: page + 1) }
                                 }
                             }
@@ -921,7 +870,7 @@ struct ProductionMonitoringScreen: View {
                             loadingMore: loading && !points.isEmpty,
                             hasMore: more,
                             error: lastFailedWasNextPage ? error : nil,
-                            count: filteredAllPoints.count,
+                            count: points.count,
                             itemUnit: "个测点",
                             onLoadMore: { Task { await load(page: page + 1) } }
                         )
@@ -1066,12 +1015,10 @@ struct ProductionMonitoringScreen: View {
                     )
                     .listRowBackground(C.bg)
                     .listRowSeparator(.hidden)
-                } else if !centralLoading && filteredCentralPoints.isEmpty {
+                } else if !centralLoading && centralPoints.isEmpty {
                     EmptyHint(
-                        text: searchText.isEmpty ? "暂无测点" : "未找到匹配「\(searchText)」的测点",
-                        systemImage: searchText.isEmpty ? "waveform.path.ecg" : "magnifyingglass",
-                        actionTitle: searchText.isEmpty ? nil : "清除筛选",
-                        action: searchText.isEmpty ? nil : { searchText = "" }
+                        text: "暂无测点",
+                        systemImage: "waveform.path.ecg"
                     )
                     .listRowBackground(C.bg)
                     .listRowSeparator(.hidden)
@@ -1094,7 +1041,7 @@ struct ProductionMonitoringScreen: View {
                     .listRowBackground(C.bg)
                     .listRowSeparator(.hidden)
                 }
-                ForEach(filteredCentralPoints) { readingLink($0) }
+                ForEach(centralPoints) { readingLink($0) }
             }
             .listStyle(.plain)
             .hideScrollBackground()

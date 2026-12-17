@@ -446,11 +446,16 @@ struct FormView: View {
                 .fullScreenCover(item: $reviewPresentation, onDismiss: {
                     DispatchQueue.main.async { presentPendingReviewIfReady() }
                 }) { presentation in
+                    let formOrderCtx = store.values.values
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " ")
                     WeChatPhotoReviewSheet(
                         mode: presentation.mode,
                         drafts: presentation.drafts,
                         initialIndex: presentation.initialIndex,
                         confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
+                        orderContext: formOrderCtx,
                         onUpdate: { updated in
                             if presentation.mode == .browseExisting {
                                 store.photos = updated

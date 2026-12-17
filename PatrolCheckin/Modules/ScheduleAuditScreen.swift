@@ -273,12 +273,22 @@ struct ScheduleAuditScreen: View {
                 .fullScreenCover(item: $reviewPresentation, onDismiss: {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { presentPendingReviewIfReady() }
                 }) { presentation in
+                    let orderCtx = [
+                        Net.str(order, "contents"),
+                        Net.str(previewOrder, "contents"),
+                        previewContents,
+                        Net.str(order, "typeName"),
+                        Net.str(task, "name")
+                    ].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                     .filter { !$0.isEmpty }
+                     .joined(separator: " ")
                     WeChatPhotoReviewSheet(
                         mode: presentation.mode,
                         drafts: presentation.drafts,
                         initialIndex: presentation.initialIndex,
                         lockedIDs: uploadedPhotoIDs,
                         confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
+                        orderContext: orderCtx,
                         onUpdate: { updated in
                             if presentation.mode == .browseExisting {
                                 photos = updated

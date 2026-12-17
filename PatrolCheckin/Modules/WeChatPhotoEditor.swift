@@ -1085,6 +1085,7 @@ struct WeChatPhotoReviewSheet: View {
     @State private var useOriginalQuality: Bool
     let lockedIDs: Set<UUID>
     let confirmTitle: String
+    let orderContext: String
     let onUpdate: (([UploadPhotoDraft]) -> Void)?
     let onConfirm: ([UploadPhotoDraft]) -> Void
     let onCancel: () -> Void
@@ -1103,6 +1104,7 @@ struct WeChatPhotoReviewSheet: View {
          initialIndex: Int = 0,
          lockedIDs: Set<UUID> = [],
          confirmTitle: String? = nil,
+         orderContext: String = "",
          onUpdate: (([UploadPhotoDraft]) -> Void)? = nil,
          onConfirm: @escaping ([UploadPhotoDraft]) -> Void,
          onCancel: @escaping () -> Void) {
@@ -1113,6 +1115,7 @@ struct WeChatPhotoReviewSheet: View {
         _useOriginalQuality = State(initialValue: drafts.contains(where: \.useOriginalQuality))
         self.lockedIDs = lockedIDs
         self.confirmTitle = confirmTitle ?? (mode == .confirmBatch ? "使用" : "完成")
+        self.orderContext = orderContext
         self.onUpdate = onUpdate
         self.onConfirm = onConfirm
         self.onCancel = onCancel
@@ -1263,6 +1266,7 @@ struct WeChatPhotoReviewSheet: View {
                 capturedDate: session.capturedDate,
                 originalByteCount: session.originalByteCount,
                 standardByteCount: session.standardByteCount,
+                orderContext: orderContext,
                 onCancel: { editingSession = nil },
                 onFinish: { editedImage in
                     let targetID = session.draftID
@@ -1893,6 +1897,7 @@ struct WeChatPhotoEditorView: View {
     var originalByteCount: Int? = nil
     var standardByteCount: Int? = nil
     var plantNameOverride: String = ""
+    var orderContext: String = ""
     let onCancel: () -> Void
     let onFinish: (UIImage) -> Void
 
@@ -1914,12 +1919,170 @@ struct WeChatPhotoEditorView: View {
         UIColor(red: 0.18, green: 0.44, blue: 0.96, alpha: 1),
         UIColor(red: 0.65, green: 0.34, blue: 0.92, alpha: 1)
     ]
-    private let quickWaterChips = [
-        "整改前", "整改后", "维保前", "维保后",
-        "加药记录", "仪表读数", "液位核查", "进水取样", "出水取样",
-        "1分钟", "5分钟", "10分钟", "15分钟", "30分钟",
-        "SV30", "SV120", "曝气池", "正常", "异常", "待处理"
-    ]
+    /// 根据当前下发的工单/调度内容动态生成文字快捷标签（不再堆砌无关固定词条）。
+    nonisolated static func suggestedQuickChips(for rawContext: String) -> [String] {
+        let trimmed = rawContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        // 统一全角数字与常见区间符号
+        var text = trimmed
+        let fullWidthDigits = [("０", "0"), ("１", "1"), ("２", "2"), ("３", "3"), ("４", "4"),
+                               ("５", "5"), ("６", "6"), ("７", "7"), ("８", "8"), ("９", "9"),
+                               ("～", "~"), ("—", "-"), ("–", "-"), ("－", "-"), ("−", "-")]
+        for (fw, ascii) in fullWidthDigits {
+            text = text.replacingOccurrences(of: fw, with: ascii)
+        }
+        let upper = text.uppercased()
+
+        var chips: [String] = []
+        var seen: Set<String> = []
+        func appendChip(_ label: String) {
+            if seen.insert(label).inserted {
+                chips.append(label)
+            }
+        }
+
+        // 1. SV30 / SV120 / 沉降比 / 时间序列拍照工单
+        let nsText = text as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+        var minuteMarks: Set<Int> = []
+
+        if let rangeRegex = try? NSRegularExpression(pattern: #"(\d{1,3})\s*(?:到|至|-|~)\s*(\d{1,3})\s*(?:分钟|分|min)"#, options: [.caseInsensitive]) {
+            for match in rangeRegex.matches(in: text, options: [], range: fullRange) {
+                guard match.numberOfRanges >= 3,
+                      let startVal = Int(nsText.substring(with: match.range(at: 1))),
+                      let endVal = Int(nsText.substring(with: match.range(at: 2))),
+                      startVal >= 0, endVal > startVal, (endVal - startVal) <= 15 else { continue }
+                for m in startVal...endVal {
+                    minuteMarks.insert(m)
+                }
+            }
+        }
+
+        if let singleMinRegex = try? NSRegularExpression(pattern: #"(\d{1,3})\s*(?:分钟|min)(?!\s*(?:一张|一拍|一次|间隔))"#, options: [.caseInsensitive]) {
+            for match in singleMinRegex.matches(in: text, options: [], range: fullRange) {
+                guard match.numberOfRanges >= 2,
+                      let val = Int(nsText.substring(with: match.range(at: 1))),
+                      val > 0 && val <= 720 else { continue }
+                minuteMarks.insert(val)
+            }
+        }
+
+        let isSVOrder = upper.contains("SV") || text.contains("沉降比") || text.contains("沉降")
+        if let svRegex = try? NSRegularExpression(pattern: #"SV\s*(\d{1,3})"#, options: [.caseInsensitive]) {
+            for match in svRegex.matches(in: text, options: [], range: fullRange) {
+                guard match.numberOfRanges >= 2,
+                      let val = Int(nsText.substring(with: match.range(at: 1))),
+                      val > 0 && val <= 720 else { continue }
+                minuteMarks.insert(val)
+            }
+        }
+        if isSVOrder, let hourRegex = try? NSRegularExpression(pattern: #"(\d{1,2})\s*(?:小时|h)"#, options: [.caseInsensitive]) {
+            for match in hourRegex.matches(in: text, options: [], range: fullRange) {
+                guard match.numberOfRanges >= 2,
+                      let hrs = Int(nsText.substring(with: match.range(at: 1))),
+                      hrs >= 1 && hrs <= 12 else { continue }
+                minuteMarks.insert(hrs * 60)
+            }
+        }
+
+        if isSVOrder && minuteMarks.count <= 1 {
+            for m in [1, 2, 3, 4, 5, 10, 15, 30, 60, 120] {
+                minuteMarks.insert(m)
+            }
+        }
+        if !minuteMarks.isEmpty {
+            for m in minuteMarks.sorted() {
+                appendChip("\(m)分钟")
+            }
+            return chips
+        }
+
+        // 2. 清洗 / 探头 / 花篮头 / 冷凝水 / 格栅等点位维护类调度
+        let hasCleanAction = text.contains("清洗") || text.contains("清理") || text.contains("冲洗") || text.contains("排空")
+        if hasCleanAction || text.contains("花篮") || text.contains("探头") || text.contains("冷凝水") {
+            if text.contains("进出水") && text.contains("花篮") {
+                appendChip("进水花篮头")
+                appendChip("出水花篮头")
+            } else if text.contains("花篮") {
+                appendChip("花篮头")
+            }
+            if text.contains("污泥探头") || text.contains("MLSS探头") || text.contains("污泥浓度探头") {
+                appendChip("污泥探头")
+            }
+            if text.contains("溶解氧") || upper.contains("DO探头") {
+                appendChip("溶解氧探头")
+            }
+            if upper.contains("PH探头") || upper.contains("PH计") {
+                appendChip("pH探头")
+            }
+            if text.contains("冷凝水") {
+                appendChip("风机冷凝水")
+            }
+            if text.contains("格栅") {
+                appendChip("格栅清理")
+            }
+            if text.contains("滤布") || text.contains("转盘") {
+                appendChip("滤布清洗")
+            }
+            if hasCleanAction {
+                appendChip("清洗前")
+                appendChip("清洗后")
+            }
+        }
+
+        // 3. 脱泥 / 污泥脱水 / 泥饼类调度
+        if text.contains("脱泥") || text.contains("脱水") || text.contains("泥饼") || text.contains("出泥") {
+            for label in ["脱泥前", "脱泥中", "脱泥后", "泥饼状态", "污泥浓度", "称重记录"] {
+                appendChip(label)
+            }
+        } else if text.contains("污泥浓度") || upper.contains("MLSS") {
+            for label in ["污泥浓度", "曝气池取样", "仪表读数"] {
+                appendChip(label)
+            }
+        }
+
+        // 4. 药剂投加 / 加药类调度
+        if text.contains("药剂") || text.contains("加药") || text.contains("投加") || upper.contains("PAC") || upper.contains("PAM") || text.contains("碳源") || text.contains("次氯酸钠") || text.contains("除磷") || text.contains("乙酸钠") {
+            if upper.contains("PAC") { appendChip("PAC投加") }
+            if upper.contains("PAM") { appendChip("PAM投加") }
+            if text.contains("碳源") || text.contains("乙酸钠") { appendChip("碳源投加") }
+            if text.contains("次氯酸钠") || text.contains("消毒") { appendChip("次氯酸钠") }
+            if text.contains("除磷") { appendChip("除磷投加") }
+            for label in ["加药前", "加药后", "加药桶液位"] {
+                appendChip(label)
+            }
+        }
+
+        // 5. 水质化验 / 取样检测类调度
+        if text.contains("取样") || text.contains("水样") || text.contains("化验") || text.contains("比对") {
+            if text.contains("进水") { appendChip("进水取样") }
+            if text.contains("出水") { appendChip("出水取样") }
+            if !text.contains("进水") && !text.contains("出水") { appendChip("现场取样") }
+            if upper.contains("COD") { appendChip("COD") }
+            if text.contains("氨氮") || upper.contains("NH4") { appendChip("氨氮") }
+            if text.contains("总氮") || upper.contains("TN") { appendChip("总氮") }
+            if text.contains("总磷") || upper.contains("TP") { appendChip("总磷") }
+            if upper.contains("PH") { appendChip("pH") }
+            appendChip("仪表读数")
+        }
+
+        // 6. 常规保养 / 故障维修工单
+        if chips.isEmpty {
+            if text.contains("保养") || text.contains("维保") {
+                for label in ["保养前", "保养中", "保养后"] { appendChip(label) }
+            } else if text.contains("故障") || text.contains("报障") || text.contains("维修") || text.contains("检修") || text.contains("缺陷") {
+                for label in ["故障现场", "维修中", "维修后", "配件更换"] { appendChip(label) }
+            }
+        }
+
+        return Array(chips.prefix(12))
+    }
+
+    private var dynamicQuickChips: [String] {
+        Self.suggestedQuickChips(for: orderContext)
+    }
+
     private let sv30QuickWatermarks = [
         "SV30 · 1分钟", "SV30 · 2分钟", "SV30 · 3分钟", "SV30 · 4分钟", "SV30 · 5分钟",
         "SV30 · 10分钟", "SV30 · 15分钟", "SV30 · 30分钟", "SV120"
@@ -2038,6 +2201,7 @@ struct WeChatPhotoEditorView: View {
          originalByteCount: Int? = nil,
          standardByteCount: Int? = nil,
          plantNameOverride: String = "",
+         orderContext: String = "",
          onCancel: @escaping () -> Void,
          onFinish: @escaping (UIImage) -> Void) {
         self.sourceImage = sourceImage
@@ -2047,6 +2211,7 @@ struct WeChatPhotoEditorView: View {
         self.originalByteCount = originalByteCount
         self.standardByteCount = standardByteCount
         self.plantNameOverride = plantNameOverride
+        self.orderContext = orderContext
         self.onCancel = onCancel
         self.onFinish = onFinish
         let maxSide: CGFloat = 2048
@@ -4805,46 +4970,56 @@ struct WeChatPhotoEditorView: View {
                 .padding(.horizontal, 14)
                 .padding(.bottom, compactHeight ? 5 : 8)
 
-                // 水务高频快捷标签 + 一键时间戳
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        Button {
-                            Haptics.selection()
-                            let ts = Self.currentTimestampText()
-                            draftText = draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? ts : "\(draftText)\n\(ts)"
-                        } label: {
-                            Label("插入时间", systemImage: "clock.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(C.bar.opacity(0.85), in: Capsule())
-                        }
-                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
+                // 随当前工单/调度内容动态生成的文字快捷标签（无相关工单时不展示无关固定词条）
+                let contextualChips = dynamicQuickChips
+                if !contextualChips.isEmpty {
+                    let currentTrimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(contextualChips, id: \.self) { chip in
+                                let isSelected = currentTrimmed == chip
+                                Button {
+                                    Haptics.selection()
+                                    if currentTrimmed.isEmpty || contextualChips.contains(currentTrimmed) {
+                                        draftText = chip
+                                    } else {
+                                        draftText += " " + chip
+                                    }
+                                } label: {
+                                    Text(chip)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(isSelected ? C.bar.opacity(0.92) : Color.white.opacity(0.16), in: Capsule())
+                                        .overlay(
+                                            Capsule().stroke(
+                                                isSelected ? Color.white.opacity(0.65) : Color.white.opacity(0.24),
+                                                lineWidth: isSelected ? 1.0 : 0.6
+                                            )
+                                        )
+                                }
+                                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
+                            }
 
-                        ForEach(quickWaterChips, id: \.self) { chip in
                             Button {
                                 Haptics.selection()
-                                if draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    draftText = chip
-                                } else {
-                                    draftText += " " + chip
-                                }
+                                let ts = Self.currentTimestampText()
+                                draftText = draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? ts : "\(draftText)\n\(ts)"
                             } label: {
-                                Text(chip)
+                                Label("时间", systemImage: "clock.fill")
                                     .font(.caption.weight(.semibold))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 11)
+                                    .foregroundColor(.white.opacity(0.92))
+                                    .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
-                                    .background(Color.white.opacity(0.16), in: Capsule())
-                                    .overlay(Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.6))
+                                    .background(Color.white.opacity(0.12), in: Capsule())
                             }
                             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
                         }
+                        .padding(.horizontal, 14)
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.bottom, compactHeight ? 5 : 9)
                 }
-                .padding(.bottom, compactHeight ? 5 : 9)
 
                 // 文字风格切换（纯字 / 描边 / 实底 / 柔底）+ 10 色色板
                 HStack(spacing: 10) {

@@ -194,6 +194,157 @@ struct ProductionBoardGroup: Identifiable, Codable, Sendable {
         }
         return enriched
     }
+
+    struct FlowPointCandidate: Equatable, Sendable {
+        let pointID: String
+        let name: String
+        let unit: String
+        let isTotalizer: Bool
+    }
+
+    struct PeriodFlowCalculation: Equatable, Sendable {
+        let volume: Double
+        let startReading: Double?
+        let endReading: Double?
+        let startTime: Date
+        let endTime: Date
+        let sampleCount: Int
+        let isEstimatedFromInstantFlow: Bool
+    }
+
+    /// 优先挑选厂区真实总累计水量表底测点，次选累计测点，最后回退到出水瞬时流量做梯形积分。
+    static func pickPeriodFlowPoint(from groups: [Self]) -> FlowPointCandidate? {
+        let prioritizedGroups = groups.sorted { a, b in
+            let aIsPointList = (a.title == "厂区水量测点" || a.title == "当前水量")
+            let bIsPointList = (b.title == "厂区水量测点" || b.title == "当前水量")
+            if aIsPointList != bIsPointList { return aIsPointList }
+            return a.id < b.id
+        }
+        let rows = prioritizedGroups.flatMap(\.rows).compactMap { row -> (id: String, label: String, unit: String)? in
+            let pid = PlantReadingValue.clean(row.pointID ?? "")
+            guard !pid.isEmpty else { return nil }
+            let unit = PlantReadingValue.splitNumberAndUnit(row.value).unit
+            return (pid, row.label, unit)
+        }
+        guard !rows.isEmpty else { return nil }
+
+        let resetPeriodWords = ["今日", "昨日", "当日", "日累计", "本月", "当月", "月累计", "年累计"]
+        func isResettingCounter(_ label: String) -> Bool {
+            resetPeriodWords.contains { label.contains($0) }
+        }
+
+        if let outTotal = rows.first(where: { $0.label.contains("出水") && $0.label.contains("累计") && !isResettingCounter($0.label) }) {
+            return FlowPointCandidate(pointID: outTotal.id, name: outTotal.label, unit: outTotal.unit.isEmpty ? "m³" : outTotal.unit, isTotalizer: true)
+        }
+        if let anyTotal = rows.first(where: { $0.label.contains("总累计") && !isResettingCounter($0.label) }) {
+            return FlowPointCandidate(pointID: anyTotal.id, name: anyTotal.label, unit: anyTotal.unit.isEmpty ? "m³" : anyTotal.unit, isTotalizer: true)
+        }
+        if let anyCum = rows.first(where: { $0.label.contains("累计") && !isResettingCounter($0.label) }) {
+            return FlowPointCandidate(pointID: anyCum.id, name: anyCum.label, unit: anyCum.unit.isEmpty ? "m³" : anyCum.unit, isTotalizer: true)
+        }
+        if let anyLabeledCum = rows.first(where: { $0.label.contains("累计") }) {
+            return FlowPointCandidate(pointID: anyLabeledCum.id, name: anyLabeledCum.label, unit: anyLabeledCum.unit.isEmpty ? "m³" : anyLabeledCum.unit, isTotalizer: true)
+        }
+        if let outInstant = rows.first(where: { $0.label.contains("出水") && ($0.label.contains("瞬时") || $0.label.contains("流量")) }) {
+            return FlowPointCandidate(pointID: outInstant.id, name: outInstant.label, unit: outInstant.unit.isEmpty ? "m³/h" : outInstant.unit, isTotalizer: false)
+        }
+        if let anyInstant = rows.first(where: { $0.label.contains("瞬时") || $0.label.contains("流量") }) {
+            return FlowPointCandidate(pointID: anyInstant.id, name: anyInstant.label, unit: anyInstant.unit.isEmpty ? "m³/h" : anyInstant.unit, isTotalizer: false)
+        }
+        return nil
+    }
+
+    /// 累计表底单调正向差值计算：自动过滤通讯断线造成的孤立 0 值跌落与单点异常尖峰，避免负数或虚高。
+    static func computeTotalizerVolume(samples rawSamples: [(date: Date, value: Double)]) -> PeriodFlowCalculation? {
+        let finite = rawSamples
+            .filter { $0.value.isFinite }
+            .sorted { $0.date < $1.date }
+        guard !finite.isEmpty else { return nil }
+        let positives = finite.filter { $0.value > 0 }
+        let cleaned = positives.isEmpty ? finite : positives
+        guard let first = cleaned.first, let last = cleaned.last else { return nil }
+        if cleaned.count == 1 {
+            return PeriodFlowCalculation(
+                volume: 0,
+                startReading: first.value,
+                endReading: last.value,
+                startTime: first.date,
+                endTime: last.date,
+                sampleCount: 1,
+                isEstimatedFromInstantFlow: false
+            )
+        }
+        var filtered: [(date: Date, value: Double)] = []
+        filtered.reserveCapacity(cleaned.count)
+        for i in cleaned.indices {
+            let cur = cleaned[i]
+            if i > 0 && i + 1 < cleaned.count {
+                let prev = cleaned[i - 1]
+                let next = cleaned[i + 1]
+                // 过滤孤立单点向上毛刺（如表底瞬间多一位数后下一条恢复正常）
+                if cur.value > prev.value && next.value < cur.value && next.value >= prev.value {
+                    let spikeDelta = cur.value - prev.value
+                    let normalDelta = max(100.0, next.value - prev.value)
+                    if spikeDelta > normalDelta * 10.0 {
+                        continue
+                    }
+                }
+            }
+            filtered.append(cur)
+        }
+        guard let startPt = filtered.first, let endPt = filtered.last else { return nil }
+        var total = 0.0
+        for i in 1..<filtered.count {
+            let diff = filtered[i].value - filtered[i - 1].value
+            if diff > 0 {
+                total += diff
+            }
+        }
+        return PeriodFlowCalculation(
+            volume: total,
+            startReading: startPt.value,
+            endReading: endPt.value,
+            startTime: startPt.date,
+            endTime: endPt.date,
+            sampleCount: filtered.count,
+            isEstimatedFromInstantFlow: false
+        )
+    }
+
+    /// 瞬时流量梯形积分估算时段水量（当厂区无累计表底测点时兜底）。
+    static func computeIntegratedInstantFlow(samples rawSamples: [(date: Date, value: Double)], unit: String) -> PeriodFlowCalculation? {
+        let valid = rawSamples
+            .filter { $0.value.isFinite && $0.value >= 0 }
+            .sorted { $0.date < $1.date }
+        guard let first = valid.first, let last = valid.last, valid.count >= 2 else { return nil }
+        let normalizedUnit = unit.lowercased().replacingOccurrences(of: " ", with: "")
+        let perHourFactor: Double
+        if normalizedUnit.contains("l/s") {
+            perHourFactor = 3.6
+        } else if normalizedUnit.contains("/s") {
+            perHourFactor = 3600.0
+        } else if normalizedUnit.contains("/min") || normalizedUnit.contains("/m") && !normalizedUnit.contains("m³") && !normalizedUnit.contains("m3") {
+            perHourFactor = 60.0
+        } else {
+            perHourFactor = 1.0 // 默认 m³/h
+        }
+        var total = 0.0
+        for i in 1..<valid.count {
+            let dtHours = valid[i].date.timeIntervalSince(valid[i - 1].date) / 3600.0
+            guard dtHours > 0, dtHours <= 6.0 else { continue }
+            let avgFlowPerHour = 0.5 * (valid[i - 1].value + valid[i].value) * perHourFactor
+            total += avgFlowPerHour * dtHours
+        }
+        return PeriodFlowCalculation(
+            volume: total,
+            startReading: nil,
+            endReading: nil,
+            startTime: first.date,
+            endTime: last.date,
+            sampleCount: valid.count,
+            isEstimatedFromInstantFlow: true
+        )
+    }
 }
 
 struct ProductionBoardScreen: View {
@@ -226,6 +377,22 @@ struct ProductionBoardScreen: View {
         var id: String { rawValue }
     }
 
+    private struct PeriodFlowStats: Equatable {
+        let pointID: String
+        let pointName: String
+        let fromDay: String
+        let throughDay: String
+        let dayCount: Int
+        let totalVolume: Double
+        let dailyAverage: Double
+        let startReading: Double?
+        let endReading: Double?
+        let startTime: Date
+        let endTime: Date
+        let sampleCount: Int
+        let isEstimatedFromInstantFlow: Bool
+    }
+
     @ObservedObject private var limitStore = SCADALimitStore.shared
     @State private var kind = ProductionBoardKind.overview
     @State private var flowDatePreset: FlowDatePreset = .thisMonth
@@ -238,6 +405,13 @@ struct ProductionBoardScreen: View {
     @State private var loadID = UUID()
     @State private var selectedHistory: HistoryTarget?
     @State private var lastLoadedKey = ""
+    @State private var periodFlowStats: PeriodFlowStats?
+    @State private var loadingPeriodFlow = false
+    @State private var periodFlowError: String?
+    @State private var periodFlowEmpty = false
+    @State private var periodFlowLoadID = UUID()
+    @State private var periodFlowRetryNonce = 0
+    @State private var periodFlowCache: [String: PeriodFlowStats] = [:]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -258,7 +432,7 @@ struct ProductionBoardScreen: View {
                 ),
                 accessibilityTitle: "看板类型"
             )
-            if kind == .flow {
+            if kind == .flow && !app.isAggregateUnit {
                 VStack(spacing: 4) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
@@ -331,14 +505,11 @@ struct ProductionBoardScreen: View {
                             Spacer()
                         }
                         .padding(.vertical, 2)
-                    } footer: {
-                        if kind == .flow && !loading && !groups.isEmpty {
-                            Text(snapshot
-                                 ? "下方为当前厂区实时水量测点，点击可查上方所选时段的历史曲线与累计差值。"
-                                 : "「水量概况」为当前汇总（不随上方日期变化）；点击带箭头的测点可查所选时段历史曲线与累计差值。")
-                        }
                     }
                     .listRowBackground(C.surface)
+                }
+                if kind == .flow && !app.isAggregateUnit && !app.unit.isEmpty {
+                    periodFlowSection
                 }
                 let currentTaskKey = "\(app.unit)|\(kind.rawValue)|\(app.foregroundRefresh)"
                 let showInitialLoading = (loading || (lastLoadedKey != currentTaskKey && message == nil)) && groups.isEmpty
@@ -432,7 +603,12 @@ struct ProductionBoardScreen: View {
             .background(C.bg)
             .compactFormTopPadding(8)
             .softScrollEdges(.vertical)
-            .refreshable { await load(quiet: !groups.isEmpty, forceRefresh: true) }
+            .refreshable {
+                await load(quiet: !groups.isEmpty, forceRefresh: true)
+                if kind == .flow && !app.isAggregateUnit {
+                    await loadPeriodFlow(forceRefresh: true)
+                }
+            }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
@@ -472,6 +648,358 @@ struct ProductionBoardScreen: View {
                 lastLoadedKey = key
             }
         }
+        .task(id: "\(app.unit)|\(kind == .flow)|\(fromDay)|\(throughDay)|\(primaryFlowCandidate?.pointID ?? "")|\(periodFlowRetryNonce)|\(String(!embedded || isTabActive))") {
+            if embedded && !isTabActive { return }
+            guard kind == .flow && !app.isAggregateUnit && !app.unit.isEmpty else { return }
+            await loadPeriodFlow(forceRefresh: false)
+        }
+    }
+
+    private var primaryFlowCandidate: ProductionBoardGroup.FlowPointCandidate? {
+        ProductionBoardGroup.pickPeriodFlowPoint(from: groups)
+    }
+
+    private var selectedDayCount: Int {
+        let cal = DateRangeBar.calendar
+        let s = cal.startOfDay(for: start)
+        let e = cal.startOfDay(for: end)
+        let diff = cal.dateComponents([.day], from: s, to: e).day ?? 0
+        return max(1, diff + 1)
+    }
+
+    private var periodRangeLabel: String {
+        if fromDay == throughDay { return fromDay }
+        return "\(fromDay) ~ \(throughDay)"
+    }
+
+    private func formattedVolume(_ value: Double) -> String {
+        let nf = NumberFormatter()
+        nf.numberStyle = .decimal
+        nf.maximumFractionDigits = value >= 1000 ? 1 : 2
+        nf.minimumFractionDigits = 0
+        return nf.string(from: NSNumber(value: value)) ?? String(format: "%.1f", value)
+    }
+
+    @ViewBuilder
+    private var periodFlowSection: some View {
+        Section {
+            if fromDay > throughDay {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(C.warnOrange)
+                    Text("结束日期需等于或晚于开始日期")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
+            } else if loadingPeriodFlow && periodFlowStats == nil {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("正在统计所选时段水量…")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(C.text)
+                        Text(periodRangeLabel)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 6)
+            } else if let stats = periodFlowStats {
+                Button {
+                    Haptics.selection()
+                    let iv = historyInterval
+                    if embedded {
+                        app.pushRootView {
+                            PointHistoryScreen(pointId: stats.pointID, pointName: stats.pointName, unit: "m³", initialInterval: iv)
+                        }
+                    } else {
+                        selectedHistory = HistoryTarget(
+                            pointID: stats.pointID,
+                            label: stats.pointName,
+                            unit: "m³",
+                            interval: iv
+                        )
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .center, spacing: 8) {
+                            AdaptiveIconBadge(content: .symbol("drop.fill"), accent: C.barAccent, size: 30, cornerRatio: 0.30)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(stats.isEstimatedFromInstantFlow ? "时段估算水量" : "时段累计水量")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    if loadingPeriodFlow {
+                                        ProgressView()
+                                            .scaleEffect(0.7)
+                                    }
+                                }
+                                Text(periodRangeLabel)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 4)
+                            Text("共 \(stats.dayCount) 天")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(C.barAccent)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(C.barAccent.opacity(0.12), in: Capsule())
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text(formattedVolume(stats.totalVolume))
+                                .font(.system(size: 27, weight: .bold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(C.barAccent)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.72)
+                            Text("m³")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 8)
+                            VStack(alignment: .trailing, spacing: 1) {
+                                Text("日均水量")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Text("\(formattedVolume(stats.dailyAverage)) m³/日")
+                                    .font(.footnote.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(C.text)
+                            }
+                        }
+
+                        Divider()
+
+                        HStack(spacing: 6) {
+                            Text(stats.pointName)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if let sVal = stats.startReading, let eVal = stats.endReading {
+                                Text("表底 \(formattedVolume(sVal)) → \(formattedVolume(eVal))")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                            } else {
+                                Text("有效采样 \(stats.sampleCount) 条")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Text("实际数据起止：\(Self.shortDateTimeFormat.string(from: stats.startTime)) ~ \(Self.shortDateTimeFormat.string(from: stats.endTime))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else if let err = periodFlowError {
+                HStack(spacing: 8) {
+                    Text(err)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: 6)
+                    Button("重试") {
+                        periodFlowRetryNonce &+= 1
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(C.barAccent)
+                }
+                .padding(.vertical, 4)
+            } else if periodFlowEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("所选时段（\(periodRangeLabel)）暂无历史水量记录")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    if let cand = primaryFlowCandidate {
+                        Button("查看「\(cand.name)」历史曲线") {
+                            let iv = historyInterval
+                            if embedded {
+                                app.pushRootView {
+                                    PointHistoryScreen(pointId: cand.pointID, pointName: cand.name, unit: cand.unit, initialInterval: iv)
+                                }
+                            } else {
+                                selectedHistory = HistoryTarget(pointID: cand.pointID, label: cand.name, unit: cand.unit, interval: iv)
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(C.barAccent)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        } header: {
+            Text("时段水量统计")
+        }
+        .listRowBackground(C.surface)
+    }
+
+    private func loadPeriodFlow(forceRefresh: Bool) async {
+        let unit = app.unit
+        let from = fromDay
+        let through = throughDay
+        guard !unit.isEmpty, from <= through else {
+            periodFlowStats = nil
+            periodFlowError = nil
+            periodFlowEmpty = false
+            loadingPeriodFlow = false
+            return
+        }
+        guard let candidate = primaryFlowCandidate else {
+            if !loading {
+                periodFlowStats = nil
+                periodFlowEmpty = !groups.isEmpty
+                periodFlowError = nil
+                loadingPeriodFlow = false
+            }
+            return
+        }
+        let cacheKey = "\(unit)|\(candidate.pointID)|\(from)|\(through)"
+        if !forceRefresh, let cached = periodFlowCache[cacheKey] {
+            periodFlowStats = cached
+            periodFlowError = nil
+            periodFlowEmpty = false
+            loadingPeriodFlow = false
+            return
+        }
+
+        let reqID = UUID()
+        periodFlowLoadID = reqID
+        loadingPeriodFlow = true
+        periodFlowError = nil
+        periodFlowEmpty = false
+        if periodFlowStats?.pointID != candidate.pointID {
+            periodFlowStats = nil
+        }
+        defer {
+            if periodFlowLoadID == reqID { loadingPeriodFlow = false }
+        }
+
+        let iv = historyInterval
+        let dayCount = selectedDayCount
+        do {
+            var samples: [(date: Date, value: Double)] = []
+            if candidate.isTotalizer && dayCount > 14 {
+                // 超长区间采用首尾 3 天边界并发快查，毫秒级出表底差值
+                let span = min(3 * 86_400.0, iv.duration * 0.5)
+                let startWindow = DateInterval(start: iv.start, end: min(iv.end, iv.start.addingTimeInterval(span)))
+                let endWindow = DateInterval(start: max(iv.start, iv.end.addingTimeInterval(-span)), end: iv.end)
+                async let headRows = Self.fetchHistorySamples(bizID: unit, pointID: candidate.pointID, window: startWindow)
+                async let tailRows = Self.fetchHistorySamples(bizID: unit, pointID: candidate.pointID, window: endWindow)
+                let (h, t) = try await (headRows, tailRows)
+                if !h.isEmpty && !t.isEmpty {
+                    samples = h + t
+                } else {
+                    // 若起始日尚未投运，回退拉取整段边界样本
+                    samples = try await Self.fetchHistorySamples(bizID: unit, pointID: candidate.pointID, window: iv)
+                }
+            } else {
+                let queryWindow: DateInterval
+                if !candidate.isTotalizer && dayCount > 14 {
+                    queryWindow = DateInterval(start: max(iv.start, iv.end.addingTimeInterval(-14 * 86_400)), end: iv.end)
+                } else {
+                    queryWindow = iv
+                }
+                samples = try await Self.fetchHistorySamples(bizID: unit, pointID: candidate.pointID, window: queryWindow)
+            }
+
+            try Task.checkCancellation()
+            guard periodFlowLoadID == reqID else { return }
+
+            let calc: ProductionBoardGroup.PeriodFlowCalculation?
+            if candidate.isTotalizer {
+                calc = ProductionBoardGroup.computeTotalizerVolume(samples: samples)
+            } else {
+                calc = ProductionBoardGroup.computeIntegratedInstantFlow(samples: samples, unit: candidate.unit)
+            }
+            guard let calc else {
+                periodFlowStats = nil
+                periodFlowEmpty = true
+                return
+            }
+            let effectiveSpanDays = max(1.0, max(Double(dayCount), calc.endTime.timeIntervalSince(calc.startTime) / 86_400.0))
+            let actualSpanDays = max(1.0, calc.endTime.timeIntervalSince(calc.startTime) / 86_400.0)
+            let denomDays = actualSpanDays < Double(dayCount) * 0.5 ? actualSpanDays : effectiveSpanDays
+            let stats = PeriodFlowStats(
+                pointID: candidate.pointID,
+                pointName: candidate.name,
+                fromDay: from,
+                throughDay: through,
+                dayCount: dayCount,
+                totalVolume: calc.volume,
+                dailyAverage: calc.volume / max(1.0, denomDays),
+                startReading: calc.startReading,
+                endReading: calc.endReading,
+                startTime: calc.startTime,
+                endTime: calc.endTime,
+                sampleCount: calc.sampleCount,
+                isEstimatedFromInstantFlow: calc.isEstimatedFromInstantFlow
+            )
+            periodFlowCache[cacheKey] = stats
+            periodFlowStats = stats
+            periodFlowEmpty = false
+            periodFlowError = nil
+        } catch {
+            if !Task.isCancelled && !(error is CancellationError) && periodFlowLoadID == reqID {
+                periodFlowStats = nil
+                periodFlowError = "时段水量查询失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private static func fetchHistorySamples(bizID: String, pointID: String, window: DateInterval) async throws -> [(date: Date, value: Double)] {
+        let raw = try await Net.shared.query(
+            "SIPAIIS_DataCenter/work/mpoint/getHistory.do",
+            [
+                "bizId": bizID,
+                "ids": pointID,
+                "sort": "insdt",
+                "order": "desc",
+                "sdt": timestampFormat.string(from: window.start),
+                "edt": timestampFormat.string(from: window.end)
+            ]
+        )
+        try Task.checkCancellation()
+        let dict = Net.dict(raw)
+        let code = Net.str(dict, "code")
+        if !code.isEmpty && code != "1" && code != "0" && code != "200" {
+            throw APIError.message(Net.message(raw, fallback: "历史水量读取失败"))
+        }
+        let rows: [[String: Any]] = {
+            if let arr = Net.objectRows(dict["rows"] ?? dict["result"] ?? dict["data"]) { return arr }
+            if let arr = Net.objectRows(raw) { return arr }
+            let sub = Net.dict(dict["result"] ?? dict["data"])
+            return Net.objectRows(sub["rows"] ?? sub["list"] ?? sub["data"]) ?? []
+        }()
+        var out: [(date: Date, value: Double)] = []
+        out.reserveCapacity(rows.count)
+        for row in rows {
+            let dtStr = Net.str(row, "insdt").isEmpty ? (Net.str(row, "tm").isEmpty ? Net.str(row, "time") : Net.str(row, "tm")) : Net.str(row, "insdt")
+            guard let date = PointHistoryScreen.parseHistoryDateString(dtStr) else { continue }
+            let rawVal = row["mpvalue"] ?? row["value"] ?? row["val"] ?? row["parmvalue"] ?? row["v"]
+            let num: Double? = {
+                if let n = rawVal as? NSNumber { return n.doubleValue }
+                if let s = rawVal as? String {
+                    let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return Double(t) ?? SCADALimitStore.parseNumericValue(t)
+                }
+                return nil
+            }()
+            if let num, num.isFinite {
+                out.append((date: date, value: num))
+            }
+        }
+        return out
     }
 
     private func applyFlowDatePreset(_ preset: FlowDatePreset) {
@@ -631,7 +1159,9 @@ struct ProductionBoardScreen: View {
     private func validateDateRangeIfFlow() {
         guard kind == .flow else { return }
         if fromDay > throughDay {
-            message = "结束日期需等于或晚于开始日期"
+            periodFlowStats = nil
+            periodFlowError = nil
+            periodFlowEmpty = false
         } else if message == "结束日期需等于或晚于开始日期" {
             message = nil
             Task { await load(quiet: !groups.isEmpty) }
@@ -843,6 +1373,22 @@ struct ProductionBoardScreen: View {
         format.locale = Locale(identifier: "en_US_POSIX")
         format.timeZone = TimeZone(identifier: "Asia/Shanghai")
         format.dateFormat = "yyyy-MM-dd"
+        return format
+    }()
+
+    private static let timestampFormat: DateFormatter = {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        format.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return format
+    }()
+
+    private static let shortDateTimeFormat: DateFormatter = {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        format.dateFormat = "MM-dd HH:mm"
         return format
     }()
 }

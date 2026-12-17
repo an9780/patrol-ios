@@ -18,7 +18,7 @@ struct UIVisualAuditRootView: View {
     }
 
     private enum ModalAuditScreen: String, Identifiable {
-        case fault, login
+        case fault, login, my
         var id: String { rawValue }
     }
 
@@ -70,6 +70,8 @@ struct UIVisualAuditRootView: View {
                                 .accessibilityIdentifier("audit-knowledge")
                             Button("数据异常报告") { pushedScreen = .anomaly }
                                 .accessibilityIdentifier("audit-anomaly")
+                            Button("我的页面") { modalScreen = .my }
+                                .accessibilityIdentifier("audit-my")
                             Button("登录页布局") { modalScreen = .login }
                                 .accessibilityIdentifier("audit-login")
                         }
@@ -110,6 +112,22 @@ struct UIVisualAuditRootView: View {
                 case .fault:
                     StackNavigation {
                         FaultScreen(isTabActive: true)
+                            .environmentObject(app)
+                            .overlay(alignment: .bottomTrailing) {
+                                Button("退出审计") { modalScreen = nil }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(Color.black.opacity(0.68), in: Capsule())
+                                    .padding(.trailing, 14)
+                                    .padding(.bottom, 12)
+                                    .accessibilityIdentifier("audit-close")
+                            }
+                    }
+                case .my:
+                    StackNavigation {
+                        MyScreen(isTabActive: true)
                             .environmentObject(app)
                             .overlay(alignment: .bottomTrailing) {
                                 Button("退出审计") { modalScreen = nil }

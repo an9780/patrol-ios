@@ -524,6 +524,10 @@ struct ScheduleListScreen: View {
                             .foregroundStyle(C.text)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                        if !rowStatus.isEmpty {
+                            let statusColor: Color = rowStatus == "已完成" ? C.okGreen : (rowStatus == "已驳回" ? C.dangerRed : C.barAccent)
+                            StatusPill(text: rowStatus, color: statusColor)
+                        }
                         if let levelInfo {
                             StatusPill(text: levelInfo.text, color: levelInfo.color)
                         }
@@ -674,15 +678,9 @@ struct ScheduleListScreen: View {
     }
 
     private func status(for order: [String: Any]) -> String {
-        let rawStatus = PlantReadingValue.clean(Net.str(order, "status"))
-        if rawStatus == "3" { return "已驳回" }
-        if rawStatus == "0" { return "草稿" }
-        if let tasks = Net.objectRows(order["tasks"]), let task = tasks.first {
-            let name = Net.str(task, "name")
-            return name.isEmpty ? "处理中" : name
-        }
-        if rawStatus == "2" { return "已完成" }
-        if rawStatus == "1" { return "办理中" }
-        return Net.objectRows(order["tasks"]) != nil ? "已完成" : ""
+        DispatchStore.resolveStatus(
+            rawStatus: Net.str(order, "status"),
+            tasks: Net.objectRows(order["tasks"])
+        )
     }
 }

@@ -531,4 +531,146 @@ final class CrashRegressionTests: XCTestCase {
         XCTAssertEqual(RichHTMLFormatter.plainPreview("&lt;p&gt;出水总氮&lt;/p&gt;"), "出水总氮")
         XCTAssertEqual(RichHTMLFormatter.plainPreview("pH < 6 或 > 9 时汇报"), "pH < 6 或 > 9 时汇报")
     }
+
+    // MARK: - v1.48 Regression Tests
+
+    func testDispatchResolveStatusMarksCompletedWhenTasksEmptyAndWorkflowPassed() {
+        let passedStep = FlowStep(
+            id: "s1", taskName: "审核", record: "审核结果为：通过。提交至：周锦红。",
+            userName: "周锦红", time: "2026-12-17 10:18", processid: "p1", taskid: "",
+            taskdefinitionkey: "audit", type: "1", files: []
+        )
+        // SIPAIIS 常见坑：流程已办结（tasks == []），但 businessEntity.status 仍为 "1"
+        XCTAssertEqual(
+            DispatchStore.resolveStatus(rawStatus: "1", tasks: [], steps: [passedStep]),
+            "已完成",
+            "tasks 明确为空数组时不应再误显示办理中，必须归结为已完成"
+        )
+        // 仍存在待办节点时优先展示当前待办节点名
+        XCTAssertEqual(
+            DispatchStore.resolveStatus(rawStatus: "1", tasks: [["name": "调度分析"]], steps: [passedStep]),
+            "调度分析"
+        )
+        // 驳回态校验
+        let rejectedStep = FlowStep(
+            id: "s2", taskName: "审核", record: "审核结果为：驳回。",
+            userName: "审核员", time: "2026-12-17 10:30", processid: "p1", taskid: "",
+            taskdefinitionkey: "audit", type: "1", files: []
+        )
+        XCTAssertEqual(
+            DispatchStore.resolveStatus(rawStatus: "1", tasks: [], steps: [rejectedStep]),
+            "已驳回"
+        )
+        XCTAssertEqual(
+            DispatchStore.resolveStatus(rawStatus: "3", tasks: nil, steps: []),
+            "已驳回"
+        )
+        XCTAssertEqual(
+            DispatchStore.resolveStatus(rawStatus: "1", tasks: nil, steps: [passedStep], isEnded: true),
+            "已完成"
+        )
+    }
+
+    func testEquipmentMeasurementPointsExtractParseAndMatchAndroidPayload() throws {
+        // 还原安卓 EquSearchActivity$c：mPoint4APP 在根字典同级而非 detail 内部
+        let detail: [String: Any] = ["id": "eq-1", "equipmentname": "出水提升泵 1#"]
+        let root: [String: Any] = [
+            "code": "1",
+            "result": detail,
+            "mPoint4APP": [
+                ["id": "mp1", "parmname": "PAC加药泵启停", "parmvalue": "0", "signalType": "AI", "unit": ""],
+                ["mPoint": #"{"id":"mp2","parmName":"PAC加药泵运行","parmValue":"1","signalType":"DI"}"#]
+            ]
+        ]
+        let rows = EquipmentCardScreen.extractMeasurementPoints(from: [detail, root])
+        XCTAssertEqual(rows.count, 2, "必须能从根字典同级 mPoint4APP 提取设备测量点")
+
+        let first = try XCTUnwrap(EquipmentCardScreen.parseMeasurementPoint(rows[0], index: 0))
+        XCTAssertEqual(first.name, "PAC加药泵启停")
+        XCTAssertEqual(first.rawValue, "0")
+        XCTAssertFalse(first.isDigital)
+
+        let second = try XCTUnwrap(EquipmentCardScreen.parseMeasurementPoint(rows[1], index: 1))
+        XCTAssertEqual(second.name, "PAC加药泵运行")
+        XCTAssertEqual(second.rawValue, "1")
+        XCTAssertTrue(second.isDigital)
+
+        XCTAssertTrue(EquipmentCardScreen.matchesEquipmentName(pointName: "1#出水提升泵运行", equipmentName: "出水提升泵 1#"))
+        XCTAssertFalse(EquipmentCardScreen.matchesEquipmentName(pointName: "2#出水提升泵运行", equipmentName: "出水提升泵 1#"))
+    }
+
+    func testProductionBoardPeriodTotalizerIgnoresZeroDropoutsAndUpwardSpikes() throws {
+        let groups: [ProductionBoardGroup] = [
+            ProductionBoardGroup(id: 0, title: "水量概况", rows: [
+                .init(id: 0, label: "瞬时流量", value: "40.06 m³/h", pointID: "pt-inst"),
+                .init(id: 1, label: "本月累计水量", value: "12000 m³", pointID: "pt-total")
+            ]),
+            ProductionBoardGroup(id: 1, title: "厂区水量测点", rows: [
+                .init(id: 0, label: "出水今日累计", value: "458 m³", pointID: "pt-today"),
+                .init(id: 1, label: "出水总累计", value: "1377167 m³", pointID: "pt-total-main")
+            ])
+        ]
+        let picked = try XCTUnwrap(ProductionBoardGroup.pickPeriodFlowPoint(from: groups))
+        XCTAssertEqual(picked.pointID, "pt-total-main", "应优先选择总累计表底测点，而非每日清零的今日累计")
+        XCTAssertTrue(picked.isTotalizer)
+
+        let t0 = shanghaiDate(year: 2026, month: 12, day: 15, hour: 0, minute: 0)
+        let samples: [(date: Date, value: Double)] = [
+            (t0, 10000.0),
+            (t0.addingTimeInterval(3600), 0.0),         // 通讯断线 0 值跌落
+            (t0.addingTimeInterval(7200), 10200.0),
+            (t0.addingTimeInterval(10800), 999999.0),   // 孤立单点向上毛刺
+            (t0.addingTimeInterval(14400), 10450.0),
+            (t0.addingTimeInterval(18000), 10800.0)
+        ]
+        let calc = try XCTUnwrap(ProductionBoardGroup.computeTotalizerVolume(samples: samples))
+        XCTAssertEqual(calc.volume, 800.0, accuracy: 0.01, "应剔除 0 值与孤立毛刺并得出准确累计水量 800 m³")
+        XCTAssertEqual(calc.startReading ?? -1, 10000.0, accuracy: 0.01)
+        XCTAssertEqual(calc.endReading ?? -1, 10800.0, accuracy: 0.01)
+
+        // 瞬时流量积分兜底测试：100 m³/h 持续 2 小时 = 200 m³
+        let instCalc = try XCTUnwrap(ProductionBoardGroup.computeIntegratedInstantFlow(samples: [
+            (t0, 100.0),
+            (t0.addingTimeInterval(3600), 100.0),
+            (t0.addingTimeInterval(7200), 100.0)
+        ], unit: "m³/h"))
+        XCTAssertEqual(instCalc.volume, 200.0, accuracy: 0.01)
+        XCTAssertTrue(instCalc.isEstimatedFromInstantFlow)
+    }
+
+    func testWeChatPhotoEditorSuggestedQuickChipsMatchOrderContent() {
+        let svOrder = "请测量 SV30（1到5分钟1分钟一张，10分钟，15分钟，30分钟）、SV120，共九张，并上传照片。"
+        XCTAssertEqual(
+            WeChatPhotoEditorView.suggestedQuickChips(for: svOrder),
+            ["1分钟", "2分钟", "3分钟", "4分钟", "5分钟", "10分钟", "15分钟", "30分钟", "120分钟"]
+        )
+
+        let sv60Order = "测量SV30，1-5分钟、10分钟、30分钟、60分钟、120分钟拍照上传"
+        XCTAssertEqual(
+            WeChatPhotoEditorView.suggestedQuickChips(for: sv60Order),
+            ["1分钟", "2分钟", "3分钟", "4分钟", "5分钟", "10分钟", "30分钟", "60分钟", "120分钟"]
+        )
+
+        let cleanOrder = "请今天内将进出水花篮头，污泥探头和溶解氧探头拿上来进行清洗一遍并排空风机冷凝水。"
+        let cleanChips = WeChatPhotoEditorView.suggestedQuickChips(for: cleanOrder)
+        XCTAssertTrue(cleanChips.contains("进水花篮头"))
+        XCTAssertTrue(cleanChips.contains("出水花篮头"))
+        XCTAssertTrue(cleanChips.contains("污泥探头"))
+        XCTAssertTrue(cleanChips.contains("溶解氧探头"))
+        XCTAssertTrue(cleanChips.contains("风机冷凝水"))
+        XCTAssertTrue(cleanChips.contains("清洗前"))
+        XCTAssertTrue(cleanChips.contains("清洗后"))
+
+        let sludgeOrder = "根据污泥浓度计算，本厂今日应脱泥793公斤。"
+        let sludgeChips = WeChatPhotoEditorView.suggestedQuickChips(for: sludgeOrder)
+        XCTAssertTrue(sludgeChips.contains("脱泥前"))
+        XCTAssertTrue(sludgeChips.contains("脱泥后"))
+        XCTAssertTrue(sludgeChips.contains("泥饼状态"))
+
+        XCTAssertEqual(
+            WeChatPhotoEditorView.suggestedQuickChips(for: ""),
+            [],
+            "无关联工单时不再展示固定无关词条"
+        )
+    }
 }

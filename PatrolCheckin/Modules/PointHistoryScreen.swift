@@ -838,6 +838,7 @@ struct PointHistoryScreen: View {
     @State private var customLowerText = ""
     @State private var customUpperText = ""
     @State private var activeSheet: ActiveSheet?
+    @State private var datePickerBoundary: DateBoundary?
     @State private var detectedCurveAnomalies: [DataAnomalyRecord] = []
 
     private enum DateBoundary: String, Identifiable, Hashable {
@@ -847,7 +848,6 @@ struct PointHistoryScreen: View {
     }
 
     private enum ActiveSheet: Identifiable {
-        case date(DateBoundary)
         case compare
         case customLimit
         case limitManager
@@ -855,7 +855,6 @@ struct PointHistoryScreen: View {
 
         var id: String {
             switch self {
-            case .date(let boundary): return "date-\(boundary.rawValue)"
             case .compare: return "compare"
             case .customLimit: return "customLimit"
             case .limitManager: return "limitManager"
@@ -1087,13 +1086,14 @@ struct PointHistoryScreen: View {
         .task(id: "\(samples.count)|\(samples.first?.time.timeIntervalSince1970 ?? 0)|\(samples.last?.time.timeIntervalSince1970 ?? 0)|\(activeLimit?.badgeText ?? "")") {
             await recomputeCurveAnomaliesAsync()
         }
+        .businessDatePickerSheet(item: $datePickerBoundary) { boundary in
+            BusinessDatePickerSheet(title: "选择" + boundary.rawValue,
+                                    date: boundary == .start ? interval.start : interval.end, includesTime: true) {
+                updateDate($0, start: boundary == .start)
+            }
+        }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
-            case .date(let boundary):
-                BusinessDatePickerSheet(title: "选择" + boundary.rawValue,
-                                        date: boundary == .start ? interval.start : interval.end, includesTime: true) {
-                    updateDate($0, start: boundary == .start)
-                }
             case .compare:
                 let resolvedID = resolvedCurvePlant.id
                 ComparePointPickerSheet(
@@ -1637,7 +1637,7 @@ struct PointHistoryScreen: View {
     private func dateControl(_ boundary: DateBoundary, date: Date) -> some View {
         let label = DateRangeBar.display(date, includesTime: true)
         return Button {
-            activeSheet = .date(boundary)
+            datePickerBoundary = boundary
         } label: {
             Text(label)
                 .font(.system(size: 12)).monospacedDigit()

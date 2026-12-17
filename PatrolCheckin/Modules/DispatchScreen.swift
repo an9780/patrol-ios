@@ -115,6 +115,8 @@ final class DispatchStore: ObservableObject {
 
     @Published var contents = ""
     @Published var status = ""
+    @Published var detailTasks: [[String: Any]]? = nil
+    @Published var detailIsEnded = false
     @Published var loadedEntity: [String: Any] = [:]
     @Published var detailRows: [(String, String)] = []
     @Published var steps: [FlowStep] = []
@@ -125,6 +127,8 @@ final class DispatchStore: ObservableObject {
     private struct CachedDetailSnapshot {
         let contents: String
         let status: String
+        let tasks: [[String: Any]]?
+        let isEnded: Bool
         let entity: [String: Any]
         let steps: [FlowStep]
         let allImages: [RemoteAttachmentItem]
@@ -188,6 +192,8 @@ final class DispatchStore: ObservableObject {
         guard !id.isEmpty, let snap = Self.detailCache[Self.detailCacheKey(for: id)] else { return false }
         contents = snap.contents
         status = snap.status
+        detailTasks = snap.tasks
+        detailIsEnded = snap.isEnded
         loadedEntity = snap.entity
         steps = snap.steps
         cachedAllImageItems = snap.allImages
@@ -381,6 +387,58 @@ final class DispatchStore: ObservableObject {
         ]
     }
 
+    /// 统一解析调度单状态：SIPAIIS Activiti 流程办结后 `businessEntity.status` 常保持 `"1"` 而 `tasks` 变为空数组，
+    /// 因此优先以活动 `tasks` / 结束标记判定「已完成」，避免已提交通过的调度单一直误显「办理中」。
+    nonisolated static func resolveStatus(
+        rawStatus: String,
+        tasks: [[String: Any]]?,
+        steps: [FlowStep] = [],
+        isEnded: Bool = false,
+        fallback: String = ""
+    ) -> String {
+        let st = PlantReadingValue.clean(rawStatus)
+        if st == "3" { return "已驳回" }
+        if st == "0" { return "草稿" }
+        if st == "2" { return "已完成" }
+
+        if let tasks {
+            if let first = tasks.first {
+                let taskName = PlantReadingValue.clean(Net.str(first, "name"))
+                return taskName.isEmpty ? "办理中" : taskName
+            }
+            // tasks 明确存在且为空数组 -> Activiti 流程已无待办节点，即已办结
+            if let last = steps.last {
+                let text = last.record + last.taskName
+                if text.contains("驳回") || text.contains("退回") || text.contains("不通过") {
+                    return "已驳回"
+                }
+            }
+            return "已完成"
+        }
+
+        if isEnded {
+            if let last = steps.last {
+                let text = last.record + last.taskName
+                if text.contains("驳回") || text.contains("退回") || text.contains("不通过") {
+                    return "已驳回"
+                }
+            }
+            return "已完成"
+        }
+
+        let cleanFallback = PlantReadingValue.clean(fallback)
+        if cleanFallback == "已完成" || cleanFallback == "已驳回" {
+            return cleanFallback
+        }
+        if !st.isEmpty && !st.allSatisfy(\.isNumber) {
+            return st
+        }
+        if st == "1" {
+            return cleanFallback.isEmpty ? "办理中" : cleanFallback
+        }
+        return cleanFallback
+    }
+
     // MARK: 详情
     @discardableResult
     private func applyDetailPayload(_ raw: Any, id: String, savedAt: Date, persistToDisk: Bool) -> Bool {
@@ -390,6 +448,18 @@ final class DispatchStore: ObservableObject {
         loadedEntity = be
         contents = Net.str(be, "contents")
         status = Net.str(be, "status")
+        let parsedTasks: [[String: Any]]? = Net.objectRows(res["tasks"]) ?? Net.objectRows(be["tasks"])
+        detailTasks = parsedTasks
+        let endMarkers = [
+            Net.str(be, "endTime"), Net.str(be, "finishTime"), Net.str(be, "actEndTime"),
+            Net.str(res, "endTime"), Net.str(res, "finishTime")
+        ].map(PlantReadingValue.clean)
+        let isEndFlags = [
+            Net.str(be, "isEnd"), Net.str(res, "isEnd"),
+            Net.str(be, "processStatus"), Net.str(res, "processStatus")
+        ].map { PlantReadingValue.clean($0).lowercased() }
+        detailIsEnded = endMarkers.contains { !$0.isEmpty }
+            || isEndFlags.contains { $0 == "1" || $0 == "true" || $0 == "end" || $0 == "finished" || $0 == "completed" }
 
         let recordRows = Net.array(res["businessUnitRecords"])
         UserDirectoryCache.shared.learn(from: [be] + recordRows)
@@ -455,6 +525,8 @@ final class DispatchStore: ObservableObject {
         Self.detailCache[cacheKey] = CachedDetailSnapshot(
             contents: contents,
             status: status,
+            tasks: detailTasks,
+            isEnded: detailIsEnded,
             entity: be,
             steps: out,
             allImages: built.all,
@@ -1065,14 +1137,14 @@ struct DispatchDetailScreen: View {
             userDirectory: userDirectory.namesByID
         ).filter { !$0.1.isEmpty }
         let details = store.contents.isEmpty ? previewContents : store.contents
-        let resolvedStatus: String = {
-            if !store.status.isEmpty {
-                let map = ["0": "草稿", "1": "办理中", "2": "已完成", "3": "已驳回"]
-                if let mapped = map[store.status] { return mapped }
-                if !store.status.allSatisfy(\.isNumber) { return store.status }
-            }
-            return previewStatus
-        }()
+        let effectiveTasks = store.detailTasks ?? Net.objectRows(previewOrder["tasks"])
+        let resolvedStatus = DispatchStore.resolveStatus(
+            rawStatus: store.status.isEmpty ? Net.str(previewOrder, "status") : store.status,
+            tasks: effectiveTasks,
+            steps: store.steps,
+            isEnded: store.detailIsEnded,
+            fallback: previewStatus
+        )
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("调度信息", systemImage: "doc.text")

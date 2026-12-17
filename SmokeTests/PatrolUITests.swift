@@ -307,7 +307,7 @@ final class PatrolUITests: XCTestCase {
         let faultBtn = app.buttons["audit-fault"]
         XCTAssertTrue(faultBtn.waitForExistence(timeout: 15))
         faultBtn.tap()
-        XCTAssertTrue(app.staticTexts["异常处理"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["工单处理"].waitForExistence(timeout: 10))
         screenshot("\(prefix)-01-fault-report")
         for (tabLabel, shotSuffix) in [("检修", "repair"), ("维修", "maintain"), ("处置", "dispose"), ("调度", "dispatch")] {
             let tabButton = app.buttons[tabLabel].firstMatch
@@ -371,14 +371,36 @@ final class PatrolUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["全部文档"].waitForExistence(timeout: 8))
         app.buttons["返回"].firstMatch.tap()
 
-        // 6. LoginView — verify centered form with zero left-shift clipping
+        // 6. MyScreen — verify unified hero header & balanced 2-column KPI stats card
+        let myBtn = app.buttons["audit-my"]
+        XCTAssertTrue(myBtn.waitForExistence(timeout: 10))
+        myBtn.tap()
+        XCTAssertTrue(app.staticTexts["关于软件"].waitForExistence(timeout: 10))
+        usleep(300_000)
+        screenshot("\(prefix)-08-my-screen")
+        app.buttons["audit-close"].tap()
+
+        // 7. LoginView — verify centered form with zero left-shift clipping even after focusing keyboard
         if appearance == "light" {
             let loginBtn = app.buttons["audit-login"]
             XCTAssertTrue(loginBtn.waitForExistence(timeout: 10))
             loginBtn.tap()
-            XCTAssertTrue(app.buttons["登录"].waitForExistence(timeout: 10))
-            usleep(250_000)
-            screenshot("\(prefix)-08-login")
+            let loginSubmit = app.buttons["登录"]
+            XCTAssertTrue(loginSubmit.waitForExistence(timeout: 10))
+            let accountField = app.textFields["账号"]
+            if accountField.waitForExistence(timeout: 3) {
+                accountField.tap()
+                usleep(350_000)
+            }
+            // 验证登录按钮在聚焦输入后依然严格水平居中，不发生 iOS 15 向左拉偏
+            let windowFrame = app.windows.firstMatch.frame
+            let submitFrame = loginSubmit.frame
+            if windowFrame.width > 0 && submitFrame.width > 0 {
+                let leftMargin = submitFrame.minX
+                let rightMargin = windowFrame.width - submitFrame.maxX
+                XCTAssertLessThan(abs(leftMargin - rightMargin), 12.0, "登录表单呼出键盘后必须保持左右对称居中 (left=\(leftMargin), right=\(rightMargin))")
+            }
+            screenshot("\(prefix)-09-login")
             app.buttons["audit-close"].tap()
         }
     }

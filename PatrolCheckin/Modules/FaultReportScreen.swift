@@ -268,12 +268,17 @@ struct FaultReportScreen: View {
         .background {
             Color.clear
                 .fullScreenCover(item: $reviewPresentation) { presentation in
+                    let faultCtx = ["故障报障", equipmentName, description]
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " ")
                     WeChatPhotoReviewSheet(
                         mode: presentation.mode,
                         drafts: presentation.drafts,
                         initialIndex: presentation.initialIndex,
                         lockedIDs: uploadedPhotoIDs,
                         confirmTitle: presentation.mode == .confirmBatch ? "使用" : "完成",
+                        orderContext: faultCtx,
                         onUpdate: { updated in
                             if presentation.mode == .browseExisting {
                                 photos = updated

@@ -29,6 +29,9 @@ struct EquipmentCardScreen: View {
     @State private var loadingRecords = false
     @State private var hasLoadedRecords = false
     @State private var parts: [PartItem] = []
+    @State private var fallbackPoints: [[String: Any]] = []
+    @State private var loadingFallbackPoints = false
+    @State private var hasLoadedFallbackPoints = false
     @State private var pointQuery = ""
     @State private var updatedAt: Date?
     @State private var lastLoadedKey = ""
@@ -36,6 +39,7 @@ struct EquipmentCardScreen: View {
     @State private var detailRequestID = UUID()
     @State private var recordsRequestID = UUID()
     @State private var partsRequestID = UUID()
+    @State private var fallbackPointsRequestID = UUID()
     private enum Route: Identifiable {
         case reportFault
         case relatedAlarms
@@ -107,16 +111,27 @@ struct EquipmentCardScreen: View {
         let candidates = [field("processSection", "sname"), field("processSection", "name"), field("processSectionName")]
         return candidates.first { !$0.isEmpty } ?? ""
     }
+    private var resolvedEquipmentPoints: [ParsedEquipmentPoint] {
+        let primary = Self.extractMeasurementPoints(from: [detail, equipment])
+        let sourceRows = primary.isEmpty ? fallbackPoints : primary
+        var seen = Set<String>()
+        var out: [ParsedEquipmentPoint] = []
+        for (idx, row) in sourceRows.enumerated() {
+            guard let pt = Self.parseMeasurementPoint(row, index: idx) else { continue }
+            guard FormOption.showsProcessItem(pt.name) else { continue }
+            let dedupKey = pt.pointID.isEmpty ? pt.name : pt.pointID
+            guard seen.insert(dedupKey).inserted else { continue }
+            out.append(pt)
+        }
+        return out
+    }
     private var visiblePointsCount: Int {
-        equipmentRows("mPoint4APP").filter {
-            let name = value($0, "parmname")
-            return !name.isEmpty && FormOption.showsProcessItem(name)
-        }.count
+        resolvedEquipmentPoints.count
     }
     private var tabTitles: [String] {
         let recTotal = records.count + maintainRecords.count
         let recTitle = hasLoadedRecords && recTotal > 0 ? "维保(\(recTotal))" : "维保记录"
-        let ptTitle = hasLoadedDetail && visiblePointsCount > 0 ? "测点(\(visiblePointsCount))" : "测量点"
+        let ptTitle = (hasLoadedDetail || hasLoadedFallbackPoints) && visiblePointsCount > 0 ? "测点(\(visiblePointsCount))" : "测量点"
         return ["基本档案", recTitle, ptTitle]
     }
 
@@ -203,9 +218,12 @@ struct EquipmentCardScreen: View {
                 records = []
                 maintainRecords = []
                 parts = []
+                fallbackPoints = []
                 loadingDetail = true
                 hasLoadedDetail = false
                 hasLoadedRecords = false
+                hasLoadedFallbackPoints = false
+                loadingFallbackPoints = false
                 detailError = nil
                 repairError = nil
                 maintainError = nil
@@ -867,27 +885,123 @@ struct EquipmentCardScreen: View {
         .elevatedCard(cornerRadius: 14, shadowRadius: 5)
     }
 
-    private struct StablePointRow: Identifiable {
+    struct ParsedEquipmentPoint: Identifiable {
         let id: String
         let pointID: String
-        let data: [String: Any]
+        let name: String
+        let reading: String
+        let unit: String
+        let digital: Bool
+        let bizTag: String
+    }
+
+    nonisolated static func extractMeasurementPoints(from containers: [[String: Any]]) -> [[String: Any]] {
+        let candidateKeys = [
+            "mPoint4APP", "mpoint4APP", "mPoint4App", "mpoint4app",
+            "measurePoints", "measurePointList", "mPointList",
+            "mPoints", "mpoints", "mPoint", "mpoint",
+            "equPoints", "pointList", "points"
+        ]
+        for container in containers where !container.isEmpty {
+            for key in candidateKeys {
+                if let rows = Net.objectRows(container[key]), !rows.isEmpty {
+                    return rows
+                }
+            }
+            // Case-insensitive sweep in case server returns unusual casing (e.g. MPoint4APP)
+            for (k, v) in container {
+                let lower = k.lowercased()
+                if lower == "mpoint4app" || lower == "measurepoints" || lower == "mpointlist" || lower == "equpoints" {
+                    if let rows = Net.objectRows(v), !rows.isEmpty {
+                        return rows
+                    }
+                }
+            }
+        }
+        return []
+    }
+
+    nonisolated static func parseMeasurementPoint(_ rawRow: [String: Any], index: Int) -> ParsedEquipmentPoint? {
+        // 兼容后台嵌套 `mPoint`（对象或 JSON 字符串）与平铺测点行两种结构
+        var merged = rawRow
+        if let nested = rawRow["mPoint"] ?? rawRow["mpoint"] {
+            let nestedDict: [String: Any]
+            if let d = nested as? [String: Any] {
+                nestedDict = d
+            } else if let s = nested as? String,
+                      let data = s.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                nestedDict = obj
+            } else {
+                nestedDict = [:]
+            }
+            for (k, v) in nestedDict where merged[k] == nil {
+                merged[k] = v
+            }
+        }
+        func firstStr(_ keys: [String]) -> String {
+            for k in keys {
+                if merged[k] is [String: Any] || merged[k] is [Any] { continue }
+                let s = PlantReadingValue.clean(Net.str(merged, k))
+                if !s.isEmpty { return s }
+            }
+            return ""
+        }
+        let name = firstStr(["parmname", "parmName", "mpointName", "mpointname", "pointName", "pointname", "name"])
+        guard !name.isEmpty else { return nil }
+        let pid = firstStr(["id", "mpointId", "mpointid", "pointId", "pointid", "mpointcode"])
+        let reading = firstStr(["parmvalue", "parmValue", "mpvalue", "mpValue", "value", "currentValue", "curValue", "realValue"])
+        let rawUnit = firstStr(["unit", "parmunit", "parmUnit", "mpunit"])
+        let signal = firstStr(["signalType", "signaltype", "signal_type", "dataType"]).uppercased()
+        let valueMeaning = firstStr(["valuemeaning", "valueMeaning"])
+        let bizType = firstStr(["biztype", "bizType", "mpointType"]).uppercased()
+        let isDigitalSignal = signal == "DI" || signal == "DO" || signal == "开关量" || signal == "状态量"
+            || (signal.isEmpty && !valueMeaning.isEmpty && ["0", "1", "true", "false"].contains(reading.lowercased()))
+        let stableID = pid.isEmpty ? "pt-\(index)-\(name)" : "\(pid)-\(index)"
+        let bizTag: String = {
+            if bizType.contains("EQP") || bizType == "E" { return "Eqp" }
+            if bizType == "P" || bizType.contains("PROC") { return "P" }
+            return ""
+        }()
+        return ParsedEquipmentPoint(
+            id: stableID,
+            pointID: pid,
+            name: name,
+            reading: reading,
+            unit: rawUnit,
+            digital: isDigitalSignal,
+            bizTag: bizTag
+        )
+    }
+
+    nonisolated static func matchesEquipmentName(pointName: String, equipmentName: String) -> Bool {
+        func normalize(_ s: String) -> String {
+            s.lowercased()
+                .replacingOccurrences(of: " ", with: "")
+                .replacingOccurrences(of: "＃", with: "#")
+                .replacingOccurrences(of: "号", with: "#")
+                .replacingOccurrences(of: "-", with: "")
+                .replacingOccurrences(of: "_", with: "")
+        }
+        let pt = normalize(pointName)
+        let eq = normalize(equipmentName)
+        guard !pt.isEmpty, eq.count >= 2 else { return false }
+        if pt.contains(eq) { return true }
+        // 处理“出水提升泵1#”与“1#出水提升泵”前后编号互换的常见 SCADA 命名习惯
+        if let hashIdx = eq.firstIndex(of: "#") {
+            let suffixNum = String(eq[eq.index(before: max(eq.index(after: eq.startIndex), hashIdx))...hashIdx])
+            let base = eq.replacingOccurrences(of: suffixNum, with: "")
+            if base.count >= 2 && pt.contains(base) && pt.contains(suffixNum) {
+                return true
+            }
+        }
+        return false
     }
 
     private var pointTab: some View {
-        let allPoints = equipmentRows("mPoint4APP").filter {
-            let name = value($0, "parmname")
-            return !name.isEmpty && FormOption.showsProcessItem(name)
-        }
+        let allPoints = resolvedEquipmentPoints
         let q = pointQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let points = q.isEmpty ? allPoints : allPoints.filter { value($0, "parmname").localizedCaseInsensitiveContains(q) }
-        var seenPt = Set<String>()
-        let stablePoints: [StablePointRow] = points.enumerated().map { idx, pt in
-            let pid = value(pt, "id")
-            let name = value(pt, "parmname")
-            let base = pid.isEmpty ? "pt-\(idx)-\(name)" : pid
-            let unique = seenPt.insert(base).inserted ? base : "\(base)-\(idx)"
-            return StablePointRow(id: unique, pointID: pid, data: pt)
-        }
+        let points = q.isEmpty ? allPoints : allPoints.filter { $0.name.localizedCaseInsensitiveContains(q) }
         return VStack(spacing: 8) {
             if allPoints.count > 5 || !pointQuery.isEmpty {
                 HStack(spacing: 8) {
@@ -915,27 +1029,24 @@ struct EquipmentCardScreen: View {
                 .adaptiveSearchField()
             }
 
-            if stablePoints.isEmpty {
+            if points.isEmpty {
                 listStatus(
-                    loading: loadingDetail && !hasLoadedDetail && allPoints.isEmpty,
+                    loading: ((loadingDetail && !hasLoadedDetail) || loadingFallbackPoints) && allPoints.isEmpty,
                     error: allPoints.isEmpty ? detailError : nil,
                     empty: q.isEmpty ? "暂无测量点" : "未找到匹配「\(q)」的测量点",
-                    onRetry: allPoints.isEmpty && detailError != nil ? { Task { await loadDetail() } } : nil
+                    onRetry: allPoints.isEmpty ? { Task { await reload(forceRefresh: true) } } : nil
                 )
             } else {
                 let hasLimits = !limitStore.limits.isEmpty
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(stablePoints.enumerated()), id: \.element.id) { idx, item in
-                        let point = item.data
-                        let name = value(point, "parmname")
+                    ForEach(Array(points.enumerated()), id: \.element.id) { idx, item in
+                        let name = item.name
                         let id = item.pointID
-                        let configuredSignal = value(point, "signalType")
-                        let signal = (configuredSignal.isEmpty ? value(point, "signaltype") : configuredSignal).uppercased()
-                        let digital = signal == "DI" || signal == "DO"
-                        let reading = value(point, "parmvalue")
-                        let display = digital || reading.isEmpty ? reading : PlantReadingValue.withUnit(reading, unit: value(point, "unit"))
+                        let digital = item.digital
+                        let reading = item.reading
+                        let display = digital || reading.isEmpty ? reading : PlantReadingValue.withUnit(reading, unit: item.unit)
                         let violation = hasLimits ? limitStore.evaluate(valueText: display, digital: digital, pointID: id, name: name) : nil
-                        let row = readingRow(name, violation: violation, showDivider: idx < stablePoints.count - 1) {
+                        let row = readingRow(name, violation: violation, showDivider: idx < points.count - 1) {
                             HStack(spacing: 6) {
                                 PlantReadingValue(
                                     name: name,
@@ -954,7 +1065,7 @@ struct EquipmentCardScreen: View {
                         if id.isEmpty {
                             row
                         } else {
-                            let ptUnit = PlantReadingValue.normalizeUnit(value(point, "unit"))
+                            let ptUnit = PlantReadingValue.normalizeUnit(item.unit)
                             Button {
                                 Haptics.selection()
                                 activeRoute = .point(IdentifiablePoint(id: id, name: name, unit: ptUnit))
@@ -1069,8 +1180,128 @@ struct EquipmentCardScreen: View {
                 _ = await (card, spareParts, users)
             }
         }
+        if !Task.isCancelled && Self.extractMeasurementPoints(from: [detail, equipment]).isEmpty {
+            await loadFallbackPoints(forceRefresh: forceRefresh)
+        }
         if !Task.isCancelled {
             updatedAt = Date()
+        }
+    }
+
+    private func loadFallbackPoints(forceRefresh: Bool = false) async {
+        guard !equipmentId.isEmpty else {
+            hasLoadedFallbackPoints = true
+            return
+        }
+        let reqID = UUID()
+        fallbackPointsRequestID = reqID
+        let ns = DiskSWRCache.currentNamespace()
+        let cacheKey = "eq_points_fb_v1|\(equipmentId)"
+        if !forceRefresh && fallbackPoints.isEmpty,
+           let cached = await DiskSWRCache.shared.loadRawData(namespace: ns, key: cacheKey, freshTTL: 60, maxStaleTTL: 12 * 3600) {
+            let parsed = await Task.detached(priority: .userInitiated) {
+                (try? JSONSerialization.jsonObject(with: cached.value)) as? [[String: Any]]
+            }.value
+            if let parsed, !parsed.isEmpty, fallbackPointsRequestID == reqID {
+                fallbackPoints = parsed
+                hasLoadedFallbackPoints = true
+                if cached.isFresh { return }
+            }
+        }
+        guard !Task.isCancelled, fallbackPointsRequestID == reqID else { return }
+        if fallbackPoints.isEmpty { loadingFallbackPoints = true }
+        defer {
+            if fallbackPointsRequestID == reqID {
+                loadingFallbackPoints = false
+                hasLoadedFallbackPoints = true
+            }
+        }
+
+        func extractRows(_ raw: Any?) -> [[String: Any]] {
+            guard let raw else { return [] }
+            if let direct = Net.objectRows(raw), !direct.isEmpty { return direct }
+            let root = Net.dict(raw)
+            let res = Net.dict(root["result"])
+            let candidates: [Any?] = [
+                root["mPoint4APP"], res["mPoint4APP"],
+                root["rows"], res["rows"], res["list"],
+                root["result"], root["data"]
+            ]
+            for c in candidates {
+                if let arr = Net.objectRows(c), !arr.isEmpty { return arr }
+            }
+            return []
+        }
+
+        let targetUnit = reportTargetUnitId.isEmpty ? app.unit : reportTargetUnitId
+        let eqName = field("equipmentname")
+        let sectionCode = [
+            field("processSection", "code"),
+            field("processSection", "sectionCode"),
+            field("processSectionCode"),
+            field("processSection", "id")
+        ].first { !$0.isEmpty } ?? ""
+
+        // 1) 首选按设备 ID 直查测量点接口（兼容不同部署版本的服务端）
+        var found: [[String: Any]] = []
+        if let raw = try? await Net.shared.query(
+            "SIPAIIS_DataCenter/work/processSection/getEquPointByEquId.do",
+            ["equipmentId": equipmentId]
+        ) {
+            found = extractRows(raw)
+        }
+        guard !Task.isCancelled, fallbackPointsRequestID == reqID else { return }
+
+        // 2) 回退 DataCenter 测点表按 equipmentId 查询（严防服务端忽略过滤参数返回全厂测点）
+        if found.isEmpty, !targetUnit.isEmpty,
+           let raw = try? await Net.shared.query(
+               "SIPAIIS_DataCenter/work/mpoint/getlist.do",
+               ["equipmentId": equipmentId, "equId": equipmentId, "unitId": targetUnit, "bizId": targetUnit,
+                "page": "1", "rows": "100", "sort": "ParmName", "order": "asc"]
+           ) {
+            let rows = extractRows(raw)
+            let matchedByID = rows.filter { row in
+                let rEq = PlantReadingValue.clean(Net.str(row, "equipmentId"))
+                let rEq2 = PlantReadingValue.clean(Net.str(row, "equId"))
+                let rEq3 = PlantReadingValue.clean(Net.str(Net.dict(row["equipment"]), "id"))
+                return rEq == equipmentId || rEq2 == equipmentId || rEq3 == equipmentId
+            }
+            if !matchedByID.isEmpty {
+                found = matchedByID
+            } else if !eqName.isEmpty {
+                found = rows.filter { row in
+                    guard let pt = Self.parseMeasurementPoint(row, index: 0) else { return false }
+                    return Self.matchesEquipmentName(pointName: pt.name, equipmentName: eqName)
+                }
+            }
+        }
+        guard !Task.isCancelled, fallbackPointsRequestID == reqID else { return }
+
+        // 3) 若该设备有所属工艺段与设备名称，回退从该工艺段实时测点中精准关联本设备测点
+        if found.isEmpty, !targetUnit.isEmpty, !sectionCode.isEmpty, !eqName.isEmpty,
+           let raw = try? await Net.shared.query(
+               "SIPAIIS_DataCenter/work/processSection/getMPointByProcessSection4APP.do",
+               ["bizid": targetUnit, "processSectionCode": sectionCode,
+                "page": "1", "rows": "100", "sort": "ParmName", "signaltype": ""]
+           ) {
+            let rows = extractRows(raw)
+            found = rows.filter { row in
+                let rEq = PlantReadingValue.clean(Net.str(row, "equipmentId"))
+                let rEq2 = PlantReadingValue.clean(Net.str(row, "equId"))
+                if rEq == equipmentId || rEq2 == equipmentId { return true }
+                guard let pt = Self.parseMeasurementPoint(row, index: 0) else { return false }
+                return Self.matchesEquipmentName(pointName: pt.name, equipmentName: eqName)
+            }
+        }
+        guard !Task.isCancelled, fallbackPointsRequestID == reqID else { return }
+        if !found.isEmpty {
+            fallbackPoints = found
+            Task.detached(priority: .utility) {
+                if JSONSerialization.isValidJSONObject(found),
+                   let data = try? JSONSerialization.data(withJSONObject: found) {
+                    DiskSWRCache.shared.saveRawData(data, namespace: ns, key: cacheKey)
+                }
+            }
         }
     }
 
@@ -1084,7 +1315,7 @@ struct EquipmentCardScreen: View {
         detailRequestID = reqID
         var quiet = false
         let memKey = Self.detailMemKey(equipmentId: equipmentId)
-        let diskKey = "eq_detail_v1|\(equipmentId)"
+        let diskKey = "eq_detail_v2|\(equipmentId)"
         if !forceRefresh && detail.isEmpty {
             if let mem = Self.detailMemoryCache[memKey], !mem.detail.isEmpty {
                 detail = mem.detail
@@ -1126,12 +1357,27 @@ struct EquipmentCardScreen: View {
             guard detailRequestID == reqID else { return }
             let root = Net.dict(raw)
             let result = Net.dict(root["result"])
+            let dataDict = Net.dict(root["data"])
+            let siblingPoints = Self.extractMeasurementPoints(from: [result, root, dataDict])
             let payloads: [Any?] = [root["rows"], result["rows"], root["result"], root["data"], raw]
             for payload in payloads {
-                let row = Net.array(payload).first ?? Net.dict(payload)
+                var row = Net.array(payload).first ?? Net.dict(payload)
                 let returnedId = value(row, "id")
                 if returnedId == equipmentId && !returnedId.isEmpty
                     || returnedId.isEmpty && !value(row, "equipmentname").isEmpty {
+                    // 关键修复：若后端将 `mPoint4APP` 放在外层 `root` / `result` 同级节点而非设备对象内部，
+                    // 合并回 `detail["mPoint4APP"]` 避免拆箱时丢弃全部设备测量点！
+                    if Self.extractMeasurementPoints(from: [row]).isEmpty && !siblingPoints.isEmpty {
+                        row["mPoint4APP"] = siblingPoints
+                    }
+                    if Net.array(row, key: "equipmentCardPropList").isEmpty {
+                        let siblingProps = Net.array(result, key: "equipmentCardPropList").isEmpty
+                            ? Net.array(root, key: "equipmentCardPropList")
+                            : Net.array(result, key: "equipmentCardPropList")
+                        if !siblingProps.isEmpty {
+                            row["equipmentCardPropList"] = siblingProps
+                        }
+                    }
                     detail = row
                     hasLoadedDetail = true
                     Self.detailMemoryCache[memKey] = (row, Date())
@@ -1141,9 +1387,10 @@ struct EquipmentCardScreen: View {
                         Self.detailMemoryCache.removeValue(forKey: oldest)
                     }
                     let ns = DiskSWRCache.currentNamespace()
+                    let rowToPersist = row
                     Task.detached(priority: .utility) {
-                        if JSONSerialization.isValidJSONObject(row),
-                           let data = try? JSONSerialization.data(withJSONObject: row) {
+                        if JSONSerialization.isValidJSONObject(rowToPersist),
+                           let data = try? JSONSerialization.data(withJSONObject: rowToPersist) {
                             DiskSWRCache.shared.saveRawData(data, namespace: ns, key: diskKey)
                         }
                     }

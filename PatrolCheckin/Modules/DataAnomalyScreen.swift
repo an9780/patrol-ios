@@ -4765,10 +4765,25 @@ struct DataAnomalyScreen: View {
         var id: String { rawValue }
     }
 
-    private enum ScopeSelection: Equatable {
+    fileprivate enum ScopeSelection: Equatable {
         case all
         case sector(String)
         case plant(String)
+    }
+
+    fileprivate struct ScopePickerSnapshot: Equatable {
+        struct PlantEntry: Identifiable, Equatable {
+            let id: String
+            let name: String
+        }
+        struct SectorEntry: Identifiable, Equatable {
+            let id: String
+            let name: String
+            let plants: [PlantEntry]
+        }
+        let sectors: [SectorEntry]
+        let plants: [PlantEntry]
+        let current: ScopeSelection
     }
 
     private enum RankingSort: String, CaseIterable, Identifiable {
@@ -4799,11 +4814,13 @@ struct DataAnomalyScreen: View {
         case addManual
         case settings
         case edit(DataAnomalyRecord)
+        case scopePicker(ScopePickerSnapshot)
         var id: String {
             switch self {
             case .addManual: return "add"
             case .settings: return "settings"
             case .edit(let r): return "edit-\(r.id)"
+            case .scopePicker: return "scope-picker"
             }
         }
     }
@@ -5323,6 +5340,10 @@ struct DataAnomalyScreen: View {
                     }
                 }
                 .adaptiveZoomSheetTransition(sourceID: "anomaly-edit-\(record.id)", in: sheetTransitionNS)
+            case .scopePicker(let snapshot):
+                AnomalyScopePickerSheet(snapshot: snapshot) { next in
+                    selectScope(next)
+                }
             }
         }
         .alert(item: $pendingDelete) { target in
@@ -5527,54 +5548,20 @@ struct DataAnomalyScreen: View {
 
         let plantSection = Group {
             if canViewMultiplePlants {
-                Menu {
-                    Button {
-                        Haptics.selection()
-                        selectScope(.all)
-                    } label: {
-                        let allTitle = plantFilterOptions.count > 1 ? "全部厂区（\(plantFilterOptions.count) 厂）" : "全部厂区"
-                        if scopeSelection == .all { Label(allTitle, systemImage: "checkmark") }
-                        else { Text(allTitle) }
-                    }
-
-                    if !sectors.isEmpty {
-                        Section("按板块查看") {
-                            ForEach(sectors) { sec in
-                                Button {
-                                    Haptics.selection()
-                                    selectScope(.sector(sec.id))
-                                } label: {
-                                    let title = "\(sec.name)（\(sec.plantIDs.count) 厂）"
-                                    if scopeSelection == .sector(sec.id) { Label(title, systemImage: "checkmark") }
-                                    else { Text(title) }
-                                }
-                            }
-                        }
-
-                        ForEach(sectors) { sec in
-                            Section(sec.name) {
-                                ForEach(sec.plants) { p in
-                                    Button {
-                                        Haptics.selection()
-                                        selectScope(.plant(p.id))
-                                    } label: {
-                                        if scopeSelection == .plant(p.id) { Label(p.name, systemImage: "checkmark") }
-                                        else { Text(p.name) }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        ForEach(plantFilterOptions, id: \.id) { opt in
-                            Button {
-                                Haptics.selection()
-                                selectScope(.plant(opt.id))
-                            } label: {
-                                if scopeSelection == .plant(opt.id) { Label(opt.name, systemImage: "checkmark") }
-                                else { Text(opt.name) }
-                            }
-                        }
-                    }
+                Button {
+                    Haptics.selection()
+                    let snapshot = ScopePickerSnapshot(
+                        sectors: sectors.map { sec in
+                            .init(
+                                id: sec.id,
+                                name: sec.name,
+                                plants: sec.plants.map { .init(id: $0.id, name: $0.name) }
+                            )
+                        },
+                        plants: plantFilterOptions.map { .init(id: $0.id, name: $0.name) },
+                        current: scopeSelection
+                    )
+                    activeSheet = .scopePicker(snapshot)
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: activeSectorSelected != nil ? "square.grid.2x2.fill" : "building.2.fill")
@@ -5593,6 +5580,9 @@ struct DataAnomalyScreen: View {
                     .frame(minHeight: 42)
                     .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("切换厂区或板块")
+                .accessibilityValue(activeScopeLabel)
             } else {
                 // 普通单厂账号：紧凑显示本厂专属归属徽章
                 HStack(spacing: 5) {
@@ -9890,5 +9880,207 @@ struct DataAnomalyAlertToastBridge: View {
                 guard app.loggedIn, let event = alertChannel.latestAlertEvent else { return }
                 app.show(event.message, style: .warning)
             }
+    }
+}
+
+/// 独立可搜索厂区/板块选择器：不观察 `DataAnomalyStore`，彻底根治后台扫描更新记录时系统 Menu 自动跳回顶部的痛点
+private struct AnomalyScopePickerSheet: View {
+    let snapshot: DataAnomalyScreen.ScopePickerSnapshot
+    let onSelect: (DataAnomalyScreen.ScopeSelection) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var searchText = ""
+
+    private var trimmedQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var matchingSectors: [DataAnomalyScreen.ScopePickerSnapshot.SectorEntry] {
+        let q = trimmedQuery
+        guard !q.isEmpty else { return snapshot.sectors }
+        return snapshot.sectors.filter { $0.name.localizedCaseInsensitiveContains(q) }
+    }
+
+    private var matchingSectorPlants: [(sector: DataAnomalyScreen.ScopePickerSnapshot.SectorEntry, plants: [DataAnomalyScreen.ScopePickerSnapshot.PlantEntry])] {
+        let q = trimmedQuery
+        return snapshot.sectors.compactMap { sec in
+            let list = q.isEmpty
+                ? sec.plants
+                : sec.plants.filter { $0.name.localizedCaseInsensitiveContains(q) || sec.name.localizedCaseInsensitiveContains(q) }
+            return list.isEmpty ? nil : (sec, list)
+        }
+    }
+
+    private var matchingFlatPlants: [DataAnomalyScreen.ScopePickerSnapshot.PlantEntry] {
+        let q = trimmedQuery
+        guard !q.isEmpty else { return snapshot.plants }
+        return snapshot.plants.filter { $0.name.localizedCaseInsensitiveContains(q) }
+    }
+
+    var body: some View {
+        let content = StackNavigation(lightStatusBar: false) {
+            VStack(spacing: 0) {
+                if snapshot.plants.count > 6 || !snapshot.sectors.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.footnote)
+                            .foregroundStyle(C.sub)
+                        TextField("搜索厂区或板块（共 \(snapshot.plants.count) 厂）", text: $searchText)
+                            .font(.system(size: 14.5))
+                            .submitLabel(.search)
+                            .disableAutocorrection(true)
+                        if !searchText.isEmpty {
+                            Button { searchText = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(C.sub)
+                                    .frame(width: 36, height: 36)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清除搜索")
+                        }
+                    }
+                    .padding(.leading, 12)
+                    .padding(.trailing, searchText.isEmpty ? 12 : 4)
+                    .frame(minHeight: 40)
+                    .adaptiveSearchField()
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 6)
+                }
+
+                List {
+                    if trimmedQuery.isEmpty {
+                        Section {
+                            scopeRow(
+                                title: snapshot.plants.count > 1 ? "全部厂区（\(snapshot.plants.count) 厂）" : "全部厂区",
+                                systemImage: "building.2.fill",
+                                selected: snapshot.current == .all
+                            ) {
+                                Haptics.selection()
+                                onSelect(.all)
+                                dismiss()
+                            }
+                        }
+                        .listRowBackground(C.surface)
+                    }
+
+                    if !snapshot.sectors.isEmpty {
+                        if !matchingSectors.isEmpty {
+                            Section("按板块查看") {
+                                ForEach(matchingSectors) { sec in
+                                    scopeRow(
+                                        title: "\(sec.name)（\(sec.plants.count) 厂）",
+                                        systemImage: "square.grid.2x2.fill",
+                                        selected: snapshot.current == .sector(sec.id)
+                                    ) {
+                                        Haptics.selection()
+                                        onSelect(.sector(sec.id))
+                                        dismiss()
+                                    }
+                                }
+                            }
+                            .listRowBackground(C.surface)
+                        }
+
+                        ForEach(matchingSectorPlants, id: \.sector.id) { group in
+                            Section(group.sector.name) {
+                                ForEach(group.plants) { plant in
+                                    scopeRow(
+                                        title: plant.name,
+                                        systemImage: "building.fill",
+                                        selected: snapshot.current == .plant(plant.id)
+                                    ) {
+                                        Haptics.selection()
+                                        onSelect(.plant(plant.id))
+                                        dismiss()
+                                    }
+                                }
+                            }
+                            .listRowBackground(C.surface)
+                        }
+
+                        if matchingSectors.isEmpty && matchingSectorPlants.isEmpty {
+                            Section {
+                                EmptyHint(text: "未找到包含「\(trimmedQuery)」的厂区或板块", systemImage: "magnifyingglass")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .listRowBackground(Color.clear)
+                        }
+                    } else {
+                        Section("选择厂区") {
+                            if matchingFlatPlants.isEmpty {
+                                EmptyHint(text: "未找到包含「\(trimmedQuery)」的厂区", systemImage: "magnifyingglass")
+                                    .frame(maxWidth: .infinity)
+                            } else {
+                                ForEach(matchingFlatPlants) { plant in
+                                    scopeRow(
+                                        title: plant.name,
+                                        systemImage: "building.fill",
+                                        selected: snapshot.current == .plant(plant.id)
+                                    ) {
+                                        Haptics.selection()
+                                        onSelect(.plant(plant.id))
+                                        dismiss()
+                                    }
+                                }
+                            }
+                        }
+                        .listRowBackground(C.surface)
+                    }
+                }
+                .listStyle(.insetGrouped)
+                .hideScrollBackground()
+                .background(C.bg)
+                .compactFormTopPadding(6)
+            }
+            .background(C.bg.ignoresSafeArea())
+            .navigationTitle("选择查看范围")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .dismissKeyboardOnDrag()
+
+        if #available(iOS 16.0, *) {
+            content
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        } else {
+            content
+                .background(
+                    LegacySheetDetentConfigurator(prefersMedium: false, prefersGrabberVisible: true, cornerRadius: 20)
+                        .frame(width: 0, height: 0)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                )
+        }
+    }
+
+    private func scopeRow(title: String, systemImage: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(selected ? C.barAccent : C.sub)
+                    .frame(width: 20)
+                Text(title)
+                    .font(.system(size: 15, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? C.barAccent : C.text)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 6)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(C.barAccent)
+                }
+            }
+            .frame(minHeight: 34)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }

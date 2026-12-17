@@ -304,6 +304,8 @@ final class AppState: ObservableObject {
         unit = unitID
         caption = "林值班"
         user = "audit_demo"
+        totalLoginHours = "9694"
+        lastLogin = ""
         hasFreshPlantsInSession = true
         loggedIn = true
     }
@@ -1875,43 +1877,35 @@ struct LoginView: View {
         isCompactHeight: Bool
     ) -> some View {
         let formWidth = min(360, max(240, viewportWidth - 48))
-        ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: isCompactHeight ? 14 : 22) {
-                    if !isCompactHeight { Spacer(minLength: 14) }
-                    loginLogoHeader(isCompactHeight: isCompactHeight)
-                    if let expired = app.sessionExpiredMessage, !expired.isEmpty {
-                        sessionExpiredBanner(expired)
-                    }
-                    loginForm
-                        .id("login-form-anchor")
-                    if !isCompactHeight { Spacer(minLength: 14) }
-                    Text("本平台为互联网非涉密平台，严禁处理、传输国家秘密")
-                        .font(.footnote)
-                        .foregroundColor(Color(hex: 0xFFE5D5))
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity)
+        let sidePad = max(24, (viewportWidth - formWidth) / 2)
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: isCompactHeight ? 14 : 22) {
+                if !isCompactHeight { Spacer(minLength: 10) }
+                loginLogoHeader(isCompactHeight: isCompactHeight)
+                if let expired = app.sessionExpiredMessage, !expired.isEmpty {
+                    sessionExpiredBanner(expired)
                 }
-                .frame(width: formWidth)
-                .padding(.vertical, isCompactHeight ? 10 : 16)
-                // 显式锁死内容宽度等于视口宽度，根治 iOS 15 键盘弹出 + ScrollViewReader.scrollTo 将整张表单向左拉偏裁切的问题
-                .frame(minWidth: viewportWidth, maxWidth: viewportWidth, minHeight: viewportHeight, alignment: .center)
+                loginForm
+                if !isCompactHeight { Spacer(minLength: 10) }
+                Text("本平台为互联网非涉密平台，严禁处理、传输国家秘密")
+                    .font(.footnote)
+                    .foregroundColor(Color(hex: 0xFFE5D5))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
             }
-            .dismissKeyboardOnDrag()
-            .onChange(of: focusedField) { field in
-                guard let field else { return }
-                let targetID = (field == .password || field == .passwordPlain) ? "login-submit-anchor" : "login-form-anchor"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                    if reduceMotion {
-                        proxy.scrollTo(targetID, anchor: .bottom)
-                    } else {
-                        withAnimation(.easeOut(duration: 0.22)) {
-                            proxy.scrollTo(targetID, anchor: .bottom)
-                        }
-                    }
-                }
-            }
+            .padding(.horizontal, sidePad)
+            .padding(.vertical, isCompactHeight ? 10 : 16)
+            .frame(width: viewportWidth)
+            .frame(minHeight: viewportHeight, alignment: .center)
+            .background(
+                LoginVerticalScrollLock()
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            )
         }
+        .frame(width: viewportWidth, height: viewportHeight)
+        .dismissKeyboardOnDrag()
     }
 
     private func loginLogoHeader(isCompactHeight: Bool) -> some View {
@@ -2114,7 +2108,6 @@ struct LoginView: View {
             }
             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
             .disabled(!canLogin)
-            .id("login-submit-anchor")
         }
         .foregroundColor(.white)
         .disabled(app.busy)
@@ -2166,6 +2159,96 @@ struct LoginView: View {
         .accessibilityAddTraits(checked ? .isSelected : [])
     }
 
+}
+
+/// 锁死登录页外层 `UIScrollView` 水平偏移恒为 0：根治 iOS 15 呼出键盘时 `UITextField` 聚焦触发横向偏移导致整张登录表单左偏的问题。
+private struct LoginVerticalScrollLock: UIViewRepresentable {
+    final class ProbeView: UIView {
+        private weak var observedScrollView: UIScrollView?
+        private var offsetObservation: NSKeyValueObservation?
+        private var sizeObservation: NSKeyValueObservation?
+
+        deinit {
+            offsetObservation?.invalidate()
+            sizeObservation?.invalidate()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil {
+                offsetObservation?.invalidate()
+                offsetObservation = nil
+                sizeObservation?.invalidate()
+                sizeObservation = nil
+                observedScrollView = nil
+            } else {
+                attachIfNeeded()
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            attachIfNeeded()
+            clampHorizontalOffset()
+        }
+
+        func attachIfNeeded() {
+            var cursor: UIView? = superview
+            while let view = cursor {
+                if let sv = view as? UIScrollView {
+                    if observedScrollView !== sv {
+                        offsetObservation?.invalidate()
+                        sizeObservation?.invalidate()
+                        observedScrollView = sv
+                        sv.alwaysBounceHorizontal = false
+                        sv.showsHorizontalScrollIndicator = false
+                        sv.isDirectionalLockEnabled = true
+                        offsetObservation = sv.observe(\.contentOffset, options: [.new]) { [weak self] _, change in
+                            guard let pt = change.newValue, abs(pt.x) > 0.5 else { return }
+                            DispatchQueue.main.async {
+                                self?.clampHorizontalOffset()
+                            }
+                        }
+                        sizeObservation = sv.observe(\.contentSize, options: [.new]) { [weak self] _, change in
+                            guard change.newValue != nil else { return }
+                            DispatchQueue.main.async {
+                                self?.clampHorizontalOffset()
+                            }
+                        }
+                    }
+                    clampHorizontalOffset()
+                    return
+                }
+                cursor = view.superview
+            }
+        }
+
+        private func clampHorizontalOffset() {
+            guard let sv = observedScrollView else { return }
+            sv.alwaysBounceHorizontal = false
+            sv.showsHorizontalScrollIndicator = false
+            let targetWidth = sv.bounds.width
+            if targetWidth > 0 && sv.contentSize.width > targetWidth + 0.5 {
+                sv.contentSize = CGSize(width: targetWidth, height: sv.contentSize.height)
+            }
+            if abs(sv.contentOffset.x) > 0.5 {
+                var offset = sv.contentOffset
+                offset.x = 0
+                sv.setContentOffset(offset, animated: false)
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> ProbeView {
+        let v = ProbeView()
+        v.backgroundColor = .clear
+        v.isUserInteractionEnabled = false
+        return v
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        uiView.attachIfNeeded()
+    }
 }
 
 private struct LabeledContentRowView: View {
@@ -2303,7 +2386,7 @@ struct MainTabView: View {
                 Tab(value: 1) {
                     FaultScreen(isTabActive: tabRouter.selected == 1 && !rootOverlayOpen).hideSystemNavBar()
                 } label: {
-                    tabLabel("异常", systemName: "wrench", tag: 1)
+                    tabLabel("工单", systemName: "wrench", tag: 1)
                 }
                 Tab(value: 2) {
                     ProductionMonitoringScreen(isTabActive: tabRouter.selected == 2 && !rootOverlayOpen).hideSystemNavBar()
@@ -2325,7 +2408,7 @@ struct MainTabView: View {
                     .tag(0)
                 FaultScreen(isTabActive: tabRouter.selected == 1 && !rootOverlayOpen)
                     .hideSystemNavBar()
-                    .tabItem { tabLabel("异常", systemName: "wrench", tag: 1) }
+                    .tabItem { tabLabel("工单", systemName: "wrench", tag: 1) }
                     .tag(1)
                 ProductionMonitoringScreen(isTabActive: tabRouter.selected == 2 && !rootOverlayOpen)
                     .hideSystemNavBar()
