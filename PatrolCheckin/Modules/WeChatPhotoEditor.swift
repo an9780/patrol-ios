@@ -1995,6 +1995,7 @@ struct WeChatPhotoEditorView: View {
         let fullRange = NSRange(location: 0, length: nsText.length)
         var minuteMarks: Set<Int> = []
         var hasExplicitSeriesPattern = false
+        var cadenceCapMinutes: Int?
 
         if let rangeRegex = quickRangeRegex {
             for match in rangeRegex.matches(in: text, options: [], range: fullRange) {
@@ -2016,6 +2017,7 @@ struct WeChatPhotoEditorView: View {
                       let limit = Int(nsText.substring(with: match.range(at: 2))),
                       step > 0, limit >= step, (limit / step) <= 12 else { continue }
                 hasExplicitSeriesPattern = true
+                cadenceCapMinutes = max(cadenceCapMinutes ?? 0, limit)
                 var current = step
                 while current <= limit {
                     minuteMarks.insert(current)
@@ -2054,6 +2056,9 @@ struct WeChatPhotoEditorView: View {
                       let val = Int(nsText.substring(with: match.range(at: 1))),
                       val > 0 && val <= 720 else { continue }
                 hasSVNumber = true
+                if let cap = cadenceCapMinutes, val > cap {
+                    continue
+                }
                 minuteMarks.insert(val)
             }
         }

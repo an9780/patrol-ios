@@ -806,8 +806,8 @@ final class CrashRegressionTests: XCTestCase {
         let parsedPts = eqRaw.compactMap { PlantEquipmentAggregator.parseRawSectionPoint($0, sectionCode: "sec-1", sectionName: "生化区") }
         let hzPt = try XCTUnwrap(parsedPts.first(where: { $0.id == "b1-hz" }))
         XCTAssertNotEqual(hzPt.role, .run, "运行频率属于模拟量，不得误归类为运行开关量")
-        let hrPt = try XCTUnwrap(parsedPts.first(where: { $0.id == "b1-hr" }))
-        XCTAssertNotEqual(hrPt.role, .run, "累计运行时间属于模拟量，不得误归类为运行开关量")
+        XCTAssertNil(parsedPts.first(where: { $0.id == "b1-hr" }), "累计运行时间应被设备运行角色过滤器排除，不得误归类为运行状态")
+        XCTAssertNil(PlantEquipmentAggregator.classifyRole(name: "鼓风机1#累计运行时间", digital: false))
 
         let secGroups = PlantEquipmentAggregator.aggregate(sectionPoints: [
             (sectionCode: "sec-1", sectionName: "生化区", points: parsedPts)
@@ -816,7 +816,7 @@ final class CrashRegressionTests: XCTestCase {
         let devices = secGroups[0].devices
         XCTAssertTrue(devices.contains(where: { $0.name.contains("排泥电动阀") }), "纯阀门开/关到位设备应独立聚合展示")
         let blowerMatches = devices.filter { $0.name.contains("鼓风机") }
-        XCTAssertEqual(blowerMatches.count, 1, "罗茨鼓风机1# 与 鼓风机1（运行频率）/累计运行时间 应合并到同一设备卡片")
+        XCTAssertEqual(blowerMatches.count, 1, "罗茨鼓风机1# 与 鼓风机1（运行频率）应合并到同一设备卡片")
         XCTAssertEqual(PlantEquipmentAggregator.formatDuration(seconds: 0), "0分钟")
 
         // EquipmentCardScreen 测点设备编号精准匹配：1# 不得误匹配 11#，10# 正常互换匹配
