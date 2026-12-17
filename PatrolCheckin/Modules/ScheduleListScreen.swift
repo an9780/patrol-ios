@@ -256,7 +256,7 @@ struct ScheduleListScreen: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                     }
-                    .frame(maxWidth: 96, minHeight: 44)
+                    .frame(maxWidth: 84, minHeight: 44)
                     .clipped()
                 }
             }

@@ -412,6 +412,7 @@ struct ProductionBoardScreen: View {
     @State private var periodFlowLoadID = UUID()
     @State private var periodFlowRetryNonce = 0
     @State private var periodFlowCache: [String: PeriodFlowStats] = [:]
+    @State private var showUnitPicker = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -472,9 +473,17 @@ struct ProductionBoardScreen: View {
                 }
                 .padding(.bottom, 4)
             }
-            List {
-                if !app.unit.isEmpty {
-                    Section {
+            PullRefreshScrollView(
+                softEdges: .vertical,
+                refresh: {
+                    await load(quiet: !groups.isEmpty, forceRefresh: true)
+                    if kind == .flow && !app.isAggregateUnit {
+                        await loadPeriodFlow(forceRefresh: true)
+                    }
+                }
+            ) {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if !app.unit.isEmpty {
                         HStack(spacing: 10) {
                             AdaptiveIconBadge(
                                 content: .symbol(app.isAggregateUnit ? "building.2.fill" : "building.fill"),
@@ -489,7 +498,8 @@ struct ProductionBoardScreen: View {
                                 HStack(spacing: 6) {
                                     Text(app.unitName)
                                         .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
+                                        .foregroundStyle(C.text)
+                                        .lineLimit(1)
                                     if let badge = app.currentOrgUnit?.levelBadge, app.isAggregateUnit {
                                         Text(badge)
                                             .font(.caption2.weight(.semibold))
@@ -502,116 +512,142 @@ struct ProductionBoardScreen: View {
                                     }
                                 }
                             }
-                            Spacer()
+                            Spacer(minLength: 4)
                         }
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                     }
-                    .listRowBackground(C.surface)
-                }
-                if kind == .flow && !app.isAggregateUnit && !app.unit.isEmpty {
-                    periodFlowSection
-                }
-                let currentTaskKey = "\(app.unit)|\(kind.rawValue)|\(app.foregroundRefresh)"
-                let showInitialLoading = (loading || (lastLoadedKey != currentTaskKey && message == nil)) && groups.isEmpty
-                if showInitialLoading {
-                    Section {
+
+                    if kind == .flow && !app.isAggregateUnit && !app.unit.isEmpty {
+                        periodFlowCard
+                    }
+
+                    let currentTaskKey = "\(app.unit)|\(kind.rawValue)|\(app.foregroundRefresh)"
+                    let showInitialLoading = (loading || (lastLoadedKey != currentTaskKey && message == nil)) && groups.isEmpty
+                    if showInitialLoading {
                         WorkOrderSkeletonList(count: 3, horizontalPadding: 0, topPadding: 2)
-                    }
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                } else if let message {
-                    Section {
+                    } else if let message {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(message).foregroundStyle(.secondary)
-                            Button("重试") { Task { await load() } }
-                                .buttonStyle(.bordered)
-                                .tint(C.barAccent)
-                        }
-                    }
-                    .listRowBackground(C.surface)
-                } else if !loading && groups.isEmpty {
-                    Section {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(kind == .flow ? "当前厂区暂无水量数据" : "当前厂区暂无\(kind.rawValue)数据")
+                            Text(message)
+                                .font(.footnote)
                                 .foregroundStyle(.secondary)
                             Button("重试") { Task { await load() } }
                                 .buttonStyle(.bordered)
                                 .tint(C.barAccent)
                         }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                    } else if !loading && groups.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(kind == .flow ? "当前厂区暂无水量数据" : "当前厂区暂无\(kind.rawValue)数据")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            Button("重试") { Task { await load() } }
+                                .buttonStyle(.bordered)
+                                .tint(C.barAccent)
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                     }
-                    .listRowBackground(C.surface)
-                }
-                ForEach(groups) { group in
-                    Section(group.title) {
-                        ForEach(group.rows) { row in
-                            let violation = limitStore.evaluate(
-                                valueText: row.value,
-                                digital: false,
-                                pointID: row.pointID ?? "",
-                                name: row.label
-                            )
-                            let extractedUnit = PlantReadingValue.splitNumberAndUnit(row.value).unit
-                            let rowContent = boardRowContent(row: row, violation: violation, clickable: row.pointID != nil)
-                            Group {
-                                if let pointID = row.pointID {
-                                    Button {
-                                        Haptics.selection()
-                                        let iv = kind == .flow ? historyInterval : nil
-                                        if embedded {
-                                            app.pushRootView {
-                                                PointHistoryScreen(pointId: pointID, pointName: row.label, unit: extractedUnit, initialInterval: iv)
+
+                    ForEach(groups) { group in
+                        VStack(alignment: .leading, spacing: 6) {
+                            if !group.title.isEmpty {
+                                Text(group.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 4)
+                            }
+                            VStack(spacing: 0) {
+                                ForEach(Array(group.rows.enumerated()), id: \.element.id) { idx, row in
+                                    let displayRow = formattedBoardRow(row)
+                                    let violation = limitStore.evaluate(
+                                        valueText: displayRow.value,
+                                        digital: false,
+                                        pointID: displayRow.pointID ?? "",
+                                        name: displayRow.label
+                                    )
+                                    let extractedUnit = PlantReadingValue.splitNumberAndUnit(displayRow.value).unit
+                                    let rowContent = boardRowContent(row: displayRow, violation: violation, clickable: displayRow.pointID != nil)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 4)
+                                        .background(violation != nil ? C.dangerRed.opacity(colorScheme == .dark ? 0.15 : 0.08) : Color.clear)
+                                    Group {
+                                        if let pointID = displayRow.pointID {
+                                            Button {
+                                                Haptics.selection()
+                                                let iv = kind == .flow ? historyInterval : nil
+                                                if embedded {
+                                                    app.pushRootView {
+                                                        PointHistoryScreen(pointId: pointID, pointName: displayRow.label, unit: extractedUnit, initialInterval: iv)
+                                                    }
+                                                } else {
+                                                    selectedHistory = HistoryTarget(
+                                                        pointID: pointID,
+                                                        label: displayRow.label,
+                                                        unit: extractedUnit,
+                                                        interval: iv
+                                                    )
+                                                }
+                                            } label: {
+                                                rowContent
                                             }
+                                            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.99))
                                         } else {
-                                            selectedHistory = HistoryTarget(
-                                                pointID: pointID,
-                                                label: row.label,
-                                                unit: extractedUnit,
-                                                interval: iv
-                                            )
+                                            rowContent
                                         }
-                                    } label: {
-                                        rowContent
                                     }
-                                } else {
-                                    rowContent
-                                        .listRowSeparatorTint(Color(uiColor: .separator))
+                                    if idx + 1 < group.rows.count {
+                                        Divider().padding(.leading, 48)
+                                    }
                                 }
                             }
-                            .listRowBackground(
-                                ZStack {
-                                    C.surface
-                                    if violation != nil {
-                                        C.dangerRed.opacity(colorScheme == .dark ? 0.15 : 0.08)
-                                    }
-                                }
-                            )
+                            .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                        }
+                    }
+
+                    if kind == .flow && !loading && !groups.isEmpty {
+                        let hasHistoryPoints = groups.flatMap(\.rows).contains { $0.pointID != nil }
+                        if !hasHistoryPoints {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("历史曲线")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 4)
+                                Text("暂未配置可查看历史曲线的水量测点")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .padding(14)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .elevatedCard(cornerRadius: 14, shadowOpacity: 0.03, shadowRadius: 4, shadowY: 1)
+                            }
                         }
                     }
                 }
-                if kind == .flow && !loading && !groups.isEmpty {
-                    let hasHistoryPoints = groups.flatMap(\.rows).contains { $0.pointID != nil }
-                    if !hasHistoryPoints {
-                        Section("历史曲线") {
-                            Text("暂未配置可查看历史曲线的水量测点").font(.footnote).foregroundStyle(.secondary)
-                        }
-                        .listRowBackground(C.surface)
-                    }
-                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 18)
             }
-            .listStyle(.insetGrouped)
-            .hideScrollBackground()
             .background(C.bg)
-            .compactFormTopPadding(8)
-            .softScrollEdges(.vertical)
-            .refreshable {
-                await load(quiet: !groups.isEmpty, forceRefresh: true)
-                if kind == .flow && !app.isAggregateUnit {
-                    await loadPeriodFlow(forceRefresh: true)
-                }
-            }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
+        .sheet(isPresented: $showUnitPicker) {
+            OrgUnitPickerSheet(
+                orgUnits: app.orgUnits,
+                plants: app.plants,
+                selectedUnitID: app.unit
+            ) { nextID in
+                if app.unit != nextID {
+                    Haptics.selection()
+                    app.unit = nextID
+                }
+            }
+        }
         .background {
             Color.clear
                 .push(item: $selectedHistory) { target in
@@ -680,168 +716,191 @@ struct ProductionBoardScreen: View {
         return nf.string(from: NSNumber(value: value)) ?? String(format: "%.1f", value)
     }
 
+    private func formattedBoardRow(_ row: ProductionBoardGroup.Row) -> ProductionBoardGroup.Row {
+        guard kind == .overview || kind == .flow else { return row }
+        let parts = PlantReadingValue.splitNumberAndUnit(row.value)
+        guard parts.unit.isEmpty, Double(parts.number) != nil else { return row }
+        let inferredUnit: String
+        switch row.label {
+        case "设计规模": inferredUnit = "m³/日"
+        case "负荷率": inferredUnit = "%"
+        case "昨日水量", "本月累计水量": inferredUnit = "m³"
+        case "实时流量", "瞬时流量": inferredUnit = "m³/h"
+        default: inferredUnit = ""
+        }
+        guard !inferredUnit.isEmpty else { return row }
+        let nextVal = inferredUnit == "%" ? "\(parts.number)%" : "\(parts.number) \(inferredUnit)"
+        return ProductionBoardGroup.Row(id: row.id, label: row.label, value: nextVal, pointID: row.pointID)
+    }
+
     @ViewBuilder
-    private var periodFlowSection: some View {
-        Section {
-            if fromDay > throughDay {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(C.warnOrange)
-                    Text("结束日期需等于或晚于开始日期")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 4)
-            } else if loadingPeriodFlow && periodFlowStats == nil {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("正在统计所选时段水量…")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(C.text)
-                        Text(periodRangeLabel)
-                            .font(.caption.monospacedDigit())
+    private var periodFlowCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("时段水量统计")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+
+            Group {
+                if fromDay > throughDay {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(C.warnOrange)
+                        Text("结束日期需等于或晚于开始日期")
+                            .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
-                    Spacer()
-                }
-                .padding(.vertical, 6)
-            } else if let stats = periodFlowStats {
-                Button {
-                    Haptics.selection()
-                    let iv = historyInterval
-                    if embedded {
-                        app.pushRootView {
-                            PointHistoryScreen(pointId: stats.pointID, pointName: stats.pointName, unit: "m³", initialInterval: iv)
+                    .padding(14)
+                } else if loadingPeriodFlow && periodFlowStats == nil {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("正在统计所选时段水量…")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(C.text)
+                            Text(periodRangeLabel)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
-                    } else {
-                        selectedHistory = HistoryTarget(
-                            pointID: stats.pointID,
-                            label: stats.pointName,
-                            unit: "m³",
-                            interval: iv
-                        )
+                        Spacer()
                     }
-                } label: {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .center, spacing: 8) {
-                            AdaptiveIconBadge(content: .symbol("drop.fill"), accent: C.barAccent, size: 30, cornerRatio: 0.30)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(stats.isEstimatedFromInstantFlow ? "时段估算水量" : "时段累计水量")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                    if loadingPeriodFlow {
-                                        ProgressView()
-                                            .scaleEffect(0.7)
+                    .padding(14)
+                } else if let stats = periodFlowStats {
+                    Button {
+                        Haptics.selection()
+                        let iv = historyInterval
+                        if embedded {
+                            app.pushRootView {
+                                PointHistoryScreen(pointId: stats.pointID, pointName: stats.pointName, unit: "m³", initialInterval: iv)
+                            }
+                        } else {
+                            selectedHistory = HistoryTarget(
+                                pointID: stats.pointID,
+                                label: stats.pointName,
+                                unit: "m³",
+                                interval: iv
+                            )
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(alignment: .center, spacing: 8) {
+                                AdaptiveIconBadge(content: .symbol("drop.fill"), accent: C.barAccent, size: 30, cornerRatio: 0.30)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(stats.isEstimatedFromInstantFlow ? "时段估算水量" : "时段累计水量")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                        if loadingPeriodFlow {
+                                            ProgressView()
+                                                .scaleEffect(0.7)
+                                        }
                                     }
+                                    Text(periodRangeLabel)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
                                 }
-                                Text(periodRangeLabel)
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 4)
+                                Text("共 \(stats.dayCount) 天")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(C.barAccent)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(C.barAccent.opacity(0.12), in: Capsule())
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
                             }
-                            Spacer(minLength: 4)
-                            Text("共 \(stats.dayCount) 天")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(C.barAccent)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(C.barAccent.opacity(0.12), in: Capsule())
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                        }
 
-                        HStack(alignment: .firstTextBaseline, spacing: 4) {
-                            Text(formattedVolume(stats.totalVolume))
-                                .font(.system(size: 27, weight: .bold, design: .rounded).monospacedDigit())
-                                .foregroundStyle(C.barAccent)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.72)
-                            Text("m³")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer(minLength: 8)
-                            VStack(alignment: .trailing, spacing: 1) {
-                                Text("日均水量")
-                                    .font(.caption2)
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                Text(formattedVolume(stats.totalVolume))
+                                    .font(.system(size: 27, weight: .bold, design: .rounded).monospacedDigit())
+                                    .foregroundStyle(C.barAccent)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.72)
+                                Text("m³")
+                                    .font(.footnote.weight(.semibold))
                                     .foregroundStyle(.secondary)
-                                Text("\(formattedVolume(stats.dailyAverage)) m³/日")
-                                    .font(.footnote.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(C.text)
+                                Spacer(minLength: 8)
+                                VStack(alignment: .trailing, spacing: 1) {
+                                    Text("日均水量")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Text("\(formattedVolume(stats.dailyAverage)) m³/日")
+                                        .font(.footnote.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(C.text)
+                                }
                             }
-                        }
 
-                        Divider()
+                            Divider()
 
-                        HStack(spacing: 6) {
-                            Text(stats.pointName)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            if let sVal = stats.startReading, let eVal = stats.endReading {
-                                Text("表底 \(formattedVolume(sVal)) → \(formattedVolume(eVal))")
-                                    .font(.caption2.monospacedDigit())
+                            HStack(spacing: 6) {
+                                Text(stats.pointName)
+                                    .font(.caption2.weight(.medium))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
-                                    .minimumScaleFactor(0.75)
-                            } else {
-                                Text("有效采样 \(stats.sampleCount) 条")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        Text("实际数据起止：\(Self.shortDateTimeFormat.string(from: stats.startTime)) ~ \(Self.shortDateTimeFormat.string(from: stats.endTime))")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            } else if let err = periodFlowError {
-                HStack(spacing: 8) {
-                    Text(err)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                    Spacer(minLength: 6)
-                    Button("重试") {
-                        periodFlowRetryNonce &+= 1
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(C.barAccent)
-                }
-                .padding(.vertical, 4)
-            } else if periodFlowEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("所选时段（\(periodRangeLabel)）暂无历史水量记录")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    if let cand = primaryFlowCandidate {
-                        Button("查看「\(cand.name)」历史曲线") {
-                            let iv = historyInterval
-                            if embedded {
-                                app.pushRootView {
-                                    PointHistoryScreen(pointId: cand.pointID, pointName: cand.name, unit: cand.unit, initialInterval: iv)
+                                Spacer(minLength: 4)
+                                if let sVal = stats.startReading, let eVal = stats.endReading {
+                                    Text("表底 \(formattedVolume(sVal)) → \(formattedVolume(eVal))")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.75)
+                                } else {
+                                    Text("有效采样 \(stats.sampleCount) 条")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
                                 }
-                            } else {
-                                selectedHistory = HistoryTarget(pointID: cand.pointID, label: cand.name, unit: cand.unit, interval: iv)
                             }
+                            Text("实际数据起止：\(Self.shortDateTimeFormat.string(from: stats.startTime)) ~ \(Self.shortDateTimeFormat.string(from: stats.endTime))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                        .padding(14)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+                } else if let err = periodFlowError {
+                    HStack(spacing: 8) {
+                        Text(err)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Spacer(minLength: 6)
+                        Button("重试") {
+                            periodFlowRetryNonce &+= 1
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(C.barAccent)
                     }
+                    .padding(14)
+                } else if periodFlowEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("所选时段（\(periodRangeLabel)）暂无历史水量记录")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        if let cand = primaryFlowCandidate {
+                            Button("查看「\(cand.name)」历史曲线") {
+                                let iv = historyInterval
+                                if embedded {
+                                    app.pushRootView {
+                                        PointHistoryScreen(pointId: cand.pointID, pointName: cand.name, unit: cand.unit, initialInterval: iv)
+                                    }
+                                } else {
+                                    selectedHistory = HistoryTarget(pointID: cand.pointID, label: cand.name, unit: cand.unit, interval: iv)
+                                }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(C.barAccent)
+                        }
+                    }
+                    .padding(14)
                 }
-                .padding(.vertical, 4)
             }
-        } header: {
-            Text("时段水量统计")
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .elevatedCard(cornerRadius: 14, shadowOpacity: 0.045, shadowRadius: 6, shadowY: 2)
         }
-        .listRowBackground(C.surface)
     }
 
     private func loadPeriodFlow(forceRefresh: Bool) async {
@@ -1027,41 +1086,56 @@ struct ProductionBoardScreen: View {
         validateDateRangeIfFlow()
     }
 
+    @ViewBuilder
     private var unitSwitchMenu: some View {
-        Menu {
-            ForEach(app.orgUnits) { node in
-                Button {
-                    if app.unit != node.id {
-                        Haptics.selection()
-                        app.unit = node.id
-                    }
-                } label: {
-                    let indent = String(repeating: "　", count: min(node.depth, 3))
-                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                    let label = "\(indent)\(prefix)\(node.name)"
-                    if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                    else { Text(label) }
-                }
+        let pillLabel = HeaderGlassPill(subtlePillOnLegacy: true) {
+            HStack(spacing: 3) {
+                Text(app.unitName)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .frame(maxWidth: 88, alignment: .leading)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .accessibilityHidden(true)
             }
-        } label: {
-            HeaderGlassPill(subtlePillOnLegacy: true) {
-                HStack(spacing: 3) {
-                    Text(app.unitName)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                        .frame(maxWidth: 88, alignment: .leading)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .accessibilityHidden(true)
-                }
-                .foregroundColor(.white)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-            }
-            .frame(minHeight: 44)
+            .foregroundColor(.white)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
         }
-        .accessibilityLabel("切换厂区")
-        .accessibilityValue(app.unitName)
+        .frame(minHeight: 44)
+
+        if app.orgUnits.count > 6 {
+            Button {
+                Haptics.selection()
+                showUnitPicker = true
+            } label: {
+                pillLabel
+            }
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+            .accessibilityLabel("切换厂区")
+            .accessibilityValue(app.unitName)
+        } else {
+            Menu {
+                ForEach(app.orgUnits) { node in
+                    Button {
+                        if app.unit != node.id {
+                            Haptics.selection()
+                            app.unit = node.id
+                        }
+                    } label: {
+                        let indent = String(repeating: "　", count: min(node.depth, 3))
+                        let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                        let label = "\(indent)\(prefix)\(node.name)"
+                        if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                        else { Text(label) }
+                    }
+                }
+            } label: {
+                pillLabel
+            }
+            .accessibilityLabel("切换厂区")
+            .accessibilityValue(app.unitName)
+        }
     }
 
     @ViewBuilder

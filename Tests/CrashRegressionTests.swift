@@ -673,4 +673,62 @@ final class CrashRegressionTests: XCTestCase {
             "无关联工单时不再展示固定无关词条"
         )
     }
+
+    func testPlantEquipmentAggregatorMergesBySectionAndExtractsStartStopEvents() throws {
+        // 1. 还原 PC 组态与手机端真实测点：鼓风机2（运行/频率反馈/频率设定）与 1#提升泵（运行/故障）合并
+        let blowerRaw: [[String: Any]] = [
+            ["id": "b2-run", "parmname": "B402_R_鼓风机2（运行）", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "b2-hz", "parmname": "B402_IN_1_鼓风机2（频率反馈）", "parmvalue": "37.33", "unit": "Hz", "signaltype": "AI"],
+            ["id": "b2-set", "parmname": "B402_OUT_1_鼓风机2（频率设定）", "parmvalue": "45", "unit": "Hz", "signaltype": "AO"],
+            ["id": "b2-flt", "parmname": "B402_F_鼓风机2（故障）", "parmvalue": "0", "signaltype": "DI"],
+            ["id": "cod-ignore", "parmname": "出水COD", "parmvalue": "18.5", "unit": "mg/L", "signaltype": "AI"]
+        ]
+        let pumpRaw: [[String: Any]] = [
+            ["id": "p1-run", "parmname": "1#进水池提升泵运行", "parmvalue": "0", "signaltype": "DI"],
+            ["id": "p1-flt", "parmname": "1#进水池提升泵故障", "parmvalue": "1", "signaltype": "DI"]
+        ]
+        let blowerPts = blowerRaw.compactMap { PlantEquipmentAggregator.parseRawSectionPoint($0, sectionCode: "sec-blower", sectionName: "鼓风机房") }
+        let pumpPts = pumpRaw.compactMap { PlantEquipmentAggregator.parseRawSectionPoint($0, sectionCode: "sec-inlet", sectionName: "进水泵房") }
+        XCTAssertEqual(blowerPts.count, 4, "纯水质 COD 测点应被排除，鼓风机 4 个测点完整保留")
+
+        let groups = PlantEquipmentAggregator.aggregate(sectionPoints: [
+            (sectionCode: "sec-blower", sectionName: "鼓风机房", points: blowerPts),
+            (sectionCode: "sec-inlet", sectionName: "进水泵房", points: pumpPts)
+        ])
+        XCTAssertEqual(groups.count, 2)
+        let blower = try XCTUnwrap(groups[0].devices.first)
+        XCTAssertEqual(blower.name, "鼓风机2")
+        XCTAssertEqual(blower.isRunning, true)
+        XCTAssertEqual(blower.isFaulty, false)
+        XCTAssertEqual(blower.extraParams.count, 2, "频率反馈与频率设定应自动合并到鼓风机2卡片下")
+
+        let pump = try XCTUnwrap(groups[1].devices.first)
+        XCTAssertEqual(pump.name, "1#进水池提升泵")
+        XCTAssertEqual(pump.isRunning, false)
+        XCTAssertEqual(pump.isFaulty, true, "故障信号为 1 时应标红置顶告警")
+
+        // 2. 还原 PC 端启停记录表（02:25:18 停止 -> 03:21:48 启动）
+        let t1 = shanghaiDate(year: 2026, month: 12, day: 17, hour: 1, minute: 0)
+        let tStop = shanghaiDate(year: 2026, month: 12, day: 17, hour: 2, minute: 25)
+        let tStart = shanghaiDate(year: 2026, month: 12, day: 17, hour: 3, minute: 21)
+        let tEnd = shanghaiDate(year: 2026, month: 12, day: 17, hour: 5, minute: 21)
+        let summary = PlantEquipmentAggregator.extractStateTransitions(
+            samples: [
+                (t1, 1.0),
+                (tStop, 0.0),
+                (tStart, 1.0),
+                (tEnd, 1.0)
+            ],
+            pointName: "B402_R_鼓风机2（运行）",
+            windowEnd: tEnd
+        )
+        XCTAssertEqual(summary.startCount, 1)
+        XCTAssertEqual(summary.stopCount, 1)
+        XCTAssertEqual(summary.events.count, 2)
+        XCTAssertEqual(summary.events[0].isOn, true, "最新一条应为 03:21 启动")
+        XCTAssertEqual(summary.events[0].timestamp, tStart)
+        XCTAssertEqual(summary.events[1].isOn, false, "较早一条应为 02:25 停止")
+        XCTAssertEqual(summary.events[1].timestamp, tStop)
+        XCTAssertGreaterThan(summary.totalOnSeconds, 3 * 3600, "累计运行应约 3 小时 25 分")
+    }
 }

@@ -220,6 +220,21 @@ struct HomePlantReadings: View {
                         app.show(toast)
                     }
                 )
+            } else if currentCategory == .equipment {
+                HomePlantEquipmentSection(
+                    unit: unit,
+                    fallbackHomeEquipment: activeReadings[.equipment] ?? [],
+                    refreshTrigger: refreshTrigger,
+                    isActive: isTabActive
+                ) { device in
+                    app.pushRootView {
+                        PlantEquipmentDetailScreen(
+                            unitID: unit,
+                            unitName: app.unitName,
+                            device: device
+                        )
+                    }
+                }
             } else {
             if showsInlineAlertBanner && !alerts.isEmpty {
                 SCADALimitAlarmBanner(alerts: alerts) { alert in

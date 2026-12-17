@@ -2166,11 +2166,9 @@ private struct LoginVerticalScrollLock: UIViewRepresentable {
     final class ProbeView: UIView {
         private weak var observedScrollView: UIScrollView?
         private var offsetObservation: NSKeyValueObservation?
-        private var sizeObservation: NSKeyValueObservation?
 
         deinit {
             offsetObservation?.invalidate()
-            sizeObservation?.invalidate()
         }
 
         override func didMoveToWindow() {
@@ -2178,8 +2176,6 @@ private struct LoginVerticalScrollLock: UIViewRepresentable {
             if window == nil {
                 offsetObservation?.invalidate()
                 offsetObservation = nil
-                sizeObservation?.invalidate()
-                sizeObservation = nil
                 observedScrollView = nil
             } else {
                 attachIfNeeded()
@@ -2198,19 +2194,12 @@ private struct LoginVerticalScrollLock: UIViewRepresentable {
                 if let sv = view as? UIScrollView {
                     if observedScrollView !== sv {
                         offsetObservation?.invalidate()
-                        sizeObservation?.invalidate()
                         observedScrollView = sv
                         sv.alwaysBounceHorizontal = false
                         sv.showsHorizontalScrollIndicator = false
                         sv.isDirectionalLockEnabled = true
                         offsetObservation = sv.observe(\.contentOffset, options: [.new]) { [weak self] _, change in
                             guard let pt = change.newValue, abs(pt.x) > 0.5 else { return }
-                            DispatchQueue.main.async {
-                                self?.clampHorizontalOffset()
-                            }
-                        }
-                        sizeObservation = sv.observe(\.contentSize, options: [.new]) { [weak self] _, change in
-                            guard change.newValue != nil else { return }
                             DispatchQueue.main.async {
                                 self?.clampHorizontalOffset()
                             }
@@ -2225,12 +2214,8 @@ private struct LoginVerticalScrollLock: UIViewRepresentable {
 
         private func clampHorizontalOffset() {
             guard let sv = observedScrollView else { return }
-            sv.alwaysBounceHorizontal = false
-            sv.showsHorizontalScrollIndicator = false
-            let targetWidth = sv.bounds.width
-            if targetWidth > 0 && sv.contentSize.width > targetWidth + 0.5 {
-                sv.contentSize = CGSize(width: targetWidth, height: sv.contentSize.height)
-            }
+            if sv.alwaysBounceHorizontal { sv.alwaysBounceHorizontal = false }
+            if sv.showsHorizontalScrollIndicator { sv.showsHorizontalScrollIndicator = false }
             if abs(sv.contentOffset.x) > 0.5 {
                 var offset = sv.contentOffset
                 offset.x = 0
@@ -3069,11 +3054,17 @@ struct BlueHeader: View {
         let total = effectiveL + effectiveT
         let sideMax = max(effectiveL, effectiveT)
         let bothSides = hasLeading && hasTrailing
-        let sideEnter: CGFloat = bothSides ? 96 : 136
-        let sideExit: CGFloat = bothSides ? 84 : 120
-        if !useInlineStack && (total > 176 || sideMax > sideEnter) {
+        // 短标题（如「调度单」「工单处理」等 <=4 字）优先保持屏幕正中，避免右侧双按钮把标题顶偏到左侧
+        let isShortTitle = title.count <= 4
+        let sideEnter: CGFloat = isShortTitle
+            ? (bothSides ? 164 : 172)
+            : (bothSides ? 114 : 146)
+        let sideExit: CGFloat = sideEnter - 14
+        let totalEnter: CGFloat = isShortTitle ? 252 : 196
+        let totalExit: CGFloat = totalEnter - 22
+        if !useInlineStack && (total > totalEnter || sideMax > sideEnter) {
             useInlineStack = true
-        } else if useInlineStack && total < 150 && sideMax < sideExit {
+        } else if useInlineStack && total < totalExit && sideMax < sideExit {
             useInlineStack = false
         }
     }

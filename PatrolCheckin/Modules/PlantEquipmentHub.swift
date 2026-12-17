@@ -1,0 +1,1920 @@
+import SwiftUI
+import UIKit
+
+// MARK: - 全厂分工艺段设备监控 + 启停记录 + 故障信息（100% 真实 SCADA 实时/历史数据）
+
+struct PlantEquipmentPoint: Identifiable, Codable, Equatable, Sendable {
+    enum Role: String, Codable, Equatable, Sendable {
+        case run
+        case fault
+        case remote
+        case autoMode
+        case control
+        case valveState
+        case frequencySet
+        case frequencyFeedback
+        case electrical
+        case otherParam
+    }
+
+    let id: String
+    let pointID: String
+    let rawName: String
+    let shortLabel: String
+    let value: String
+    let unit: String
+    let digital: Bool
+    let role: Role
+    let sectionCode: String
+    let sectionName: String
+
+    var numericValue: Double? {
+        let cleaned = PlantReadingValue.clean(value)
+        guard !cleaned.isEmpty else { return nil }
+        if let d = Double(cleaned), d.isFinite { return d }
+        return SCADALimitStore.parseNumericValue(cleaned)
+    }
+
+    var isActiveDigital: Bool? {
+        guard digital, let num = numericValue else { return nil }
+        return num > 0.5
+    }
+
+    var formattedDisplayValue: String {
+        let cleaned = PlantReadingValue.clean(value)
+        guard !cleaned.isEmpty else { return "—" }
+        if digital { return cleaned }
+        return PlantReadingValue.displayValue(PlantReadingValue.withUnit(cleaned, unit: unit))
+    }
+}
+
+struct PlantEquipmentDevice: Identifiable, Codable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let sectionCode: String
+    let sectionName: String
+    let runPoint: PlantEquipmentPoint?
+    let faultPoint: PlantEquipmentPoint?
+    let remotePoint: PlantEquipmentPoint?
+    let autoPoint: PlantEquipmentPoint?
+    let controlPoint: PlantEquipmentPoint?
+    let extraParams: [PlantEquipmentPoint]
+    let allPoints: [PlantEquipmentPoint]
+
+    /// `true` 运行中，`false` 已停止，`nil` 未知/无运行测点
+    var isRunning: Bool? {
+        if let r = runPoint?.isActiveDigital { return r }
+        if let c = controlPoint?.isActiveDigital { return c }
+        return nil
+    }
+
+    /// `true` 存在故障信号，`false` 正常，`nil` 无故障测点
+    var isFaulty: Bool? {
+        faultPoint?.isActiveDigital
+    }
+
+    var controlModeBadge: String? {
+        var parts: [String] = []
+        if let r = remotePoint {
+            if let active = r.isActiveDigital {
+                if r.rawName.contains("就地") && !r.rawName.contains("远程") {
+                    parts.append(active ? "就地" : "远程")
+                } else {
+                    parts.append(active ? "远程" : "就地")
+                }
+            }
+        }
+        if let a = autoPoint, let active = a.isActiveDigital {
+            if a.rawName.contains("手动") && !a.rawName.contains("自动") {
+                parts.append(active ? "手动" : "自动")
+            } else {
+                parts.append(active ? "自动" : "手动")
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "·")
+    }
+
+    var primaryMetricText: String? {
+        if let freq = extraParams.first(where: { $0.role == .frequencyFeedback && $0.numericValue != nil }) {
+            return freq.formattedDisplayValue
+        }
+        if let elec = extraParams.first(where: { $0.role == .electrical && $0.numericValue != nil }) {
+            return elec.formattedDisplayValue
+        }
+        if let other = extraParams.first(where: { !$0.digital && $0.numericValue != nil }) {
+            return "\(other.shortLabel) \(other.formattedDisplayValue)"
+        }
+        return nil
+    }
+
+    var primaryStartStopPoint: PlantEquipmentPoint? {
+        runPoint ?? controlPoint ?? allPoints.first(where: { $0.digital && $0.role != .fault })
+    }
+}
+
+struct PlantEquipmentSectionGroup: Identifiable, Codable, Equatable, Sendable {
+    let id: String
+    let code: String
+    let name: String
+    let devices: [PlantEquipmentDevice]
+
+    var runningCount: Int { devices.filter { $0.isRunning == true }.count }
+    var stoppedCount: Int { devices.filter { $0.isRunning == false }.count }
+    var faultCount: Int { devices.filter { $0.isFaulty == true }.count }
+}
+
+struct PlantEquipmentStateEvent: Identifiable, Equatable, Sendable {
+    let id: String
+    let timestamp: Date
+    let isOn: Bool
+    let pointName: String
+    let durationSeconds: TimeInterval?
+}
+
+struct PlantEquipmentRunSummary: Equatable, Sendable {
+    let startCount: Int
+    let stopCount: Int
+    let totalOnSeconds: TimeInterval
+    let currentIsOn: Bool?
+    let currentStateSince: Date?
+    let events: [PlantEquipmentStateEvent] // 最新在前
+    let sampleCount: Int
+}
+
+// MARK: - 纯函数聚合器与启停记录提取器（可独立单测）
+
+enum PlantEquipmentAggregator {
+    nonisolated private static let equipmentKeywords = [
+        "泵", "风机", "鼓风", "搅拌", "格栅", "除污", "转盘", "加药", "刮泥", "吸泥",
+        "行车", "吸砂", "除砂", "脱水", "叠螺", "压滤", "除臭", "紫外", "消毒", "阀",
+        "推流", "回流", "提升", "反洗", "排泥", "空压", "离心", "电机", "机组", "螺杆",
+        "加压", "污泥", "曝气", "闸门", "启闭", "皮带", "输送", "清洗", "加热"
+    ]
+
+    nonisolated private static let nonEquipmentWaterTokens = [
+        "cod", "氨氮", "nh4", "nh3", "总氮", "tn", "总磷", "tp", "ph", "浊度", "ss",
+        "溶解氧", "水温", "液位", "流量", "累计", "电导", "orp", "余氯", "温度"
+    ]
+
+    nonisolated private static let plcPrefixRegex = try? NSRegularExpression(
+        pattern: #"^(?:[A-Za-z]{1,4}\d{1,4}[_\-])(?:(?:R|F|IN|OUT|AI|AO|DI|DO|M|Q|I|DB)\d*[_\-])*"#,
+        options: [.caseInsensitive]
+    )
+
+    nonisolated static func parseRawSectionPoint(
+        _ row: [String: Any],
+        sectionCode: String,
+        sectionName: String
+    ) -> PlantEquipmentPoint? {
+        let mpoint = Net.dict(row["mPoint"])
+        func pick(_ keys: String...) -> String {
+            for k in keys {
+                let v = PlantReadingValue.clean(Net.str(row, k))
+                if !v.isEmpty { return v }
+                let mv = PlantReadingValue.clean(Net.str(mpoint, k))
+                if !mv.isEmpty { return mv }
+            }
+            return ""
+        }
+        let pid = pick("id", "mpointId", "mPointId", "pointId")
+        let rawName = pick("parmname", "parmName", "mpointName", "pointName", "name")
+        guard !rawName.isEmpty, FormOption.showsProcessItem(rawName) else { return nil }
+        let rawVal = pick("parmvalue", "parmValue", "mpvalue", "value", "val")
+        let unit = pick("unit", "parmunit", "unitName")
+        let sig = pick("signaltype", "signalType").uppercased()
+        let digital = sig == "DI" || sig == "DO" || isLikelyDigitalName(rawName, unit: unit)
+        guard let role = classifyRole(name: rawName, digital: digital) else { return nil }
+        let shortLabel = shortRoleLabel(for: role, rawName: rawName)
+        return PlantEquipmentPoint(
+            id: pid.isEmpty ? "\(sectionCode)|\(rawName)" : pid,
+            pointID: pid,
+            rawName: rawName,
+            shortLabel: shortLabel,
+            value: rawVal,
+            unit: digital ? "" : unit,
+            digital: digital,
+            role: role,
+            sectionCode: sectionCode,
+            sectionName: sectionName
+        )
+    }
+
+    nonisolated private static func isLikelyDigitalName(_ name: String, unit: String) -> Bool {
+        if !unit.isEmpty { return false }
+        let digitalHints = ["运行", "停止", "故障", "远程", "就地", "手自动", "手动", "自动", "启停", "开到位", "关到位"]
+        return digitalHints.contains { name.contains($0) }
+    }
+
+    nonisolated static func classifyRole(name: String, digital: Bool) -> PlantEquipmentPoint.Role? {
+        let lower = name.lowercased()
+        // 排除纯水质/液位/流量仪表告警（例如“高液位报警值”“最高液位报警”不属于机电设备）
+        let hasEqWord = equipmentKeywords.contains { name.contains($0) }
+        if !hasEqWord && nonEquipmentWaterTokens.contains(where: { lower.contains($0) }) {
+            return nil
+        }
+
+        if name.contains("故障") {
+            return .fault
+        }
+        if name.contains("运行") || name.contains("运转") || name.contains("正转") || name.contains("反转") {
+            return .run
+        }
+        if name.contains("频率设定") || name.contains("设定频率") || name.contains("频率给定") {
+            return .frequencySet
+        }
+        if name.contains("频率") {
+            return .frequencyFeedback
+        }
+        if name.contains("远程") || name.contains("就地") {
+            return .remote
+        }
+        if name.contains("手自动") || name.contains("自动") || name.contains("手动") {
+            return hasEqWord ? .autoMode : nil
+        }
+        if name.contains("启停") || name.contains("启动") || name.contains("开关") {
+            return hasEqWord ? .control : nil
+        }
+        if name.contains("开到位") || name.contains("关到位") || name.contains("开度") {
+            return .valveState
+        }
+        if name.contains("电流") || name.contains("功率") || name.contains("电压") {
+            return hasEqWord ? .electrical : nil
+        }
+        if digital && hasEqWord {
+            return .otherParam
+        }
+        return nil
+    }
+
+    nonisolated private static func shortRoleLabel(for role: PlantEquipmentPoint.Role, rawName: String) -> String {
+        switch role {
+        case .run: return "运行"
+        case .fault: return "故障"
+        case .remote: return rawName.contains("就地") && !rawName.contains("远程") ? "就地" : "远程"
+        case .autoMode: return "手自动"
+        case .control: return "启停"
+        case .valveState:
+            if rawName.contains("开到位") { return "开到位" }
+            if rawName.contains("关到位") { return "关到位" }
+            return "阀位"
+        case .frequencySet: return "频率设定"
+        case .frequencyFeedback: return "频率反馈"
+        case .electrical:
+            if rawName.contains("电流") { return "电流" }
+            if rawName.contains("功率") { return "功率" }
+            return "电压"
+        case .otherParam:
+            return "状态"
+        }
+    }
+
+    nonisolated static func extractDeviceName(from rawName: String) -> String {
+        var s = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let regex = plcPrefixRegex {
+            let ns = s as NSString
+            let range = NSRange(location: 0, length: ns.length)
+            s = regex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: "")
+        }
+        // 去掉括号包裹的状态后缀，例如 “鼓风机2（运行）” / “鼓风机2(频率反馈)”
+        let parenSuffixes = [
+            "运行状态", "运行信号", "运行", "故障报警", "故障信号", "故障",
+            "远程控制", "远程就地", "远程/就地", "远程", "就地",
+            "手自动", "自动", "手动", "启停控制", "启停", "启动", "停止",
+            "频率反馈", "频率设定", "频率给定", "频率",
+            "电流反馈", "电流", "功率", "电压", "开到位", "关到位", "开关", "报警", "状态"
+        ]
+        for suffix in parenSuffixes {
+            for (open, close) in [("（", "）"), ("(", ")")] {
+                let token = "\(open)\(suffix)\(close)"
+                if s.hasSuffix(token) {
+                    s = String(s.dropLast(token.count))
+                }
+            }
+        }
+        // 去掉尾部直连状态词，可循环剥离多层组合（如 “远程启动” / “运行故障”）
+        var changed = true
+        while changed {
+            changed = false
+            let trimmed = s.trimmingCharacters(in: CharacterSet(charactersIn: " _-·:："))
+            for suffix in parenSuffixes where trimmed.hasSuffix(suffix) && trimmed.count > suffix.count {
+                s = String(trimmed.dropLast(suffix.count))
+                changed = true
+                break
+            }
+        }
+        let finalName = s.trimmingCharacters(in: CharacterSet(charactersIn: " _-·:：()（）"))
+        return finalName.isEmpty ? rawName : finalName
+    }
+
+    nonisolated static func normalizedDeviceKey(_ name: String) -> String {
+        var s = name.lowercased()
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "＃", with: "#")
+            .replacingOccurrences(of: "号", with: "#")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: "(", with: "")
+            .replacingOccurrences(of: ")", with: "")
+            .replacingOccurrences(of: "（", with: "")
+            .replacingOccurrences(of: "）", with: "")
+        // 规范化前后编号：“鼓风机2” / “鼓风机2#” / “2#鼓风机” 归一到同一把键，让跨测点完美合并
+        if let regex = try? NSRegularExpression(pattern: #"^(\d+)#?(.+)$"#),
+           let m = regex.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)),
+           m.numberOfRanges == 3 {
+            let num = (s as NSString).substring(with: m.range(at: 1))
+            let body = (s as NSString).substring(with: m.range(at: 2))
+            if body.count >= 2 {
+                s = "\(body)#\(num)"
+            }
+        } else if let regex = try? NSRegularExpression(pattern: #"^(.+?)(\d+)#?$"#),
+                  let m = regex.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)),
+                  m.numberOfRanges == 3 {
+            let body = (s as NSString).substring(with: m.range(at: 1))
+            let num = (s as NSString).substring(with: m.range(at: 2))
+            if body.count >= 2 {
+                s = "\(body)#\(num)"
+            }
+        }
+        return s
+    }
+
+    nonisolated static func aggregate(
+        sectionPoints: [(sectionCode: String, sectionName: String, points: [PlantEquipmentPoint])],
+        fallbackHomeEquipment: [HomePlantReadings.Reading] = []
+    ) -> [PlantEquipmentSectionGroup] {
+        var groups: [PlantEquipmentSectionGroup] = []
+        var coveredDeviceKeys = Set<String>()
+        var coveredPointIDs = Set<String>()
+
+        func buildDevices(from points: [PlantEquipmentPoint], sectionCode: String, sectionName: String) -> [PlantEquipmentDevice] {
+            var bucketOrder: [String] = []
+            var buckets: [String: (displayName: String, points: [PlantEquipmentPoint])] = [:]
+
+            for pt in points {
+                let devName = extractDeviceName(from: pt.rawName)
+                let key = normalizedDeviceKey(devName)
+                guard !key.isEmpty else { continue }
+                if var existing = buckets[key] {
+                    if !existing.points.contains(where: { $0.id == pt.id }) {
+                        existing.points.append(pt)
+                    }
+                    // 偏好保留更清晰可读的名称（不含下划线且适中长度）
+                    if existing.displayName.contains("_") && !devName.contains("_") {
+                        existing.displayName = devName
+                    }
+                    buckets[key] = existing
+                } else {
+                    bucketOrder.append(key)
+                    buckets[key] = (devName, [pt])
+                }
+            }
+
+            var devices: [PlantEquipmentDevice] = []
+            for key in bucketOrder {
+                guard let bucket = buckets[key] else { continue }
+                let pts = bucket.points
+                // 至少具备运行/启停/故障/远程/阀位/频率之一才算有效设备
+                let hasCoreSignal = pts.contains {
+                    $0.role == .run || $0.role == .fault || $0.role == .control || $0.role == .valveState || $0.role == .frequencyFeedback
+                }
+                guard hasCoreSignal else { continue }
+                let runPt = pts.first(where: { $0.role == .run })
+                let faultPt = pts.first(where: { $0.role == .fault })
+                let remotePt = pts.first(where: { $0.role == .remote })
+                let autoPt = pts.first(where: { $0.role == .autoMode })
+                let ctrlPt = pts.first(where: { $0.role == .control })
+                let coreIDs = Set([runPt?.id, faultPt?.id, remotePt?.id, autoPt?.id, ctrlPt?.id].compactMap { $0 })
+                let extras = pts.filter { !coreIDs.contains($0.id) }
+                let device = PlantEquipmentDevice(
+                    id: "\(sectionCode)|\(key)",
+                    name: bucket.displayName,
+                    sectionCode: sectionCode,
+                    sectionName: sectionName,
+                    runPoint: runPt,
+                    faultPoint: faultPt,
+                    remotePoint: remotePt,
+                    autoPoint: autoPt,
+                    controlPoint: ctrlPt,
+                    extraParams: extras,
+                    allPoints: pts
+                )
+                devices.append(device)
+                coveredDeviceKeys.insert(key)
+                for p in pts where !p.pointID.isEmpty { coveredPointIDs.insert(p.pointID) }
+            }
+
+            // 排序：故障置顶 -> 运行中 -> 停止 -> 自然编号序
+            return devices.sorted { a, b in
+                let af = a.isFaulty == true ? 0 : 1
+                let bf = b.isFaulty == true ? 0 : 1
+                if af != bf { return af < bf }
+                let ar = a.isRunning == true ? 0 : (a.isRunning == false ? 1 : 2)
+                let br = b.isRunning == true ? 0 : (b.isRunning == false ? 1 : 2)
+                if ar != br { return ar < br }
+                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+            }
+        }
+
+        for entry in sectionPoints {
+            let devices = buildDevices(from: entry.points, sectionCode: entry.sectionCode, sectionName: entry.sectionName)
+            if !devices.isEmpty {
+                groups.append(PlantEquipmentSectionGroup(
+                    id: entry.sectionCode.isEmpty ? entry.sectionName : entry.sectionCode,
+                    code: entry.sectionCode,
+                    name: entry.sectionName.isEmpty ? "厂区设备" : entry.sectionName,
+                    devices: devices
+                ))
+            }
+        }
+
+        // 将首页默认「设备」分组里未出现在工艺段里的测点兜底补齐，保证绝不比原版少任何一台设备
+        let extraHomePoints: [PlantEquipmentPoint] = fallbackHomeEquipment.compactMap { row in
+            if !row.pointId.isEmpty && coveredPointIDs.contains(row.pointId) { return nil }
+            let devKey = normalizedDeviceKey(extractDeviceName(from: row.name))
+            if coveredDeviceKeys.contains(devKey) { return nil }
+            guard let role = classifyRole(name: row.name, digital: row.digital) else { return nil }
+            let parts = PlantReadingValue.splitNumberAndUnit(row.value)
+            return PlantEquipmentPoint(
+                id: row.pointId.isEmpty ? "home|\(row.name)" : row.pointId,
+                pointID: row.pointId,
+                rawName: row.name,
+                shortLabel: shortRoleLabel(for: role, rawName: row.name),
+                value: row.digital ? row.value : parts.number,
+                unit: row.digital ? "" : parts.unit,
+                digital: row.digital,
+                role: role,
+                sectionCode: "__home_main__",
+                sectionName: "主要设备"
+            )
+        }
+        let extraDevices = buildDevices(from: extraHomePoints, sectionCode: "__home_main__", sectionName: "主要设备")
+        if !extraDevices.isEmpty {
+            groups.append(PlantEquipmentSectionGroup(
+                id: "__home_main__",
+                code: "__home_main__",
+                name: groups.isEmpty ? "厂区设备" : "其他主要设备",
+                devices: extraDevices
+            ))
+        }
+
+        return groups
+    }
+
+    /// 从 PLC 历史采样点精确提取设备启停（或故障）跳变记录（0→1 启动/触发，1→0 停止/恢复）与累计时长。
+    nonisolated static func extractStateTransitions(
+        samples rawSamples: [(date: Date, value: Double)],
+        pointName: String,
+        windowEnd: Date = Date()
+    ) -> PlantEquipmentRunSummary {
+        let sorted = rawSamples
+            .filter { $0.value.isFinite }
+            .sorted { $0.date < $1.date }
+        guard let first = sorted.first, let last = sorted.last else {
+            return PlantEquipmentRunSummary(
+                startCount: 0, stopCount: 0, totalOnSeconds: 0,
+                currentIsOn: nil, currentStateSince: nil, events: [], sampleCount: 0
+            )
+        }
+
+        var transitions: [(date: Date, isOn: Bool)] = []
+        var prevState = first.value > 0.5
+        var lastStateChangeDate = first.date
+        var totalOn: TimeInterval = 0
+        var runSegmentStart: Date? = prevState ? first.date : nil
+
+        for sample in sorted.dropFirst() {
+            let state = sample.value > 0.5
+            if state != prevState {
+                transitions.append((date: sample.date, isOn: state))
+                if state {
+                    runSegmentStart = sample.date
+                } else if let segStart = runSegmentStart {
+                    totalOn += max(0, sample.date.timeIntervalSince(segStart))
+                    runSegmentStart = nil
+                }
+                prevState = state
+                lastStateChangeDate = sample.date
+            }
+        }
+        if prevState, let segStart = runSegmentStart {
+            let endRef = max(last.date, min(windowEnd, last.date.addingTimeInterval(3600)))
+            totalOn += max(0, endRef.timeIntervalSince(segStart))
+        }
+
+        // 计算每条跳变对应的前一段持续时长，并按最新在前返回
+        var events: [PlantEquipmentStateEvent] = []
+        events.reserveCapacity(transitions.count)
+        for idx in transitions.indices {
+            let cur = transitions[idx]
+            let prevDate: Date = idx > 0 ? transitions[idx - 1].date : first.date
+            let dur = max(0, cur.date.timeIntervalSince(prevDate))
+            events.append(PlantEquipmentStateEvent(
+                id: "\(Int(cur.date.timeIntervalSince1970))-\(cur.isOn ? 1 : 0)-\(idx)",
+                timestamp: cur.date,
+                isOn: cur.isOn,
+                pointName: pointName,
+                durationSeconds: idx > 0 ? dur : nil
+            ))
+        }
+
+        return PlantEquipmentRunSummary(
+            startCount: transitions.filter(\.isOn).count,
+            stopCount: transitions.filter { !$0.isOn }.count,
+            totalOnSeconds: totalOn,
+            currentIsOn: last.value > 0.5,
+            currentStateSince: lastStateChangeDate,
+            events: events.reversed(),
+            sampleCount: sorted.count
+        )
+    }
+
+    nonisolated static func formatDuration(seconds: TimeInterval) -> String {
+        let totalMins = max(0, Int((seconds / 60.0).rounded()))
+        if totalMins < 1 {
+            let secs = max(1, Int(seconds.rounded()))
+            return "\(secs)秒"
+        }
+        let days = totalMins / 1440
+        let hours = (totalMins % 1440) / 60
+        let mins = totalMins % 60
+        if days > 0 {
+            return hours > 0 ? "\(days)天\(hours)小时" : "\(days)天"
+        }
+        if hours > 0 {
+            return mins > 0 ? "\(hours)小时\(mins)分" : "\(hours)小时"
+        }
+        return "\(mins)分钟"
+    }
+}
+
+// MARK: - 首页「设备」页签：全厂分工艺段设备监控视图
+
+struct HomePlantEquipmentSection: View {
+    let unit: String
+    let fallbackHomeEquipment: [HomePlantReadings.Reading]
+    let refreshTrigger: Int
+    let isActive: Bool
+    let onSelectDevice: (PlantEquipmentDevice) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private enum StatusFilter: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case running = "运行"
+        case stopped = "停止"
+        case fault = "故障"
+        var id: String { rawValue }
+    }
+
+    @State private var sections: [PlantEquipmentSectionGroup] = []
+    @State private var loading = false
+    @State private var error: String?
+    @State private var selectedSectionID: String = "__all__"
+    @State private var statusFilter: StatusFilter = .all
+    @State private var searchText = ""
+    @State private var loadedUnit = ""
+    @State private var lastLoadedKey = ""
+    @State private var loadID = UUID()
+    @State private var updatedAt: Date?
+
+    private static let clockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private var allDevices: [PlantEquipmentDevice] {
+        sections.flatMap(\.devices)
+    }
+
+    private var totalCount: Int { allDevices.count }
+    private var runningCount: Int { allDevices.filter { $0.isRunning == true }.count }
+    private var stoppedCount: Int { allDevices.filter { $0.isRunning == false }.count }
+    private var faultCount: Int { allDevices.filter { $0.isFaulty == true }.count }
+
+    private var filteredSections: [PlantEquipmentSectionGroup] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = selectedSectionID == "__all__"
+            ? sections
+            : sections.filter { $0.id == selectedSectionID }
+        return base.compactMap { sec in
+            let kept = sec.devices.filter { dev in
+                switch statusFilter {
+                case .all: break
+                case .running: if dev.isRunning != true { return false }
+                case .stopped: if dev.isRunning != false { return false }
+                case .fault: if dev.isFaulty != true { return false }
+                }
+                if !q.isEmpty {
+                    let hitName = dev.name.localizedCaseInsensitiveContains(q)
+                    let hitSec = dev.sectionName.localizedCaseInsensitiveContains(q)
+                    if !hitName && !hitSec { return false }
+                }
+                return true
+            }
+            guard !kept.isEmpty else { return nil }
+            return PlantEquipmentSectionGroup(id: sec.id, code: sec.code, name: sec.name, devices: kept)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if loading && sections.isEmpty {
+                VStack(spacing: 10) {
+                    ProgressView("正在加载全厂各工艺段设备…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    WorkOrderSkeletonList(count: 3, horizontalPadding: 12, topPadding: 0)
+                }
+                .padding(.vertical, 16)
+            } else if let error, sections.isEmpty {
+                VStack(spacing: 8) {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button("重试") { Task { await load(forceRefresh: true) } }
+                        .buttonStyle(.bordered)
+                        .tint(C.barAccent)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 22)
+                .padding(.horizontal, 16)
+            } else if sections.isEmpty {
+                Text("当前厂区暂无设备运行测点")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
+            } else {
+                // 1. 顶部运行/停止/故障可点击汇总栏
+                statusFilterStrip
+
+                // 2. 按工艺段筛选胶囊条
+                if sections.count > 1 {
+                    sectionFilterStrip
+                }
+
+                // 3. 设备较多时提供轻量内联搜索
+                if totalCount > 8 || !searchText.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("搜索设备或工艺段（共 \(totalCount) 台）", text: $searchText)
+                            .font(.system(size: 13.5))
+                            .disableAutocorrection(true)
+                        if !searchText.isEmpty {
+                            Button { searchText = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.leading, 10)
+                    .padding(.trailing, searchText.isEmpty ? 10 : 2)
+                    .frame(minHeight: 36)
+                    .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(C.cardHairline, lineWidth: 0.6)
+                    )
+                    .padding(.horizontal, 12)
+                }
+
+                // 4. 分工艺段设备卡片清单
+                if filteredSections.isEmpty {
+                    VStack(spacing: 8) {
+                        Text("当前筛选条件下暂无设备")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Button("查看全部设备") {
+                            statusFilter = .all
+                            selectedSectionID = "__all__"
+                            searchText = ""
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(C.barAccent)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 20)
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(filteredSections) { sec in
+                            VStack(alignment: .leading, spacing: 0) {
+                                HStack(spacing: 6) {
+                                    Text(sec.name)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Text("运行 \(sec.runningCount)/\(sec.devices.count)")
+                                        .font(.caption2.weight(.medium).monospacedDigit())
+                                        .foregroundStyle(sec.runningCount > 0 ? C.okGreen : C.sub)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background((sec.runningCount > 0 ? C.okGreen : C.sub).opacity(0.11), in: Capsule())
+                                    if sec.faultCount > 0 {
+                                        Text("故障 \(sec.faultCount)")
+                                            .font(.caption2.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(C.dangerRed)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(C.dangerRed.opacity(0.12), in: Capsule())
+                                    }
+                                    Spacer(minLength: 4)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.top, 4)
+                                .padding(.bottom, 5)
+
+                                ForEach(Array(sec.devices.enumerated()), id: \.element.id) { idx, device in
+                                    Button {
+                                        Haptics.selection()
+                                        onSelectDevice(device)
+                                    } label: {
+                                        deviceRow(device)
+                                    }
+                                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+                                    if idx + 1 < sec.devices.count {
+                                        Divider().padding(.leading, 52)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .transaction { $0.animation = nil }
+                }
+
+                // 5. 底部刷新状态条
+                HStack(spacing: 8) {
+                    if loading {
+                        ProgressView()
+                            .scaleEffect(0.72)
+                        Text("正在同步全厂设备状态…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else if let error {
+                        Button {
+                            Task { await load(forceRefresh: true) }
+                        } label: {
+                            Label("同步失败，点击重试", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(C.warnOrange)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint(error)
+                    }
+                    Spacer()
+                    if let updatedAt {
+                        Text("共 \(sections.count) 个工艺段 · \(Self.clockFormatter.string(from: updatedAt)) 更新")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(C.sub)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 2)
+                .padding(.bottom, 8)
+            }
+        }
+        .onAppear {
+            hydrateFromCacheIfNeeded()
+        }
+        .task(id: "\(unit)|\(refreshTrigger)|\(isActive)|\(fallbackHomeEquipment.count)") {
+            guard isActive, !unit.isEmpty else { return }
+            let key = "\(unit)|\(refreshTrigger)"
+            if loadedUnit != unit {
+                selectedSectionID = "__all__"
+                statusFilter = .all
+                searchText = ""
+                hydrateFromCacheIfNeeded()
+            }
+            if lastLoadedKey == key && !sections.isEmpty && error == nil { return }
+            await load(forceRefresh: refreshTrigger > 0)
+            if !Task.isCancelled && error == nil && loadedUnit == unit {
+                lastLoadedKey = key
+            }
+        }
+    }
+
+    private var statusFilterStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                statusPill(.all, count: totalCount, dotColor: C.barAccent)
+                statusPill(.running, count: runningCount, dotColor: C.okGreen)
+                statusPill(.stopped, count: stoppedCount, dotColor: C.sub)
+                if faultCount > 0 || statusFilter == .fault {
+                    statusPill(.fault, count: faultCount, dotColor: C.dangerRed)
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+        .padding(.top, 2)
+    }
+
+    private func statusPill(_ filter: StatusFilter, count: Int, dotColor: Color) -> some View {
+        let selected = statusFilter == filter
+        return Button {
+            Haptics.selection()
+            statusFilter = (selected && filter != .all) ? .all : filter
+        } label: {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(selected ? Color.white : dotColor)
+                    .frame(width: 6.5, height: 6.5)
+                Text("\(filter.rawValue) \(count)")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(selected ? .white : (filter == .fault && count > 0 ? C.dangerRed : C.bodyText))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                selected ? (filter == .fault ? C.dangerRedSolid : (filter == .running ? C.okGreenSolid : C.bar))
+                    : (filter == .fault && count > 0 ? C.dangerRed.opacity(0.12) : C.cardBg),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    selected ? Color.clear : (filter == .fault && count > 0 ? C.dangerRed.opacity(0.32) : C.cardHairline),
+                    lineWidth: 0.6
+                )
+            )
+            .frame(minHeight: 34)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+    }
+
+    private var sectionFilterStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                sectionPill(id: "__all__", title: "全部工艺段", count: totalCount)
+                ForEach(sections) { sec in
+                    sectionPill(id: sec.id, title: sec.name, count: sec.devices.count)
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+    }
+
+    private func sectionPill(id: String, title: String, count: Int) -> some View {
+        let selected = selectedSectionID == id
+        return Button {
+            Haptics.selection()
+            selectedSectionID = id
+        } label: {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.caption.weight(selected ? .semibold : .medium))
+                    .lineLimit(1)
+                Text("\(count)")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .opacity(selected ? 0.92 : 0.72)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(selected ? .white : C.bodyText)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 28)
+            .liquidGlassChip(selected: selected, tint: C.bar, unselectedFill: C.cardBg)
+            .frame(minHeight: 34)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+    }
+
+    private func deviceRow(_ device: PlantEquipmentDevice) -> some View {
+        let faulty = device.isFaulty == true
+        let running = device.isRunning
+        return HStack(spacing: 10) {
+            ZStack(alignment: .bottomTrailing) {
+                PlantReadingIcon(name: device.name, size: 32).equatable()
+                Circle()
+                    .fill(faulty ? C.dangerRed : (running == true ? C.okGreen : C.sub))
+                    .frame(width: 9, height: 9)
+                    .overlay(Circle().stroke(C.surface, lineWidth: 1.5))
+                    .offset(x: 2, y: 2)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(device.name)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(faulty ? C.dangerRed : C.text)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.84)
+
+                let subParts: [String] = [
+                    device.primaryMetricText,
+                    device.controlModeBadge,
+                    selectedSectionID == "__all__" ? nil : device.sectionName
+                ].compactMap { $0 }
+                if !subParts.isEmpty {
+                    Text(subParts.joined(separator: " · "))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(C.sub)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 5) {
+                if faulty {
+                    HStack(spacing: 2.5) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("故障")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(C.dangerRedSolid, in: Capsule())
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+
+                if let running {
+                    HStack(spacing: 3) {
+                        Image(systemName: running ? "play.circle.fill" : "stop.circle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(running ? "运行" : "停止")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(running ? C.okGreen : C.dangerRed.opacity(0.85))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background((running ? C.okGreen : C.dangerRed).opacity(0.12), in: Capsule())
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(minHeight: 54)
+        .background(faulty ? C.dangerRed.opacity(colorScheme == .dark ? 0.14 : 0.06) : Color.clear)
+        .contentShape(Rectangle())
+    }
+
+    private func cacheKey(for unitID: String) -> String {
+        "plant_eq_hub_v1|\(unitID)"
+    }
+
+    private func hydrateFromCacheIfNeeded() {
+        guard !unit.isEmpty else { return }
+        let ns = DiskSWRCache.currentNamespace()
+        if let hit = DiskSWRCache.shared.peekMemory([PlantEquipmentSectionGroup].self, namespace: ns, key: cacheKey(for: unit), freshTTL: 45),
+           !hit.value.isEmpty {
+            sections = hit.value
+            loadedUnit = unit
+            return
+        }
+        if sections.isEmpty && !fallbackHomeEquipment.isEmpty {
+            let seeded = PlantEquipmentAggregator.aggregate(sectionPoints: [], fallbackHomeEquipment: fallbackHomeEquipment)
+            if !seeded.isEmpty {
+                sections = seeded
+            }
+        }
+    }
+
+    private func load(forceRefresh: Bool) async {
+        let targetUnit = unit
+        guard !targetUnit.isEmpty else { return }
+        let reqID = UUID()
+        loadID = reqID
+        let ns = DiskSWRCache.currentNamespace()
+        let key = cacheKey(for: targetUnit)
+
+        if !forceRefresh && sections.isEmpty {
+            if let disk = await DiskSWRCache.shared.load([PlantEquipmentSectionGroup].self, namespace: ns, key: key, freshTTL: 45, maxStaleTTL: 24 * 3600),
+               !disk.value.isEmpty {
+                guard loadID == reqID else { return }
+                sections = disk.value
+                loadedUnit = targetUnit
+                if disk.isFresh {
+                    loading = false
+                    error = nil
+                    return
+                }
+            }
+        }
+
+        loading = true
+        error = nil
+        defer { if loadID == reqID { loading = false } }
+
+        do {
+            let rawSections = try await ProcessSectionStore.shared.fetch(unitId: targetUnit, forceRefresh: forceRefresh)
+            try Task.checkCancellation()
+            let visibleSections = rawSections.filter { !$0.code.isEmpty && FormOption.showsProcessItem($0.name) }
+
+            // 有界并发（最多 4 路并发）拉取本厂各工艺段全部测点
+            var results: [(order: Int, code: String, name: String, points: [PlantEquipmentPoint])] = []
+            try await withThrowingTaskGroup(of: (Int, String, String, [PlantEquipmentPoint]).self) { group in
+                let maxConcurrent = 4
+                var nextIdx = 0
+                func enqueueNext() {
+                    guard nextIdx < visibleSections.count else { return }
+                    let idx = nextIdx
+                    let sec = visibleSections[idx]
+                    nextIdx += 1
+                    group.addTask {
+                        let pts = await Self.fetchSectionPoints(unitID: targetUnit, section: sec)
+                        return (idx, sec.code, sec.name, pts)
+                    }
+                }
+                for _ in 0..<min(maxConcurrent, visibleSections.count) {
+                    enqueueNext()
+                }
+                while let item = try await group.next() {
+                    results.append((item.0, item.1, item.2, item.3))
+                    enqueueNext()
+                }
+            }
+            try Task.checkCancellation()
+            guard loadID == reqID else { return }
+
+            let ordered = results
+                .sorted { $0.order < $1.order }
+                .map { (sectionCode: $0.code, sectionName: $0.name, points: $0.points) }
+            let aggregated = PlantEquipmentAggregator.aggregate(
+                sectionPoints: ordered,
+                fallbackHomeEquipment: fallbackHomeEquipment
+            )
+            sections = aggregated
+            loadedUnit = targetUnit
+            updatedAt = Date()
+            if !aggregated.isEmpty {
+                DiskSWRCache.shared.save(aggregated, namespace: ns, key: key)
+            }
+            if selectedSectionID != "__all__" && !aggregated.contains(where: { $0.id == selectedSectionID }) {
+                selectedSectionID = "__all__"
+            }
+        } catch {
+            if !Task.isCancelled && !(error is CancellationError) && loadID == reqID {
+                if sections.isEmpty && !fallbackHomeEquipment.isEmpty {
+                    sections = PlantEquipmentAggregator.aggregate(sectionPoints: [], fallbackHomeEquipment: fallbackHomeEquipment)
+                    loadedUnit = targetUnit
+                }
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private static func fetchSectionPoints(unitID: String, section: ProcessSectionItem) async -> [PlantEquipmentPoint] {
+        guard let raw = try? await Net.shared.query(
+            "SIPAIIS_DataCenter/work/processSection/getMPointByProcessSection4APP.do",
+            [
+                "bizid": unitID,
+                "processSectionCode": section.code,
+                "page": "1",
+                "rows": "100",
+                "sort": "ParmName",
+                "signaltype": ""
+            ]
+        ) else { return [] }
+        let root = Net.dict(raw)
+        let result = Net.dict(root["result"])
+        let payload = result["list"] ?? result["rows"] ?? root["rows"] ?? root["result"] ?? raw
+        guard let rows = Net.objectRows(payload) else { return [] }
+        var seen = Set<String>()
+        return rows.compactMap { row -> PlantEquipmentPoint? in
+            guard let pt = PlantEquipmentAggregator.parseRawSectionPoint(row, sectionCode: section.code, sectionName: section.name),
+                  seen.insert(pt.id).inserted else { return nil }
+            return pt
+        }
+    }
+}
+
+// MARK: - 设备运行详情页（实时参数 + 启停记录 + 故障信息 + 关联测点）
+
+struct PlantEquipmentDetailScreen: View {
+    let unitID: String
+    let unitName: String
+    let device: PlantEquipmentDevice
+
+    @EnvironmentObject private var app: AppState
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    private enum RangePreset: String, CaseIterable, Identifiable {
+        case hours24 = "近24小时"
+        case days3 = "近3天"
+        case days7 = "近7天"
+        case thisMonth = "本月"
+        case custom = "自定义"
+        var id: String { rawValue }
+    }
+
+    private enum DetailRoute: Identifiable {
+        case pointHistory(pointID: String, name: String, unit: String, interval: DateInterval?)
+        case reportFault
+        var id: String {
+            switch self {
+            case .pointHistory(let pid, _, _, _): return "pt-\(pid)"
+            case .reportFault: return "fault-report"
+            }
+        }
+    }
+
+    @State private var tab = 0 // 0 启停记录, 1 故障信息, 2 关联测点
+    @State private var preset: RangePreset = .days3
+    @State private var startDate: Date = DateRangeBar.calendar.date(byAdding: .day, value: -3, to: Date()) ?? Date().addingTimeInterval(-3 * 86400)
+    @State private var endDate: Date = Date()
+
+    @State private var runSummary: PlantEquipmentRunSummary?
+    @State private var loadingRun = false
+    @State private var runError: String?
+
+    @State private var faultSummary: PlantEquipmentRunSummary?
+    @State private var alarms: [AlarmParsedRecord] = []
+    @State private var loadingFaults = false
+    @State private var faultError: String?
+
+    @State private var activeRoute: DetailRoute?
+    @State private var refreshNonce = 0
+
+    private static let fullTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    private var activeWindow: DateInterval {
+        let now = Date()
+        let cal = DateRangeBar.calendar
+        switch preset {
+        case .hours24:
+            return DateInterval(start: now.addingTimeInterval(-24 * 3600), end: now)
+        case .days3:
+            return DateInterval(start: now.addingTimeInterval(-3 * 86400), end: now)
+        case .days7:
+            return DateInterval(start: now.addingTimeInterval(-7 * 86400), end: now)
+        case .thisMonth:
+            let s = cal.dateInterval(of: .month, for: now)?.start ?? cal.startOfDay(for: now)
+            return DateInterval(start: s, end: max(s.addingTimeInterval(60), now))
+        case .custom:
+            let s = cal.startOfDay(for: startDate)
+            let lastDay = cal.startOfDay(for: endDate)
+            let nextDay = cal.date(byAdding: .day, value: 1, to: lastDay) ?? lastDay.addingTimeInterval(86400)
+            let rawEnd = nextDay.addingTimeInterval(-1)
+            let clamped = cal.isDateInToday(endDate) ? min(now, rawEnd) : rawEnd
+            return DateInterval(start: s, end: max(s.addingTimeInterval(60), clamped))
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            BlueHeader(
+                title: device.name,
+                trailing: AnyView(
+                    Button {
+                        Haptics.selection()
+                        activeRoute = .reportFault
+                    } label: {
+                        HeaderGlassPill {
+                            HStack(spacing: 3) {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .font(.caption2.weight(.semibold))
+                                Text("报障")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                        }
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
+                ),
+                back: { dismiss() }
+            )
+
+            PullRefreshScrollView(softEdges: .vertical, refresh: {
+                refreshNonce &+= 1
+                await reloadActiveTab()
+            }) {
+                VStack(alignment: .leading, spacing: 12) {
+                    liveHeroCard
+
+                    MonitoringTabs(
+                        titles: ["启停记录", "故障信息", "关联测点"],
+                        selection: $tab,
+                        horizontalPadding: 0,
+                        verticalPadding: 0,
+                        backgroundColor: .clear
+                    )
+
+                    if tab == 0 || tab == 1 {
+                        timeRangeBar
+                    }
+
+                    switch tab {
+                    case 0:
+                        startStopTabContent
+                    case 1:
+                        faultInfoTabContent
+                    default:
+                        relatedPointsTabContent
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 24)
+            }
+            .background(C.bg)
+        }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .hideSystemNavBar()
+        .push(item: $activeRoute) { route in
+            switch route {
+            case .pointHistory(let pid, let name, let unitText, let iv):
+                PointHistoryScreen(pointId: pid, pointName: name, unit: unitText, initialInterval: iv)
+                    .environmentObject(app)
+                    .hideTabBar()
+            case .reportFault:
+                FaultReportScreen(
+                    unitOverride: unitID,
+                    unitNameOverride: unitName,
+                    initialSectionName: device.sectionName,
+                    initialEquipmentName: device.name
+                )
+                .environmentObject(app)
+                .hideTabBar()
+            }
+        }
+        .task(id: "\(tab)|\(preset.rawValue)|\(Int(startDate.timeIntervalSince1970))|\(Int(endDate.timeIntervalSince1970))|\(refreshNonce)") {
+            await reloadActiveTab()
+        }
+    }
+
+    // MARK: 顶部实时状态与参数看板（对齐 PC 组态弹窗）
+
+    private var liveHeroCard: some View {
+        let faulty = device.isFaulty == true
+        let running = device.isRunning
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                PlantReadingIcon(name: device.name, size: 40).equatable()
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(device.name)
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(C.text)
+                        .lineLimit(2)
+                    HStack(spacing: 6) {
+                        Text(device.sectionName)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(C.barAccent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(C.barAccent.opacity(0.12), in: Capsule())
+                        if let mode = device.controlModeBadge {
+                            Text(mode)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(C.sub)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(C.cardBg, in: Capsule())
+                        }
+                    }
+                }
+                Spacer(minLength: 4)
+            }
+
+            // 指示灯状态行
+            HStack(spacing: 8) {
+                statusIndicatorTile(
+                    title: "运行状态",
+                    value: running == true ? "运行中" : (running == false ? "已停止" : "未知"),
+                    color: running == true ? C.okGreen : (running == false ? C.dangerRed : C.sub),
+                    icon: running == true ? "play.circle.fill" : (running == false ? "stop.circle.fill" : "questionmark.circle")
+                )
+                statusIndicatorTile(
+                    title: "故障信号",
+                    value: faulty ? "故障中" : (device.faultPoint != nil ? "正常" : "无测点"),
+                    color: faulty ? C.dangerRed : (device.faultPoint != nil ? C.okGreen : C.sub),
+                    icon: faulty ? "exclamationmark.triangle.fill" : "checkmark.shield.fill"
+                )
+                if let mode = device.controlModeBadge {
+                    statusIndicatorTile(
+                        title: "控制模式",
+                        value: mode,
+                        color: C.barAccent,
+                        icon: "switch.2"
+                    )
+                }
+            }
+
+            // 频率 / 电流 / 设定值等关联 AI/AO 实时参数网格
+            let paramPoints = device.extraParams.filter { !$0.digital }
+            if !paramPoints.isEmpty {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                    ForEach(paramPoints) { pt in
+                        Button {
+                            guard !pt.pointID.isEmpty else { return }
+                            Haptics.selection()
+                            activeRoute = .pointHistory(pointID: pt.pointID, name: pt.rawName, unit: pt.unit, interval: activeWindow)
+                        } label: {
+                            HStack(spacing: 6) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(pt.shortLabel)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Text(pt.formattedDisplayValue)
+                                        .font(.subheadline.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(C.text)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
+                                }
+                                Spacer(minLength: 2)
+                                if !pt.pointID.isEmpty {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.045, shadowRadius: 6, shadowY: 2)
+    }
+
+    private func statusIndicatorTile(title: String, value: String, color: Color, icon: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(color)
+                Text(value)
+                    .font(.footnote.weight(.bold))
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(color.opacity(colorScheme == .dark ? 0.16 : 0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    // MARK: 时间筛选栏
+
+    private var timeRangeBar: some View {
+        VStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(RangePreset.allCases) { p in
+                        let selected = preset == p
+                        Button {
+                            Haptics.selection()
+                            preset = p
+                        } label: {
+                            Text(p.rawValue)
+                                .font(.caption.weight(selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? .white : C.bodyText)
+                                .padding(.horizontal, 11)
+                                .frame(minHeight: 30)
+                                .liquidGlassChip(selected: selected, tint: C.bar, unselectedFill: C.surface)
+                                .frame(minHeight: 36)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+                    }
+                }
+            }
+            if preset == .custom {
+                DateRangeBar(start: $startDate, end: $endDate, includesTime: false, horizontalPadding: 0)
+            }
+        }
+    }
+
+    // MARK: 启停记录 Tab
+
+    @ViewBuilder
+    private var startStopTabContent: some View {
+        if let pt = device.primaryStartStopPoint, !pt.pointID.isEmpty {
+            if loadingRun && runSummary == nil {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在读取「\(pt.rawName)」启停记录…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(16)
+                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+            } else if let err = runError, runSummary == nil {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(err).font(.footnote).foregroundStyle(.secondary)
+                    Button("重试") { refreshNonce &+= 1 }
+                        .buttonStyle(.bordered)
+                        .tint(C.barAccent)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+            } else if let summary = runSummary {
+                // 统计汇总条
+                HStack(spacing: 0) {
+                    kpiColumn(title: "启动次数", value: "\(summary.startCount) 次", color: C.okGreen)
+                    Divider().frame(height: 28)
+                    kpiColumn(title: "停止次数", value: "\(summary.stopCount) 次", color: C.dangerRed)
+                    Divider().frame(height: 28)
+                    kpiColumn(title: "累计运行", value: PlantEquipmentAggregator.formatDuration(seconds: summary.totalOnSeconds), color: C.barAccent)
+                }
+                .padding(.vertical, 12)
+                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+
+                // 启停明细列表（还原 PC 端表格：测点名 + 精确到秒时间 + 绿/红指示灯）
+                if summary.events.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(summary.currentIsOn == true ? C.okGreen : (summary.currentIsOn == false ? C.dangerRed : C.sub))
+                                .frame(width: 9, height: 9)
+                            Text(summary.sampleCount == 0
+                                 ? "所选时段内暂无历史运行数据"
+                                 : (summary.currentIsOn == true ? "所选时段内设备持续运行，无启停切换" : "所选时段内设备持续停机，无启停切换"))
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(C.text)
+                        }
+                        Text("监测测点：\(pt.rawName)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                } else {
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("启停时间轴（共 \(summary.events.count) 条）")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if loadingRun { ProgressView().scaleEffect(0.7) }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.top, 12)
+                        .padding(.bottom, 8)
+                        Divider()
+
+                        ForEach(Array(summary.events.enumerated()), id: \.element.id) { idx, ev in
+                            HStack(spacing: 12) {
+                                Circle()
+                                    .fill(ev.isOn ? C.okGreen : C.dangerRed)
+                                    .frame(width: 12, height: 12)
+                                    .overlay(
+                                        Circle()
+                                            .stroke((ev.isOn ? C.okGreen : C.dangerRed).opacity(0.28), lineWidth: 3)
+                                    )
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(ev.isOn ? "启动" : "停止")
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundStyle(ev.isOn ? C.okGreen : C.dangerRed)
+                                        Text(Self.fullTimeFormatter.string(from: ev.timestamp))
+                                            .font(.subheadline.weight(.medium).monospacedDigit())
+                                            .foregroundStyle(C.text)
+                                    }
+                                    Text(ev.pointName)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                                if let dur = ev.durationSeconds, dur >= 30 {
+                                    Text(ev.isOn
+                                         ? "停机 \(PlantEquipmentAggregator.formatDuration(seconds: dur))"
+                                         : "运行 \(PlantEquipmentAggregator.formatDuration(seconds: dur))")
+                                        .font(.caption2.weight(.medium).monospacedDigit())
+                                        .foregroundStyle(C.sub)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(C.cardBg, in: Capsule())
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+
+                            if idx + 1 < summary.events.count {
+                                Divider().padding(.leading, 38)
+                            }
+                        }
+                    }
+                    .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                }
+
+                let curveIcon: String = {
+                    if #available(iOS 16.0, *) { return "chart.xyaxis.line" }
+                    return "chart.line.uptrend.xyaxis"
+                }()
+                Button {
+                    Haptics.selection()
+                    activeRoute = .pointHistory(pointID: pt.pointID, name: pt.rawName, unit: "", interval: activeWindow)
+                } label: {
+                    HStack {
+                        Label("查看「\(pt.rawName)」原始运行曲线", systemImage: curveIcon)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(C.barAccent)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(14)
+                    .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+            }
+        } else {
+            EmptyHint(text: "该设备暂未配置运行状态测点，无法生成启停记录", systemImage: "clock.arrow.circlepath")
+                .padding(.vertical, 20)
+        }
+    }
+
+    // MARK: 故障信息 Tab
+
+    @ViewBuilder
+    private var faultInfoTabContent: some View {
+        let faulty = device.isFaulty == true
+        HStack(spacing: 10) {
+            Image(systemName: faulty ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
+                .font(.title3)
+                .foregroundStyle(faulty ? C.dangerRed : C.okGreen)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(faulty ? "当前检测到设备故障信号" : "当前设备无实时故障信号")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(faulty ? C.dangerRed : C.text)
+                Text(device.faultPoint?.rawName ?? "未关联独立 PLC 故障测点，以下展示平台历史报警")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            (faulty ? C.dangerRed : C.okGreen).opacity(colorScheme == .dark ? 0.14 : 0.08),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder((faulty ? C.dangerRed : C.okGreen).opacity(0.24), lineWidth: 0.8)
+        )
+
+        if loadingFaults && faultSummary == nil && alarms.isEmpty {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("正在查询故障记录与历史报警…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(16)
+            .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+        } else {
+            // 1. PLC 故障信号跳变历史
+            if let fSummary = faultSummary, !fSummary.events.isEmpty {
+                VStack(spacing: 0) {
+                    HStack {
+                        Text("PLC 故障信号记录（共 \(fSummary.events.count) 条）")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 12)
+                    .padding(.bottom, 8)
+                    Divider()
+
+                    ForEach(Array(fSummary.events.enumerated()), id: \.element.id) { idx, ev in
+                        HStack(spacing: 10) {
+                            Circle()
+                                .fill(ev.isOn ? C.dangerRed : C.okGreen)
+                                .frame(width: 10, height: 10)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(ev.isOn ? "触发故障报警" : "故障信号恢复")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(ev.isOn ? C.dangerRed : C.okGreen)
+                                Text(Self.fullTimeFormatter.string(from: ev.timestamp))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if let dur = ev.durationSeconds, dur >= 30, !ev.isOn {
+                                Text("持续 \(PlantEquipmentAggregator.formatDuration(seconds: dur))")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(C.dangerRed)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(C.dangerRed.opacity(0.11), in: Capsule())
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        if idx + 1 < fSummary.events.count {
+                            Divider().padding(.leading, 34)
+                        }
+                    }
+                }
+                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+            }
+
+            // 2. 平台报警记录
+            if !alarms.isEmpty {
+                VStack(spacing: 0) {
+                    HStack {
+                        Text("平台历史报警（共 \(alarms.count) 条）")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 12)
+                    .padding(.bottom, 8)
+                    Divider()
+
+                    ForEach(Array(alarms.enumerated()), id: \.element.key) { idx, rec in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(rec.pointName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(C.text)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                let st = ["0": "报警中", "1": "已确认", "2": "已恢复"][rec.status] ?? rec.status
+                                let stColor: Color = rec.status == "0" ? C.dangerRed : (rec.status == "2" ? C.okGreen : C.barAccent)
+                                Text(st)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(stColor)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(stColor.opacity(0.12), in: Capsule())
+                            }
+                            if !rec.desc.isEmpty {
+                                Text(rec.desc)
+                                    .font(.caption)
+                                    .foregroundStyle(C.bodyText)
+                            }
+                            HStack(spacing: 8) {
+                                Text(rec.displayTime)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                if !rec.recoverTime.isEmpty {
+                                    Text("恢复：\(rec.recoverTime)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(C.okGreen)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        if idx + 1 < alarms.count {
+                            Divider().padding(.leading, 14)
+                        }
+                    }
+                }
+                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+            } else if (faultSummary?.events.isEmpty ?? true) && faultError == nil {
+                VStack(spacing: 6) {
+                    Text("所选时段内暂无故障跳变或历史报警记录")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity)
+                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+            } else if let faultError {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(faultError).font(.footnote).foregroundStyle(.secondary)
+                    Button("重试") { refreshNonce &+= 1 }
+                        .buttonStyle(.bordered)
+                        .tint(C.barAccent)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+            }
+        }
+    }
+
+    // MARK: 关联测点 Tab
+
+    private var relatedPointsTabContent: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(device.allPoints.enumerated()), id: \.element.id) { idx, pt in
+                Button {
+                    guard !pt.pointID.isEmpty else { return }
+                    Haptics.selection()
+                    activeRoute = .pointHistory(pointID: pt.pointID, name: pt.rawName, unit: pt.unit, interval: activeWindow)
+                } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(pt.rawName)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(C.text)
+                                .lineLimit(2)
+                            Text(pt.shortLabel)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 6)
+                        PlantReadingValue(
+                            name: pt.rawName,
+                            value: pt.formattedDisplayValue,
+                            digital: pt.digital
+                        )
+                        if !pt.pointID.isEmpty {
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.99))
+                .disabled(pt.pointID.isEmpty)
+
+                if idx + 1 < device.allPoints.count {
+                    Divider().padding(.leading, 14)
+                }
+            }
+        }
+        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+    }
+
+    private func kpiColumn(title: String, value: String, color: Color) -> some View {
+        VStack(spacing: 3) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.subheadline.weight(.bold).monospacedDigit())
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    // MARK: 数据拉取
+
+    private func reloadActiveTab() async {
+        let win = activeWindow
+        if tab == 0 {
+            await loadStartStopHistory(window: win)
+        } else if tab == 1 {
+            await loadFaultInfo(window: win)
+        }
+    }
+
+    private func loadStartStopHistory(window: DateInterval) async {
+        guard let pt = device.primaryStartStopPoint, !pt.pointID.isEmpty else { return }
+        loadingRun = true
+        runError = nil
+        defer { loadingRun = false }
+        do {
+            let samples = try await Self.fetchPointHistory(bizID: unitID, pointID: pt.pointID, window: window)
+            try Task.checkCancellation()
+            runSummary = PlantEquipmentAggregator.extractStateTransitions(
+                samples: samples,
+                pointName: pt.rawName,
+                windowEnd: window.end
+            )
+        } catch {
+            if !Task.isCancelled && !(error is CancellationError) {
+                runError = "启停记录读取失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func loadFaultInfo(window: DateInterval) async {
+        loadingFaults = true
+        faultError = nil
+        defer { loadingFaults = false }
+        let faultPt = device.faultPoint
+        let devKey = PlantEquipmentAggregator.normalizedDeviceKey(device.name)
+        let allPIDs = Set(device.allPoints.map(\.pointID).filter { !$0.isEmpty })
+
+        async let plcTask: PlantEquipmentRunSummary? = {
+            guard let fpt = faultPt, !fpt.pointID.isEmpty else { return nil }
+            guard let samples = try? await Self.fetchPointHistory(bizID: unitID, pointID: fpt.pointID, window: window) else { return nil }
+            return PlantEquipmentAggregator.extractStateTransitions(samples: samples, pointName: fpt.rawName, windowEnd: window.end)
+        }()
+
+        async let alarmTask: [AlarmParsedRecord] = {
+            do {
+                let raw = try await Net.shared.query(
+                    "SIPAIIS_DataCenter/work/scadaAlarm/getAlarmListByCache.do",
+                    [
+                        "unitId": unitID,
+                        "page": "1",
+                        "rows": "60",
+                        "sort": "insdt",
+                        "order": "desc",
+                        "stdt": Self.fullTimeFormatter.string(from: window.start),
+                        "eddt": Self.fullTimeFormatter.string(from: window.end),
+                        "alarmLevel": "",
+                        "alarmType": "",
+                        "subscription": "",
+                        "describe": ""
+                    ]
+                )
+                let root = Net.dict(raw)
+                let result = Net.dict(root["result"])
+                let payload = result["list"] ?? result["rows"] ?? root["rows"] ?? root["list"] ?? raw
+                let rows = Net.objectRows(payload) ?? []
+                return rows.map { AlarmParsedRecord.parse($0) }.filter { rec in
+                    if !rec.pointID.isEmpty && allPIDs.contains(rec.pointID) { return true }
+                    let pKey = PlantEquipmentAggregator.normalizedDeviceKey(PlantEquipmentAggregator.extractDeviceName(from: rec.pointName))
+                    if !devKey.isEmpty && (pKey == devKey || pKey.contains(devKey) || devKey.contains(pKey)) {
+                        return true
+                    }
+                    return EquipmentCardScreen.matchesEquipmentName(pointName: rec.pointName, equipmentName: device.name)
+                        || EquipmentCardScreen.matchesEquipmentName(pointName: rec.desc, equipmentName: device.name)
+                }
+            } catch {
+                return []
+            }
+        }()
+
+        let (plcRes, alarmRes) = await (plcTask, alarmTask)
+        guard !Task.isCancelled else { return }
+        faultSummary = plcRes
+        alarms = alarmRes
+    }
+
+    private static func fetchPointHistory(bizID: String, pointID: String, window: DateInterval) async throws -> [(date: Date, value: Double)] {
+        let raw = try await Net.shared.query(
+            "SIPAIIS_DataCenter/work/mpoint/getHistory.do",
+            [
+                "bizId": bizID,
+                "ids": pointID,
+                "sort": "insdt",
+                "order": "desc",
+                "sdt": fullTimeFormatter.string(from: window.start),
+                "edt": fullTimeFormatter.string(from: window.end)
+            ]
+        )
+        try Task.checkCancellation()
+        let dict = Net.dict(raw)
+        let code = Net.str(dict, "code")
+        if !code.isEmpty && code != "1" && code != "0" && code != "200" {
+            throw APIError.message(Net.message(raw, fallback: "历史状态查询失败"))
+        }
+        let rows: [[String: Any]] = {
+            if let arr = Net.objectRows(dict["rows"] ?? dict["result"] ?? dict["data"]) { return arr }
+            if let arr = Net.objectRows(raw) { return arr }
+            let sub = Net.dict(dict["result"] ?? dict["data"])
+            return Net.objectRows(sub["rows"] ?? sub["list"] ?? sub["data"]) ?? []
+        }()
+        var out: [(date: Date, value: Double)] = []
+        out.reserveCapacity(rows.count)
+        for row in rows {
+            let dtStr = Net.str(row, "insdt").isEmpty ? (Net.str(row, "tm").isEmpty ? Net.str(row, "time") : Net.str(row, "tm")) : Net.str(row, "insdt")
+            guard let date = PointHistoryScreen.parseHistoryDateString(dtStr) else { continue }
+            let rawVal = row["mpvalue"] ?? row["value"] ?? row["val"] ?? row["parmvalue"] ?? row["v"]
+            let num: Double? = {
+                if let n = rawVal as? NSNumber { return n.doubleValue }
+                if let s = rawVal as? String {
+                    let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return Double(t) ?? SCADALimitStore.parseNumericValue(t)
+                }
+                return nil
+            }()
+            if let num, num.isFinite {
+                out.append((date: date, value: num))
+            }
+        }
+        return out
+    }
+}
