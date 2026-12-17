@@ -1441,7 +1441,7 @@ struct EquipmentCardScreen: View {
             let rawSectionID = field("processSection", "id")
             let secName = resolvedSectionName
             if sectionCode.isEmpty || sectionCode == rawSectionID {
-                let loadedSections = (try? await ProcessSectionStore.shared.load(unitId: targetUnit, forceRefresh: false))
+                let loadedSections = (try? await ProcessSectionStore.shared.fetch(unitId: targetUnit, forceRefresh: false))
                     ?? ProcessSectionStore.shared.peekCached(unitId: targetUnit)?.value
                     ?? []
                 if let matched = loadedSections.first(where: {

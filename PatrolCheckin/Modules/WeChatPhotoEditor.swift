@@ -1919,31 +1919,31 @@ struct WeChatPhotoEditorView: View {
         UIColor(red: 0.18, green: 0.44, blue: 0.96, alpha: 1),
         UIColor(red: 0.65, green: 0.34, blue: 0.92, alpha: 1)
     ]
-    private static let quickRangeRegex = try? NSRegularExpression(
+    nonisolated private static let quickRangeRegex = try? NSRegularExpression(
         pattern: #"(\d{1,3})\s*(?:分钟|分|min)?\s*(?:到|至|-+|~)\s*(\d{1,3})\s*(?:分钟|分|min)"#,
         options: [.caseInsensitive]
     )
-    private static let quickCadenceRegex = try? NSRegularExpression(
+    nonisolated private static let quickCadenceRegex = try? NSRegularExpression(
         pattern: #"每\s*(\d{1,2})\s*(?:分钟|分|min)[^。；\n]{0,20}?(?:拍到|到|至|共)\s*(\d{1,3})\s*(?:分钟|分|min)"#,
         options: [.caseInsensitive]
     )
-    private static let quickListMinRegex = try? NSRegularExpression(
+    nonisolated private static let quickListMinRegex = try? NSRegularExpression(
         pattern: #"((?:\d{1,3}\s*[、,，/]\s*)+\d{1,3})\s*(?:分钟|分|min)"#,
         options: [.caseInsensitive]
     )
-    private static let quickSingleMinRegex = try? NSRegularExpression(
+    nonisolated private static let quickSingleMinRegex = try? NSRegularExpression(
         pattern: #"(\d{1,3})\s*(?:分钟|min)(?!\s*(?:内|后|前|左右|以内|以上|以下|一张|一拍|一次|间隔))"#,
         options: [.caseInsensitive]
     )
-    private static let quickSVNumRegex = try? NSRegularExpression(
+    nonisolated private static let quickSVNumRegex = try? NSRegularExpression(
         pattern: #"(?<![A-Za-z0-9])SV\s*(?!0\d)(\d{1,3})(?![A-Za-z0-9])"#,
         options: [.caseInsensitive]
     )
-    private static let quickBareSVRegex = try? NSRegularExpression(
+    nonisolated private static let quickBareSVRegex = try? NSRegularExpression(
         pattern: #"(?<![A-Za-z0-9])SV(?![A-Za-z0-9])"#,
         options: [.caseInsensitive]
     )
-    private static let quickHourRegex = try? NSRegularExpression(
+    nonisolated private static let quickHourRegex = try? NSRegularExpression(
         pattern: #"(\d{1,2})\s*(?:小时|(?<![A-Za-z])h(?:r|rs|our|ours)?(?![A-Za-z]))"#,
         options: [.caseInsensitive]
     )

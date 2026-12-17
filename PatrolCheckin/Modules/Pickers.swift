@@ -630,8 +630,8 @@ struct OrgUnitPickerSheet: View {
     private var singlePlants: [(id: String, name: String)] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let raw: [(id: String, name: String)] = {
-            let fromOrg = orgUnits.filter { !$0.isAggregate }.map { ($0.id, $0.name) }
-            let source = fromOrg.isEmpty ? plants.map { ($0.id, $0.name) } : fromOrg
+            let fromOrg: [(id: String, name: String)] = orgUnits.filter { !$0.isAggregate }.map { (id: $0.id, name: $0.name) }
+            let source: [(id: String, name: String)] = fromOrg.isEmpty ? plants.map { (id: $0.id, name: $0.name) } : fromOrg
             var seen = Set<String>()
             var deduped: [(id: String, name: String)] = []
             for item in source where !item.id.isEmpty && seen.insert(item.id).inserted {

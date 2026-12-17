@@ -410,6 +410,10 @@ private final class LegacyTransparentHostingController<Content: View>: UIHosting
     }
 }
 
+private final class WeakLegacyModalBox {
+    weak var modal: LegacyTransparentHostingController<AnyView>?
+}
+
 private struct LegacyModalBottomSheetHost<Item: Identifiable, SheetContent: View>: UIViewControllerRepresentable {
     @Binding var item: Item?
     let content: (Item) -> SheetContent
@@ -452,10 +456,7 @@ private struct LegacyModalBottomSheetHost<Item: Identifiable, SheetContent: View
                 guard let latestItem = self.item, AnyHashable(latestItem.id) == newID else { return }
 
                 let capturedContent = self.content(latestItem)
-                final class WeakModalBox {
-                    weak var modal: LegacyTransparentHostingController<AnyView>?
-                }
-                let modalBox = WeakModalBox()
+                let modalBox = WeakLegacyModalBox()
                 let dismissAction: () -> Void = { [weak coordinator] in
                     guard let coordinator else { return }
                     guard let targetModal = modalBox.modal, coordinator.presentedVC === targetModal else {
