@@ -93,7 +93,6 @@ struct ScheduleCreateScreen: View {
 
     private enum ActiveSheet: Identifiable {
         case reviewer
-        case plant
         var id: Self { self }
     }
 
@@ -218,16 +217,6 @@ struct ScheduleCreateScreen: View {
             switch sheet {
             case .reviewer:
                 reviewerPickerSheet
-            case .plant:
-                OrgUnitPickerSheet(
-                    orgUnits: [],
-                    plants: plants,
-                    selectedUnitID: plant,
-                    title: "选择调度厂区",
-                    plantSectionTitle: "调度厂区"
-                ) { nextID in
-                    plant = nextID
-                }
             }
         }
         .task(id: app.unit) {
@@ -259,54 +248,7 @@ struct ScheduleCreateScreen: View {
 
     @ViewBuilder
     private var plantPickerRow: some View {
-        if plants.count > 6 {
-            let selectedName = plants.first { $0.id == plant }?.name
-            Button {
-                UIApplication.shared.endEditing()
-                Haptics.selection()
-                activeSheet = .plant
-            } label: {
-                Group {
-                    if dynamicTypeSize.isAccessibilitySize {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("调度厂区").foregroundStyle(C.text)
-                            HStack(spacing: 4) {
-                                Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
-                                    .foregroundStyle(selectedName == nil ? C.sub : C.barAccent)
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                    } else {
-                        HStack(spacing: 8) {
-                            Text("调度厂区")
-                                .foregroundStyle(C.text)
-                                .fixedSize(horizontal: true, vertical: false)
-                            Spacer(minLength: 8)
-                            Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
-                                .foregroundStyle(selectedName == nil ? C.sub : C.barAccent)
-                                .lineLimit(1)
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(plants.isEmpty)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("调度厂区")
-            .accessibilityValue(selectedName ?? "未选择")
-        } else {
-            optionsRow("调度厂区", options: plants, selection: $plant)
-        }
+        optionsRow("调度厂区", options: plants, selection: $plant)
     }
 
     private var reviewerPickerRow: some View {

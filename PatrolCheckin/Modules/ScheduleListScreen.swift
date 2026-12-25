@@ -13,6 +13,7 @@ final class ScheduleListStore: ObservableObject {
 
     @Published var rows: [[String: Any]] = []
     @Published private(set) var indexedRows: [IndexedRow] = []
+    @Published private(set) var resolvedStatuses: [String: String] = [:]
     @Published var loading = false
     @Published private(set) var loadingMore = false
     @Published var error: String?
@@ -23,7 +24,78 @@ final class ScheduleListStore: ObservableObject {
     private var requestNumber = 0
     private var filters: [String: String] = [:]
     private let pageSize = 20
+    private var statusEnrichTask: Task<Void, Never>?
     private static var cachedDiskKeys: Set<String> = []
+
+    deinit {
+        statusEnrichTask?.cancel()
+    }
+
+    func syncCachedStatuses() {
+        var changed = false
+        var next = resolvedStatuses
+        for row in rows {
+            let id = Net.str(row, "id")
+            guard !id.isEmpty else { continue }
+            if let cached = DispatchStore.cachedResolvedStatus(for: id), next[id] != cached {
+                next[id] = cached
+                changed = true
+            }
+        }
+        if changed {
+            resolvedStatuses = next
+        }
+    }
+
+    func cancelStatusEnrichment() {
+        statusEnrichTask?.cancel()
+        statusEnrichTask = nil
+    }
+
+    private func scheduleStatusEnrichment(for targetRows: [[String: Any]]) {
+        syncCachedStatuses()
+        let hasAnyTasksField = rows.contains(where: { $0["tasks"] != nil })
+        let ambiguousIDs: [String] = targetRows.compactMap { row in
+            let id = Net.str(row, "id")
+            guard !id.isEmpty, resolvedStatuses[id] == nil else { return nil }
+            let rawSt = PlantReadingValue.clean(Net.str(row, "status"))
+            guard rawSt == "1" else { return nil }
+            if row["tasks"] != nil || hasAnyTasksField || DispatchStore.detectEnded(in: [row]) {
+                return nil
+            }
+            return id
+        }
+        guard !ambiguousIDs.isEmpty else { return }
+        statusEnrichTask?.cancel()
+        statusEnrichTask = Task { @MainActor [weak self] in
+            var idx = 0
+            let maxConcurrent = 4
+            await withTaskGroup(of: (String, String?).self) { group in
+                while idx < min(maxConcurrent, ambiguousIDs.count) {
+                    let id = ambiguousIDs[idx]
+                    idx += 1
+                    group.addTask {
+                        let st = await DispatchStore.fetchAndCacheResolvedStatus(for: id)
+                        return (id, st)
+                    }
+                }
+                for await (id, st) in group {
+                    guard !Task.isCancelled, let self else { break }
+                    if let st, !st.isEmpty {
+                        self.resolvedStatuses[id] = st
+                    }
+                    if idx < ambiguousIDs.count {
+                        let nextID = ambiguousIDs[idx]
+                        idx += 1
+                        group.addTask {
+                            let nextSt = await DispatchStore.fetchAndCacheResolvedStatus(for: nextID)
+                            return (nextID, nextSt)
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     static func invalidateDiskCache(units: [String] = []) {
         let ns = DiskSWRCache.currentNamespace()
@@ -65,6 +137,7 @@ final class ScheduleListStore: ObservableObject {
 
     func removeRow(id: String) {
         updateRows(rows.filter { Net.str($0, "id") != id })
+        resolvedStatuses.removeValue(forKey: id)
         if let unit = filters["targetCompanyId"] {
             DiskSWRCache.shared.remove(namespace: DiskSWRCache.currentNamespace(), key: "schedule_list|\(unit)")
         }
@@ -111,6 +184,7 @@ final class ScheduleListStore: ObservableObject {
                     hasMore = parsed.hasMore
                     Self.cachedDiskKeys.insert(diskKey)
                     UserDirectoryCache.shared.learn(from: parsed.rows)
+                    scheduleStatusEnrichment(for: parsed.rows)
                     if !force && hit.isFresh {
                         return
                     }
@@ -138,6 +212,7 @@ final class ScheduleListStore: ObservableObject {
             })
             updateRows(existing)
             UserDirectoryCache.shared.learn(from: incoming)
+            scheduleStatusEnrichment(for: incoming)
             page = requestedPage
             if requestedPage == 1 {
                 updatedAt = Date()
@@ -170,7 +245,6 @@ struct ScheduleListScreen: View {
     @ObservedObject private var userDirectory = UserDirectoryCache.shared
     @State private var keyword = ""
     @State private var appliedKeyword = ""
-    @State private var showUnitPicker = false
     @Environment(\.dismiss) private var dismiss
     private enum Route: Identifiable {
         case create
@@ -249,18 +323,7 @@ struct ScheduleListScreen: View {
     @ViewBuilder
     private var headerTrailing: some View {
         HStack(spacing: 6) {
-            if app.orgUnits.count > 6 || app.plants.count > 6 {
-                Button {
-                    Haptics.selection()
-                    UIApplication.shared.endEditing()
-                    showUnitPicker = true
-                } label: {
-                    headerUnitPill
-                }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
-                .accessibilityLabel("切换厂区")
-                .accessibilityValue(app.unitName)
-            } else if app.orgUnits.count > 1 {
+            if app.orgUnits.count > 1 {
                 Menu {
                     ForEach(app.orgUnits) { node in
                         Button {
@@ -434,23 +497,14 @@ struct ScheduleListScreen: View {
         .hideSystemNavBar()
         .keyboardDoneToolbar()
         .dismissKeyboardOnDrag()
-        .onAppear { isVisible = true }
+        .onAppear {
+            isVisible = true
+            store.syncCachedStatuses()
+        }
         .onDisappear {
             isVisible = false
             searchTask?.cancel()
-        }
-        .background {
-            Color.clear.sheet(isPresented: $showUnitPicker) {
-                OrgUnitPickerSheet(
-                    orgUnits: app.orgUnits,
-                    plants: app.plants,
-                    selectedUnitID: app.unit
-                ) { chosenID in
-                    if app.unit != chosenID {
-                        app.unit = chosenID
-                    }
-                }
-            }
+            store.cancelStatusEnrichment()
         }
         .push(item: $activeRoute) { route in
             switch route {
@@ -729,6 +783,10 @@ struct ScheduleListScreen: View {
     }
 
     private func status(for order: [String: Any]) -> String {
+        let id = Net.str(order, "id")
+        if !id.isEmpty, let verified = store.resolvedStatuses[id] ?? DispatchStore.cachedResolvedStatus(for: id), !verified.isEmpty {
+            return verified
+        }
         let explicitTasks: [[String: Any]]?
         if let rows = Net.objectRows(order["tasks"]) {
             explicitTasks = rows
@@ -741,11 +799,19 @@ struct ScheduleListScreen: View {
         } else {
             explicitTasks = nil
         }
+        let rawStatus = PlantReadingValue.clean(Net.str(order, "status"))
+        let isEnded = DispatchStore.detectEnded(in: [order])
+        let statusName = PlantReadingValue.clean(Net.str(order, "statusName"))
+        // SIPAIIS 调度单列表接口对「办理中」与「已完成」统一返回 status="1" 且省略 tasks/endTime；
+        // 在后台 showView.do 核实真实终态之前，不伪造「办理中」徽章，避免已办结单据误显办理中。
+        if rawStatus == "1" && explicitTasks == nil && !isEnded && statusName.isEmpty {
+            return ""
+        }
         return DispatchStore.resolveStatus(
-            rawStatus: Net.str(order, "status"),
+            rawStatus: rawStatus,
             tasks: explicitTasks,
-            isEnded: DispatchStore.detectEnded(in: [order]),
-            fallback: Net.str(order, "statusName")
+            isEnded: isEnded,
+            fallback: statusName
         )
     }
 }

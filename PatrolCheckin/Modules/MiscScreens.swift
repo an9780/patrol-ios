@@ -1430,13 +1430,6 @@ struct EquipmentSearchScreen: View {
     @State private var pendingForegroundReload = false
     @State private var searchRequestID = UUID()
     @State private var selectedEquipment: IdentifiableEquipmentRow?
-    @State private var activePickerSheet: EquipmentPickerSheet?
-
-    private enum EquipmentPickerSheet: Identifiable {
-        case unit
-        case equipmentClass
-        var id: Self { self }
-    }
 
     @MainActor
     private static var defaultPage1MemoryCache: [String: (rows: [[String: Any]], total: Int, savedAt: Date)] = [:]
@@ -1497,35 +1490,22 @@ struct EquipmentSearchScreen: View {
                 .frame(minHeight: 44)
                 .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
 
-                if classes.count > 6 {
-                    Button {
-                        UIApplication.shared.endEditing()
-                        Haptics.selection()
-                        activePickerSheet = .equipmentClass
-                    } label: {
-                        classLabel
+                Menu {
+                    Button { selectClass("") } label: {
+                        if equipmentClass.isEmpty { Label("全部类型", systemImage: "checkmark") }
+                        else { Text("全部类型") }
                     }
-                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
-                    .accessibilityLabel("设备类型")
-                    .accessibilityValue(classes.first { $0.id == equipmentClass }?.name ?? "全部类型")
-                } else {
-                    Menu {
-                        Button { selectClass("") } label: {
-                            if equipmentClass.isEmpty { Label("全部类型", systemImage: "checkmark") }
-                            else { Text("全部类型") }
+                    ForEach(classes) { item in
+                        Button { selectClass(item.id) } label: {
+                            if equipmentClass == item.id { Label(item.name, systemImage: "checkmark") }
+                            else { Text(item.name) }
                         }
-                        ForEach(classes) { item in
-                            Button { selectClass(item.id) } label: {
-                                if equipmentClass == item.id { Label(item.name, systemImage: "checkmark") }
-                                else { Text(item.name) }
-                            }
-                        }
-                    } label: {
-                        classLabel
                     }
-                    .accessibilityLabel("设备类型")
-                    .accessibilityValue(classes.first { $0.id == equipmentClass }?.name ?? "全部类型")
+                } label: {
+                    classLabel
                 }
+                .accessibilityLabel("设备类型")
+                .accessibilityValue(classes.first { $0.id == equipmentClass }?.name ?? "全部类型")
 
                 if onSelect == nil && unitOverride.isEmpty && app.orgUnits.count > 1 {
                     let unitLabel = HStack(spacing: 4) {
@@ -1540,39 +1520,26 @@ struct EquipmentSearchScreen: View {
                     .frame(maxWidth: 132, minHeight: 44)
                     .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
 
-                    if app.orgUnits.count > 6 || app.plants.count > 6 {
-                        Button {
-                            UIApplication.shared.endEditing()
-                            Haptics.selection()
-                            activePickerSheet = .unit
-                        } label: {
-                            unitLabel
-                        }
-                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
-                        .accessibilityLabel("切换厂区")
-                        .accessibilityValue(app.unitName)
-                    } else {
-                        Menu {
-                            ForEach(app.orgUnits) { node in
-                                Button {
-                                    if app.unit != node.id {
-                                        Haptics.selection()
-                                        app.unit = node.id
-                                    }
-                                } label: {
-                                    let indent = String(repeating: "　", count: min(node.depth, 3))
-                                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                                    let label = "\(indent)\(prefix)\(node.name)"
-                                    if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                                    else { Text(label) }
+                    Menu {
+                        ForEach(app.orgUnits) { node in
+                            Button {
+                                if app.unit != node.id {
+                                    Haptics.selection()
+                                    app.unit = node.id
                                 }
+                            } label: {
+                                let indent = String(repeating: "　", count: min(node.depth, 3))
+                                let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                let label = "\(indent)\(prefix)\(node.name)"
+                                if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                                else { Text(label) }
                             }
-                        } label: {
-                            unitLabel
                         }
-                        .accessibilityLabel("切换厂区")
-                        .accessibilityValue(app.unitName)
+                    } label: {
+                        unitLabel
                     }
+                    .accessibilityLabel("切换厂区")
+                    .accessibilityValue(app.unitName)
                 }
             }
             .padding(.horizontal, 12)
@@ -1698,31 +1665,6 @@ struct EquipmentSearchScreen: View {
         .push(item: $selectedEquipment) { item in
             EquipmentCardScreen(equipment: item.data)
                 .environmentObject(app)
-        }
-        .sheet(item: $activePickerSheet) { sheet in
-            switch sheet {
-            case .unit:
-                OrgUnitPickerSheet(
-                    orgUnits: app.orgUnits,
-                    plants: app.plants,
-                    selectedUnitID: app.unit
-                ) { nextID in
-                    if app.unit != nextID {
-                        app.unit = nextID
-                    }
-                }
-            case .equipmentClass:
-                let opts = [CompactOptionPickerSheet.Option(id: "", title: "全部类型")]
-                    + classes.map { CompactOptionPickerSheet.Option(id: $0.id, title: $0.name) }
-                CompactOptionPickerSheet(
-                    title: "选择设备类型",
-                    searchPlaceholder: "搜索设备类型",
-                    options: opts,
-                    selectedID: equipmentClass
-                ) { nextID in
-                    selectClass(nextID)
-                }
-            }
         }
         .onAppear {
             isScreenVisible = true

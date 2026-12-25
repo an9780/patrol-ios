@@ -4814,13 +4814,11 @@ struct DataAnomalyScreen: View {
         case addManual
         case settings
         case edit(DataAnomalyRecord)
-        case scopePicker(ScopePickerSnapshot)
         var id: String {
             switch self {
             case .addManual: return "add"
             case .settings: return "settings"
             case .edit(let r): return "edit-\(r.id)"
-            case .scopePicker: return "scope-picker"
             }
         }
     }
@@ -5340,10 +5338,6 @@ struct DataAnomalyScreen: View {
                     }
                 }
                 .adaptiveZoomSheetTransition(sourceID: "anomaly-edit-\(record.id)", in: sheetTransitionNS)
-            case .scopePicker(let snapshot):
-                AnomalyScopePickerSheet(snapshot: snapshot) { next in
-                    selectScope(next)
-                }
             }
         }
         .alert(item: $pendingDelete) { target in
@@ -5543,20 +5537,69 @@ struct DataAnomalyScreen: View {
 
         let plantSection = Group {
             if canViewMultiplePlants {
-                Button {
-                    Haptics.selection()
-                    let snapshot = ScopePickerSnapshot(
-                        sectors: sectors.map { sec in
-                            .init(
-                                id: sec.id,
-                                name: sec.name,
-                                plants: sec.plants.map { .init(id: $0.id, name: $0.name) }
-                            )
-                        },
-                        plants: plantFilterOptions.map { .init(id: $0.id, name: $0.name) },
-                        current: scopeSelection
-                    )
-                    activeSheet = .scopePicker(snapshot)
+                Menu {
+                    Button {
+                        Haptics.selection()
+                        selectScope(.all)
+                    } label: {
+                        let title = plantFilterOptions.count > 1 ? "全部厂区（\(plantFilterOptions.count) 厂）" : "全部厂区"
+                        if scopeSelection == .all {
+                            Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
+                    }
+
+                    if !sectors.isEmpty {
+                        Section("按板块查看") {
+                            ForEach(sectors) { sec in
+                                Button {
+                                    Haptics.selection()
+                                    selectScope(.sector(sec.id))
+                                } label: {
+                                    let title = "\(sec.name)（\(sec.plants.count) 厂）"
+                                    if scopeSelection == .sector(sec.id) {
+                                        Label(title, systemImage: "checkmark")
+                                    } else {
+                                        Text(title)
+                                    }
+                                }
+                            }
+                        }
+                        Section("按单厂查看") {
+                            ForEach(sectors) { sec in
+                                Menu("\(sec.name)（\(sec.plants.count) 厂）") {
+                                    ForEach(sec.plants, id: \.id) { plant in
+                                        Button {
+                                            Haptics.selection()
+                                            selectScope(.plant(plant.id))
+                                        } label: {
+                                            if scopeSelection == .plant(plant.id) {
+                                                Label(plant.name, systemImage: "checkmark")
+                                            } else {
+                                                Text(plant.name)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Section("按单厂查看") {
+                            ForEach(plantFilterOptions, id: \.id) { plant in
+                                Button {
+                                    Haptics.selection()
+                                    selectScope(.plant(plant.id))
+                                } label: {
+                                    if scopeSelection == .plant(plant.id) {
+                                        Label(plant.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(plant.name)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: activeSectorSelected != nil ? "square.grid.2x2.fill" : "building.2.fill")
@@ -5575,7 +5618,6 @@ struct DataAnomalyScreen: View {
                     .frame(minHeight: 42)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .accessibilityLabel("切换厂区或板块")
                 .accessibilityValue(activeScopeLabel)
             } else {
@@ -8364,20 +8406,6 @@ struct CurveAnomalyImportSheet: View {
     @State private var hasRecoverySample: Bool = false
     @State private var recoverSampleIndex: Int = 0
     @State private var manualReason: String = ""
-    @State private var activePicker: CurveImportPickerSheet?
-
-    private enum CurveImportPickerSheet: Identifiable {
-        case plant
-        case startSample
-        case recoverSample
-        var id: Int {
-            switch self {
-            case .plant: return 0
-            case .startSample: return 1
-            case .recoverSample: return 2
-            }
-        }
-    }
 
     private enum ImportMode: String, CaseIterable, Identifiable {
         case auto = "自动识别导入"
@@ -8594,29 +8622,7 @@ struct CurveAnomalyImportSheet: View {
             Form {
                 Section {
                     workOrderValue("测点", pointName)
-                    if plantOptions.count > 6 {
-                        Button {
-                            Haptics.selection()
-                            UIApplication.shared.endEditing()
-                            activePicker = .plant
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text("所属厂区")
-                                    .foregroundStyle(C.text)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                Spacer(minLength: 8)
-                                Text(effectivePlantName)
-                                    .foregroundStyle(C.barAccent)
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.borderless)
-                    } else if plantOptions.count > 1 {
+                    if plantOptions.count > 1 {
                         Picker("所属厂区", selection: $selectedPlantID) {
                             ForEach(plantOptions, id: \.id) { opt in
                                 Text(opt.name).tag(opt.id)
@@ -8741,75 +8747,24 @@ struct CurveAnomalyImportSheet: View {
                                 .onChange(of: manualKind) { _ in Haptics.selection() }
                             }
 
-                            if pickableSamples.count > 6 {
-                                Button {
-                                    Haptics.selection()
-                                    UIApplication.shared.endEditing()
-                                    activePicker = .startSample
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Text("异常发生点")
-                                            .foregroundStyle(C.text)
-                                            .fixedSize(horizontal: true, vertical: false)
-                                        Spacer(minLength: 8)
-                                        Text(sampleLabel(at: safeStartIndex))
-                                            .font(.footnote.monospacedDigit())
-                                            .foregroundStyle(C.barAccent)
-                                            .lineLimit(1)
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
+                            Picker("异常发生点", selection: startPickerBinding) {
+                                ForEach(Array(pickableSamples.indices), id: \.self) { idx in
+                                    Text(sampleLabel(at: idx)).tag(idx)
                                 }
-                                .buttonStyle(.borderless)
-                            } else {
-                                Picker("异常发生点", selection: startPickerBinding) {
-                                    ForEach(Array(pickableSamples.indices), id: \.self) { idx in
-                                        Text(sampleLabel(at: idx)).tag(idx)
-                                    }
-                                }
-                                .pickerStyle(.menu)
                             }
+                            .pickerStyle(.menu)
 
                             if canPickRecoverySample {
                                 Toggle("同时导入恢复数据点", isOn: $hasRecoverySample)
                                     .tint(C.bar)
 
                                 if hasRecoverySample {
-                                    let recoveryCount = max(0, pickableSamples.count - (safeStartIndex + 1))
-                                    if recoveryCount > 6 {
-                                        Button {
-                                            Haptics.selection()
-                                            UIApplication.shared.endEditing()
-                                            activePicker = .recoverSample
-                                        } label: {
-                                            HStack(spacing: 8) {
-                                                Text("恢复正常点")
-                                                    .foregroundStyle(C.text)
-                                                    .fixedSize(horizontal: true, vertical: false)
-                                                Spacer(minLength: 8)
-                                                Text(sampleLabel(at: safeRecoverIndex))
-                                                    .font(.footnote.monospacedDigit())
-                                                    .foregroundStyle(C.okGreen)
-                                                    .lineLimit(1)
-                                                Image(systemName: "chevron.right")
-                                                    .font(.caption.weight(.semibold))
-                                                    .foregroundStyle(.tertiary)
-                                            }
-                                            .frame(minHeight: 44)
-                                            .contentShape(Rectangle())
+                                    Picker("恢复正常点", selection: recoverPickerBinding) {
+                                        ForEach(Array((safeStartIndex + 1)..<pickableSamples.count), id: \.self) { idx in
+                                            Text(sampleLabel(at: idx)).tag(idx)
                                         }
-                                        .buttonStyle(.borderless)
-                                    } else {
-                                        Picker("恢复正常点", selection: recoverPickerBinding) {
-                                            ForEach(Array((safeStartIndex + 1)..<pickableSamples.count), id: \.self) { idx in
-                                                Text(sampleLabel(at: idx)).tag(idx)
-                                            }
-                                        }
-                                        .pickerStyle(.menu)
                                     }
+                                    .pickerStyle(.menu)
                                 }
                             } else {
                                 Text("当前已选曲线最后一个采样点，将按「尚未恢复」导入。")
@@ -8833,54 +8788,6 @@ struct CurveAnomalyImportSheet: View {
             .dismissKeyboardOnDrag()
             .navigationTitle("导入曲线异常与恢复")
             .navigationBarTitleDisplayMode(.inline)
-            .background {
-                Color.clear.sheet(item: $activePicker) { sheet in
-                    switch sheet {
-                    case .plant:
-                        OrgUnitPickerSheet(
-                            orgUnits: [],
-                            plants: plantOptions.map { FormOption(id: $0.id, name: $0.name) },
-                            selectedUnitID: selectedPlantID,
-                            title: "选择所属厂区",
-                            plantSectionTitle: "可选厂区"
-                        ) { chosenID in
-                            selectedPlantID = chosenID
-                            recomputeAutoDetections()
-                        }
-                    case .startSample:
-                        let opts = pickableSamples.indices.map { idx in
-                            CompactOptionPickerSheet.Option(id: String(idx), title: sampleLabel(at: idx))
-                        }
-                        CompactOptionPickerSheet(
-                            title: "选择异常发生点",
-                            searchPlaceholder: "搜索时间或数值",
-                            options: opts,
-                            selectedID: String(safeStartIndex),
-                            twoColumns: false
-                        ) { chosenID in
-                            if let idx = Int(chosenID) {
-                                startPickerBinding.wrappedValue = idx
-                            }
-                        }
-                    case .recoverSample:
-                        let range = (safeStartIndex + 1)..<pickableSamples.count
-                        let opts = range.map { idx in
-                            CompactOptionPickerSheet.Option(id: String(idx), title: sampleLabel(at: idx))
-                        }
-                        CompactOptionPickerSheet(
-                            title: "选择恢复正常点",
-                            searchPlaceholder: "搜索时间或数值",
-                            options: opts,
-                            selectedID: String(safeRecoverIndex),
-                            twoColumns: false
-                        ) { chosenID in
-                            if let idx = Int(chosenID) {
-                                recoverPickerBinding.wrappedValue = idx
-                            }
-                        }
-                    }
-                }
-            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -9121,7 +9028,6 @@ struct AddManualAnomalySheet: View {
     @State private var recoveredValue: String = ""
     @State private var thresholdText: String
     @State private var reason = ""
-    @State private var showPlantPicker = false
 
     private let commonPoints = ["出水 COD", "出水氨氮", "出水总磷", "出水总氮", "出水 pH", "出水流量", "进水 COD", "进水氨氮"]
 
@@ -9176,29 +9082,7 @@ struct AddManualAnomalySheet: View {
         StackNavigation(lightStatusBar: false) {
             Form {
                 Section("异常基本信息") {
-                    if plantOptions.count > 6 {
-                        Button {
-                            Haptics.selection()
-                            UIApplication.shared.endEditing()
-                            showPlantPicker = true
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text("所属厂区")
-                                    .foregroundStyle(C.text)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                Spacer(minLength: 8)
-                                Text(resolvedPlantName)
-                                    .foregroundStyle(C.barAccent)
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.borderless)
-                    } else if plantOptions.count > 1 {
+                    if plantOptions.count > 1 {
                         Picker("所属厂区", selection: $plantID) {
                             ForEach(plantOptions, id: \.id) { opt in
                                 Text(opt.name).tag(opt.id)
@@ -9312,19 +9196,6 @@ struct AddManualAnomalySheet: View {
             .dismissKeyboardOnDrag()
             .navigationTitle("登记数据异常报告")
             .navigationBarTitleDisplayMode(.inline)
-            .background {
-                Color.clear.sheet(isPresented: $showPlantPicker) {
-                    OrgUnitPickerSheet(
-                        orgUnits: [],
-                        plants: plantOptions.map { FormOption(id: $0.id, name: $0.name) },
-                        selectedUnitID: plantID,
-                        title: "选择所属厂区",
-                        plantSectionTitle: "可选厂区"
-                    ) { chosenID in
-                        plantID = chosenID
-                    }
-                }
-            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {

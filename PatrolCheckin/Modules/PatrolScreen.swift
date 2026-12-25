@@ -721,7 +721,6 @@ struct PatrolScreen: View {
     @State private var selectedShiftID: String?
     @State private var lastLoadedKey = ""
     @State private var pendingReloadKey: String?
-    @State private var showUnitPicker = false
 
     var body: some View {
         Group {
@@ -758,17 +757,6 @@ struct PatrolScreen: View {
     private var taskList: some View {
         content
             .hideSystemNavBar()
-            .sheet(isPresented: $showUnitPicker) {
-                OrgUnitPickerSheet(
-                    orgUnits: app.orgUnits,
-                    plants: app.plants,
-                    selectedUnitID: app.unit
-                ) { nextID in
-                    if app.unit != nextID {
-                        app.unit = nextID
-                    }
-                }
-            }
             .push(item: $selectedShiftID) { id in
                 PatrolDetailScreen(store: store, shiftId: id)
                     .id(id)
@@ -810,38 +798,26 @@ struct PatrolScreen: View {
                                    }
                                    .frame(minHeight: 44)
 
-                                   if app.orgUnits.count > 6 || app.plants.count > 6 {
-                                       Button {
-                                           Haptics.selection()
-                                           showUnitPicker = true
-                                       } label: {
-                                           unitPill
-                                       }
-                                       .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
-                                       .accessibilityLabel("切换厂区")
-                                       .accessibilityValue(app.unitName)
-                                   } else {
-                                       Menu {
-                                           ForEach(app.orgUnits) { node in
-                                               Button {
-                                                   if app.unit != node.id {
-                                                       Haptics.selection()
-                                                       app.unit = node.id
-                                                   }
-                                               } label: {
-                                                   let indent = String(repeating: "　", count: min(node.depth, 3))
-                                                   let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                                                   let label = "\(indent)\(prefix)\(node.name)"
-                                                   if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                                                   else { Text(label) }
+                                   Menu {
+                                       ForEach(app.orgUnits) { node in
+                                           Button {
+                                               if app.unit != node.id {
+                                                   Haptics.selection()
+                                                   app.unit = node.id
                                                }
+                                           } label: {
+                                               let indent = String(repeating: "　", count: min(node.depth, 3))
+                                               let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                               let label = "\(indent)\(prefix)\(node.name)"
+                                               if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                                               else { Text(label) }
                                            }
-                                       } label: {
-                                           unitPill
                                        }
-                                       .accessibilityLabel("切换厂区")
-                                       .accessibilityValue(app.unitName)
+                                   } label: {
+                                       unitPill
                                    }
+                                   .accessibilityLabel("切换厂区")
+                                   .accessibilityValue(app.unitName)
                                }
                                if store.loading {
                                    ProgressView()

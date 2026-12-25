@@ -280,20 +280,17 @@ struct MyScreen: View {
     private var loginDurationPrimary: String {
         let raw = app.totalLoginHours.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return "—" }
-        if let hours = Double(raw), hours.isFinite, hours >= 48 {
-            let days = Int(floor(hours / 24.0))
-            return "\(days) 天"
+        if let hours = Double(raw), hours.isFinite {
+            if hours >= 24 {
+                let days = Int(floor(hours / 24.0))
+                return "\(days) 天"
+            }
+            return "\(raw) 小时"
         }
-        return "\(raw) 小时"
+        return raw
     }
 
-    private var loginDurationDetail: String? {
-        let raw = app.totalLoginHours.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, let hours = Double(raw), hours.isFinite, hours >= 48 else { return nil }
-        return "累计 \(raw) 小时"
-    }
-
-    private var secondaryStatInfo: (icon: String, accent: Color, title: String, value: String, subtitle: String?) {
+    private var secondaryStatInfo: (icon: String, accent: Color, title: String, value: String, subtitle: String?)? {
         let last = formattedLastLogin
         if last != "—" {
             return ("calendar.badge.clock", C.okGreen, "上次登录", last, nil)
@@ -301,51 +298,66 @@ struct MyScreen: View {
         if app.plants.count > 1 {
             return ("building.2.fill", Color(hex: 0x6366F1), "管辖规模", "\(app.plants.count) 座厂区", app.isAggregateUnit ? "多厂区汇总权限" : "可切换全部厂区")
         }
-        let account = app.user.trimmingCharacters(in: .whitespacesAndNewlines)
-        return ("person.crop.circle.badge.checkmark", C.okGreen, "当前账号", account.isEmpty ? "已登录" : account, "本厂运维权限")
+        return nil
     }
 
     private var profileStatsCard: some View {
         let secondary = secondaryStatInfo
         return Group {
-            if dynamicTypeSize >= .xxLarge {
-                VStack(alignment: .leading, spacing: 12) {
-                    profileMetricColumn(
-                        icon: "clock.fill",
-                        accent: C.barAccent,
-                        title: "累计在岗",
-                        value: loginDurationPrimary,
-                        subtitle: loginDurationDetail
-                    )
-                    Divider()
-                    profileMetricColumn(
-                        icon: secondary.icon,
-                        accent: secondary.accent,
-                        title: secondary.title,
-                        value: secondary.value,
-                        subtitle: secondary.subtitle
-                    )
+            if let secondary {
+                if dynamicTypeSize >= .xxLarge {
+                    VStack(alignment: .leading, spacing: 12) {
+                        profileMetricColumn(
+                            icon: "clock.fill",
+                            accent: C.barAccent,
+                            title: "累计在线",
+                            value: loginDurationPrimary,
+                            subtitle: nil
+                        )
+                        Divider()
+                        profileMetricColumn(
+                            icon: secondary.icon,
+                            accent: secondary.accent,
+                            title: secondary.title,
+                            value: secondary.value,
+                            subtitle: secondary.subtitle
+                        )
+                    }
+                } else {
+                    HStack(spacing: 12) {
+                        profileMetricColumn(
+                            icon: "clock.fill",
+                            accent: C.barAccent,
+                            title: "累计在线",
+                            value: loginDurationPrimary,
+                            subtitle: nil
+                        )
+                        Rectangle()
+                            .fill(Color(uiColor: .separator).opacity(0.55))
+                            .frame(width: 0.7, height: 34)
+                        profileMetricColumn(
+                            icon: secondary.icon,
+                            accent: secondary.accent,
+                            title: secondary.title,
+                            value: secondary.value,
+                            subtitle: secondary.subtitle
+                        )
+                    }
                 }
             } else {
-                HStack(spacing: 12) {
-                    profileMetricColumn(
-                        icon: "clock.fill",
-                        accent: C.barAccent,
-                        title: "累计在岗",
-                        value: loginDurationPrimary,
-                        subtitle: loginDurationDetail
-                    )
-                    Rectangle()
-                        .fill(Color(uiColor: .separator).opacity(0.55))
-                        .frame(width: 0.7, height: 38)
-                    profileMetricColumn(
-                        icon: secondary.icon,
-                        accent: secondary.accent,
-                        title: secondary.title,
-                        value: secondary.value,
-                        subtitle: secondary.subtitle
-                    )
+                HStack(spacing: 10) {
+                    AdaptiveIconBadge(content: .symbol("clock.fill"), accent: C.barAccent, size: 28)
+                    Text("累计在线")
+                        .font(.body)
+                        .foregroundStyle(C.text)
+                    Spacer(minLength: 8)
+                    Text(loginDurationPrimary)
+                        .font(.system(.headline, design: .rounded).bold().monospacedDigit())
+                        .foregroundStyle(C.barAccent)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
+                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
             }
         }
         .padding(.vertical, 13)

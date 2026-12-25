@@ -339,7 +339,6 @@ struct HomeScreen: View {
     @State private var pullRefreshTick = 0
     @State private var lastLoadedHomeKey = ""
     @State private var readingsSnapshot: HomePlantReadings.BriefSnapshot? = nil
-    @State private var showUnitPicker = false
 
     private static var checklistSymbol: String {
         if #available(iOS 16.0, *) { return "checklist" }
@@ -491,18 +490,6 @@ struct HomeScreen: View {
             }
         }
         .hideSystemNavBar()
-        .sheet(isPresented: $showUnitPicker) {
-            OrgUnitPickerSheet(
-                orgUnits: app.orgUnits,
-                plants: app.plants,
-                selectedUnitID: app.unit
-            ) { nextID in
-                if app.unit != nextID {
-                    Haptics.selection()
-                    app.unit = nextID
-                }
-            }
-        }
         .onAppear {
             if !app.isAggregateUnit && !app.unit.isEmpty && store.loadedUnit != app.unit {
                 store.restoreCached(unit: app.unit, date: app.date)
@@ -653,53 +640,40 @@ struct HomeScreen: View {
         let needsPlantRetry = app.orgUnits.isEmpty && app.plants.isEmpty && !app.loadingPlants
         return HStack(spacing: 8) {
             if canSwitchPlant {
-                let useCompactSheet = app.orgUnits.count > 6 || app.plants.count > 6
-                if useCompactSheet {
-                    Button {
-                        Haptics.selection()
-                        showUnitPicker = true
-                    } label: {
-                        plantPillLabel(interactive: true)
-                    }
-                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
-                    .accessibilityLabel("切换厂区")
-                    .accessibilityValue(app.unitName)
-                } else {
-                    Menu {
-                        if !app.orgUnits.isEmpty {
-                            ForEach(app.orgUnits) { node in
-                                Button {
-                                    if app.unit != node.id {
-                                        Haptics.selection()
-                                        app.unit = node.id
-                                    }
-                                } label: {
-                                    let indent = String(repeating: "　", count: min(node.depth, 3))
-                                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                                    let title = "\(indent)\(prefix)\(node.name)"
-                                    if app.unit == node.id { Label(title, systemImage: "checkmark") }
-                                    else { Text(title) }
+                Menu {
+                    if !app.orgUnits.isEmpty {
+                        ForEach(app.orgUnits) { node in
+                            Button {
+                                if app.unit != node.id {
+                                    Haptics.selection()
+                                    app.unit = node.id
                                 }
-                            }
-                        } else {
-                            ForEach(app.plants) { plant in
-                                Button {
-                                    if app.unit != plant.id {
-                                        Haptics.selection()
-                                        app.unit = plant.id
-                                    }
-                                } label: {
-                                    if app.unit == plant.id { Label(plant.name, systemImage: "checkmark") }
-                                    else { Text(plant.name) }
-                                }
+                            } label: {
+                                let indent = String(repeating: "　", count: min(node.depth, 3))
+                                let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                                let title = "\(indent)\(prefix)\(node.name)"
+                                if app.unit == node.id { Label(title, systemImage: "checkmark") }
+                                else { Text(title) }
                             }
                         }
-                    } label: {
-                        plantPillLabel(interactive: true)
+                    } else {
+                        ForEach(app.plants) { plant in
+                            Button {
+                                if app.unit != plant.id {
+                                    Haptics.selection()
+                                    app.unit = plant.id
+                                }
+                            } label: {
+                                if app.unit == plant.id { Label(plant.name, systemImage: "checkmark") }
+                                else { Text(plant.name) }
+                            }
+                        }
                     }
-                    .accessibilityLabel("切换厂区")
-                    .accessibilityValue(app.unitName)
+                } label: {
+                    plantPillLabel(interactive: true)
                 }
+                .accessibilityLabel("切换厂区")
+                .accessibilityValue(app.unitName)
             } else if needsPlantRetry {
                 Button {
                     Haptics.selection()
@@ -1354,9 +1328,18 @@ private struct HomeAggregateOverview: View {
             .padding(.horizontal, 10)
             .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .padding(.horizontal, 13)
+        .padding(.leading, 16)
+        .padding(.trailing, 13)
         .padding(.vertical, 11)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .leading) {
+            Capsule()
+                .fill(rateColor.opacity(0.9))
+                .frame(width: 3.5)
+                .padding(.vertical, 10)
+                .padding(.leading, 5)
+                .accessibilityHidden(true)
+        }
         .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)

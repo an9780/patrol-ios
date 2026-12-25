@@ -358,8 +358,6 @@ struct PipelineMapScreen: View {
     @State private var plantDatum: PlantCoordinateDatum = .wgs84
     @State private var navTarget: MapNavigationTarget?
     @State private var showNavChooser = false
-    @State private var showUnitPicker = false
-    @State private var pendingUnitAfterPicker: String?
     @State private var legendHeight: CGFloat = 50
 
     private struct LegendHeightKey: PreferenceKey {
@@ -671,27 +669,6 @@ struct PipelineMapScreen: View {
             }
         }
         .background {
-            Color.clear.sheet(isPresented: $showUnitPicker, onDismiss: {
-                if let nextID = pendingUnitAfterPicker {
-                    pendingUnitAfterPicker = nil
-                    runOrConfirmDiscardPhotos {
-                        Haptics.selection()
-                        app.unit = nextID
-                    }
-                }
-            }) {
-                OrgUnitPickerSheet(
-                    orgUnits: app.orgUnits,
-                    plants: app.plants,
-                    selectedUnitID: activeUnit
-                ) { nextID in
-                    if app.unit != nextID {
-                        pendingUnitAfterPicker = nextID
-                    }
-                }
-            }
-        }
-        .background {
             Color.clear.fullScreenCover(item: $activePhotoReview, onDismiss: {
                 DispatchQueue.main.async {
                     presentPendingPhotoReviewIfReady()
@@ -844,42 +821,29 @@ struct PipelineMapScreen: View {
                 }
                 .frame(minHeight: 44)
 
-                if app.orgUnits.count > 6 || app.plants.count > 6 {
-                    Button {
-                        Haptics.selection()
-                        showUnitPicker = true
-                    } label: {
-                        unitPill
-                    }
-                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
-                    .accessibilityLabel("切换厂区")
-                    .accessibilityValue(activePlant)
-                    .disabled(isBusyWithSubmission)
-                } else {
-                    Menu {
-                        ForEach(app.orgUnits) { node in
-                            Button {
-                                if app.unit != node.id {
-                                    runOrConfirmDiscardPhotos {
-                                        Haptics.selection()
-                                        app.unit = node.id
-                                    }
+                Menu {
+                    ForEach(app.orgUnits) { node in
+                        Button {
+                            if app.unit != node.id {
+                                runOrConfirmDiscardPhotos {
+                                    Haptics.selection()
+                                    app.unit = node.id
                                 }
-                            } label: {
-                                let indent = String(repeating: "　", count: min(node.depth, 3))
-                                let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                                let label = "\(indent)\(prefix)\(node.name)"
-                                if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                                else { Text(label) }
                             }
+                        } label: {
+                            let indent = String(repeating: "　", count: min(node.depth, 3))
+                            let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                            let label = "\(indent)\(prefix)\(node.name)"
+                            if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                            else { Text(label) }
                         }
-                    } label: {
-                        unitPill
                     }
-                    .accessibilityLabel("切换厂区")
-                    .accessibilityValue(activePlant)
-                    .disabled(isBusyWithSubmission)
+                } label: {
+                    unitPill
                 }
+                .accessibilityLabel("切换厂区")
+                .accessibilityValue(activePlant)
+                .disabled(isBusyWithSubmission)
             }
             HeaderGlassCircleButton(systemName: "arrow.clockwise", accessibilityLabel: "刷新管网", fontSize: 14, hitWidth: 44) {
                 Task {

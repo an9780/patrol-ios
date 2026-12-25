@@ -434,7 +434,6 @@ struct ProductionBoardScreen: View {
     @State private var periodFlowLoadID = UUID()
     @State private var periodFlowRetryNonce = 0
     @State private var periodFlowCache: [String: CachedPeriodFlow] = [:]
-    @State private var showUnitPicker = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -677,18 +676,6 @@ struct ProductionBoardScreen: View {
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
-        .sheet(isPresented: $showUnitPicker) {
-            OrgUnitPickerSheet(
-                orgUnits: app.orgUnits,
-                plants: app.plants,
-                selectedUnitID: app.unit
-            ) { nextID in
-                if app.unit != nextID {
-                    Haptics.selection()
-                    app.unit = nextID
-                }
-            }
-        }
         .background {
             Color.clear
                 .push(item: $selectedHistory) { target in
@@ -1215,42 +1202,26 @@ struct ProductionBoardScreen: View {
         }
         .frame(minHeight: 44)
 
-        if app.orgUnits.count > 6 || app.plants.count > 6 {
-            Button {
-                Haptics.selection()
-                if let onRequestUnitPicker {
-                    onRequestUnitPicker()
-                } else {
-                    showUnitPicker = true
-                }
-            } label: {
-                pillLabel
-            }
-            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
-            .accessibilityLabel("切换厂区")
-            .accessibilityValue(app.unitName)
-        } else {
-            Menu {
-                ForEach(app.orgUnits) { node in
-                    Button {
-                        if app.unit != node.id {
-                            Haptics.selection()
-                            app.unit = node.id
-                        }
-                    } label: {
-                        let indent = String(repeating: "　", count: min(node.depth, 3))
-                        let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                        let label = "\(indent)\(prefix)\(node.name)"
-                        if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                        else { Text(label) }
+        Menu {
+            ForEach(app.orgUnits) { node in
+                Button {
+                    if app.unit != node.id {
+                        Haptics.selection()
+                        app.unit = node.id
                     }
+                } label: {
+                    let indent = String(repeating: "　", count: min(node.depth, 3))
+                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                    let label = "\(indent)\(prefix)\(node.name)"
+                    if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                    else { Text(label) }
                 }
-            } label: {
-                pillLabel
             }
-            .accessibilityLabel("切换厂区")
-            .accessibilityValue(app.unitName)
+        } label: {
+            pillLabel
         }
+        .accessibilityLabel("切换厂区")
+        .accessibilityValue(app.unitName)
     }
 
     @ViewBuilder

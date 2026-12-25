@@ -250,14 +250,6 @@ struct ProductionMonitoringScreen: View {
     @State private var lastLoadedUnit = ""
     @State private var loadedGroupsUnit = ""
     @State private var loadedSectionsUnit = ""
-    @State private var activePickerSheet: MonitoringPickerSheet?
-
-    private enum MonitoringPickerSheet: Identifiable {
-        case unit
-        case section
-        case group
-        var id: Self { self }
-    }
 
     private func limitAlerts(for list: [Reading]) -> [SCADALimitAlarmBanner.AlertItem] {
         list.compactMap { point in
@@ -332,51 +324,10 @@ struct ProductionMonitoringScreen: View {
             if app.isAggregateUnit {
                 ProductionBoardScreen(
                     embedded: true,
-                    isTabActive: isTabActive,
-                    onRequestUnitPicker: { activePickerSheet = .unit }
+                    isTabActive: isTabActive
                 )
             } else {
                 singlePlantBody
-            }
-        }
-        .sheet(item: $activePickerSheet) { sheet in
-            switch sheet {
-            case .unit:
-                OrgUnitPickerSheet(
-                    orgUnits: app.orgUnits,
-                    plants: app.plants,
-                    selectedUnitID: app.unit
-                ) { nextID in
-                    if app.unit != nextID {
-                        app.unit = nextID
-                    }
-                }
-            case .section:
-                let resetTitle = sections.isEmpty ? "工艺段" : (sectionCode.isEmpty ? "请选择工艺段" : "返回选择工艺段")
-                let opts = [CompactOptionPickerSheet.Option(id: "", title: resetTitle)]
-                    + sections.map { CompactOptionPickerSheet.Option(id: $0.id, title: $0.name) }
-                CompactOptionPickerSheet(
-                    title: "选择工艺段",
-                    searchPlaceholder: "搜索工艺段名称",
-                    options: opts,
-                    selectedID: sectionCode
-                ) { nextID in
-                    if sectionCode != nextID {
-                        sectionCode = nextID
-                    }
-                }
-            case .group:
-                CompactOptionPickerSheet(
-                    title: "选择监视范围",
-                    searchPlaceholder: "搜索监视范围",
-                    options: groups.map { CompactOptionPickerSheet.Option(id: $0.id, title: $0.name) },
-                    selectedID: group,
-                    twoColumns: false
-                ) { nextID in
-                    if group != nextID {
-                        group = nextID
-                    }
-                }
             }
         }
         .onChange(of: app.isAggregateUnit) { isAgg in
@@ -680,38 +631,26 @@ struct ProductionMonitoringScreen: View {
         }
         .frame(minHeight: 44)
 
-        if app.orgUnits.count > 6 || app.plants.count > 6 {
-            Button {
-                Haptics.selection()
-                activePickerSheet = .unit
-            } label: {
-                unitPill
-            }
-            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
-            .accessibilityLabel("切换厂区")
-            .accessibilityValue(app.unitName)
-        } else {
-            Menu {
-                ForEach(app.orgUnits) { node in
-                    Button {
-                        if app.unit != node.id {
-                            Haptics.selection()
-                            app.unit = node.id
-                        }
-                    } label: {
-                        let indent = String(repeating: "　", count: min(node.depth, 3))
-                        let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                        let label = "\(indent)\(prefix)\(node.name)"
-                        if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                        else { Text(label) }
+        Menu {
+            ForEach(app.orgUnits) { node in
+                Button {
+                    if app.unit != node.id {
+                        Haptics.selection()
+                        app.unit = node.id
                     }
+                } label: {
+                    let indent = String(repeating: "　", count: min(node.depth, 3))
+                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                    let label = "\(indent)\(prefix)\(node.name)"
+                    if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                    else { Text(label) }
                 }
-            } label: {
-                unitPill
             }
-            .accessibilityLabel("切换厂区")
-            .accessibilityValue(app.unitName)
+        } label: {
+            unitPill
         }
+        .accessibilityLabel("切换厂区")
+        .accessibilityValue(app.unitName)
     }
 
     @ViewBuilder
@@ -732,42 +671,30 @@ struct ProductionMonitoringScreen: View {
         .adaptiveInputControl(in: Capsule(), legacyCornerRadius: 10)
         .contentShape(Capsule())
 
-        Group {
-            if sections.count > 6 {
-                Button {
+        Menu {
+            Button {
+                if !sectionCode.isEmpty {
                     Haptics.selection()
-                    activePickerSheet = .section
-                } label: {
-                    sectionLabel
+                    sectionCode = ""
                 }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
-            } else {
-                Menu {
-                    Button {
-                        if !sectionCode.isEmpty {
-                            Haptics.selection()
-                            sectionCode = ""
-                        }
-                    } label: {
-                        let resetTitle = sections.isEmpty ? "工艺段" : (sectionCode.isEmpty ? "请选择工艺段" : "返回选择工艺段")
-                        if sectionCode.isEmpty { Label(resetTitle, systemImage: "checkmark") }
-                        else { Text(resetTitle) }
-                    }
-                    ForEach(sections) { section in
-                        Button {
-                            if sectionCode != section.id {
-                                Haptics.selection()
-                                sectionCode = section.id
-                            }
-                        } label: {
-                            if sectionCode == section.id { Label(section.name, systemImage: "checkmark") }
-                            else { Text(section.name) }
-                        }
+            } label: {
+                let resetTitle = sections.isEmpty ? "工艺段" : (sectionCode.isEmpty ? "请选择工艺段" : "返回选择工艺段")
+                if sectionCode.isEmpty { Label(resetTitle, systemImage: "checkmark") }
+                else { Text(resetTitle) }
+            }
+            ForEach(sections) { section in
+                Button {
+                    if sectionCode != section.id {
+                        Haptics.selection()
+                        sectionCode = section.id
                     }
                 } label: {
-                    sectionLabel
+                    if sectionCode == section.id { Label(section.name, systemImage: "checkmark") }
+                    else { Text(section.name) }
                 }
             }
+        } label: {
+            sectionLabel
         }
         .accessibilityLabel("工艺段")
         .accessibilityValue(selectedSectionTitle)
@@ -1057,36 +984,24 @@ struct ProductionMonitoringScreen: View {
         .contentShape(Capsule())
 
         return VStack(spacing: 0) {
-            Group {
-                if groups.count > 6 {
-                    Button {
-                        Haptics.selection()
-                        activePickerSheet = .group
-                    } label: {
-                        groupLabel
-                    }
-                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+            Menu {
+                if groups.isEmpty {
+                    Text("暂无监视范围")
                 } else {
-                    Menu {
-                        if groups.isEmpty {
-                            Text("暂无监视范围")
-                        } else {
-                            ForEach(groups) { item in
-                                Button {
-                                    if group != item.id {
-                                        Haptics.selection()
-                                        group = item.id
-                                    }
-                                } label: {
-                                    if group == item.id { Label(item.name, systemImage: "checkmark") }
-                                    else { Text(item.name) }
-                                }
+                    ForEach(groups) { item in
+                        Button {
+                            if group != item.id {
+                                Haptics.selection()
+                                group = item.id
                             }
+                        } label: {
+                            if group == item.id { Label(item.name, systemImage: "checkmark") }
+                            else { Text(item.name) }
                         }
-                    } label: {
-                        groupLabel
                     }
                 }
+            } label: {
+                groupLabel
             }
             .accessibilityLabel("监视范围")
             .accessibilityValue(selectedGroupTitle)

@@ -564,51 +564,51 @@ private struct CameraRowThumbnail: View {
                 Image(uiImage: thumb)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 120, height: 68)
+                    .frame(width: 106, height: 60)
                     .clipped()
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
                             .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.6)
                     )
                     .overlay(alignment: .topLeading) {
                         if isFavorite {
                             Image(systemName: "star.fill")
-                                .font(.system(size: 9.5, weight: .bold))
+                                .font(.system(size: 9, weight: .bold))
                                 .foregroundStyle(.white)
-                                .padding(4)
+                                .padding(3.5)
                                 .background(C.warnOrangeSolid, in: Circle())
-                                .padding(5)
+                                .padding(4)
                         }
                     }
                     .overlay(alignment: .center) {
                         if onlineState != false {
                             Image(systemName: "play.fill")
-                                .font(.system(size: 11, weight: .bold))
+                                .font(.system(size: 10.5, weight: .bold))
                                 .foregroundStyle(.white)
-                                .padding(6)
+                                .padding(5.5)
                                 .background(Color.black.opacity(0.48), in: Circle())
                         }
                     }
                     .opacity(onlineState == false ? 0.65 : 1.0)
             } else {
                 let accentColor: Color = onlineState == false ? C.sub : (isFavorite ? C.warnOrange : C.barAccent)
-                VStack(spacing: 4) {
+                VStack(spacing: 3) {
                     Image(systemName: onlineState == false ? "video.slash.fill" : (isFavorite ? "star.circle.fill" : "video.fill"))
-                        .font(.title3)
+                        .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(accentColor)
                     Text(onlineState == false ? "暂不可用" : "点击预览")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: 9.5, weight: .medium))
                         .foregroundStyle(onlineState == false ? C.sub : accentColor)
                         .lineLimit(1)
                 }
-                .frame(width: 120, height: 68)
+                .frame(width: 106, height: 60)
                 .background(
                     accentColor.opacity(0.11),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .strokeBorder(accentColor.opacity(0.18), lineWidth: 0.6)
                 )
             }
@@ -620,6 +620,50 @@ private struct CameraRowThumbnail: View {
                     .offset(x: 2, y: 2)
             }
         }
+    }
+}
+
+/// 匹配视频监控卡片真实比例的轻量骨架屏（左侧 106×60 16:9 缩略图 + 右侧标题/状态占位）
+private struct CameraCatalogSkeletonList: View {
+    let count: Int
+    @State private var pulse = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ForEach(0..<count, id: \.self) { idx in
+                HStack(spacing: 11) {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color(uiColor: .tertiarySystemFill))
+                        .frame(width: 106, height: 60)
+                    VStack(alignment: .leading, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color(uiColor: .tertiarySystemFill))
+                            .frame(width: idx.isMultiple(of: 2) ? 148 : 122, height: 14)
+                        Capsule()
+                            .fill(Color(uiColor: .quaternarySystemFill))
+                            .frame(width: 48, height: 18)
+                    }
+                    Spacer(minLength: 4)
+                    Circle()
+                        .fill(Color(uiColor: .quaternarySystemFill))
+                        .frame(width: 18, height: 18)
+                        .padding(.trailing, 10)
+                }
+                .padding(.leading, 10)
+                .padding(.trailing, 6)
+                .padding(.vertical, 9)
+                .elevatedCard(cornerRadius: 13, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+            }
+        }
+        .opacity(pulse ? 0.55 : 1.0)
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+        .accessibilityElement(children: .ignore)
     }
 }
 
@@ -1286,7 +1330,7 @@ struct VideoCatalogScreen: View {
                     refresh: { await load(first: true, forceProbe: true) }
                 ) {
                     if busy && rows.isEmpty {
-                        WorkOrderSkeletonList(count: 5)
+                        CameraCatalogSkeletonList(count: 6)
                             .padding(.horizontal, 16)
                             .padding(.top, 6)
                             .accessibilityLabel("正在加载摄像头")
@@ -1303,17 +1347,17 @@ struct VideoCatalogScreen: View {
                             systemImage: "video.slash"
                         )
                     } else {
-                        LazyVStack(spacing: 10) {
+                        LazyVStack(spacing: 8) {
                             ForEach(Array(visibleRows.enumerated()), id: \.element.id) { _, camera in
                                 let fav = isFavorite(camera)
                                 let onlineState = cameraOnlineState(camera)
-                                HStack(spacing: 10) {
+                                HStack(spacing: 8) {
                                     Button {
                                         openCamera(camera)
                                     } label: {
-                                        HStack(spacing: 12) {
+                                        HStack(spacing: 11) {
                                             CameraRowThumbnail(camera: camera, isFavorite: fav, onlineState: onlineState)
-                                            VStack(alignment: .leading, spacing: 6) {
+                                            VStack(alignment: .leading, spacing: 5) {
                                                 Text(camera.title)
                                                     .font(.subheadline.weight(.semibold))
                                                     .foregroundStyle(onlineState == false ? C.sub : C.text)
@@ -1386,10 +1430,10 @@ struct VideoCatalogScreen: View {
                                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.9))
                                     .accessibilityLabel(fav ? "取消收藏" : "收藏置顶")
                                 }
-                                .padding(.leading, 12)
-                                .padding(.trailing, 8)
-                                .padding(.vertical, 11)
-                                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.045, shadowRadius: 6, shadowY: 2)
+                                .padding(.leading, 10)
+                                .padding(.trailing, 6)
+                                .padding(.vertical, 9)
+                                .elevatedCard(cornerRadius: 13, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                                 .id(camera.id)
                                 .onAppear {
                                     if hasMore && !busy && error == nil && camera.id == visibleRows.last?.id {

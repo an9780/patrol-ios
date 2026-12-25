@@ -227,7 +227,6 @@ struct MaintainScreen: View {
     @State private var lastRevisionKey = ""
     @State private var isVisible = false
     @State private var selectedOrder: GenericRow?
-    @State private var showUnitPicker = false
 
     @ViewBuilder
     private var unitSwitchControl: some View {
@@ -248,38 +247,26 @@ struct MaintainScreen: View {
         }
         .frame(minHeight: 44)
 
-        if app.orgUnits.count > 6 || app.plants.count > 6 {
-            Button {
-                Haptics.selection()
-                showUnitPicker = true
-            } label: {
-                pillLabel
-            }
-            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
-            .accessibilityLabel("切换厂区")
-            .accessibilityValue(app.unitName)
-        } else {
-            Menu {
-                ForEach(app.orgUnits) { node in
-                    Button {
-                        if app.unit != node.id {
-                            Haptics.selection()
-                            app.unit = node.id
-                        }
-                    } label: {
-                        let indent = String(repeating: "　", count: min(node.depth, 3))
-                        let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
-                        let label = "\(indent)\(prefix)\(node.name)"
-                        if app.unit == node.id { Label(label, systemImage: "checkmark") }
-                        else { Text(label) }
+        Menu {
+            ForEach(app.orgUnits) { node in
+                Button {
+                    if app.unit != node.id {
+                        Haptics.selection()
+                        app.unit = node.id
                     }
+                } label: {
+                    let indent = String(repeating: "　", count: min(node.depth, 3))
+                    let prefix = node.isAggregate ? "[\(node.levelBadge)] " : ""
+                    let label = "\(indent)\(prefix)\(node.name)"
+                    if app.unit == node.id { Label(label, systemImage: "checkmark") }
+                    else { Text(label) }
                 }
-            } label: {
-                pillLabel
             }
-            .accessibilityLabel("切换厂区")
-            .accessibilityValue(app.unitName)
+        } label: {
+            pillLabel
         }
+        .accessibilityLabel("切换厂区")
+        .accessibilityValue(app.unitName)
     }
 
     private func reload(nextPage: Bool = false, force: Bool = false) async {
@@ -418,17 +405,6 @@ struct MaintainScreen: View {
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
-        .sheet(isPresented: $showUnitPicker) {
-            OrgUnitPickerSheet(
-                orgUnits: app.orgUnits,
-                plants: app.plants,
-                selectedUnitID: app.unit
-            ) { nextID in
-                if app.unit != nextID {
-                    app.unit = nextID
-                }
-            }
-        }
         .push(item: $selectedOrder) { order in
             MaintainDetailScreen(order: order)
                 .environmentObject(app)

@@ -814,7 +814,7 @@ final class CrashRegressionTests: XCTestCase {
         ])
         XCTAssertEqual(secGroups.count, 1)
         let devices = secGroups[0].devices
-        XCTAssertTrue(devices.contains(where: { $0.name.contains("排泥电动阀") }), "纯阀门开/关到位设备应独立聚合展示")
+        XCTAssertFalse(devices.contains(where: { $0.name.contains("排泥电动阀") }), "电动阀/电磁阀等附属阀门应过滤不展示")
         let blowerMatches = devices.filter { $0.name.contains("鼓风机") }
         XCTAssertEqual(blowerMatches.count, 1, "罗茨鼓风机1# 与 鼓风机1（运行频率）应合并到同一设备卡片")
         XCTAssertEqual(PlantEquipmentAggregator.formatDuration(seconds: 0), "0分钟")
@@ -823,5 +823,37 @@ final class CrashRegressionTests: XCTestCase {
         XCTAssertFalse(EquipmentCardScreen.matchesEquipmentName(pointName: "11#提升泵运行", equipmentName: "1#提升泵"))
         XCTAssertTrue(EquipmentCardScreen.matchesEquipmentName(pointName: "提升泵10#运行", equipmentName: "10#提升泵"))
         XCTAssertTrue(EquipmentCardScreen.matchesEquipmentName(pointName: "B402_IN_1_鼓风机2（频率反馈）", equipmentName: "罗茨鼓风机2#"))
+
+        // 重点设备过滤与 S_/A_ 前缀合并：排除间歇参数/运行台数/轴流风机/行车限位/附属阀门等杂项，同类前缀加药泵合并为 1 台
+        let junkAndDupRaw: [[String: Any]] = [
+            ["id": "j1", "parmname": "2#设备间歇停止分", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "j2", "parmname": "2#设备间歇运行分", "parmvalue": "0", "signaltype": "DI"],
+            ["id": "j3", "parmname": "当前运行台数", "parmvalue": "2", "signaltype": "DI"],
+            ["id": "j4", "parmname": "运行台数", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "j5", "parmname": "配电房轴流风机1#运行", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "j6", "parmname": "行车前进到位", "parmvalue": "0", "signaltype": "DI"],
+            ["id": "j7", "parmname": "1#反洗阀开到位", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "j8", "parmname": "转盘反洗电磁阀开", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "d1", "parmname": "加药泵1运行", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "d2", "parmname": "S_加药泵1停止", "parmvalue": "0", "signaltype": "DI"],
+            ["id": "d3", "parmname": "A_加药泵1自动", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "d4", "parmname": "混合液回流泵P1运行", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "d5", "parmname": "管道式紫外消毒1#运行", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "d6", "parmname": "生物滤池除臭装置1#运行", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "d7", "parmname": "纤维转盘1#运行", "parmvalue": "1", "signaltype": "DI"]
+        ]
+        let filteredPts = junkAndDupRaw.compactMap {
+            PlantEquipmentAggregator.parseRawSectionPoint($0, sectionCode: "sec-2", sectionName: "工艺主机")
+        }
+        XCTAssertFalse(filteredPts.contains(where: { ["j1", "j2", "j3", "j4", "j5", "j6", "j7", "j8"].contains($0.id) }),
+                       "间歇停止/运行分、运行台数、房间轴流风机、行车限位、反洗阀/电磁阀等非重点设备应被过滤")
+        let dosingGroups = PlantEquipmentAggregator.aggregate(sectionPoints: [
+            (sectionCode: "sec-2", sectionName: "工艺主机", points: filteredPts)
+        ])
+        XCTAssertEqual(dosingGroups.count, 1)
+        XCTAssertEqual(dosingGroups[0].devices.count, 5, "加药泵1(含S_/A_合并)、混合液回流泵P1、紫外消毒1#、除臭装置1# 与纤维转盘1#等重点主机应精准保留")
+        XCTAssertTrue(dosingGroups[0].devices.contains(where: { $0.name.contains("加药泵1") }))
+        XCTAssertTrue(dosingGroups[0].devices.contains(where: { $0.name.contains("混合液回流泵P1") }))
+        XCTAssertTrue(dosingGroups[0].devices.contains(where: { $0.name.contains("纤维转盘1#") }))
     }
 }

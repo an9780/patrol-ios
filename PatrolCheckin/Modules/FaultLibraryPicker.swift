@@ -93,7 +93,6 @@ struct FaultLibraryPicker: View {
     @Environment(\.dismiss) private var dismiss
     @State private var categories: [FormOption] = []
     @State private var categoryID = ""
-    @State private var showCategorySheet = false
     @State private var entries: [FaultLibraryEntry] = []
     @State private var keyword = ""
     @State private var searchedKeyword = ""
@@ -161,34 +160,11 @@ struct FaultLibraryPicker: View {
                 List {
                     if !categories.isEmpty {
                         Section("设备分类") {
-                            if categories.count > 6 {
-                                let selectedName = categories.first(where: { $0.id == categoryID })?.name ?? "请选择分类"
-                                Button {
-                                    UIApplication.shared.endEditing()
-                                    Haptics.selection()
-                                    showCategorySheet = true
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Text("设备分类").foregroundStyle(C.text)
-                                        Spacer(minLength: 8)
-                                        Text(selectedName)
-                                            .foregroundStyle(C.barAccent)
-                                            .lineLimit(1)
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            } else {
-                                Picker("设备分类", selection: $categoryID) {
-                                    ForEach(categories) { Text($0.name).tag($0.id) }
-                                }
-                                .pickerStyle(.menu)
-                                .onChange(of: categoryID) { _ in Haptics.selection() }
+                            Picker("设备分类", selection: $categoryID) {
+                                ForEach(categories) { Text($0.name).tag($0.id) }
                             }
+                            .pickerStyle(.menu)
+                            .onChange(of: categoryID) { _ in Haptics.selection() }
                         }
                         .listRowBackground(C.surface)
                     }
@@ -308,18 +284,6 @@ struct FaultLibraryPicker: View {
             }
             .background(C.bg)
             .navigationTitle("故障库")
-            .sheet(isPresented: $showCategorySheet) {
-                CompactOptionPickerSheet(
-                    title: "选择设备分类",
-                    searchPlaceholder: "搜索设备分类",
-                    options: categories.map { CompactOptionPickerSheet.Option(id: $0.id, title: $0.name) },
-                    selectedID: categoryID
-                ) { nextID in
-                    if categoryID != nextID {
-                        categoryID = nextID
-                    }
-                }
-            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
