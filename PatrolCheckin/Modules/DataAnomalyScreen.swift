@@ -759,7 +759,15 @@ enum DataAnomalyDetector {
         return deduped
     }
 
-    /// 检测历史序列中连续 N 小时以上数值不变（同值卡死）的异常区间，并识别何时恢复变化
+    /// 计算工业仪表同值容差：允许 4–20mA/PLC 采样极微小漂移（相对 0.5% 或绝对 0.003），
+    /// 既能捕获如 10.5768 ↔ 10.5758 ↔ 10.5903 这类超细微抖动的卡死同值，
+    /// 又不误把正常工艺波动误判为同值。
+    nonisolated static func flatlineTolerance(for anchor: Double, baseEpsilon: Double = 1e-4) -> Double {
+        let rel = abs(anchor) * 0.005
+        return max(baseEpsilon, max(0.003, rel))
+    }
+
+    /// 检测历史序列中连续 N 小时以上数值不变（或仅存在极细微 4–20mA 噪声漂移）的同值卡死异常区间，并识别何时恢复变化
     nonisolated static func detectFlatlineEpisodes(
         samples: [HistorySample],
         minDurationHours: Double = 6.0,
@@ -777,20 +785,29 @@ enum DataAnomalyDetector {
         var runStart = 0
         while runStart < sorted.count {
             let anchorVal = sorted[runStart].value
+            let tol = flatlineTolerance(for: anchorVal, baseEpsilon: epsilon)
+            var runMin = anchorVal
+            var runMax = anchorVal
             var runEnd = runStart
             while runEnd + 1 < sorted.count
-                && abs(sorted[runEnd + 1].value - anchorVal) <= epsilon
                 && sorted[runEnd + 1].time.timeIntervalSince(sorted[runEnd].time) <= maxSampleGapSeconds {
+                let nextVal = sorted[runEnd + 1].value
+                let candMin = min(runMin, nextVal)
+                let candMax = max(runMax, nextVal)
+                // 同时要求相对起点与整个区间极差都在极细微容差内，防止缓慢单调爬坡被误判为同值
+                guard abs(nextVal - anchorVal) <= tol && (candMax - candMin) <= tol * 1.5 else { break }
+                runMin = candMin
+                runMax = candMax
                 runEnd += 1
             }
             let count = runEnd - runStart + 1
             let span = sorted[runEnd].time.timeIntervalSince(sorted[runStart].time)
-            if count >= 2 && span >= minSeconds && !(ignoreZeroValues && abs(anchorVal) <= epsilon) {
+            if count >= 2 && span >= minSeconds && !(ignoreZeroValues && abs(anchorVal) <= tol) {
                 let candidateNext = (runEnd + 1 < sorted.count) ? sorted[runEnd + 1] : nil
                 // 仅当下一变化点与同值末端间隔未超断档上限时，才确认为精确恢复点（避免断网膨胀持续时长）
                 let recoveredSample: HistorySample? = {
                     guard let next = candidateNext else { return nil }
-                    guard abs(next.value - anchorVal) > epsilon else { return nil }
+                    guard abs(next.value - anchorVal) > tol else { return nil }
                     guard next.time.timeIntervalSince(sorted[runEnd].time) <= maxSampleGapSeconds else { return nil }
                     return next
                 }()
@@ -3595,7 +3612,8 @@ final class DataAnomalyStore: ObservableObject {
                     urgentPersist = true
                 }
                 if let stuckVal = r.peakNumeric {
-                    if abs(numeric - stuckVal) > 1e-4 {
+                    let liveTol = DataAnomalyDetector.flatlineTolerance(for: stuckVal)
+                    if abs(numeric - stuckVal) > liveTol {
                         let recAt = max(r.endedAt, now)
                         records[idx].recoveredAt = recAt
                         records[idx].endedAt = recAt
@@ -3630,7 +3648,7 @@ final class DataAnomalyStore: ObservableObject {
                 } else if var anchor = liveFlatlineAnchors[anchorKey],
                           anchor.lastSeenAt.timeIntervalSince(now) <= 60,
                           now.timeIntervalSince(anchor.lastSeenAt) <= 35 * 60,
-                          abs(numeric - anchor.value) <= 1e-4 {
+                          abs(numeric - anchor.value) <= DataAnomalyDetector.flatlineTolerance(for: anchor.value) {
                     anchor.lastSeenAt = max(anchor.lastSeenAt, now)
                     anchor.sampleCount += 1
                     liveFlatlineAnchors[anchorKey] = anchor

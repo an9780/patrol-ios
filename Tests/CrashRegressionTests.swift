@@ -855,5 +855,20 @@ final class CrashRegressionTests: XCTestCase {
         XCTAssertTrue(dosingGroups[0].devices.contains(where: { $0.name.contains("加药泵1") }))
         XCTAssertTrue(dosingGroups[0].devices.contains(where: { $0.name.contains("混合液回流泵P1") }))
         XCTAssertTrue(dosingGroups[0].devices.contains(where: { $0.name.contains("纤维转盘1#") }))
+
+        // 同值检测超细微漂移容差回归（真实出水 TN 案例：10.5768 / 10.5758 / 10.5903 持续 11 小时后恢复至 2.474）
+        let t0 = Date(timeIntervalSince1970: 1_766_242_800)
+        let microJitterSamples: [HistorySample] = [
+            HistorySample(time: t0, value: 10.5768),
+            HistorySample(time: t0.addingTimeInterval(20 * 60), value: 10.5758),
+            HistorySample(time: t0.addingTimeInterval(100 * 60), value: 10.5903),
+            HistorySample(time: t0.addingTimeInterval(252 * 60), value: 10.5768),
+            HistorySample(time: t0.addingTimeInterval(456 * 60), value: 10.5768),
+            HistorySample(time: t0.addingTimeInterval(617 * 60), value: 10.5768),
+            HistorySample(time: t0.addingTimeInterval(682 * 60), value: 2.474)
+        ]
+        let flatEpisodes = DataAnomalyDetector.detectFlatlineEpisodes(samples: microJitterSamples, minDurationHours: 6.0)
+        XCTAssertEqual(flatEpisodes.count, 1, "带 0.14% 极细微噪声的 10+ 小时卡死同值应完整检出为 1 段")
+        XCTAssertEqual(flatEpisodes.first?.recoveredValue ?? 0, 2.474, accuracy: 0.001)
     }
 }
