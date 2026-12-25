@@ -870,5 +870,44 @@ final class CrashRegressionTests: XCTestCase {
         let flatEpisodes = DataAnomalyDetector.detectFlatlineEpisodes(samples: microJitterSamples, minDurationHours: 6.0)
         XCTAssertEqual(flatEpisodes.count, 1, "带 0.14% 极细微噪声的 10+ 小时卡死同值应完整检出为 1 段")
         XCTAssertEqual(flatEpisodes.first?.recoveredValue ?? 0, 2.474, accuracy: 0.001)
+
+        // 同日同测点多次超标合为一份报告（如 TP 一天超标两次）
+        let mergeDir = FileManager.default.temporaryDirectory.appendingPathComponent("test.anomaly.merge.\(UUID().uuidString)", isDirectory: true)
+        let mergeDefaults = UserDefaults(suiteName: "test.anomaly.merge.\(UUID().uuidString)")!
+        let mergeStore = DataAnomalyStore(directory: mergeDir, limitStore: SCADALimitStore(defaults: mergeDefaults, storageKey: "merge.lim", namespaceProvider: { "https://merge.test" }))
+        let dayStart = Date(timeIntervalSince1970: 1_766_628_000) // 2026-12-25 10:00 +0800
+        let tp1 = DataAnomalyRecord(
+            id: "tp-1", dedupKey: "ex|p1|tp|1", kind: .exceedance, source: .curveImport,
+            plantID: "p1", plantName: "那霍镇", pointID: "pt-tp", pointName: "出水总磷",
+            startedAt: dayStart, endedAt: dayStart.addingTimeInterval(3600),
+            recoveredAt: dayStart.addingTimeInterval(3600), durationMinutes: 60,
+            observedValue: "0.62 mg/L", recoveredValue: "0.35 mg/L", thresholdText: "≤0.5 mg/L",
+            peakNumeric: 0.62, reason: "", status: .pending, operatorName: ""
+        )
+        let tp2 = DataAnomalyRecord(
+            id: "tp-2", dedupKey: "ex|p1|tp|2", kind: .exceedance, source: .curveImport,
+            plantID: "p1", plantName: "那霍镇", pointID: "pt-tp", pointName: "出水总磷",
+            startedAt: dayStart.addingTimeInterval(5 * 3600), endedAt: dayStart.addingTimeInterval(7 * 3600),
+            recoveredAt: dayStart.addingTimeInterval(7 * 3600), durationMinutes: 120,
+            observedValue: "0.78 mg/L", recoveredValue: "0.30 mg/L", thresholdText: "≤0.5 mg/L",
+            peakNumeric: 0.78, reason: "", status: .pending, operatorName: ""
+        )
+        _ = mergeStore.upsert(tp1)
+        _ = mergeStore.upsert(tp2)
+        XCTAssertEqual(mergeStore.sameDaySiblings(for: tp1).count, 2)
+        let mergedTP = mergeStore.mergeSameDayRecords(for: tp1)
+        XCTAssertNotNil(mergedTP)
+        XCTAssertEqual(mergeStore.records.count, 1, "同日 2 次总磷超标合并后应只计 1 份报告")
+        XCTAssertEqual(mergedTP?.peakNumeric ?? 0, 0.78, accuracy: 0.001)
+        XCTAssertTrue(mergedTP?.reason.contains("同日合并（共 2 次）") == true)
+
+        // 删除后的异常报告再次扫描不得复活
+        if let idToDelete = mergedTP?.id {
+            mergeStore.deleteRecord(id: idToDelete)
+            XCTAssertEqual(mergeStore.records.count, 0)
+            let rescanOutcome = mergeStore.upsert(tp1)
+            XCTAssertEqual(rescanOutcome, .unchanged, "已手动删除的异常报告重新扫描时不得再次入库")
+            XCTAssertEqual(mergeStore.records.count, 0)
+        }
     }
 }

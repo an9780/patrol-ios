@@ -135,7 +135,7 @@ final class SCADALimitStore: ObservableObject {
         self.defaults = defaults
         self.storageKey = storageKey
         self.namesStorageKey = storageKey + ".names"
-        self.namespaceProvider = namespaceProvider ?? { "\(Net.server)|\(Net.shared.userid)" }
+        self.namespaceProvider = namespaceProvider ?? { Net.server }
         self.cooldownInterval = cooldownInterval
         self.nowProvider = nowProvider
         loadFromDisk()
@@ -334,6 +334,32 @@ final class SCADALimitStore: ObservableObject {
             pointNames = decodedNames.filter { limits[$0.key] != nil }
         } else {
             pointNames = [:]
+        }
+        // 自动迁移旧版按账号隔离的键（server|userid|id:xxx -> server|id:xxx），切换账号后无需重新设置警戒线
+        var migrated = false
+        for (key, range) in Array(limits) {
+            for marker in ["|id:", "|name:"] {
+                guard let markerRange = key.range(of: marker) else { continue }
+                let head = String(key[..<markerRange.lowerBound])
+                if let sepIdx = head.lastIndex(of: "|") {
+                    let serverOnly = String(head[..<sepIdx])
+                    let suffix = String(key[markerRange.lowerBound...])
+                    let canonicalKey = serverOnly + suffix
+                    if limits[canonicalKey] == nil {
+                        limits[canonicalKey] = range
+                        if let nm = pointNames[key] {
+                            pointNames[canonicalKey] = nm
+                        }
+                    }
+                    limits.removeValue(forKey: key)
+                    pointNames.removeValue(forKey: key)
+                    migrated = true
+                }
+                break
+            }
+        }
+        if migrated {
+            saveToDisk()
         }
     }
 
