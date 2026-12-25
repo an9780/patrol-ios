@@ -857,40 +857,46 @@ final class CrashRegressionTests: XCTestCase {
         XCTAssertTrue(dosingGroups[0].devices.contains(where: { $0.name.contains("纤维转盘1#") }))
 
         // 同值检测超细微漂移容差回归（真实出水 TN 案例：10.5768 / 10.5758 / 10.5903 持续 11 小时后恢复至 2.474）
-        let t0 = Date(timeIntervalSince1970: 1_766_242_800)
+        let flatT0 = Date(timeIntervalSince1970: 1_766_242_800)
         let microJitterSamples: [HistorySample] = [
-            HistorySample(time: t0, value: 10.5768),
-            HistorySample(time: t0.addingTimeInterval(20 * 60), value: 10.5758),
-            HistorySample(time: t0.addingTimeInterval(100 * 60), value: 10.5903),
-            HistorySample(time: t0.addingTimeInterval(252 * 60), value: 10.5768),
-            HistorySample(time: t0.addingTimeInterval(456 * 60), value: 10.5768),
-            HistorySample(time: t0.addingTimeInterval(617 * 60), value: 10.5768),
-            HistorySample(time: t0.addingTimeInterval(682 * 60), value: 2.474)
+            HistorySample(time: flatT0, value: 10.5768),
+            HistorySample(time: flatT0.addingTimeInterval(20 * 60), value: 10.5758),
+            HistorySample(time: flatT0.addingTimeInterval(100 * 60), value: 10.5903),
+            HistorySample(time: flatT0.addingTimeInterval(252 * 60), value: 10.5768),
+            HistorySample(time: flatT0.addingTimeInterval(456 * 60), value: 10.5768),
+            HistorySample(time: flatT0.addingTimeInterval(617 * 60), value: 10.5768),
+            HistorySample(time: flatT0.addingTimeInterval(682 * 60), value: 2.474)
         ]
         let flatEpisodes = DataAnomalyDetector.detectFlatlineEpisodes(samples: microJitterSamples, minDurationHours: 6.0)
         XCTAssertEqual(flatEpisodes.count, 1, "带 0.14% 极细微噪声的 10+ 小时卡死同值应完整检出为 1 段")
         XCTAssertEqual(flatEpisodes.first?.recoveredValue ?? 0, 2.474, accuracy: 0.001)
+    }
 
+    @MainActor
+    func testSameDayAnomalyMergeAndDeletedTombstone() {
         // 同日同测点多次超标合为一份报告（如 TP 一天超标两次）
         let mergeDir = FileManager.default.temporaryDirectory.appendingPathComponent("test.anomaly.merge.\(UUID().uuidString)", isDirectory: true)
         let mergeDefaults = UserDefaults(suiteName: "test.anomaly.merge.\(UUID().uuidString)")!
-        let mergeStore = DataAnomalyStore(directory: mergeDir, limitStore: SCADALimitStore(defaults: mergeDefaults, storageKey: "merge.lim", namespaceProvider: { "https://merge.test" }))
+        let mergeStore = DataAnomalyStore(
+            directory: mergeDir,
+            limitStore: SCADALimitStore(defaults: mergeDefaults, storageKey: "merge.lim", namespaceProvider: { "https://merge.test" })
+        )
         let dayStart = Date(timeIntervalSince1970: 1_766_628_000) // 2026-12-25 10:00 +0800
         let tp1 = DataAnomalyRecord(
-            id: "tp-1", dedupKey: "ex|p1|tp|1", kind: .exceedance, source: .curveImport,
-            plantID: "p1", plantName: "那霍镇", pointID: "pt-tp", pointName: "出水总磷",
+            id: "tp-1", dedupKey: "ex|p1|tp|1", kind: .exceedance, source: .curveImport, status: .pending,
+            plantID: "p1", plantName: "那霍镇", pointID: "pt-tp", pointName: "出水总磷", unitText: "mg/L",
             startedAt: dayStart, endedAt: dayStart.addingTimeInterval(3600),
-            recoveredAt: dayStart.addingTimeInterval(3600), durationMinutes: 60,
-            observedValue: "0.62 mg/L", recoveredValue: "0.35 mg/L", thresholdText: "≤0.5 mg/L",
-            peakNumeric: 0.62, reason: "", status: .pending, operatorName: ""
+            recoveredAt: dayStart.addingTimeInterval(3600), recoveredValue: "0.35 mg/L",
+            peakNumeric: 0.62, detectedAt: dayStart, durationMinutes: 60, sampleCount: 4,
+            observedValue: "0.62 mg/L", thresholdText: "≤0.5 mg/L", reason: "", operatorName: ""
         )
         let tp2 = DataAnomalyRecord(
-            id: "tp-2", dedupKey: "ex|p1|tp|2", kind: .exceedance, source: .curveImport,
-            plantID: "p1", plantName: "那霍镇", pointID: "pt-tp", pointName: "出水总磷",
+            id: "tp-2", dedupKey: "ex|p1|tp|2", kind: .exceedance, source: .curveImport, status: .pending,
+            plantID: "p1", plantName: "那霍镇", pointID: "pt-tp", pointName: "出水总磷", unitText: "mg/L",
             startedAt: dayStart.addingTimeInterval(5 * 3600), endedAt: dayStart.addingTimeInterval(7 * 3600),
-            recoveredAt: dayStart.addingTimeInterval(7 * 3600), durationMinutes: 120,
-            observedValue: "0.78 mg/L", recoveredValue: "0.30 mg/L", thresholdText: "≤0.5 mg/L",
-            peakNumeric: 0.78, reason: "", status: .pending, operatorName: ""
+            recoveredAt: dayStart.addingTimeInterval(7 * 3600), recoveredValue: "0.30 mg/L",
+            peakNumeric: 0.78, detectedAt: dayStart.addingTimeInterval(5 * 3600), durationMinutes: 120, sampleCount: 6,
+            observedValue: "0.78 mg/L", thresholdText: "≤0.5 mg/L", reason: "", operatorName: ""
         )
         _ = mergeStore.upsert(tp1)
         _ = mergeStore.upsert(tp2)
@@ -906,7 +912,11 @@ final class CrashRegressionTests: XCTestCase {
             mergeStore.deleteRecord(id: idToDelete)
             XCTAssertEqual(mergeStore.records.count, 0)
             let rescanOutcome = mergeStore.upsert(tp1)
-            XCTAssertEqual(rescanOutcome, .unchanged, "已手动删除的异常报告重新扫描时不得再次入库")
+            if case .unchanged = rescanOutcome {
+                // expected
+            } else {
+                XCTFail("已手动删除的异常报告重新扫描时不得再次入库")
+            }
             XCTAssertEqual(mergeStore.records.count, 0)
         }
     }
