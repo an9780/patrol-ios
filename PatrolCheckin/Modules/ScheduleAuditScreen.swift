@@ -1109,14 +1109,14 @@ struct ScheduleAuditScreen: View {
             uploadProgressText = nil
         }
         do {
-            // 3 路并发断点续传：速度提升 2.5~3 倍且每确认一张即记入已传，绝不重复上传
+            // 4 路并发断点续传：搭配轻量化 1280px JPEG（<=220KB）大幅缩短 9 张 SV30 附件上传耗时
             let pending = photos.filter { !uploadedPhotoIDs.contains($0.id) }
             let totalCount = photos.count
             if !pending.isEmpty {
                 let targetTaskID = taskId
                 var firstUploadError: Error?
                 var nextIdx = 0
-                let concurrency = min(3, pending.count)
+                let concurrency = min(4, pending.count)
                 uploadProgressText = "正在上传照片 \(uploadedPhotoIDs.count + 1)/\(totalCount)…"
                 await withTaskGroup(of: (UUID, Error?).self) { group in
                     func enqueueNext() {

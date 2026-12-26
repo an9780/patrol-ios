@@ -959,15 +959,11 @@ struct HomePlantEquipmentSection: View {
 
     @State private var sections: [PlantEquipmentSectionGroup] = []
     @State private var loading = false
-    private enum ExpandedFilterPanel: Equatable {
-        case section
-        case status
-    }
-
     @State private var error: String?
     @State private var selectedSectionID: String = "__all__"
     @State private var statusFilter: StatusFilter = .all
-    @State private var expandedFilterPanel: ExpandedFilterPanel? = nil
+    @State private var showSectionPopover = false
+    @State private var showStatusPopover = false
     @State private var searchText = ""
     @State private var loadedUnit = ""
     @State private var lastLoadedKey = ""
@@ -1188,7 +1184,8 @@ struct HomePlantEquipmentSection: View {
                 partialSyncWarning = nil
                 selectedSectionID = "__all__"
                 statusFilter = .all
-                expandedFilterPanel = nil
+                showSectionPopover = false
+                showStatusPopover = false
                 searchText = ""
                 hydrateFromCacheIfNeeded()
             }
@@ -1226,187 +1223,295 @@ struct HomePlantEquipmentSection: View {
         }
     }
 
+    private var sectionChipLabel: some View {
+        let isActive = selectedSectionID != "__all__"
+        return HStack(spacing: 5) {
+            Text(selectedSectionTitle)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 9.5, weight: .semibold))
+                .opacity(0.75)
+        }
+        .foregroundStyle(isActive ? .white : C.bodyText)
+        .padding(.horizontal, 11)
+        .frame(minHeight: 32)
+        .liquidGlassChip(selected: isActive, tint: C.bar, unselectedFill: C.cardBg)
+        .frame(minHeight: 40)
+        .contentShape(Rectangle())
+    }
+
+    private var statusChipLabel: some View {
+        let isFiltered = statusFilter != .all
+        let statusTint: Color = statusFilter == .fault ? C.dangerRedSolid : (statusFilter == .running ? C.okGreenSolid : C.bar)
+        return HStack(spacing: 5) {
+            Circle()
+                .fill(isFiltered ? Color.white : statusMenuDotColor)
+                .frame(width: 6.5, height: 6.5)
+            Text(statusMenuTitle)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 9.5, weight: .semibold))
+                .opacity(0.75)
+        }
+        .foregroundStyle(isFiltered ? .white : C.bodyText)
+        .padding(.horizontal, 11)
+        .frame(minHeight: 32)
+        .liquidGlassChip(selected: isFiltered, tint: statusTint, unselectedFill: C.cardBg)
+        .frame(minHeight: 40)
+        .contentShape(Rectangle())
+    }
+
     private var compactFilterBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                if sections.count > 1 {
-                    let isOpen = expandedFilterPanel == .section
-                    let isActive = selectedSectionID != "__all__"
+        HStack(spacing: 8) {
+            if sections.count > 1 {
+                if #available(iOS 26.0, *) {
                     Button {
                         Haptics.selection()
-                        expandedFilterPanel = isOpen ? nil : .section
+                        showStatusPopover = false
+                        showSectionPopover = true
                     } label: {
-                        HStack(spacing: 5) {
-                            Text(selectedSectionTitle)
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                            Image(systemName: isOpen ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .opacity(0.75)
-                        }
-                        .foregroundStyle(isActive ? .white : C.bodyText)
-                        .padding(.horizontal, 11)
-                        .frame(minHeight: 32)
-                        .liquidGlassChip(selected: isActive, tint: C.bar, unselectedFill: C.cardBg)
-                        .frame(minHeight: 40)
-                        .contentShape(Rectangle())
+                        sectionChipLabel
                     }
                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                    .popover(isPresented: $showSectionPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
+                        sectionPopoverMenu
+                            .presentationCompactAdaptation(.popover)
+                    }
+                    .accessibilityLabel("选择工艺段")
+                    .accessibilityValue(selectedSectionTitle)
+                } else {
+                    Menu {
+                        Button {
+                            Haptics.selection()
+                            selectedSectionID = "__all__"
+                        } label: {
+                            let label = "全部工艺段（\(totalCount) 台）"
+                            if selectedSectionID == "__all__" { Label(label, systemImage: "checkmark") }
+                            else { Text(label) }
+                        }
+                        Divider()
+                        ForEach(sections) { sec in
+                            Button {
+                                Haptics.selection()
+                                selectedSectionID = sec.id
+                            } label: {
+                                let label = "\(sec.name)（\(sec.devices.count) 台）"
+                                if selectedSectionID == sec.id { Label(label, systemImage: "checkmark") }
+                                else { Text(label) }
+                            }
+                        }
+                    } label: {
+                        sectionChipLabel
+                    }
                     .accessibilityLabel("选择工艺段")
                     .accessibilityValue(selectedSectionTitle)
                 }
+            }
 
-                let isStatusOpen = expandedFilterPanel == .status
-                let isFiltered = statusFilter != .all
-                let statusTint: Color = statusFilter == .fault ? C.dangerRedSolid : (statusFilter == .running ? C.okGreenSolid : C.bar)
+            if #available(iOS 26.0, *) {
                 Button {
                     Haptics.selection()
-                    expandedFilterPanel = isStatusOpen ? nil : .status
+                    showSectionPopover = false
+                    showStatusPopover = true
                 } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(isFiltered ? Color.white : statusMenuDotColor)
-                            .frame(width: 6.5, height: 6.5)
-                        Text(statusMenuTitle)
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .lineLimit(1)
-                        Image(systemName: isStatusOpen ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .opacity(0.75)
+                    statusChipLabel
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                .popover(isPresented: $showStatusPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
+                    statusPopoverMenu
+                        .presentationCompactAdaptation(.popover)
+                }
+                .accessibilityLabel("筛选设备状态")
+                .accessibilityValue(statusMenuTitle)
+            } else {
+                Menu {
+                    Button {
+                        Haptics.selection()
+                        statusFilter = .all
+                    } label: {
+                        let label = "全部设备（\(totalCount) 台）"
+                        if statusFilter == .all { Label(label, systemImage: "checkmark") }
+                        else { Text(label) }
                     }
-                    .foregroundStyle(isFiltered ? .white : C.bodyText)
-                    .padding(.horizontal, 11)
-                    .frame(minHeight: 32)
-                    .liquidGlassChip(selected: isFiltered, tint: statusTint, unselectedFill: C.cardBg)
+                    Button {
+                        Haptics.selection()
+                        statusFilter = .running
+                    } label: {
+                        let label = "运行中（\(runningCount) 台）"
+                        if statusFilter == .running { Label(label, systemImage: "checkmark") }
+                        else { Text(label) }
+                    }
+                    Button {
+                        Haptics.selection()
+                        statusFilter = .stopped
+                    } label: {
+                        let label = "已停止（\(stoppedCount) 台）"
+                        if statusFilter == .stopped { Label(label, systemImage: "checkmark") }
+                        else { Text(label) }
+                    }
+                    if faultCount > 0 || statusFilter == .fault {
+                        Button {
+                            Haptics.selection()
+                            statusFilter = .fault
+                        } label: {
+                            let label = "故障报警（\(faultCount) 台）"
+                            if statusFilter == .fault { Label(label, systemImage: "checkmark") }
+                            else { Text(label) }
+                        }
+                    }
+                } label: {
+                    statusChipLabel
+                }
+                .accessibilityLabel("筛选设备状态")
+                .accessibilityValue(statusMenuTitle)
+            }
+
+            Spacer(minLength: 0)
+
+            if faultCount > 0 && statusFilter != .fault {
+                Button {
+                    Haptics.selection()
+                    showSectionPopover = false
+                    showStatusPopover = false
+                    statusFilter = .fault
+                } label: {
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(C.dangerRed)
+                            .frame(width: 6, height: 6)
+                        Text("故障 \(faultCount)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(C.dangerRed)
+                    .padding(.horizontal, 9)
+                    .frame(minHeight: 28)
+                    .background(C.dangerRed.opacity(0.12), in: Capsule())
                     .frame(minHeight: 40)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
-                .accessibilityLabel("筛选设备状态")
-                .accessibilityValue(statusMenuTitle)
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 2)
+    }
 
-                Spacer(minLength: 0)
-
-                if faultCount > 0 && statusFilter != .fault {
-                    Button {
-                        Haptics.selection()
-                        expandedFilterPanel = nil
-                        statusFilter = .fault
-                    } label: {
-                        HStack(spacing: 3) {
-                            Circle()
-                                .fill(C.dangerRed)
-                                .frame(width: 6, height: 6)
-                            Text("故障 \(faultCount)")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(C.dangerRed)
-                        .padding(.horizontal, 9)
-                        .frame(minHeight: 28)
-                        .background(C.dangerRed.opacity(0.12), in: Capsule())
-                        .frame(minHeight: 40)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+    private var sectionPopoverMenu: some View {
+        let rowCount = sections.count + 1
+        let maxH: CGFloat = min(CGFloat(rowCount) * 44 + 8, 360)
+        return ScrollView(.vertical, showsIndicators: rowCount > 8) {
+            VStack(spacing: 0) {
+                popoverMenuRow(
+                    title: "全部工艺段",
+                    countText: "\(totalCount) 台",
+                    selected: selectedSectionID == "__all__",
+                    accent: C.barAccent
+                ) {
+                    selectedSectionID = "__all__"
+                    showSectionPopover = false
                 }
+                ForEach(sections) { sec in
+                    Divider().padding(.leading, 36)
+                    popoverMenuRow(
+                        title: sec.name,
+                        countText: "\(sec.devices.count) 台",
+                        selected: selectedSectionID == sec.id,
+                        accent: C.barAccent
+                    ) {
+                        selectedSectionID = sec.id
+                        showSectionPopover = false
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        .frame(width: 228, height: maxH)
+    }
+
+    private var statusPopoverMenu: some View {
+        VStack(spacing: 0) {
+            popoverMenuRow(
+                title: "全部设备",
+                countText: "\(totalCount) 台",
+                selected: statusFilter == .all,
+                accent: C.barAccent
+            ) {
+                statusFilter = .all
+                showStatusPopover = false
+            }
+            Divider().padding(.leading, 36)
+            popoverMenuRow(
+                title: "运行中",
+                countText: "\(runningCount) 台",
+                selected: statusFilter == .running,
+                accent: C.okGreen
+            ) {
+                statusFilter = .running
+                showStatusPopover = false
+            }
+            Divider().padding(.leading, 36)
+            popoverMenuRow(
+                title: "已停止",
+                countText: "\(stoppedCount) 台",
+                selected: statusFilter == .stopped,
+                accent: C.sub
+            ) {
+                statusFilter = .stopped
+                showStatusPopover = false
+            }
+            if faultCount > 0 || statusFilter == .fault {
+                Divider().padding(.leading, 36)
+                popoverMenuRow(
+                    title: "故障报警",
+                    countText: "\(faultCount) 台",
+                    selected: statusFilter == .fault,
+                    accent: C.dangerRed
+                ) {
+                    statusFilter = .fault
+                    showStatusPopover = false
+                }
+            }
+        }
+        .padding(.vertical, 4)
+        .frame(width: 204)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func popoverMenuRow(
+        title: String,
+        countText: String,
+        selected: Bool,
+        accent: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            Haptics.selection()
+            action()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(accent)
+                    .frame(width: 16, alignment: .center)
+                    .opacity(selected ? 1 : 0)
+                Text(title)
+                    .font(.subheadline.weight(selected ? .semibold : .regular))
+                    .foregroundStyle(C.text)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text(countText)
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(selected ? accent : C.sub)
+                    .lineLimit(1)
             }
             .padding(.horizontal, 12)
-            .padding(.top, 2)
-
-            if expandedFilterPanel == .section && sections.count > 1 {
-                let cols = [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)]
-                LazyVGrid(columns: cols, spacing: 6) {
-                    inlineSectionOption(id: "__all__", title: "全部工艺段", count: totalCount)
-                    ForEach(sections) { sec in
-                        inlineSectionOption(id: sec.id, title: sec.name, count: sec.devices.count)
-                    }
-                }
-                .padding(8)
-                .background(C.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(C.cardHairline, lineWidth: 0.6)
-                )
-                .padding(.horizontal, 12)
-                .padding(.bottom, 2)
-            } else if expandedFilterPanel == .status {
-                HStack(spacing: 6) {
-                    inlineStatusOption(.all, title: "全部", count: totalCount, dot: C.barAccent)
-                    inlineStatusOption(.running, title: "运行", count: runningCount, dot: C.okGreen)
-                    inlineStatusOption(.stopped, title: "停止", count: stoppedCount, dot: C.sub)
-                    if faultCount > 0 || statusFilter == .fault {
-                        inlineStatusOption(.fault, title: "故障", count: faultCount, dot: C.dangerRed)
-                    }
-                }
-                .padding(6)
-                .background(C.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(C.cardHairline, lineWidth: 0.6)
-                )
-                .padding(.horizontal, 12)
-                .padding(.bottom, 2)
-            }
-        }
-    }
-
-    private func inlineSectionOption(id: String, title: String, count: Int) -> some View {
-        let selected = selectedSectionID == id
-        return Button {
-            Haptics.selection()
-            selectedSectionID = id
-            expandedFilterPanel = nil
-        } label: {
-            HStack(spacing: 4) {
-                Text(title)
-                    .font(.caption.weight(selected ? .semibold : .medium))
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                Text("\(count)")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .opacity(selected ? 0.92 : 0.68)
-            }
-            .foregroundStyle(selected ? .white : C.text)
-            .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: 34)
-            .background(selected ? C.bar : C.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(selected ? Color.clear : C.cardHairline, lineWidth: 0.6)
-            )
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
-        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
-    }
-
-    private func inlineStatusOption(_ filter: StatusFilter, title: String, count: Int, dot: Color) -> some View {
-        let selected = statusFilter == filter
-        let tint: Color = filter == .fault ? C.dangerRedSolid : (filter == .running ? C.okGreenSolid : C.bar)
-        return Button {
-            Haptics.selection()
-            statusFilter = filter
-            expandedFilterPanel = nil
-        } label: {
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(selected ? Color.white : dot)
-                    .frame(width: 6, height: 6)
-                Text("\(title) \(count)")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-            }
-            .foregroundStyle(selected ? .white : C.text)
-            .frame(maxWidth: .infinity, minHeight: 32)
-            .background(selected ? tint : C.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(selected ? Color.clear : C.cardHairline, lineWidth: 0.6)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+        .buttonStyle(.plain)
     }
 
     private func deviceRow(_ device: PlantEquipmentDevice) -> some View {

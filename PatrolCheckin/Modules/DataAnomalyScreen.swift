@@ -5693,6 +5693,7 @@ struct DataAnomalyScreen: View {
                     .padding(.horizontal, 12)
                     .padding(.top, 10)
                 }
+                .clipped()
                 .softScrollEdges(.bottom)
             }
         }
@@ -9810,22 +9811,14 @@ private struct AnomalyToolbarContainerModifier: ViewModifier {
     let isAccessibilityStack: Bool
 
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
-            if isAccessibilityStack {
-                content
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            } else {
-                content
-                    .glassEffect(.regular, in: Capsule())
-            }
-        } else {
-            let radius: CGFloat = isAccessibilityStack ? 14 : 13
-            let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-            content
-                .background(C.surface, in: shape)
-                .overlay(shape.strokeBorder(C.cardHairline, lineWidth: 0.75))
-                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.0 : 0.045), radius: 5, x: 0, y: 1.5)
-        }
+        // 含多个 Menu 的组合控制栏不直接对父容器套 `.glassEffect`，
+        // 彻底避免 iOS 26 点击年份/厂区 Menu 时液态玻璃 morph 动画劫持整条父栏导致右侧厂区被挤压出屏和背景重影。
+        let radius: CGFloat = isAccessibilityStack ? 14 : 22
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        content
+            .background(C.surface, in: shape)
+            .overlay(shape.strokeBorder(C.cardHairline, lineWidth: 0.75))
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.0 : 0.045), radius: 5, x: 0, y: 1.5)
     }
 }
 

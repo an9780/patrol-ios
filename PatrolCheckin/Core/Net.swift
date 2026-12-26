@@ -283,7 +283,7 @@ final class Net {
         let uploadCfg = URLSessionConfiguration.default
         uploadCfg.timeoutIntervalForRequest = 45
         uploadCfg.timeoutIntervalForResource = 180
-        uploadCfg.httpMaximumConnectionsPerHost = 4
+        uploadCfg.httpMaximumConnectionsPerHost = 6
         uploadCfg.urlCache = nil
         uploadCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.uploadSession = URLSession(configuration: uploadCfg, delegate: redirectDelegate, delegateQueue: nil)

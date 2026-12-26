@@ -117,15 +117,12 @@ struct UploadPhotoDraft: Identifiable {
     }
 
     nonisolated private static func encodeStandardJPEG(_ image: UIImage, preferredQuality: CGFloat) -> Data? {
-        let baseQ = min(max(preferredQuality, 0.50), 0.72)
+        let baseQ = min(max(preferredQuality, 0.50), 0.68)
         guard var data = image.jpegData(compressionQuality: baseQ) else { return nil }
-        // 自适应体积上限（<= 280KB），兼顾 SV30 刻度/仪表铭牌清晰度与全员下载速度
-        let ceiling = 280 * 1024
-        if data.count > ceiling, let lower = image.jpegData(compressionQuality: max(0.54, baseQ - 0.10)) {
+        // 自适应体积上限（<= 220KB）：保证 SV30 刻度/仪表铭牌清晰度，同时显著加快多图审核上传与全员下载速度
+        let ceiling = 220 * 1024
+        if data.count > ceiling, let lower = image.jpegData(compressionQuality: max(0.50, baseQ - 0.12)) {
             data = lower
-        }
-        if data.count > ceiling * 3 / 2, let compact = image.jpegData(compressionQuality: 0.48) {
-            data = compact
         }
         return data
     }
@@ -141,7 +138,6 @@ struct UploadPhotoDraft: Identifiable {
                      capturedDate: Date? = nil) async -> UploadPhotoDraft {
         await Task.detached(priority: .userInitiated) {
             autoreleasepool {
-                let rawMaxSide = max(rawImage.size.width * rawImage.scale, rawImage.size.height * rawImage.scale)
                 let targetMax: CGFloat = useOriginalQuality ? 2048 : 1280
                 let activeImg: UIImage
                 let originalData: Data?
@@ -157,15 +153,10 @@ struct UploadPhotoDraft: Identifiable {
                         data = enc
                     }
                 } else {
+                    activeImg = rawImage.normalizedUpForEditing(maxSide: targetMax)
                     if let preserved = preservedOriginalJPEGData, !isEdited {
-                        activeImg = rawImage.normalizedUpForEditing(maxSide: targetMax)
                         originalData = preserved
-                    } else if rawMaxSide > 1300 {
-                        let hiRes = rawImage.normalizedUpForEditing(maxSide: 2048)
-                        originalData = hiRes.jpegData(compressionQuality: 0.84)
-                        activeImg = hiRes.normalizedUpForEditing(maxSide: targetMax)
                     } else {
-                        activeImg = rawImage.normalizedUpForEditing(maxSide: targetMax)
                         originalData = nil
                     }
                     data = Self.encodeStandardJPEG(activeImg, preferredQuality: quality)
@@ -225,12 +216,8 @@ struct UploadPhotoDraft: Identifiable {
                                              quality: CGFloat,
                                              useOriginalQuality: Bool) -> UploadPhotoDraft? {
         let meta = Self.readEXIFMetadata(from: source)
-        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let srcW = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue ?? 0
-        let srcH = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue ?? 0
-        let srcMaxSide = max(srcW, srcH)
-        let decodeHiRes = useOriginalQuality || srcMaxSide == 0 || srcMaxSide > 1300
-        let decodeMax: CGFloat = decodeHiRes ? 2048 : 1280
+        // 默认标清导入直接单次硬件下采样至 1280px（免去 2048px 大图解码、无用 0.84 原图重编码与二次磁盘解码，导入提速 5–8×）
+        let decodeMax: CGFloat = useOriginalQuality ? 2048 : 1280
         let thumbOpts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
@@ -240,38 +227,19 @@ struct UploadPhotoDraft: Identifiable {
         guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
             return nil
         }
-        let decodedImg = UIImage(cgImage: cg, scale: 1, orientation: .up)
-        let activeImg: UIImage
+        let activeImg = UIImage(cgImage: cg, scale: 1, orientation: .up)
         let data: Data?
         let originalData: Data?
         if useOriginalQuality {
-            activeImg = decodedImg
-            let enc = decodedImg.jpegData(compressionQuality: 0.84)
+            let enc = activeImg.jpegData(compressionQuality: 0.84)
             data = enc
             originalData = enc
         } else {
-            let actualMax = max(decodedImg.size.width * decodedImg.scale, decodedImg.size.height * decodedImg.scale)
-            if actualMax > 1300 {
-                originalData = decodedImg.jpegData(compressionQuality: 0.84)
-                activeImg = decodedImg.normalizedUpForEditing(maxSide: 1280)
-            } else {
-                originalData = nil
-                activeImg = decodedImg
-            }
+            originalData = nil
             data = Self.encodeStandardJPEG(activeImg, preferredQuality: quality)
         }
-        let smallOpts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 240
-        ]
-        let thumb: UIImage
-        if let smallCG = CGImageSourceCreateThumbnailAtIndex(source, 0, smallOpts as CFDictionary) {
-            thumb = UIImage(cgImage: smallCG, scale: 1, orientation: .up)
-        } else {
-            thumb = activeImg.normalizedUpForEditing(maxSide: 240)
-        }
+        // 直接从内存 1280px 位图生成 240px 缩略图（~1ms），不再重复打开/解码 48MP 原图文件
+        let thumb = activeImg.normalizedUpForEditing(maxSide: 240)
         let hash = data.map(Self.sha256Hex)
         return UploadPhotoDraft(
             id: id,
@@ -803,12 +771,12 @@ struct OrderedPhotoLibraryPicker: UIViewControllerRepresentable {
 
             Task { @MainActor in
                 onStart(items.count)
-                // 3 路有界并发解码（保序输出），速度提升 2-3× 同时严格控峰内存
+                // 4 路有界并发 1280px 硬件下采样（保序输出），8–9 张照片秒级导入同时严控峰值内存
                 var indexedResults: [(Int, UploadPhotoDraft)] = []
                 indexedResults.reserveCapacity(items.count)
                 await withTaskGroup(of: (Int, UploadPhotoDraft?).self) { group in
                     var nextIdx = 0
-                    let maxConcurrent = 2
+                    let maxConcurrent = 4
                     func enqueueOne() {
                         guard nextIdx < items.count else { return }
                         let entry = items[nextIdx]

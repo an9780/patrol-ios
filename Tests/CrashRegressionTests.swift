@@ -971,4 +971,24 @@ final class CrashRegressionTests: XCTestCase {
             XCTAssertEqual(mergeStore.records.count, 0)
         }
     }
+
+    func testFlowReadingsPairedByPeriodInflowThenOutflow() {
+        let raw: [HomePlantReadings.Reading] = [
+            .init(pointId: "1", name: "出水瞬时流量", value: "41.56 m³/h", digital: false),
+            .init(pointId: "2", name: "出水昨日累计", value: "820 m³", digital: false),
+            .init(pointId: "3", name: "出水今日累计", value: "584 m³", digital: false),
+            .init(pointId: "4", name: "出水总累计", value: "1594944 m³", digital: false),
+            .init(pointId: "5", name: "进水瞬时流量", value: "39.7 m³/h", digital: false),
+            .init(pointId: "6", name: "进水昨日累计", value: "853 m³", digital: false),
+            .init(pointId: "7", name: "进水今日累计", value: "561 m³", digital: false),
+            .init(pointId: "8", name: "进水总累计", value: "1706976 m³", digital: false)
+        ]
+        let sorted = HomePlantReadings.sortFlowReadings(raw).map(\.name)
+        XCTAssertEqual(sorted, [
+            "进水瞬时流量", "出水瞬时流量",
+            "进水今日累计", "出水今日累计",
+            "进水昨日累计", "出水昨日累计",
+            "进水总累计", "出水总累计"
+        ])
+    }
 }

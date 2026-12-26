@@ -766,7 +766,9 @@ struct HomePlantReadings: View {
     nonisolated private static func decodeEnvelope(_ env: CachedEnvelope) -> [Category: [Reading]] {
         var mapped: [Category: [Reading]] = [:]
         for (k, v) in env.readings {
-            if let cat = Category(rawValue: k) { mapped[cat] = v }
+            if let cat = Category(rawValue: k) {
+                mapped[cat] = cat == .flow ? Self.sortFlowReadings(v) : v
+            }
         }
         return mapped
     }
@@ -965,7 +967,7 @@ struct HomePlantReadings: View {
                     if options.isEmpty { return reading(item).map { [$0] } ?? [] }
                     return options.compactMap { reading($0, group: Net.str(item, "name")) }
                 }
-            case .quality, .flow:
+            case .quality:
                 let readings = entries.flatMap { group in
                     let options = Net.array(group, key: "option")
                     if options.isEmpty {
@@ -978,6 +980,16 @@ struct HomePlantReadings: View {
                 let inflow = readings.filter { $0.name.hasPrefix("进水") }
                 let other = readings.filter { !$0.name.hasPrefix("出水") && !$0.name.hasPrefix("进水") }
                 rows = outflow + inflow + other
+            case .flow:
+                let readings = entries.flatMap { group in
+                    let options = Net.array(group, key: "option")
+                    if options.isEmpty {
+                        guard group["value"] != nil || group["mpointId"] != nil else { return [] as [Reading] }
+                        return reading(group).map { [$0] } ?? []
+                    }
+                    return options.compactMap { reading($0, group: Net.str(group, "name")) }
+                }
+                rows = Self.sortFlowReadings(readings)
             }
             var seen = Set<String>()
             let visible = rows.filter { FormOption.showsProcessItem($0.name) && seen.insert($0.id).inserted }
@@ -1005,6 +1017,34 @@ struct HomePlantReadings: View {
             .first(where: { !$0.isEmpty }) ?? ""
         let value = digital || raw.isEmpty ? raw : PlantReadingValue.withUnit(raw, unit: unitRaw)
         return Reading(pointId: Net.str(item, "mpointId"), name: title, value: value, digital: digital)
+    }
+
+    /// 水量页签按时间维度配对排序（同维度下进水与出水紧挨展示：瞬时→今日→昨日→本月→总累计→其他），便于一眼对比进出水差异
+    nonisolated static func sortFlowReadings(_ readings: [Reading]) -> [Reading] {
+        func periodRank(_ name: String) -> Int {
+            let n = name.replacingOccurrences(of: " ", with: "")
+            if n.contains("瞬时") || (n.contains("流量") && !n.contains("累计")) { return 0 }
+            if n.contains("今日") || n.contains("今天") || n.contains("当日")
+                || (n.contains("日累计") && !n.contains("昨") && !n.contains("前")) { return 1 }
+            if n.contains("昨日") || n.contains("昨天") { return 2 }
+            if n.contains("本月") || n.contains("当月") || (n.contains("月累计") && !n.contains("上月")) { return 3 }
+            if n.contains("总累计") || n.contains("累计总量") || n.contains("累计") { return 4 }
+            return 5
+        }
+        func directionRank(_ name: String) -> Int {
+            if name.contains("进水") || name.contains("入水") { return 0 }
+            if name.contains("出水") { return 1 }
+            return 2
+        }
+        return readings.enumerated().sorted { lhs, rhs in
+            let lp = periodRank(lhs.element.name)
+            let rp = periodRank(rhs.element.name)
+            if lp != rp { return lp < rp }
+            let ld = directionRank(lhs.element.name)
+            let rd = directionRank(rhs.element.name)
+            if ld != rd { return ld < rd }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
     }
 
 }
