@@ -7550,10 +7550,15 @@ struct DataAnomalyScreen: View {
                                     }
                                     Spacer(minLength: 2)
                                     if entry.totalDurationMinutes >= 60 {
-                                        Text("累计 \(DataAnomalyRecord.compactDurationCN(minutes: entry.totalDurationMinutes))")
+                                        let hrs = Double(entry.totalDurationMinutes) / 60.0
+                                        let hrsText = hrs >= 10
+                                            ? "\(Int(hrs.rounded()))h"
+                                            : String(format: "%.1fh", hrs)
+                                        Text("异常时长 \(hrsText)")
                                             .font(.caption2.monospacedDigit())
                                             .foregroundStyle(C.sub)
                                             .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
                                     }
                                 }
                                 .padding(.leading, 27)
