@@ -1006,8 +1006,10 @@ struct HomePlantReadings: View {
             switch category {
             case .flow:
                 next[category] = visible
-            case .quality, .instrument:
-                next[category] = Self.sortQualityOrInstrumentReadings(visible)
+            case .quality:
+                next[category] = Self.sortQualityOrInstrumentReadings(visible, keepOutflowZeroInPlace: true)
+            case .instrument:
+                next[category] = Self.sortQualityOrInstrumentReadings(visible, keepOutflowZeroInPlace: false)
             case .equipment:
                 next[category] = visible.filter { !$0.value.isEmpty } + visible.filter { $0.value.isEmpty }
             }
@@ -1073,12 +1075,25 @@ struct HomePlantReadings: View {
         return abs(num) > 1e-9
     }
 
-    /// 水质与仪表页签排序：有效非零读数按原序排在前面，0 值与空值（无数据）自动移至末尾
-    nonisolated static func sortQualityOrInstrumentReadings(_ readings: [Reading]) -> [Reading] {
-        let valid = readings.filter { hasEffectiveReading($0) }
-        let zeroOrEmpty = readings.filter { !hasEffectiveReading($0) }
-        let zeroOnly = zeroOrEmpty.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        let emptyOnly = zeroOrEmpty.filter { $0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    /// 水质与仪表页签排序：有效非零读数按原序排在前面，0 值与空值（无数据）自动移至末尾；
+    /// 当 `keepOutflowZeroInPlace` 为 true（首页「水质」页签）时，出水测点数值为 0 仍保持原位不后移。
+    nonisolated static func sortQualityOrInstrumentReadings(
+        _ readings: [Reading],
+        keepOutflowZeroInPlace: Bool = false
+    ) -> [Reading] {
+        func staysInPrimary(_ r: Reading) -> Bool {
+            if hasEffectiveReading(r) { return true }
+            guard keepOutflowZeroInPlace else { return false }
+            let normName = r.name.replacingOccurrences(of: " ", with: "")
+            guard normName.hasPrefix("出水") else { return false }
+            let trimmed = r.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != "—", trimmed != "-", trimmed != "--" else { return false }
+            return SCADALimitStore.parseNumericValue(trimmed)?.isFinite == true
+        }
+        let valid = readings.filter { staysInPrimary($0) }
+        let deferred = readings.filter { !staysInPrimary($0) }
+        let zeroOnly = deferred.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let emptyOnly = deferred.filter { $0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         return valid + zeroOnly + emptyOnly
     }
 

@@ -1020,13 +1020,19 @@ final class CrashRegressionTests: XCTestCase {
     func testQualityZeroValuesSinkToBottomAndMonitoringPartitionsActiveFirst() {
         let quality: [HomePlantReadings.Reading] = [
             .init(pointId: "1", name: "出水COD", value: "13.21 mg/L", digital: false),
+            .init(pointId: "1b", name: "出水氨氮", value: "0 mg/L", digital: false),
             .init(pointId: "2", name: "进水COD", value: "76.65 mg/L", digital: false),
             .init(pointId: "3", name: "进水PH", value: "0", digital: false),
             .init(pointId: "4", name: "进水氨氮", value: "16.84 mg/L", digital: false),
             .init(pointId: "5", name: "进水TN", value: "", digital: false)
         ]
-        let sortedQ = HomePlantReadings.sortQualityOrInstrumentReadings(quality).map(\.name)
-        XCTAssertEqual(sortedQ, ["出水COD", "进水COD", "进水氨氮", "进水PH", "进水TN"])
+        // 首页水质页签：出水为 0 保留在原位，仅进水/其他为 0 或空值移至末尾
+        let sortedQ = HomePlantReadings.sortQualityOrInstrumentReadings(quality, keepOutflowZeroInPlace: true).map(\.name)
+        XCTAssertEqual(sortedQ, ["出水COD", "出水氨氮", "进水COD", "进水氨氮", "进水PH", "进水TN"])
+
+        // 仪表页签：所有 0 值均移至末尾
+        let sortedInst = HomePlantReadings.sortQualityOrInstrumentReadings(quality, keepOutflowZeroInPlace: false).map(\.name)
+        XCTAssertEqual(sortedInst, ["出水COD", "进水COD", "进水氨氮", "出水氨氮", "进水PH", "进水TN"])
 
         let mon: [ProductionMonitoringScreen.Reading] = [
             .init(id: "m1", name: "好氧池MLSS", value: "0 mg/L", unit: "mg/L", digital: false),
