@@ -211,11 +211,11 @@ enum PlantEquipmentAggregator {
         "臭氧机", "臭氧发生", "浓缩机", "破碎机", "离心机"
     ]
 
-    /// 明确排除的 PLC 计数、间歇计时、手自动运行指令、单独停止线圈、PAC/PAM 加药辅助、阀门与非核心杂项
+    /// 明确排除的 PLC 计数、间歇计时、手自动运行指令、PAC/PAM 加药辅助、阀门与非核心杂项
     nonisolated private static let excludedNonDeviceTokens = [
         "台数", "数量", "个数", "次数", "间歇", "停止分", "运行分", "停止秒", "运行秒",
         "手动运行", "自动运行", "手动启动", "自动启动", "手动停止", "自动停止",
-        "远程启动", "远程停止", "就地启动", "就地停止", "停止", "停机",
+        "远程启动", "远程停止", "就地启动", "就地停止",
         "单动", "联动", "点动", "启动指令", "停止指令", "手动控制", "自动控制",
         "加药泵", "加药机", "加药装置", "溶药", "循环水泵", "除臭循环",
         "PAC", "PAM", "pac", "pam",
@@ -227,9 +227,11 @@ enum PlantEquipmentAggregator {
         "开关柜", "电容柜", "进线柜", "出线柜", "复位", "消音", "液位", "水位",
         "时间", "时长", "累计", "小时", "报警值", "上限", "下限",
         "阀", "闸门", "堰门",
-        "轴流风机", "排风机", "送风机", "通风机", "换气扇", "暖风机", "屋顶风机", "壁式风机",
+        "轴流风机", "换气扇", "暖风机", "屋顶风机", "壁式风机",
         "前进到位", "后退到位", "左到位", "右到位", "限位", "行程", "消防", "生活水"
     ]
+
+    nonisolated private static let roomExhaustFanTokens = ["排风机", "送风机", "通风机"]
 
     nonisolated private static let nonEquipmentCJKTokens = [
         "氨氮", "总氮", "总磷", "浊度", "溶解氧", "水温", "液位", "水位", "流量", "累计", "电导", "余氯", "温度"
@@ -246,9 +248,9 @@ enum PlantEquipmentAggregator {
         "台数", "间歇", "停止分", "运行分"
     ]
 
-    /// 兼容剥离 B402_IN_1_ / B402_R_ / S_ / A_ / R_ / F_ / M_ / DI_ / DO_ / AI_ / AO_ 等各类 PLC 点位前缀
+    /// 兼容剥离 B402_IN_1_ / B402_R_ / S_ / A_ / R_ / F_ / DI_ / DO_ 等 PLC 点位前缀，同时保留 P1_/P2-/M1_ 设备编号
     nonisolated private static let plcPrefixRegex = try? NSRegularExpression(
-        pattern: #"^(?:(?:[A-Za-z]{1,4}\d{1,4}[_\-])(?:(?:(?:IN|OUT|AI|AO|DI|DO|CH|DB)(?:[_\-]?\d+)?|(?:R|F|S|A|M|C|RM|AM|ST|RUN|FLT|HZ|Q|I)\d*)[_\-])*|(?:(?:IN|OUT|AI|AO|DI|DO|CH|DB|PLC|RUN|FLT|ERR|ALM|AUTO|REM|LOC|MAN|ST|SW|RM|AM|HZ)(?:[_\-]?\d+)?|[A-Za-z])[_\-])+"#,
+        pattern: #"^(?:(?:[A-Za-z]{1,4}\d{3,4}[_\-])(?:(?:(?:IN|OUT|AI|AO|DI|DO|CH|DB)(?:[_\-]?\d+)?|(?:R|F|S|A|M|C|RM|AM|ST|RUN|FLT|HZ|Q|I)\d*)[_\-])*|(?:[A-Za-z]{1,4}\d{1,2}[_\-])(?:(?:(?:IN|OUT|AI|AO|DI|DO|CH|DB)(?:[_\-]?\d+)?|(?:R|F|S|A|M|C|RM|AM|ST|RUN|FLT|HZ|Q|I)\d*)[_\-])+|(?:(?:IN|OUT|AI|AO|DI|DO|CH|DB|PLC|RUN|FLT|ERR|ALM|AUTO|REM|LOC|MAN|ST|SW|RM|AM|HZ)(?:[_\-]?\d+)?|[A-Za-z])[_\-])+"#,
         options: [.caseInsensitive]
     )
 
@@ -409,6 +411,16 @@ enum PlantEquipmentAggregator {
             || nonEquipmentASCIITokens.contains(where: { containsASCIIWord($0, in: lower) }) {
             return nil
         }
+        // 房间通风扇排除，但保留工艺「除臭排风机」
+        if !name.contains("除臭") && roomExhaustFanTokens.contains(where: { name.contains($0) }) {
+            return nil
+        }
+        // 排除单独的停止线圈点（如「鼓风机停止1」），但保留「运行/停止」合一点及显式「停止状态/停止反馈」
+        if (name.contains("停止") || name.contains("停机"))
+            && !name.contains("运行") && !name.contains("启停")
+            && !name.contains("状态") && !name.contains("反馈") && !name.contains("信号") {
+            return nil
+        }
 
         // 2. 必须命中水厂重点机电设备关键词（泵/风机/搅拌/格栅/刮吸泥/转盘/叠螺/消毒/除臭/重点电动阀等）
         let hasEqWord = equipmentKeywords.contains { name.contains($0) }
@@ -492,6 +504,7 @@ enum PlantEquipmentAggregator {
         let statusWords = [
             "累计运行时间", "运行时间", "运行时长", "工作时间", "运行频率",
             "运行状态", "运行信号", "运行反馈", "运行", "运转",
+            "运行/停止", "运行/停机", "运行停止",
             "故障报警", "故障信号", "故障", "报警",
             "远程控制", "远程就地", "远程/就地", "就地/远程", "本地/远程", "远程/本地", "远程", "就地", "本地",
             "手自动", "手动/自动", "自动/手动", "自动", "手动",
@@ -518,18 +531,35 @@ enum PlantEquipmentAggregator {
             }
         }
 
-        // 循环剥离尾部直连状态词（如 “远程启动” / “运行故障”）
+        // 循环剥离尾部直连状态词（如 “远程启动” / “运行故障” / “运行/停止”）以及尾部「状态词+编号」（如 “鼓风机运行1” -> “鼓风机1”）
+        let trimChars = CharacterSet(charactersIn: " _-·:：/／")
         var changed = true
         while changed {
             changed = false
-            let trimmed = s.trimmingCharacters(in: CharacterSet(charactersIn: " _-·:："))
+            let trimmed = s.trimmingCharacters(in: trimChars)
             for suffix in statusWords where trimmed.hasSuffix(suffix) && trimmed.count > suffix.count {
                 s = String(trimmed.dropLast(suffix.count))
                 changed = true
                 break
             }
+            if !changed,
+               let regex = trailingNumberRegex,
+               let m = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length)),
+               m.numberOfRanges == 3 {
+                let ns = trimmed as NSString
+                let head = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: trimChars)
+                let digits = ns.substring(with: m.range(at: 2))
+                for suffix in statusWords where head.hasSuffix(suffix) && head.count > suffix.count {
+                    let base = String(head.dropLast(suffix.count)).trimmingCharacters(in: trimChars)
+                    if !base.isEmpty {
+                        s = "\(base)\(digits)"
+                        changed = true
+                        break
+                    }
+                }
+            }
         }
-        let finalName = s.trimmingCharacters(in: CharacterSet(charactersIn: " _-·:："))
+        let finalName = s.trimmingCharacters(in: trimChars)
         return finalName.isEmpty ? rawName : finalName
     }
 
@@ -627,7 +657,7 @@ enum PlantEquipmentAggregator {
         var coveredPointIDs = Set<String>()
 
         func isCoreSignal(_ pt: PlantEquipmentPoint) -> Bool {
-            pt.role == .run || pt.role == .fault || pt.role == .valveState
+            pt.role == .run || pt.role == .fault || pt.role == .valveState || pt.role == .control
         }
 
         func buildDevices(from points: [PlantEquipmentPoint], sectionCode: String, sectionName: String) -> [PlantEquipmentDevice] {
@@ -793,8 +823,10 @@ enum PlantEquipmentAggregator {
             )
         }
 
+        let invertStop = (pointName.contains("停止") || pointName.contains("停机"))
+            && !pointName.contains("运行") && !pointName.contains("启停")
         var transitions: [(date: Date, isOn: Bool)] = []
-        var prevState = first.value > 0.5
+        var prevState = invertStop ? !(first.value > 0.5) : (first.value > 0.5)
         var lastStateChangeDate = first.date
         var totalOn: TimeInterval = 0
         var runSegmentStart: Date? = prevState ? first.date : nil
@@ -805,7 +837,7 @@ enum PlantEquipmentAggregator {
             let dt = sample.date.timeIntervalSince(prevDateForDelta)
             if dt > 0 { deltas.append(dt) }
             prevDateForDelta = sample.date
-            let state = sample.value > 0.5
+            let state = invertStop ? !(sample.value > 0.5) : (sample.value > 0.5)
             if state != prevState {
                 transitions.append((date: sample.date, isOn: state))
                 if state {
@@ -856,7 +888,7 @@ enum PlantEquipmentAggregator {
             startCount: transitions.filter(\.isOn).count,
             stopCount: transitions.filter { !$0.isOn }.count,
             totalOnSeconds: totalOn,
-            currentIsOn: last.value > 0.5,
+            currentIsOn: invertStop ? !(last.value > 0.5) : (last.value > 0.5),
             currentStateSince: lastStateChangeDate,
             events: events.reversed(),
             sampleCount: sorted.count
@@ -927,9 +959,15 @@ struct HomePlantEquipmentSection: View {
 
     @State private var sections: [PlantEquipmentSectionGroup] = []
     @State private var loading = false
+    private enum ExpandedFilterPanel: Equatable {
+        case section
+        case status
+    }
+
     @State private var error: String?
     @State private var selectedSectionID: String = "__all__"
     @State private var statusFilter: StatusFilter = .all
+    @State private var expandedFilterPanel: ExpandedFilterPanel? = nil
     @State private var searchText = ""
     @State private var loadedUnit = ""
     @State private var lastLoadedKey = ""
@@ -1150,6 +1188,7 @@ struct HomePlantEquipmentSection: View {
                 partialSyncWarning = nil
                 selectedSectionID = "__all__"
                 statusFilter = .all
+                expandedFilterPanel = nil
                 searchText = ""
                 hydrateFromCacheIfNeeded()
             }
@@ -1188,133 +1227,186 @@ struct HomePlantEquipmentSection: View {
     }
 
     private var compactFilterBar: some View {
-        HStack(spacing: 8) {
-            if sections.count > 1 {
-                Menu {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                if sections.count > 1 {
+                    let isOpen = expandedFilterPanel == .section
+                    let isActive = selectedSectionID != "__all__"
                     Button {
                         Haptics.selection()
-                        selectedSectionID = "__all__"
+                        expandedFilterPanel = isOpen ? nil : .section
                     } label: {
-                        let title = "全部工艺段（\(totalCount) 台）"
-                        if selectedSectionID == "__all__" { Label(title, systemImage: "checkmark") }
-                        else { Text(title) }
-                    }
-                    ForEach(sections) { sec in
-                        Button {
-                            Haptics.selection()
-                            selectedSectionID = sec.id
-                        } label: {
-                            let title = "\(sec.name)（\(sec.devices.count) 台）"
-                            if selectedSectionID == sec.id { Label(title, systemImage: "checkmark") }
-                            else { Text(title) }
+                        HStack(spacing: 5) {
+                            Text(selectedSectionTitle)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            Image(systemName: isOpen ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .opacity(0.75)
                         }
+                        .foregroundStyle(isActive ? .white : C.bodyText)
+                        .padding(.horizontal, 11)
+                        .frame(minHeight: 32)
+                        .liquidGlassChip(selected: isActive, tint: C.bar, unselectedFill: C.cardBg)
+                        .frame(minHeight: 40)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                    .accessibilityLabel("选择工艺段")
+                    .accessibilityValue(selectedSectionTitle)
+                }
+
+                let isStatusOpen = expandedFilterPanel == .status
+                let isFiltered = statusFilter != .all
+                let statusTint: Color = statusFilter == .fault ? C.dangerRedSolid : (statusFilter == .running ? C.okGreenSolid : C.bar)
+                Button {
+                    Haptics.selection()
+                    expandedFilterPanel = isStatusOpen ? nil : .status
                 } label: {
                     HStack(spacing: 5) {
-                        Text(selectedSectionTitle)
-                            .font(.caption.weight(.semibold))
+                        Circle()
+                            .fill(isFiltered ? Color.white : statusMenuDotColor)
+                            .frame(width: 6.5, height: 6.5)
+                        Text(statusMenuTitle)
+                            .font(.caption.weight(.semibold).monospacedDigit())
                             .lineLimit(1)
-                        Image(systemName: "chevron.down")
+                        Image(systemName: isStatusOpen ? "chevron.up" : "chevron.down")
                             .font(.system(size: 9.5, weight: .semibold))
                             .opacity(0.75)
                     }
-                    .foregroundStyle(selectedSectionID == "__all__" ? C.bodyText : .white)
+                    .foregroundStyle(isFiltered ? .white : C.bodyText)
                     .padding(.horizontal, 11)
                     .frame(minHeight: 32)
-                    .liquidGlassChip(selected: selectedSectionID != "__all__", tint: C.bar, unselectedFill: C.cardBg)
+                    .liquidGlassChip(selected: isFiltered, tint: statusTint, unselectedFill: C.cardBg)
                     .frame(minHeight: 40)
                     .contentShape(Rectangle())
                 }
-                .accessibilityLabel("选择工艺段")
-                .accessibilityValue(selectedSectionTitle)
-            }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                .accessibilityLabel("筛选设备状态")
+                .accessibilityValue(statusMenuTitle)
 
-            Menu {
-                Button {
-                    Haptics.selection()
-                    statusFilter = .all
-                } label: {
-                    let title = "全部设备（\(totalCount) 台）"
-                    if statusFilter == .all { Label(title, systemImage: "checkmark") }
-                    else { Text(title) }
-                }
-                Button {
-                    Haptics.selection()
-                    statusFilter = .running
-                } label: {
-                    let title = "运行中（\(runningCount) 台）"
-                    if statusFilter == .running { Label(title, systemImage: "checkmark") }
-                    else { Text(title) }
-                }
-                Button {
-                    Haptics.selection()
-                    statusFilter = .stopped
-                } label: {
-                    let title = "已停止（\(stoppedCount) 台）"
-                    if statusFilter == .stopped { Label(title, systemImage: "checkmark") }
-                    else { Text(title) }
-                }
-                if faultCount > 0 || statusFilter == .fault {
+                Spacer(minLength: 0)
+
+                if faultCount > 0 && statusFilter != .fault {
                     Button {
                         Haptics.selection()
+                        expandedFilterPanel = nil
                         statusFilter = .fault
                     } label: {
-                        let title = "故障报警（\(faultCount) 台）"
-                        if statusFilter == .fault { Label(title, systemImage: "checkmark") }
-                        else { Text(title) }
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(C.dangerRed)
+                                .frame(width: 6, height: 6)
+                            Text("故障 \(faultCount)")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(C.dangerRed)
+                        .padding(.horizontal, 9)
+                        .frame(minHeight: 28)
+                        .background(C.dangerRed.opacity(0.12), in: Capsule())
+                        .frame(minHeight: 40)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
                 }
-            } label: {
-                let isFiltered = statusFilter != .all
-                let tint: Color = statusFilter == .fault ? C.dangerRedSolid : (statusFilter == .running ? C.okGreenSolid : C.bar)
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(isFiltered ? Color.white : statusMenuDotColor)
-                        .frame(width: 6.5, height: 6.5)
-                    Text(statusMenuTitle)
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .opacity(0.75)
-                }
-                .foregroundStyle(isFiltered ? .white : C.bodyText)
-                .padding(.horizontal, 11)
-                .frame(minHeight: 32)
-                .liquidGlassChip(selected: isFiltered, tint: tint, unselectedFill: C.cardBg)
-                .frame(minHeight: 40)
-                .contentShape(Rectangle())
             }
-            .accessibilityLabel("筛选设备状态")
-            .accessibilityValue(statusMenuTitle)
+            .padding(.horizontal, 12)
+            .padding(.top, 2)
 
-            Spacer(minLength: 0)
-
-            if faultCount > 0 && statusFilter != .fault {
-                Button {
-                    Haptics.selection()
-                    statusFilter = .fault
-                } label: {
-                    HStack(spacing: 3) {
-                        Circle()
-                            .fill(C.dangerRed)
-                            .frame(width: 6, height: 6)
-                        Text("故障 \(faultCount)")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .lineLimit(1)
+            if expandedFilterPanel == .section && sections.count > 1 {
+                let cols = [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)]
+                LazyVGrid(columns: cols, spacing: 6) {
+                    inlineSectionOption(id: "__all__", title: "全部工艺段", count: totalCount)
+                    ForEach(sections) { sec in
+                        inlineSectionOption(id: sec.id, title: sec.name, count: sec.devices.count)
                     }
-                    .foregroundStyle(C.dangerRed)
-                    .padding(.horizontal, 9)
-                    .frame(minHeight: 28)
-                    .background(C.dangerRed.opacity(0.12), in: Capsule())
-                    .frame(minHeight: 40)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+                .padding(8)
+                .background(C.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(C.cardHairline, lineWidth: 0.6)
+                )
+                .padding(.horizontal, 12)
+                .padding(.bottom, 2)
+            } else if expandedFilterPanel == .status {
+                HStack(spacing: 6) {
+                    inlineStatusOption(.all, title: "全部", count: totalCount, dot: C.barAccent)
+                    inlineStatusOption(.running, title: "运行", count: runningCount, dot: C.okGreen)
+                    inlineStatusOption(.stopped, title: "停止", count: stoppedCount, dot: C.sub)
+                    if faultCount > 0 || statusFilter == .fault {
+                        inlineStatusOption(.fault, title: "故障", count: faultCount, dot: C.dangerRed)
+                    }
+                }
+                .padding(6)
+                .background(C.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(C.cardHairline, lineWidth: 0.6)
+                )
+                .padding(.horizontal, 12)
+                .padding(.bottom, 2)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 2)
+    }
+
+    private func inlineSectionOption(id: String, title: String, count: Int) -> some View {
+        let selected = selectedSectionID == id
+        return Button {
+            Haptics.selection()
+            selectedSectionID = id
+            expandedFilterPanel = nil
+        } label: {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.caption.weight(selected ? .semibold : .medium))
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Text("\(count)")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .opacity(selected ? 0.92 : 0.68)
+            }
+            .foregroundStyle(selected ? .white : C.text)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 34)
+            .background(selected ? C.bar : C.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(selected ? Color.clear : C.cardHairline, lineWidth: 0.6)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+    }
+
+    private func inlineStatusOption(_ filter: StatusFilter, title: String, count: Int, dot: Color) -> some View {
+        let selected = statusFilter == filter
+        let tint: Color = filter == .fault ? C.dangerRedSolid : (filter == .running ? C.okGreenSolid : C.bar)
+        return Button {
+            Haptics.selection()
+            statusFilter = filter
+            expandedFilterPanel = nil
+        } label: {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(selected ? Color.white : dot)
+                    .frame(width: 6, height: 6)
+                Text("\(title) \(count)")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .foregroundStyle(selected ? .white : C.text)
+            .frame(maxWidth: .infinity, minHeight: 32)
+            .background(selected ? tint : C.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(selected ? Color.clear : C.cardHairline, lineWidth: 0.6)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
     }
 
     private func deviceRow(_ device: PlantEquipmentDevice) -> some View {
@@ -1456,12 +1548,23 @@ struct HomePlantEquipmentSection: View {
         let ns = DiskSWRCache.currentNamespace()
         let key = cacheKey(for: targetUnit)
 
-        if !forceRefresh && sections.isEmpty {
-            if let disk = await DiskSWRCache.shared.load([PlantEquipmentSectionGroup].self, namespace: ns, key: key, freshTTL: 45, maxStaleTTL: 24 * 3600),
-               !disk.value.isEmpty {
+        if !forceRefresh {
+            if let mem = DiskSWRCache.shared.peekMemory([PlantEquipmentSectionGroup].self, namespace: ns, key: key, freshTTL: 45, maxStaleTTL: 24 * 3600),
+               !mem.value.isEmpty {
+                sections = mem.value
+                loadedUnit = targetUnit
+                updatedAt = mem.savedAt
+                if mem.isFresh {
+                    loading = false
+                    error = nil
+                    return
+                }
+            } else if let disk = await DiskSWRCache.shared.load([PlantEquipmentSectionGroup].self, namespace: ns, key: key, freshTTL: 45, maxStaleTTL: 24 * 3600),
+                      !disk.value.isEmpty {
                 guard loadID == reqID else { return }
                 sections = disk.value
                 loadedUnit = targetUnit
+                updatedAt = disk.savedAt
                 if disk.isFresh {
                     loading = false
                     error = nil
@@ -1476,11 +1579,11 @@ struct HomePlantEquipmentSection: View {
         defer { if loadID == reqID { loading = false } }
 
         do {
-            let rawSections = try await ProcessSectionStore.shared.fetch(unitId: targetUnit, forceRefresh: forceRefresh)
+            let rawSections = try await ProcessSectionStore.shared.fetch(unitId: targetUnit, forceRefresh: forceRefresh, background: true)
             try Task.checkCancellation()
             let visibleSections = rawSections.filter { !$0.code.isEmpty && FormOption.showsProcessItem($0.name) }
 
-            // 有界并发（最多 4 路并发）分页拉取本厂各工艺段全部测点，区分全部失败与部分失败
+            // 有界并发（最多 3 路走后台连接池）分页拉取本厂各工艺段全部测点，绝不挤占主交互通道
             enum SectionFetchOutcome: Sendable {
                 case success(order: Int, code: String, name: String, points: [PlantEquipmentPoint])
                 case failure(order: Int, error: Error)
@@ -1491,7 +1594,7 @@ struct HomePlantEquipmentSection: View {
             var firstError: Error?
 
             try await withThrowingTaskGroup(of: SectionFetchOutcome.self) { group in
-                let maxConcurrent = 4
+                let maxConcurrent = 3
                 var nextIdx = 0
                 func enqueueNext() {
                     guard nextIdx < visibleSections.count else { return }
@@ -1570,6 +1673,7 @@ struct HomePlantEquipmentSection: View {
         let pageSize = 100
         let maxPages = 8
         var seen = Set<String>()
+        var seenRawIDs = Set<String>()
         var allPoints: [PlantEquipmentPoint] = []
         var fetchedRawCount = 0
 
@@ -1583,7 +1687,8 @@ struct HomePlantEquipmentSection: View {
                     "rows": String(pageSize),
                     "sort": "ParmName",
                     "signaltype": ""
-                ]
+                ],
+                background: true
             )
             try Task.checkCancellation()
             let root = Net.dict(raw)
@@ -1598,17 +1703,22 @@ struct HomePlantEquipmentSection: View {
             if rows.isEmpty { break }
             fetchedRawCount += rows.count
 
-            var newUniqueInPage = 0
+            var newRawInPage = 0
             for row in rows {
+                let rawKey = Net.str(row, "mpointid").isEmpty
+                    ? (Net.str(row, "id").isEmpty ? Net.str(row, "parmname") : Net.str(row, "id"))
+                    : Net.str(row, "mpointid")
+                if rawKey.isEmpty || seenRawIDs.insert(rawKey).inserted {
+                    newRawInPage += 1
+                }
                 if let pt = PlantEquipmentAggregator.parseRawSectionPoint(row, sectionCode: section.code, sectionName: section.name),
                    seen.insert(pt.id).inserted {
                     allPoints.append(pt)
-                    newUniqueInPage += 1
                 }
             }
             if total > 0 && fetchedRawCount >= total { break }
             if rows.count < pageSize { break }
-            if page > 1 && newUniqueInPage == 0 { break }
+            if page > 1 && newRawInPage == 0 { break }
         }
         return allPoints
     }

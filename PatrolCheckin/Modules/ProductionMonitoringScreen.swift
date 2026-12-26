@@ -113,14 +113,14 @@ final class ProcessSectionStore {
         )
     }
 
-    func fetch(unitId: String, forceRefresh: Bool = false) async throws -> [ProcessSectionItem] {
+    func fetch(unitId: String, forceRefresh: Bool = false, background: Bool = false) async throws -> [ProcessSectionItem] {
         guard !unitId.isEmpty else { return [] }
         let ns = DiskSWRCache.currentNamespace()
         let key = Self.cacheKey(unitId: unitId)
         if !forceRefresh, let hit = await loadCached(unitId: unitId), hit.isFresh {
             return hit.value
         }
-        let flightKey = "\(ns)|\(unitId)"
+        let flightKey = "\(ns)|\(unitId)|\(background ? "bg" : "fg")"
         if forceRefresh, let stale = inFlight.removeValue(forKey: flightKey) {
             stale.task.cancel()
         } else if let existing = inFlight[flightKey] {
@@ -133,7 +133,8 @@ final class ProcessSectionStore {
             func fetchPage(_ page: Int) async throws -> (items: [ProcessSectionItem], rawCount: Int, total: Int) {
                 let raw = try await Net.shared.query(
                     "SIPAIIS_DataCenter/work/processSection/getlist.do",
-                    ["unitId": unitId, "page": String(page), "rows": String(pageSize)]
+                    ["unitId": unitId, "page": String(page), "rows": String(pageSize)],
+                    background: background
                 )
                 try Task.checkCancellation()
                 return try await Task.detached(priority: .userInitiated) { () throws -> (items: [ProcessSectionItem], rawCount: Int, total: Int) in

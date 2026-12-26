@@ -892,6 +892,35 @@ final class CrashRegressionTests: XCTestCase {
         ]
         let nh3FalseFlat = DataAnomalyDetector.detectFlatlineEpisodes(samples: nh3NormalSamples, minDurationHours: 6.0, pointName: "出水氨氮")
         XCTAssertEqual(nh3FalseFlat.count, 0, "低浓度出水氨氮 0.0694~0.0926 属正常波动，不得误判为同值")
+
+        // 现场仪表现实正常数据验证（总氮 3.137->3.115->3.153->3.163->3.172->3.156 与总磷 0.113->0.107->0.103->0.099->0.095 均属正常，不得误报同值）
+        let tnNormalSamples: [HistorySample] = [3.137, 3.137, 3.115, 3.153, 3.163, 3.172, 3.156].enumerated().map { idx, val in
+            HistorySample(time: flatT0.addingTimeInterval(Double(idx) * 3600), value: val)
+        }
+        XCTAssertEqual(DataAnomalyDetector.detectFlatlineEpisodes(samples: tnNormalSamples, minDurationHours: 6.0, pointName: "出水总氮").count, 0)
+        let tpNormalSamples: [HistorySample] = [0.113, 0.113, 0.107, 0.106, 0.103, 0.101, 0.099, 0.097, 0.095].enumerated().map { idx, val in
+            HistorySample(time: flatT0.addingTimeInterval(Double(idx) * 3600), value: val)
+        }
+        XCTAssertEqual(DataAnomalyDetector.detectFlatlineEpisodes(samples: tpNormalSamples, minDurationHours: 6.0, pointName: "出水总磷").count, 0)
+
+        // 调度单多级流转终态判定：提交至下一审批人不得误判为已办结
+        XCTAssertFalse(DispatchStore.isTerminalRecordText("审核结果为：通过。提交至：周锦红。", taskName: "审核"))
+        XCTAssertTrue(DispatchStore.isTerminalRecordText("审核结果为：通过。提交至：结束。", taskName: "审核"))
+        XCTAssertTrue(DispatchStore.isTerminalRecordText("审核结果为：通过。", taskName: "审核"))
+
+        // 关键主机边界保留：运行/停止合一点、P1_/P2_编号保留、启停单点、除臭排风机、鼓风机运行1+故障1合并
+        let edgeEqRaw: [[String: Any]] = [
+            ["id": "e1", "parmname": "1#进水提升泵运行/停止", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "e2", "parmname": "P1_混合液回流泵运行", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "e3", "parmname": "P2_混合液回流泵运行", "parmvalue": "0", "signaltype": "DI"],
+            ["id": "e4", "parmname": "1#格栅除污机启停", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "e5", "parmname": "生物滤池除臭排风机1#运行", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "e6", "parmname": "鼓风机运行1", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "e7", "parmname": "鼓风机故障1", "parmvalue": "0", "signaltype": "DI"]
+        ]
+        let edgePts = edgeEqRaw.compactMap { PlantEquipmentAggregator.parseRawSectionPoint($0, sectionCode: "sec-e", sectionName: "核心区") }
+        let edgeGroups = PlantEquipmentAggregator.aggregate(sectionPoints: [(sectionCode: "sec-e", sectionName: "核心区", points: edgePts)])
+        XCTAssertEqual(edgeGroups.first?.devices.count, 6, "P1_/P2_ 应分列为 2 台，鼓风机运行1+故障1 应合并为 1 台，其余主机均应保留")
     }
 
     @MainActor

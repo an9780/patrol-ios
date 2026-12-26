@@ -894,11 +894,14 @@ private struct HomeAggregateOverview: View {
     @State private var runOverviewError = false
     @State private var plants: [PlantSummary] = []
     @State private var sortOrder: SortOrder = .original
+    @State private var showSortPicker = false
     @State private var plantQuery = ""
     @State private var loading = false
     @State private var error: String?
     @State private var displayedUnit = ""
     @State private var lastLoadedKey = ""
+    @State private var lastHandledRefreshTrigger = -1
+    @State private var lastHandledForegroundRefresh = -1
     @State private var loadID = UUID()
 
     private var sortedPlants: [PlantSummary] {
@@ -942,19 +945,9 @@ private struct HomeAggregateOverview: View {
                     }
                     Spacer()
                     if plants.count > 1 {
-                        Menu {
-                            ForEach(SortOrder.allCases, id: \.self) { option in
-                                Button {
-                                    Haptics.selection()
-                                    sortOrder = option
-                                } label: {
-                                    if sortOrder == option {
-                                        Label(option.rawValue, systemImage: "checkmark")
-                                    } else {
-                                        Text(option.rawValue)
-                                    }
-                                }
-                            }
+                        Button {
+                            Haptics.selection()
+                            showSortPicker = true
                         } label: {
                             HStack(spacing: 3) {
                                 Image(systemName: "arrow.up.arrow.down")
@@ -972,6 +965,16 @@ private struct HomeAggregateOverview: View {
                             .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.6))
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
+                        }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+                        .confirmationDialog("排序方式", isPresented: $showSortPicker, titleVisibility: .visible) {
+                            ForEach(SortOrder.allCases, id: \.self) { option in
+                                Button(sortOrder == option ? "✓ \(option.rawValue)" : option.rawValue) {
+                                    Haptics.selection()
+                                    sortOrder = option
+                                }
+                            }
+                            Button("取消", role: .cancel) {}
                         }
                         .accessibilityLabel("排序方式")
                         .accessibilityValue(sortOrder.rawValue)
@@ -1080,7 +1083,11 @@ private struct HomeAggregateOverview: View {
             guard isTabActive else { return }
             let key = "\(unit)|\(showsRunOverview)|\(foregroundRefresh)|\(refreshTrigger)"
             if displayedUnit == unit && lastLoadedKey == key && error == nil { return }
-            await load()
+            let isExplicitRefresh = (lastHandledRefreshTrigger >= 0 && refreshTrigger != lastHandledRefreshTrigger)
+                || (lastHandledForegroundRefresh >= 0 && foregroundRefresh != lastHandledForegroundRefresh)
+            lastHandledRefreshTrigger = refreshTrigger
+            lastHandledForegroundRefresh = foregroundRefresh
+            await load(forceRefresh: isExplicitRefresh)
             if !Task.isCancelled && error == nil && displayedUnit == unit {
                 lastLoadedKey = key
             }
@@ -1095,7 +1102,7 @@ private struct HomeAggregateOverview: View {
                     .foregroundStyle(C.text)
                 Spacer()
                 if runOverviewError {
-                    Button(runOverview == nil ? "汇总重试" : "缓存数据 · 重试") { Task { await load() } }
+                    Button(runOverview == nil ? "汇总重试" : "缓存数据 · 重试") { Task { await load(forceRefresh: true) } }
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(C.barAccent)
                         .frame(minHeight: 44)
@@ -1412,33 +1419,63 @@ private struct HomeAggregateOverview: View {
         return !hit.value.plants.isEmpty
     }
 
-    private func load() async {
+    private func load(forceRefresh: Bool = false) async {
         let requestedUnit = unit
         guard !requestedUnit.isEmpty else { return }
         let reqID = UUID()
         loadID = reqID
         let ns = DiskSWRCache.currentNamespace()
         let dKey = Self.diskKey(unit: requestedUnit)
+        var cacheIsFresh = false
         if displayedUnit != requestedUnit {
             plantQuery = ""
-            if !restoreCached() {
+            if let memHit = DiskSWRCache.shared.peekMemory(
+                CachePayload.self,
+                namespace: ns,
+                key: dKey,
+                freshTTL: 60,
+                maxStaleTTL: 7 * 86400
+            ) {
+                plants = memHit.value.plants
+                runOverview = memHit.value.runOverview
+                cacheIsFresh = memHit.isFresh && !memHit.value.plants.isEmpty && (!showsRunOverview || memHit.value.runOverview != nil)
+            } else {
                 plants = []
                 runOverview = nil
-                if let hit = await DiskSWRCache.shared.load(CachePayload.self, namespace: ns, key: dKey, freshTTL: 120, maxStaleTTL: 7 * 86400) {
+                if let hit = await DiskSWRCache.shared.load(CachePayload.self, namespace: ns, key: dKey, freshTTL: 60, maxStaleTTL: 7 * 86400) {
                     guard !Task.isCancelled, loadID == reqID, unit == requestedUnit else { return }
                     plants = hit.value.plants
                     runOverview = hit.value.runOverview
+                    cacheIsFresh = hit.isFresh && !hit.value.plants.isEmpty && (!showsRunOverview || hit.value.runOverview != nil)
                 }
                 guard !Task.isCancelled, loadID == reqID, unit == requestedUnit else { return }
             }
             displayedUnit = requestedUnit
+        } else if !forceRefresh,
+                  let memHit = DiskSWRCache.shared.peekMemory(
+                    CachePayload.self,
+                    namespace: ns,
+                    key: dKey,
+                    freshTTL: 60,
+                    maxStaleTTL: 7 * 86400
+                  ),
+                  memHit.isFresh,
+                  !memHit.value.plants.isEmpty,
+                  (!showsRunOverview || memHit.value.runOverview != nil) {
+            cacheIsFresh = true
+        }
+        if !forceRefresh && cacheIsFresh {
+            loading = false
+            error = nil
+            runOverviewError = false
+            return
         }
         loading = plants.isEmpty
         error = nil
         runOverviewError = false
         defer { if loadID == reqID { loading = false } }
 
-        // Stream plants & runOverview independently so slow runInfo4Visual.do NEVER blocks plant list rendering!
+        // 并发独立拉取厂区列表与运行总览：厂区列表先到即立刻渲染并落盘缓存，绝不被慢接口 runInfo4Visual.do 卡住缓存！
         let runTask: Task<RunOverview?, Never>? = showsRunOverview
             ? Task { await fetchRunOverview(for: requestedUnit) }
             : nil
@@ -1450,22 +1487,30 @@ private struct HomeAggregateOverview: View {
             guard loadID == reqID, displayedUnit == requestedUnit else { return }
             plants = list
             loading = false
+            if !Net.shared.userid.isEmpty && !list.isEmpty {
+                DiskSWRCache.shared.save(CachePayload(runOverview: runOverview, plants: list), namespace: ns, key: dKey)
+            }
             if let runTask {
                 if let overview = await runTask.value {
                     guard !Task.isCancelled, loadID == reqID, displayedUnit == requestedUnit else { return }
                     runOverview = overview
                     runOverviewError = false
+                    if !Net.shared.userid.isEmpty {
+                        DiskSWRCache.shared.save(CachePayload(runOverview: overview, plants: list), namespace: ns, key: dKey)
+                    }
                 } else if !Task.isCancelled && loadID == reqID && displayedUnit == requestedUnit {
                     runOverviewError = true
                 }
             }
-            let payload = CachePayload(runOverview: runOverview, plants: list)
-            if !Net.shared.userid.isEmpty {
-                DiskSWRCache.shared.save(payload, namespace: ns, key: dKey)
-            }
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && loadID == reqID && displayedUnit == requestedUnit {
                 self.error = error.localizedDescription
+            }
+            // 即使厂区列表偶发失败，如果运行总览成功仍独立渲染
+            if let runTask, let overview = await runTask.value,
+               !Task.isCancelled, loadID == reqID, displayedUnit == requestedUnit {
+                runOverview = overview
+                runOverviewError = false
             }
         }
     }

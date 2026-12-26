@@ -136,8 +136,14 @@ final class DispatchStore: ObservableObject {
         let savedAt: Date
     }
 
+    private struct CachedResolvedStatus {
+        let status: String
+        let savedAt: Date
+    }
+
     private static var detailCache: [String: CachedDetailSnapshot] = [:]
-    private static var resolvedStatusCache: [String: String] = [:]
+    private static var resolvedStatusCache: [String: CachedResolvedStatus] = [:]
+    private static var statusCacheEpoch: UInt64 = 0
     private var detailRequestID = UUID()
     private var prefetchDetailsTask: Task<Void, Never>?
 
@@ -149,10 +155,18 @@ final class DispatchStore: ObservableObject {
 
     static func cachedResolvedStatus(for orderId: String) -> String? {
         guard !orderId.isEmpty else { return nil }
-        return resolvedStatusCache[detailCacheKey(for: orderId)]
+        let key = detailCacheKey(for: orderId)
+        guard let entry = resolvedStatusCache[key] else { return nil }
+        let isTerminal = (entry.status == "已完成" || entry.status == "已驳回")
+        if !isTerminal && Date().timeIntervalSince(entry.savedAt) > 120 {
+            resolvedStatusCache.removeValue(forKey: key)
+            return nil
+        }
+        return entry.status
     }
 
     static func clearDetailCache(orderId: String? = nil) {
+        statusCacheEpoch &+= 1
         let ns = DiskSWRCache.currentNamespace()
         if let orderId, !orderId.isEmpty {
             let key = detailCacheKey(for: orderId)
@@ -168,9 +182,21 @@ final class DispatchStore: ObservableObject {
     nonisolated static func isTerminalRecordText(_ record: String, taskName: String) -> Bool {
         let rec = PlantReadingValue.clean(record)
         let tName = PlantReadingValue.clean(taskName)
-        return rec.contains("提交至：结束") || rec.contains("提交至:结束")
-            || rec.contains("流程结束") || tName.hasPrefix("结束")
-            || rec.contains("审核结果为：通过") || rec.contains("审核结果：通过")
+        if rec.contains("提交至：结束") || rec.contains("提交至:结束")
+            || rec.contains("流程结束") || tName.hasPrefix("结束") {
+            return true
+        }
+        // 若明确写明「提交至：某下一审批人」（非结束），属于多级审批流转中，绝非已办结！
+        for marker in ["提交至：", "提交至:"] {
+            if let r = rec.range(of: marker) {
+                let target = rec[r.upperBound...]
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "。.;；,，")))
+                if !target.isEmpty && !target.hasPrefix("结束") {
+                    return false
+                }
+            }
+        }
+        return rec.contains("审核结果为：通过") || rec.contains("审核结果：通过")
             || rec.contains("审核结果为:通过") || rec.contains("审核结果:通过")
             || rec.contains("审核结果为：不通过") || rec.contains("审核结果：不通过")
             || rec.contains("审核结果为:不通过") || rec.contains("审核结果:不通过")
@@ -222,36 +248,52 @@ final class DispatchStore: ObservableObject {
         return resolved.isEmpty ? nil : resolved
     }
 
-    static func fetchAndCacheResolvedStatus(for orderId: String) async -> String? {
+    static func fetchAndCacheResolvedStatus(for orderId: String, forceRefresh: Bool = false) async -> String? {
         guard !orderId.isEmpty else { return nil }
         let key = detailCacheKey(for: orderId)
-        if let cached = resolvedStatusCache[key] { return cached }
+        let startEpoch = statusCacheEpoch
+        if !forceRefresh, let cached = cachedResolvedStatus(for: orderId) {
+            return cached
+        }
         let ns = DiskSWRCache.currentNamespace()
-        if let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: "dispatch_detail|\(orderId)", freshTTL: 120, maxStaleTTL: 24 * 3600) {
+        if !forceRefresh,
+           let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: "dispatch_detail|\(orderId)", freshTTL: 120, maxStaleTTL: 24 * 3600) {
             let rawData = hit.value
             let statusFromDisk: String? = await Task.detached(priority: .utility) {
                 guard let obj = try? JSONSerialization.jsonObject(with: rawData) else { return nil }
                 return Self.resolveDetailStatus(from: obj)
             }.value
-            if let statusFromDisk, hit.isFresh {
-                resolvedStatusCache[key] = statusFromDisk
+            if let statusFromDisk, hit.isFresh,
+               !Task.isCancelled, statusCacheEpoch == startEpoch, detailCacheKey(for: orderId) == key {
+                resolvedStatusCache[key] = CachedResolvedStatus(status: statusFromDisk, savedAt: hit.savedAt)
                 return statusFromDisk
             }
         }
         do {
+            // 后台状态核实走独立后台连接池 + 禁用推测重登，绝不挤占主交互通道
             let raw = try await Net.shared.getQuery(
-                "SIPAIIS_DataCenter/work/processAdjustment/showView.do", ["id": orderId])
+                "SIPAIIS_DataCenter/work/processAdjustment/showView.do",
+                ["id": orderId],
+                background: true,
+                timeoutInterval: 10,
+                allowSpeculativeRelogin: false,
+                retryOnConnectionLost: false
+            )
             try Task.checkCancellation()
             let box = RawBox(value: raw)
             let statusFromNet: String? = await Task.detached(priority: .utility) {
+                Self.resolveDetailStatus(from: box.value)
+            }.value
+            guard let statusFromNet, !statusFromNet.isEmpty else { return nil }
+            guard !Task.isCancelled, statusCacheEpoch == startEpoch, detailCacheKey(for: orderId) == key else {
+                return nil
+            }
+            resolvedStatusCache[key] = CachedResolvedStatus(status: statusFromNet, savedAt: Date())
+            Task.detached(priority: .utility) {
                 if JSONSerialization.isValidJSONObject(box.value),
                    let data = try? JSONSerialization.data(withJSONObject: box.value) {
                     DiskSWRCache.shared.saveRawData(data, namespace: ns, key: "dispatch_detail|\(orderId)")
                 }
-                return Self.resolveDetailStatus(from: box.value)
-            }.value
-            if let statusFromNet {
-                resolvedStatusCache[key] = statusFromNet
             }
             return statusFromNet
         } catch {
@@ -670,7 +712,7 @@ final class DispatchStore: ObservableObject {
             fallback: Net.str(be, "statusName")
         )
         if !resolvedNow.isEmpty {
-            Self.resolvedStatusCache[cacheKey] = resolvedNow
+            Self.resolvedStatusCache[cacheKey] = CachedResolvedStatus(status: resolvedNow, savedAt: savedAt)
         }
         Self.detailCache[cacheKey] = CachedDetailSnapshot(
             contents: contents,

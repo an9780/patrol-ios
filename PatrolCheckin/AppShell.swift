@@ -2346,12 +2346,12 @@ struct MainTabView: View {
                 await UserDirectoryCache.shared.ensureLoaded()
                 try? await Task.sleep(nanoseconds: 900_000_000)
                 guard !Task.isCancelled, app.loggedIn, !app.unit.isEmpty else { return }
-                // 仅在网络与图片下载均空闲时静默预热工艺段目录（避免首开异常上报/所有点等待 1-5 轮分页）
-                if !Net.shared.hasActiveForegroundTraffic && !AttachmentMediaCache.shared.hasActiveUserDownload {
+                // 仅在单厂且网络与图片下载均空闲时走后台通道静默预热工艺段目录，绝不挤占主交互通道
+                if !app.isAggregateUnit && !Net.shared.hasActiveForegroundTraffic && !AttachmentMediaCache.shared.hasActiveUserDownload {
                     let targetUnit = app.unit
                     let cached = await ProcessSectionStore.shared.loadCached(unitId: targetUnit)
                     if cached == nil || cached?.isFresh == false {
-                        _ = try? await ProcessSectionStore.shared.fetch(unitId: targetUnit)
+                        _ = try? await ProcessSectionStore.shared.fetch(unitId: targetUnit, background: true)
                     }
                 }
             }

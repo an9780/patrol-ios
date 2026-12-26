@@ -305,7 +305,7 @@ struct MyScreen: View {
         let secondary = secondaryStatInfo
         return Group {
             if let secondary {
-                if dynamicTypeSize >= .xxLarge {
+                if dynamicTypeSize >= .xLarge {
                     VStack(alignment: .leading, spacing: 12) {
                         profileMetricColumn(
                             icon: "clock.fill",
@@ -330,7 +330,8 @@ struct MyScreen: View {
                             accent: C.barAccent,
                             title: "累计在线",
                             value: loginDurationPrimary,
-                            subtitle: nil
+                            subtitle: nil,
+                            compactWidth: true
                         )
                         Rectangle()
                             .fill(Color(uiColor: .separator).opacity(0.55))
@@ -366,7 +367,7 @@ struct MyScreen: View {
         .elevatedCard(cornerRadius: 14, shadowOpacity: 0.05, shadowRadius: 7, shadowY: 2)
     }
 
-    private func profileMetricColumn(icon: String, accent: Color, title: String, value: String, subtitle: String?) -> some View {
+    private func profileMetricColumn(icon: String, accent: Color, title: String, value: String, subtitle: String?, compactWidth: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 Image(systemName: icon)
@@ -388,7 +389,7 @@ struct MyScreen: View {
                     .lineLimit(1)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: compactWidth ? 88 : nil, maxWidth: compactWidth ? nil : .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -715,7 +716,7 @@ private struct MyDataAnomalyMenuRow: View {
                 if dynamicTypeSize.isAccessibilitySize {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("数据异常报告")
-                            .font(.system(size: 16))
+                            .font(.body)
                             .foregroundColor(C.text)
                             .fixedSize(horizontal: false, vertical: true)
                         Text("本月 \(count) 份")
@@ -725,11 +726,11 @@ private struct MyDataAnomalyMenuRow: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     Text("数据异常报告")
-                        .font(.system(size: 16))
+                        .font(.body)
                         .foregroundColor(C.text)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Text("本月 \(count) 份")
-                        .font(.system(size: 13).monospacedDigit())
+                        .font(.footnote.monospacedDigit())
                         .foregroundStyle(count > 0 ? C.barAccent : .secondary)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)

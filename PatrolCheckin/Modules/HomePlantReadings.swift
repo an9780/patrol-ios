@@ -73,6 +73,8 @@ struct HomePlantReadings: View {
     @State private var error: String?
     @State private var displayedUnit = ""
     @State private var lastLoadedKey = ""
+    @State private var lastHandledRefreshTrigger = -1
+    @State private var lastHandledForegroundRefresh = -1
     @State private var updatedAt: Date?
     @State private var isFromCache = false
     @State private var loadID = UUID()
@@ -405,8 +407,11 @@ struct HomePlantReadings: View {
                 publishSnapshot()
                 return
             }
-            let forceFresh = (refreshTrigger > 0 || lastLoadedKey.hasPrefix("\(unit)|"))
-            let ok = await load(quiet: displayedUnit == unit && !readings.isEmpty, maxAge: forceFresh ? 0 : 25)
+            let isExplicitRefresh = (lastHandledRefreshTrigger >= 0 && refreshTrigger != lastHandledRefreshTrigger)
+                || (lastHandledForegroundRefresh >= 0 && app.foregroundRefresh != lastHandledForegroundRefresh)
+            lastHandledRefreshTrigger = refreshTrigger
+            lastHandledForegroundRefresh = app.foregroundRefresh
+            let ok = await load(quiet: displayedUnit == unit && !readings.isEmpty, maxAge: isExplicitRefresh ? 0 : 25)
             if ok && !Task.isCancelled && error == nil && displayedUnit == unit {
                 lastLoadedKey = key
             }

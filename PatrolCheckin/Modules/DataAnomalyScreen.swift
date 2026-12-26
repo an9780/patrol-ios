@@ -759,27 +759,16 @@ enum DataAnomalyDetector {
         return deduped
     }
 
-    /// 计算工业仪表同值容差（以相对比例为主 + 0.002 极小量化底限，避免低浓度正常波动被误判为同值）：
-    /// - 出水氨氮：相对 2.0%（底限 0.002），低浓度如 0.0868→0.0723→0.0694 属正常变化不误报；0.50 时约 ±0.01
-    /// - 出水总磷：相对 2.5%（底限 0.002），低浓度如 0.10→0.11 属正常变化不误报；0.40 时约 ±0.01
-    /// - 其他测点（出水 TN/COD、进水 COD/氨氮等）：相对 1.0%（底限 0.002），如 10.5768↔10.5903 仍稳定检出
+    /// 计算工业仪表同值容差（0.2% 相对容差 + 0.0005 量化底限）：
+    /// - 精准捕获真实卡死同值及 4–20mA 极微弱采样噪声（如出水 TN 10.5768↔10.5758↔10.5903，抖动 0.14% ≤ 0.2%）
+    /// - 绝不误报现场正常运行的低幅波动（如实测总氮 3.137→3.115→3.153→3.172、总磷 0.113→0.107→0.101→0.095、氨氮 0.0868→0.0723→0.0694）
     nonisolated static func flatlineTolerance(
         for anchor: Double,
         pointName: String = "",
         baseEpsilon: Double = 1e-4
     ) -> Double {
-        let lower = pointName.lowercased()
-        let isInflow = isInflowPoint(pointName)
-        if !isInflow {
-            if pointName.contains("氨氮") || lower.contains("nh3") || lower.contains("nh4") {
-                return max(baseEpsilon, max(0.002, abs(anchor) * 0.02))
-            }
-            if pointName.contains("总磷") || lower.contains("tp") {
-                return max(baseEpsilon, max(0.002, abs(anchor) * 0.025))
-            }
-        }
-        let rel = abs(anchor) * 0.01
-        return max(baseEpsilon, max(0.002, rel))
+        let rel = abs(anchor) * 0.002
+        return max(baseEpsilon, max(0.0005, rel))
     }
 
     /// 检测历史序列中连续 N 小时以上数值不变（或仅存在极细微 4–20mA 噪声漂移）的同值卡死异常区间，并识别何时恢复变化
@@ -823,7 +812,9 @@ enum DataAnomalyDetector {
                 // 仅当下一变化点与同值末端间隔未超断档上限时，才确认为精确恢复点（避免断网膨胀持续时长）
                 let recoveredSample: HistorySample? = {
                     guard let next = candidateNext else { return nil }
-                    guard abs(next.value - anchorVal) > tol else { return nil }
+                    let breaksBand = abs(next.value - anchorVal) > tol
+                        || (max(runMax, next.value) - min(runMin, next.value)) > tol * 1.5
+                    guard breaksBand else { return nil }
                     guard next.time.timeIntervalSince(sorted[runEnd].time) <= maxSampleGapSeconds else { return nil }
                     return next
                 }()
@@ -1730,12 +1721,17 @@ final class DataAnomalyStore: ObservableObject {
 
     private struct LiveFlatlineAnchor {
         let value: Double
+        var minValue: Double
+        var maxValue: Double
         let firstSeenAt: Date
         var lastSeenAt: Date
         var sampleCount: Int
     }
 
-    @Published private(set) var records: [DataAnomalyRecord] = []
+    @Published private(set) var records: [DataAnomalyRecord] = [] {
+        didSet { sameDayCountCache = nil }
+    }
+    private var sameDayCountCache: [String: Int]? = nil
     private(set) var lastAutoPurgedShortFlatlineCount: Int = 0
     @Published var config: DataAnomalyConfig {
         didSet {
@@ -1776,6 +1772,7 @@ final class DataAnomalyStore: ObservableObject {
     private struct DeletedRecordTombstone: Codable, Equatable, Sendable {
         let dedupKey: String
         let plantID: String
+        let pointID: String?
         let pointKey: String
         let kind: DataAnomalyRecord.Kind
         let startedAt: Date
@@ -1783,13 +1780,60 @@ final class DataAnomalyStore: ObservableObject {
         let monthKey: String
     }
 
+    /// 算法版本号：同值/超标判定规则升级时递增，自动令历史已扫月份缓存失效以便按新算法重新扫描
+    private static let detectorAlgorithmVersion = 2
+
     private let rootDirectory: URL
     private let legacyRecordsFileURL: URL
     private let legacyConfigFileURL: URL
-    private let tombstonesFileURL: URL
     private let isIsolatedTestInstance: Bool
     private let limitStore: SCADALimitStore
     private var deletedTombstones: [DeletedRecordTombstone] = []
+    /// 已完整扫描过的历史过去月份缓存（`plantID|yyyy-MM -> scanSignature`），随账号独立隔离并随配置/警戒线/算法自动失效
+    private var completedPastMonthSignatures: [String: String] = [:]
+
+    private var activeTombstonesFileURL: URL {
+        let dir = activeAccountKey.isEmpty
+            ? rootDirectory
+            : Self.accountDirectoryURL(root: rootDirectory, accountKey: activeAccountKey)
+        return dir.appendingPathComponent("deleted_tombstones_v1.json")
+    }
+
+    private var activeScannedMonthsFileURL: URL {
+        let dir = activeAccountKey.isEmpty
+            ? rootDirectory
+            : Self.accountDirectoryURL(root: rootDirectory, accountKey: activeAccountKey)
+        return dir.appendingPathComponent("scanned_months_v2.json")
+    }
+
+    private func reloadAccountSidecarCaches() {
+        let tDecoder = JSONDecoder()
+        tDecoder.dateDecodingStrategy = .iso8601
+        if let tData = try? Data(contentsOf: activeTombstonesFileURL),
+           let decodedT = try? tDecoder.decode([DeletedRecordTombstone].self, from: tData) {
+            deletedTombstones = decodedT
+        } else {
+            deletedTombstones = []
+        }
+        if let mData = try? Data(contentsOf: activeScannedMonthsFileURL),
+           let decodedM = try? JSONDecoder().decode([String: String].self, from: mData) {
+            completedPastMonthSignatures = decodedM
+        } else {
+            completedPastMonthSignatures = [:]
+        }
+    }
+
+    private func scanSignature(forPlantID plantID: String) -> String {
+        let flowCap = config.effectiveOutflowFlowUpperLimit(forPlantID: plantID).map { String(format: "%.4f", $0) } ?? "nil"
+        let limitSig = limitStore.currentNamespaceEntries
+            .map { e in
+                let lo = e.range.lower.map { String(format: "%.4f", $0) } ?? ""
+                let hi = e.range.upper.map { String(format: "%.4f", $0) } ?? ""
+                return "\(e.key)=\(lo):\(hi)"
+            }
+            .joined(separator: ",")
+        return "v\(Self.detectorAlgorithmVersion)|fh\(config.flatlineHours)|io\(config.inflowOutflowOnly ? 1 : 0)|zf\(config.ignoreZeroFlowFlatline ? 1 : 0)|fc\(flowCap)|\(limitSig)"
+    }
     private let ioQueue = DispatchQueue(label: "com.patrol.checkin.dataAnomalyArchive", qos: .utility)
     private var isRecordsLoaded = false
     private var pendingPlantLoads = 0
@@ -1974,15 +2018,9 @@ final class DataAnomalyStore: ObservableObject {
         self.rootDirectory = dir
         self.legacyRecordsFileURL = dir.appendingPathComponent("records_v1.json")
         self.legacyConfigFileURL = dir.appendingPathComponent("config_v1.json")
-        self.tombstonesFileURL = dir.appendingPathComponent("deleted_tombstones_v1.json")
         self.isIsolatedTestInstance = loadSync
-        do {
-            let tDecoder = JSONDecoder()
-            tDecoder.dateDecodingStrategy = .iso8601
-            if let tData = try? Data(contentsOf: self.tombstonesFileURL),
-               let decodedT = try? tDecoder.decode([DeletedRecordTombstone].self, from: tData) {
-                self.deletedTombstones = decodedT
-            }
+        if loadSync {
+            reloadAccountSidecarCaches()
         }
 
         if loadSync {
@@ -2064,6 +2102,8 @@ final class DataAnomalyStore: ObservableObject {
             alertedRecordIDs.removeAll()
             alertChannel.latestAlertEvent = nil
             lastAutoScanByPlant.removeAll()
+            deletedTombstones.removeAll()
+            completedPastMonthSignatures.removeAll()
             scanState.lastScanAt = nil
 
             sessionEpoch &+= 1
@@ -2120,6 +2160,7 @@ final class DataAnomalyStore: ObservableObject {
             if needsPersistMigratedConfig {
                 self.persistConfig()
             }
+            reloadAccountSidecarCaches()
 
             loadAccountPlantFiles(
                 accountKey: nextAccountKey,
@@ -2958,11 +2999,16 @@ final class DataAnomalyStore: ObservableObject {
                 return false
             }
 
-            // 同值事件：不同恒定数值的两段卡死不得误合并（使用与检测器一致的工业同值容差）
+            // 同值事件：不同恒定数值的两段卡死不得误合并（使用与检测器一致的对称 1.5x 工业同值容差）
             if incoming.kind == .flatline,
-               let exVal = existing.peakNumeric, let inVal = incoming.peakNumeric,
-               abs(exVal - inVal) > DataAnomalyDetector.flatlineTolerance(for: exVal, pointName: existing.pointName) {
-                return false
+               let exVal = existing.peakNumeric, let inVal = incoming.peakNumeric {
+                let matchTol = max(
+                    DataAnomalyDetector.flatlineTolerance(for: exVal, pointName: existing.pointName),
+                    DataAnomalyDetector.flatlineTolerance(for: inVal, pointName: incoming.pointName)
+                ) * 1.5
+                if abs(exVal - inVal) > matchTol {
+                    return false
+                }
             }
 
             // 对称恢复边界保护：已恢复记录之外超过 5 分钟的新/旧事件一律视为独立异常；且未恢复的实时异常绝不吞并进已恢复记录！
@@ -3004,8 +3050,10 @@ final class DataAnomalyStore: ObservableObject {
                 return true
             }
             guard tomb.kind == incoming.kind,
-                  tomb.plantID == incoming.plantID,
-                  !inPtKey.isEmpty, tomb.pointKey == inPtKey else { return false }
+                  tomb.plantID == incoming.plantID else { return false }
+            let samePt = (!incoming.pointID.isEmpty && tomb.pointID == incoming.pointID)
+                || (!inPtKey.isEmpty && tomb.pointKey == inPtKey)
+            guard samePt else { return false }
             let tStart = tomb.startedAt.addingTimeInterval(-margin)
             let tEnd = tomb.endedAt.addingTimeInterval(margin)
             return inStart <= tEnd && inEnd >= tStart
@@ -3014,14 +3062,27 @@ final class DataAnomalyStore: ObservableObject {
 
     private func persistTombstones() {
         let snapshot = deletedTombstones
-        let url = tombstonesFileURL
-        let dir = rootDirectory
+        let url = activeTombstonesFileURL
+        let dir = url.deletingLastPathComponent()
         Task.detached(priority: .utility) {
             do {
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 let encoder = JSONEncoder()
                 encoder.dateEncodingStrategy = .iso8601
                 let data = try encoder.encode(snapshot)
+                try data.write(to: url, options: .atomic)
+            } catch {}
+        }
+    }
+
+    private func persistScannedMonths() {
+        let snapshot = completedPastMonthSignatures
+        let url = activeScannedMonthsFileURL
+        let dir = url.deletingLastPathComponent()
+        Task.detached(priority: .utility) {
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let data = try JSONEncoder().encode(snapshot)
                 try data.write(to: url, options: .atomic)
             } catch {}
         }
@@ -3075,8 +3136,12 @@ final class DataAnomalyStore: ObservableObject {
             if !didComputeAuthoritativeRecoverySpan {
                 let mergedEnd = max(existing.endedAt, incoming.endedAt, existing.recoveredAt ?? .distantPast)
                 existing.endedAt = mergedEnd
-                let spanMin = max(0, Int((existing.effectiveEndDate.timeIntervalSince(existing.startedAt) / 60.0).rounded()))
-                existing.durationMinutes = max(existing.durationMinutes, incoming.durationMinutes, spanMin)
+                if existing.reason.hasPrefix("同日合并") {
+                    existing.durationMinutes = max(existing.durationMinutes, incoming.durationMinutes)
+                } else {
+                    let spanMin = max(0, Int((existing.effectiveEndDate.timeIntervalSince(existing.startedAt) / 60.0).rounded()))
+                    existing.durationMinutes = max(existing.durationMinutes, incoming.durationMinutes, spanMin)
+                }
             }
 
             let incomingHasMoreContext = incoming.sampleCount >= existing.sampleCount
@@ -3235,6 +3300,7 @@ final class DataAnomalyStore: ObservableObject {
                 let tomb = DeletedRecordTombstone(
                     dedupKey: item.dedupKey,
                     plantID: item.plantID,
+                    pointID: item.pointID.isEmpty ? nil : item.pointID,
                     pointKey: ptKey,
                     kind: item.kind,
                     startedAt: item.startedAt,
@@ -3258,21 +3324,31 @@ final class DataAnomalyStore: ObservableObject {
 
     // MARK: - 同日同测点异常合并为一份报告
 
-    nonisolated private static let dayKeyFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = DateRangeBar.zone
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
-
     nonisolated static func sameDayGroupKey(for record: DataAnomalyRecord) -> String? {
-        guard record.status != .falsePositive, !record.isPHHourlyExempt else { return nil }
+        guard record.source != .manual, record.status != .falsePositive, !record.isPHHourlyExempt else { return nil }
         let plantKey = record.plantID.isEmpty ? record.plantName : record.plantID
         let ptKey = DataAnomalyDetector.normalizedPointName(record.pointName)
         guard !ptKey.isEmpty else { return nil }
-        let day = dayKeyFormatter.string(from: record.startedAt)
-        return "\(plantKey)|\(ptKey)|\(record.kind.rawValue)|\(day)"
+        let day = DataAnomalyDetector.dayBucket(record.startedAt)
+        let polarity = record.kind == .exceedance ? (record.violatedUpper ? "|hi" : "|lo") : ""
+        return "\(plantKey)|\(ptKey)|\(record.kind.rawValue)\(polarity)|\(day)"
+    }
+
+    /// O(1) 查询同日同测点异常条数（惰性构建一次 O(N) 计数表，杜绝列表滚动时 O(N²) 主线程卡顿）
+    func sameDaySiblingCount(for record: DataAnomalyRecord) -> Int {
+        guard let key = Self.sameDayGroupKey(for: record) else { return 0 }
+        if let cache = sameDayCountCache {
+            return cache[key] ?? 0
+        }
+        var hist: [String: Int] = [:]
+        hist.reserveCapacity(records.count)
+        for r in records {
+            if let k = Self.sameDayGroupKey(for: r) {
+                hist[k, default: 0] += 1
+            }
+        }
+        sameDayCountCache = hist
+        return hist[key] ?? 0
     }
 
     func sameDaySiblings(for record: DataAnomalyRecord) -> [DataAnomalyRecord] {
@@ -3298,11 +3374,19 @@ final class DataAnomalyStore: ObservableObject {
             return siblings.reversed().first(where: { !$0.recoveredValue.isEmpty })?.recoveredValue ?? ""
         }()
 
-        // 峰值与读数取各次记录中的最严重值
-        let peakWinner = siblings.max { a, b in
-            (a.peakNumeric ?? -Double.greatestFiniteMagnitude) < (b.peakNumeric ?? -Double.greatestFiniteMagnitude)
-        } ?? first
-        let mergedPeak = peakWinner.peakNumeric ?? siblings.compactMap(\.peakNumeric).max()
+        // 峰值/谷值按超标方向取最严重值（上限超标取最大，下限超标如 pH<6 取最小）
+        let isLower = first.kind == .exceedance && !first.violatedUpper
+        let peakWinner: DataAnomalyRecord = {
+            if isLower {
+                return siblings.min { a, b in
+                    (a.peakNumeric ?? Double.greatestFiniteMagnitude) < (b.peakNumeric ?? Double.greatestFiniteMagnitude)
+                } ?? first
+            }
+            return siblings.max { a, b in
+                (a.peakNumeric ?? -Double.greatestFiniteMagnitude) < (b.peakNumeric ?? -Double.greatestFiniteMagnitude)
+            } ?? first
+        }()
+        let mergedPeak = peakWinner.peakNumeric ?? (isLower ? siblings.compactMap(\.peakNumeric).min() : siblings.compactMap(\.peakNumeric).max())
         let mergedObserved = !peakWinner.observedValue.isEmpty
             ? peakWinner.observedValue
             : (siblings.first(where: { !$0.observedValue.isEmpty })?.observedValue ?? "")
@@ -3342,6 +3426,31 @@ final class DataAnomalyStore: ObservableObject {
         guard let keepIdx = records.firstIndex(where: { $0.id == first.id }) else { return nil }
         records[keepIdx] = merged
         let dropIDs = siblingIDs.subtracting([first.id])
+        // 已恢复且被合入的兄弟记录登记墓碑，防止重扫时因数值不同（如两段不同同值）再次复活成重复卡片
+        var addedMergedTomb = false
+        for item in siblings where dropIDs.contains(item.id) && item.source != .manual && item.isRecovered {
+            let ptKey = DataAnomalyDetector.normalizedPointName(item.pointName)
+            let tomb = DeletedRecordTombstone(
+                dedupKey: item.dedupKey,
+                plantID: item.plantID,
+                pointID: item.pointID.isEmpty ? nil : item.pointID,
+                pointKey: ptKey,
+                kind: item.kind,
+                startedAt: item.startedAt,
+                endedAt: item.effectiveEndDate,
+                monthKey: item.monthKey
+            )
+            if !deletedTombstones.contains(tomb) {
+                deletedTombstones.append(tomb)
+                addedMergedTomb = true
+            }
+        }
+        if addedMergedTomb {
+            if deletedTombstones.count > 600 {
+                deletedTombstones.removeFirst(deletedTombstones.count - 600)
+            }
+            persistTombstones()
+        }
         records.removeAll { dropIDs.contains($0.id) }
         alertedRecordIDs.subtract(dropIDs)
         persistRecords()
@@ -3408,6 +3517,17 @@ final class DataAnomalyStore: ObservableObject {
         if deletedTombstones.count != beforeTomb {
             persistTombstones()
         }
+        let beforeScanned = completedPastMonthSignatures.count
+        completedPastMonthSignatures = completedPastMonthSignatures.filter { key, _ in
+            let parts = key.split(separator: "|", maxSplits: 1).map(String.init)
+            guard parts.count == 2 else { return true }
+            let matchMonth = parts[1] == monthKey
+            let matchPlant = plantIDs == nil || plantIDs?.contains(parts[0]) == true
+            return !(matchMonth && matchPlant)
+        }
+        if completedPastMonthSignatures.count != beforeScanned {
+            persistScannedMonths()
+        }
         return removedIDs.count
     }
 
@@ -3456,6 +3576,18 @@ final class DataAnomalyStore: ObservableObject {
         if deletedTombstones.count != beforeTomb {
             persistTombstones()
         }
+        let beforeScanned = completedPastMonthSignatures.count
+        if let plantIDs {
+            completedPastMonthSignatures = completedPastMonthSignatures.filter { key, _ in
+                let pid = key.split(separator: "|", maxSplits: 1).first.map(String.init) ?? ""
+                return !plantIDs.contains(pid)
+            }
+        } else {
+            completedPastMonthSignatures.removeAll()
+        }
+        if completedPastMonthSignatures.count != beforeScanned {
+            persistScannedMonths()
+        }
         return removedIDs.count
     }
 
@@ -3484,6 +3616,8 @@ final class DataAnomalyStore: ObservableObject {
             isRecordsLoaded = false
             hasDeferredPersist = false
             lastAutoScanByPlant.removeAll()
+            deletedTombstones.removeAll()
+            completedPastMonthSignatures.removeAll()
             scanState.lastScanAt = nil
             suppressConfigPersist = true
             config = DataAnomalyConfig()
@@ -3847,13 +3981,21 @@ final class DataAnomalyStore: ObservableObject {
             let isExcludedInflow = DataAnomalyDetector.isInflowPoint(item.name) && !DataAnomalyDetector.isInflowOutflowMonitoredPoint(item.name, unitText: unitForFlowCheck)
             if !isPHPoint && !isExcludedInflow && (!onlyInOut || DataAnomalyDetector.isInflowOutflowMonitoredPoint(item.name, unitText: unitForFlowCheck)) {
                 let anchorKey = "\(plantID)|\(ptKey)"
-                let ignoreZero = skipZeroFlow && DataAnomalyDetector.isFlowPoint(item.name) && abs(numeric) <= 1e-4
+                let ignoreZero = skipZeroFlow && DataAnomalyDetector.isFlowPoint(item.name)
+                    && abs(numeric) <= DataAnomalyDetector.flatlineTolerance(for: 0, pointName: item.name)
                 if ignoreZero {
                     liveFlatlineAnchors.removeValue(forKey: anchorKey)
                 } else if var anchor = liveFlatlineAnchors[anchorKey],
                           anchor.lastSeenAt.timeIntervalSince(now) <= 60,
                           now.timeIntervalSince(anchor.lastSeenAt) <= 35 * 60,
-                          abs(numeric - anchor.value) <= DataAnomalyDetector.flatlineTolerance(for: anchor.value, pointName: item.name) {
+                          {
+                              let tol = DataAnomalyDetector.flatlineTolerance(for: anchor.value, pointName: item.name)
+                              let candMin = min(anchor.minValue, numeric)
+                              let candMax = max(anchor.maxValue, numeric)
+                              return abs(numeric - anchor.value) <= tol && (candMax - candMin) <= tol * 1.5
+                          }() {
+                    anchor.minValue = min(anchor.minValue, numeric)
+                    anchor.maxValue = max(anchor.maxValue, numeric)
                     anchor.lastSeenAt = max(anchor.lastSeenAt, now)
                     anchor.sampleCount += 1
                     liveFlatlineAnchors[anchorKey] = anchor
@@ -3909,6 +4051,8 @@ final class DataAnomalyStore: ObservableObject {
                 } else {
                     liveFlatlineAnchors[anchorKey] = LiveFlatlineAnchor(
                         value: numeric,
+                        minValue: numeric,
+                        maxValue: numeric,
                         firstSeenAt: now,
                         lastSeenAt: now,
                         sampleCount: 1
@@ -4148,7 +4292,7 @@ final class DataAnomalyStore: ObservableObject {
 
             var failedPlantIDs = Set<String>()
             var targetPoints: [(plantID: String, plantName: String, id: String, name: String, unit: String, customLimit: SCADALimitRange?)] = []
-            let discoveryConcurrency = min(silentBackground ? 1 : 6, plantsToScan.count)
+            let discoveryConcurrency = min(silentBackground ? 1 : 4, plantsToScan.count)
             var nextPlantIdx = 0
             var discoveredPlantsCount = 0
             await withTaskGroup(of: (String, String, Result<[HomePlantReadings.Category: [HomePlantReadings.Reading]], Error>).self) { group in
@@ -4165,7 +4309,7 @@ final class DataAnomalyStore: ObservableObject {
                             let grouped = try await HomePlantReadings.fetchOrCached(
                                 unit: plant.id,
                                 maxAge: 180,
-                                background: silentBackground
+                                background: true
                             )
                             return (plant.id, plant.name, .success(grouped))
                         } catch {
@@ -4227,7 +4371,7 @@ final class DataAnomalyStore: ObservableObject {
             var completedWork = 0
 
             if !targetPoints.isEmpty {
-                let concurrency = min(silentBackground ? 1 : 6, targetPoints.count)
+                let concurrency = min(silentBackground ? 1 : 4, targetPoints.count)
                 var nextIdx = 0
 
                 await withTaskGroup(of: (Int, String, Result<[DataAnomalyRecord], Error>).self) { group in
@@ -4252,11 +4396,14 @@ final class DataAnomalyStore: ObservableObject {
                                 let fetchWindow: DateInterval = SCADALimitPresets.isPHName(pt.name)
                                     ? DateInterval(start: window.start.addingTimeInterval(-3600), end: window.end)
                                     : window
+                                let chunkDays = DataAnomalyDetector.isFlowPoint(pt.name) ? 7 : 16
+                                // 批量历史扫描统一走独立后台连接池（background: true），绝不挤占首页/板块/巡检/监控的主交互连接池
                                 let list = try await PointHistoryScreen.fetchSeries(
                                     pointID: pt.id,
                                     bizIDs: bizIDs,
                                     window: fetchWindow,
-                                    background: silentBackground
+                                    background: true,
+                                    maxChunkDays: chunkDays
                                 )
                                 let detected = DataAnomalyDetector.analyzeSeries(
                                     samples: list,
@@ -4461,7 +4608,7 @@ final class DataAnomalyStore: ObservableObject {
 
             var targetPoints: [(plantID: String, plantName: String, id: String, name: String, unit: String, customLimit: SCADALimitRange?)] = []
             var firstError: String?
-            let yearDiscoveryConcurrency = min(6, plantsToScan.count)
+            let yearDiscoveryConcurrency = min(4, plantsToScan.count)
             var nextYearPlantIdx = 0
             var yearDiscoveredCount = 0
             await withTaskGroup(of: (String, String, Result<[HomePlantReadings.Category: [HomePlantReadings.Reading]], Error>).self) { group in
@@ -4471,7 +4618,7 @@ final class DataAnomalyStore: ObservableObject {
                     nextYearPlantIdx += 1
                     group.addTask(priority: .userInitiated) {
                         do {
-                            let grouped = try await HomePlantReadings.fetchOrCached(unit: plant.id, maxAge: 180, background: false)
+                            let grouped = try await HomePlantReadings.fetchOrCached(unit: plant.id, maxAge: 180, background: true)
                             return (plant.id, plant.name, .success(grouped))
                         } catch {
                             return (plant.id, plant.name, .failure(error))
@@ -4528,9 +4675,30 @@ final class DataAnomalyStore: ObservableObject {
             var totalScannedPoints = 0
             let yearPrefix = "\(year)-"
 
+            let currentMonthKey = DataAnomalyRecord.monthKey(for: now)
+            var sigByPlant: [String: String] = [:]
+            for pt in targetPoints where !pt.plantID.isEmpty && sigByPlant[pt.plantID] == nil {
+                sigByPlant[pt.plantID] = scanSignature(forPlantID: pt.plantID)
+            }
+
             for (mIdx, monthNum) in monthsToScan.enumerated() {
                 if Task.isCancelled || activeScanToken != token || sessionEpoch != scanEpoch { break }
                 let mk = String(format: "%04d-%02d", year, monthNum)
+                let isPastMonth = mk < currentMonthKey
+                let monthPoints: [(plantID: String, plantName: String, id: String, name: String, unit: String, customLimit: SCADALimitRange?)] = isPastMonth
+                    ? targetPoints.filter {
+                        guard let sig = sigByPlant[$0.plantID] else { return true }
+                        return completedPastMonthSignatures["\($0.plantID)|\(mk)"] != sig
+                    }
+                    : targetPoints
+                if monthPoints.isEmpty {
+                    completedJobs += targetPoints.count
+                    scanState.scanProgressFraction = min(0.98, 0.05 + 0.93 * (Double(completedJobs) / Double(totalJobs)))
+                    scanState.scanProgressText = "已跳过已扫历史月 \(String(year))年\(monthNum)月（\(mIdx + 1)/\(monthsToScan.count)月）"
+                    continue
+                }
+                completedJobs += (targetPoints.count - monthPoints.count)
+
                 let baseWin = DataAnomalyScanRange.monthWindow(forMonthKey: mk, now: now)
                 // 前后各留 6 小时缓冲，确保跨月连续同值与跨整点 pH 小时均值核算精准
                 let paddedStart = baseWin.start.addingTimeInterval(-6 * 3600)
@@ -4539,23 +4707,27 @@ final class DataAnomalyStore: ObservableObject {
 
                 var monthInserted = 0
                 var monthUpdated = 0
-                let concurrency = min(6, targetPoints.count)
+                var monthFailedPlants = Set<String>()
+                let concurrency = min(4, monthPoints.count)
                 var nextIdx = 0
 
-                await withTaskGroup(of: (String, Result<[DataAnomalyRecord], Error>).self) { group in
+                await withTaskGroup(of: (String, String, Result<[DataAnomalyRecord], Error>).self) { group in
                     @MainActor func enqueueNext() {
-                        guard !Task.isCancelled, activeScanToken == token, nextIdx < targetPoints.count else { return }
-                        let pt = targetPoints[nextIdx]
+                        guard !Task.isCancelled, activeScanToken == token, nextIdx < monthPoints.count else { return }
+                        let pt = monthPoints[nextIdx]
                         nextIdx += 1
                         let bizIDs: [String] = !pt.plantID.isEmpty ? [pt.plantID] : (defaultBizID.isEmpty ? [] : [defaultBizID])
                         let plantFlowUpper = config.effectiveOutflowFlowUpperLimit(forPlantID: pt.plantID)
+                        let chunkDays = DataAnomalyDetector.isFlowPoint(pt.name) ? 7 : 16
                         group.addTask(priority: .userInitiated) {
                             do {
+                                // 全年扫描走独立后台连接池（background: true）+ 4 路控并发，既防压垮水厂后台也不阻塞其他页面加载
                                 let list = try await PointHistoryScreen.fetchSeries(
                                     pointID: pt.id,
                                     bizIDs: bizIDs,
                                     window: monthWindow,
-                                    background: false
+                                    background: true,
+                                    maxChunkDays: chunkDays
                                 )
                                 let detected = DataAnomalyDetector.analyzeSeries(
                                     samples: list,
@@ -4572,16 +4744,16 @@ final class DataAnomalyStore: ObservableObject {
                                     ignoreZeroFlowFlatline: skipZeroFlow,
                                     outflowFlowUpperLimit: plantFlowUpper
                                 )
-                                return (pt.name, .success(detected))
+                                return (pt.plantID, pt.name, .success(detected))
                             } catch {
-                                return (pt.name, .failure(error))
+                                return (pt.plantID, pt.name, .failure(error))
                             }
                         }
                     }
 
                     for _ in 0..<concurrency { enqueueNext() }
 
-                    for await (ptName, res) in group {
+                    for await (pid, ptName, res) in group {
                         if Task.isCancelled || activeScanToken != token || sessionEpoch != scanEpoch {
                             group.cancelAll()
                             break
@@ -4602,11 +4774,25 @@ final class DataAnomalyStore: ObservableObject {
                                 }
                             }
                         case .failure(let err):
+                            monthFailedPlants.insert(pid)
                             if firstError == nil && !(err is CancellationError) {
                                 firstError = err.localizedDescription
                             }
                         }
                         enqueueNext()
+                    }
+                }
+                if isPastMonth && !Task.isCancelled && activeScanToken == token && sessionEpoch == scanEpoch {
+                    let scannedPlantIDs = Set(monthPoints.map(\.plantID))
+                    var addedMonthCache = false
+                    for pid in scannedPlantIDs where !pid.isEmpty && !monthFailedPlants.contains(pid) {
+                        if let sig = sigByPlant[pid], completedPastMonthSignatures["\(pid)|\(mk)"] != sig {
+                            completedPastMonthSignatures["\(pid)|\(mk)"] = sig
+                            addedMonthCache = true
+                        }
+                    }
+                    if addedMonthCache {
+                        persistScannedMonths()
                     }
                 }
 
@@ -5399,6 +5585,18 @@ struct DataAnomalyScreen: View {
                 }
             )
 
+            // 顶部固定控制区（放在 ScrollView 之外：既彻底避免 iOS 26 ScrollView+Menu 跳动，也避免滚动时实时液态玻璃重采闪烁）
+            VStack(spacing: 8) {
+                reportPeriodSwitcher(yearTotal: yearSummary.effectiveTotal)
+                if activePeriod != .ranking {
+                    monthAndPlantBar
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+            .background(C.bg)
+
             ScrollViewReader { scrollProxy in
                 ScrollView {
                     VStack(spacing: 12) {
@@ -5406,15 +5604,9 @@ struct DataAnomalyScreen: View {
                             .frame(height: 0)
                             .id("anomaly-top-anchor")
 
-                        // 0. 顶部分段切换：本月报告 | 今年报告 (N) | 排名统计（高权限领导专属）
-                        reportPeriodSwitcher(yearTotal: yearSummary.effectiveTotal)
-
                         if activePeriod == .ranking {
                             rankingTabContent(scrollProxy: scrollProxy)
                         } else {
-                            // 1. 月份或年份切换 & 板块/厂区筛选
-                            monthAndPlantBar
-
                             // 2. 月度或年度异常报告统计总卡
                             if activePeriod == .month {
                                 monthlySummaryCard(summary: summary, scrollProxy: scrollProxy)
@@ -7962,32 +8154,55 @@ struct DataAnomalyScreen: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                // 同日同测点多次异常提示条 + 一键合为一份报告按钮
-                let sameDayGroup = store.sameDaySiblings(for: record)
-                if sameDayGroup.count >= 2 {
-                    HStack(spacing: 8) {
-                        Image(systemName: "doc.on.doc.fill")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(C.barAccent)
-                        Text("当日同测点共 \(sameDayGroup.count) 次异常，可合为一份报告")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(C.bodyText)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
-                        Button {
-                            Haptics.selection()
-                            pendingSameDayMerge = record
-                        } label: {
-                            Text("合为 1 份")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(C.bar, in: Capsule())
-                                .fixedSize(horizontal: true, vertical: false)
+                // 同日同测点多次异常提示条 + 一键合为一份报告按钮（O(1) 计数，大字号自动纵向排布，44pt 触控热区）
+                let sameDayCount = store.sameDaySiblingCount(for: record)
+                if sameDayCount >= 2 {
+                    let mergeButton = Button {
+                        Haptics.selection()
+                        pendingSameDayMerge = record
+                    } label: {
+                        Text("合为 1 份")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(C.bar, in: Capsule())
+                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+                    .padding(.vertical, -8)
+
+                    Group {
+                        if dynamicTypeSize.isAccessibilitySize {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: "doc.on.doc.fill")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(C.barAccent)
+                                        .padding(.top, 2)
+                                    Text("当日同测点共 \(sameDayCount) 次异常，可合为一份报告")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(C.bodyText)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                mergeButton
+                            }
+                        } else {
+                            HStack(spacing: 8) {
+                                Image(systemName: "doc.on.doc.fill")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(C.barAccent)
+                                Text("当日同测点共 \(sameDayCount) 次异常，可合为一份报告")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(C.bodyText)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 4)
+                                mergeButton
+                            }
                         }
-                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)

@@ -1331,7 +1331,7 @@ struct VideoCatalogScreen: View {
                 ) {
                     if busy && rows.isEmpty {
                         CameraCatalogSkeletonList(count: 6)
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, 12)
                             .padding(.top, 6)
                             .accessibilityLabel("正在加载摄像头")
                     } else if let error, visibleRows.isEmpty {

@@ -335,31 +335,70 @@ final class SCADALimitStore: ObservableObject {
         } else {
             pointNames = [:]
         }
-        // 自动迁移旧版按账号隔离的键（server|userid|id:xxx -> server|id:xxx），切换账号后无需重新设置警戒线
-        var migrated = false
-        for (key, range) in Array(limits) {
-            for marker in ["|id:", "|name:"] {
-                guard let markerRange = key.range(of: marker) else { continue }
-                let head = String(key[..<markerRange.lowerBound])
-                if let sepIdx = head.lastIndex(of: "|") {
-                    let serverOnly = String(head[..<sepIdx])
-                    let suffix = String(key[markerRange.lowerBound...])
-                    let canonicalKey = serverOnly + suffix
-                    if limits[canonicalKey] == nil {
-                        limits[canonicalKey] = range
-                        if let nm = pointNames[key] {
-                            pointNames[canonicalKey] = nm
-                        }
-                    }
-                    limits.removeValue(forKey: key)
-                    pointNames.removeValue(forKey: key)
-                    migrated = true
-                }
-                break
+        // 一次性安全迁移旧版按账号隔离的键（server|userid|id:xxx -> server|id:xxx），切换账号后无需重新设置警戒线
+        let migrationFlagKey = storageKey + ".migratedServerWide.v1"
+        if !defaults.bool(forKey: migrationFlagKey) {
+            let currentNS = normalizedNamespace()
+            let activeUserPrefix = Net.shared.userid.isEmpty ? "" : "\(currentNS)|\(Net.shared.userid)|"
+            // 优先当前活跃账号，再按字典序确定性迁移，避免随机覆盖
+            let sortedKeys = limits.keys.sorted { a, b in
+                let aPref = !activeUserPrefix.isEmpty && a.hasPrefix(activeUserPrefix)
+                let bPref = !activeUserPrefix.isEmpty && b.hasPrefix(activeUserPrefix)
+                if aPref != bPref { return aPref }
+                return a < b
             }
-        }
-        if migrated {
-            saveToDisk()
+            var migrated = false
+            for key in sortedKeys {
+                guard let range = limits[key] else { continue }
+                // 已是当前命名空间的规范键则跳过
+                if !currentNS.isEmpty && (key.hasPrefix("\(currentNS)|id:") || key.hasPrefix("\(currentNS)|name:")) {
+                    continue
+                }
+                let searchStart: String.Index
+                let canonicalHead: String
+                if !currentNS.isEmpty && key.hasPrefix("\(currentNS)|") {
+                    searchStart = key.index(key.startIndex, offsetBy: currentNS.count)
+                    canonicalHead = currentNS
+                } else {
+                    searchStart = key.startIndex
+                    canonicalHead = ""
+                }
+                let idRange = key.range(of: "|id:", range: searchStart..<key.endIndex)
+                let nameRange = key.range(of: "|name:", range: searchStart..<key.endIndex)
+                let chosenMarker: Range<String.Index>? = {
+                    switch (idRange, nameRange) {
+                    case let (a?, b?): return a.lowerBound <= b.lowerBound ? a : b
+                    case let (a?, nil): return a
+                    case let (nil, b?): return b
+                    case (nil, nil): return nil
+                    }
+                }()
+                guard let markerRange = chosenMarker else { continue }
+                let resolvedHead: String
+                if !canonicalHead.isEmpty {
+                    guard markerRange.lowerBound > searchStart else { continue }
+                    resolvedHead = canonicalHead
+                } else {
+                    let head = String(key[..<markerRange.lowerBound])
+                    guard let sepIdx = head.lastIndex(of: "|") else { continue }
+                    resolvedHead = String(head[..<sepIdx])
+                }
+                let canonicalKey = resolvedHead + String(key[markerRange.lowerBound...])
+                guard canonicalKey != key else { continue }
+                if limits[canonicalKey] == nil {
+                    limits[canonicalKey] = range
+                    if let nm = pointNames[key] {
+                        pointNames[canonicalKey] = nm
+                    }
+                }
+                limits.removeValue(forKey: key)
+                pointNames.removeValue(forKey: key)
+                migrated = true
+            }
+            defaults.set(true, forKey: migrationFlagKey)
+            if migrated {
+                saveToDisk()
+            }
         }
     }
 
@@ -2231,16 +2270,24 @@ struct PointHistoryScreen: View {
         pointID: String,
         bizIDs: [String],
         window: DateInterval,
-        background: Bool = false
+        background: Bool = false,
+        maxChunkDays: Int = 7
     ) async throws -> [HistorySample] {
-        try await fetchSeriesDetailed(pointID: pointID, bizIDs: bizIDs, window: window, background: background).samples
+        try await fetchSeriesDetailed(
+            pointID: pointID,
+            bizIDs: bizIDs,
+            window: window,
+            background: background,
+            maxChunkDays: maxChunkDays
+        ).samples
     }
 
     nonisolated private static func fetchSeriesDetailed(
         pointID: String,
         bizIDs: [String],
         window: DateInterval,
-        background: Bool = false
+        background: Bool = false,
+        maxChunkDays: Int = 7
     ) async throws -> (samples: [HistorySample], isComplete: Bool) {
         var orderedBizIDs = bizIDs
         let cachedPreferred = resolvedBizIDStore.preferredBizID(for: pointID)
@@ -2251,7 +2298,7 @@ struct PointHistoryScreen: View {
             orderedBizIDs.remove(at: idx)
             orderedBizIDs.insert(preferred, at: 0)
         }
-        let chunks = chunkedWindows(for: window, maxChunkDays: 7)
+        let chunks = chunkedWindows(for: window, maxChunkDays: max(1, maxChunkDays))
         if chunks.count <= 1 {
             let res = try await fetchSingleWindowSamples(
                 pointID: pointID,

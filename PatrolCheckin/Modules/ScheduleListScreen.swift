@@ -34,11 +34,23 @@ final class ScheduleListStore: ObservableObject {
     func syncCachedStatuses() {
         var changed = false
         var next = resolvedStatuses
+        let activeIDs = Set(rows.map { Net.str($0, "id") }.filter { !$0.isEmpty })
+        for existingID in Array(next.keys) where !activeIDs.contains(existingID) {
+            next.removeValue(forKey: existingID)
+            changed = true
+        }
         for row in rows {
             let id = Net.str(row, "id")
             guard !id.isEmpty else { continue }
-            if let cached = DispatchStore.cachedResolvedStatus(for: id), next[id] != cached {
-                next[id] = cached
+            let cached = DispatchStore.cachedResolvedStatus(for: id)
+            if let cached {
+                if next[id] != cached {
+                    next[id] = cached
+                    changed = true
+                }
+            } else if next[id] != nil {
+                // 缓存被审批/删除/过期失效后同步清除，避免列表死锁在旧状态
+                next.removeValue(forKey: id)
                 changed = true
             }
         }
@@ -52,12 +64,19 @@ final class ScheduleListStore: ObservableObject {
         statusEnrichTask = nil
     }
 
-    private func scheduleStatusEnrichment(for targetRows: [[String: Any]]) {
+    func resumeStatusEnrichmentIfNeeded() {
+        scheduleStatusEnrichment(forceRefresh: false)
+    }
+
+    private func scheduleStatusEnrichment(forceRefresh: Bool = false) {
+        statusEnrichTask?.cancel()
+        statusEnrichTask = nil
         syncCachedStatuses()
         let hasAnyTasksField = rows.contains(where: { $0["tasks"] != nil })
-        let ambiguousIDs: [String] = targetRows.compactMap { row in
+        let ambiguousIDs: [String] = rows.compactMap { row in
             let id = Net.str(row, "id")
-            guard !id.isEmpty, resolvedStatuses[id] == nil else { return nil }
+            guard !id.isEmpty else { return nil }
+            if !forceRefresh && resolvedStatuses[id] != nil { return nil }
             let rawSt = PlantReadingValue.clean(Net.str(row, "status"))
             guard rawSt == "1" else { return nil }
             if row["tasks"] != nil || hasAnyTasksField || DispatchStore.detectEnded(in: [row]) {
@@ -66,29 +85,29 @@ final class ScheduleListStore: ObservableObject {
             return id
         }
         guard !ambiguousIDs.isEmpty else { return }
-        statusEnrichTask?.cancel()
-        statusEnrichTask = Task { @MainActor [weak self] in
+        statusEnrichTask = Task(priority: .utility) { @MainActor [weak self] in
             var idx = 0
-            let maxConcurrent = 4
+            let maxConcurrent = 3
             await withTaskGroup(of: (String, String?).self) { group in
                 while idx < min(maxConcurrent, ambiguousIDs.count) {
                     let id = ambiguousIDs[idx]
                     idx += 1
-                    group.addTask {
-                        let st = await DispatchStore.fetchAndCacheResolvedStatus(for: id)
+                    group.addTask(priority: .utility) {
+                        let st = await DispatchStore.fetchAndCacheResolvedStatus(for: id, forceRefresh: forceRefresh)
                         return (id, st)
                     }
                 }
                 for await (id, st) in group {
                     guard !Task.isCancelled, let self else { break }
-                    if let st, !st.isEmpty {
+                    if let st, !st.isEmpty,
+                       self.rows.contains(where: { Net.str($0, "id") == id }) {
                         self.resolvedStatuses[id] = st
                     }
                     if idx < ambiguousIDs.count {
                         let nextID = ambiguousIDs[idx]
                         idx += 1
-                        group.addTask {
-                            let nextSt = await DispatchStore.fetchAndCacheResolvedStatus(for: nextID)
+                        group.addTask(priority: .utility) {
+                            let nextSt = await DispatchStore.fetchAndCacheResolvedStatus(for: nextID, forceRefresh: forceRefresh)
                             return (nextID, nextSt)
                         }
                     }
@@ -121,10 +140,15 @@ final class ScheduleListStore: ObservableObject {
         let nextFilters = ["targetCompanyId": unit, "rows": String(pageSize), "sort": "insdt", "order": "desc",
                            "searchName": trimmed]
         if filters != nextFilters {
+            cancelStatusEnrichment()
+            resolvedStatuses.removeAll()
             updateRows([])
             page = 0
             hasMore = false
             updatedAt = nil
+        } else if force {
+            // 下拉强刷时清除非终态状态缓存，让网页端刚办结的单据立刻同步成「已完成」
+            resolvedStatuses = resolvedStatuses.filter { $0.value == "已完成" || $0.value == "已驳回" }
         }
         filters = nextFilters
         await loadPage(requestedPage: 1, unit: unit, keyword: trimmed, force: force)
@@ -184,8 +208,8 @@ final class ScheduleListStore: ObservableObject {
                     hasMore = parsed.hasMore
                     Self.cachedDiskKeys.insert(diskKey)
                     UserDirectoryCache.shared.learn(from: parsed.rows)
-                    scheduleStatusEnrichment(for: parsed.rows)
                     if !force && hit.isFresh {
+                        scheduleStatusEnrichment(forceRefresh: false)
                         return
                     }
                 }
@@ -212,7 +236,7 @@ final class ScheduleListStore: ObservableObject {
             })
             updateRows(existing)
             UserDirectoryCache.shared.learn(from: incoming)
-            scheduleStatusEnrichment(for: incoming)
+            scheduleStatusEnrichment(forceRefresh: force && requestedPage == 1)
             page = requestedPage
             if requestedPage == 1 {
                 updatedAt = Date()
@@ -500,6 +524,7 @@ struct ScheduleListScreen: View {
         .onAppear {
             isVisible = true
             store.syncCachedStatuses()
+            store.resumeStatusEnrichmentIfNeeded()
         }
         .onDisappear {
             isVisible = false
