@@ -110,7 +110,7 @@ final class ScheduleListStore: ObservableObject {
                     }
                 }
                 for await (id, st) in group {
-                    guard !Task.isCancelled, let self else { break }
+                    guard !Task.isCancelled else { break }
                     if let st, !st.isEmpty,
                        self.rows.contains(where: { Net.str($0, "id") == id }) {
                         self.resolvedStatuses[id] = st
