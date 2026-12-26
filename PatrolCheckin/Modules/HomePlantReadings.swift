@@ -767,7 +767,11 @@ struct HomePlantReadings: View {
         var mapped: [Category: [Reading]] = [:]
         for (k, v) in env.readings {
             if let cat = Category(rawValue: k) {
-                mapped[cat] = cat == .flow ? Self.sortFlowReadings(v) : v
+                switch cat {
+                case .flow: mapped[cat] = Self.sortFlowReadings(v)
+                case .quality, .instrument: mapped[cat] = Self.sortQualityOrInstrumentReadings(v)
+                case .equipment: mapped[cat] = v
+                }
             }
         }
         return mapped
@@ -993,7 +997,14 @@ struct HomePlantReadings: View {
             }
             var seen = Set<String>()
             let visible = rows.filter { FormOption.showsProcessItem($0.name) && seen.insert($0.id).inserted }
-            next[category] = category == .flow ? visible : visible.filter { !$0.value.isEmpty } + visible.filter { $0.value.isEmpty }
+            switch category {
+            case .flow:
+                next[category] = visible
+            case .quality, .instrument:
+                next[category] = Self.sortQualityOrInstrumentReadings(visible)
+            case .equipment:
+                next[category] = visible.filter { !$0.value.isEmpty } + visible.filter { $0.value.isEmpty }
+            }
         }
         return next
     }
@@ -1045,6 +1056,24 @@ struct HomePlantReadings: View {
             if ld != rd { return ld < rd }
             return lhs.offset < rhs.offset
         }.map(\.element)
+    }
+
+    /// 判断模拟量/开关量是否具备有效非零读数（空值、"—" 及 0 值模拟量视为无数据，统一排到列表末尾）
+    nonisolated static func hasEffectiveReading(_ reading: Reading) -> Bool {
+        let trimmed = reading.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "—", trimmed != "-", trimmed != "--" else { return false }
+        if reading.digital { return true }
+        guard let num = SCADALimitStore.parseNumericValue(trimmed), num.isFinite else { return false }
+        return abs(num) > 1e-9
+    }
+
+    /// 水质与仪表页签排序：有效非零读数按原序排在前面，0 值与空值（无数据）自动移至末尾
+    nonisolated static func sortQualityOrInstrumentReadings(_ readings: [Reading]) -> [Reading] {
+        let valid = readings.filter { hasEffectiveReading($0) }
+        let zeroOrEmpty = readings.filter { !hasEffectiveReading($0) }
+        let zeroOnly = zeroOrEmpty.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let emptyOnly = zeroOrEmpty.filter { $0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return valid + zeroOnly + emptyOnly
     }
 
 }

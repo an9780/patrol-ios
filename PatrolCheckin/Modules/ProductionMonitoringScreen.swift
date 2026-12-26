@@ -307,7 +307,7 @@ struct ProductionMonitoringScreen: View {
         LiveKey(tab: tab, group: group, points: filter)
     }
 
-    private struct Reading: Identifiable, Codable, Equatable, Sendable {
+    struct Reading: Identifiable, Codable, Equatable, Sendable {
         let id: String
         let name: String
         let value: String
@@ -679,9 +679,9 @@ struct ProductionMonitoringScreen: View {
                     sectionCode = ""
                 }
             } label: {
-                let resetTitle = sections.isEmpty ? "工艺段" : (sectionCode.isEmpty ? "请选择工艺段" : "返回选择工艺段")
+                let resetTitle = sections.isEmpty ? "工艺段" : (sectionCode.isEmpty ? "请选择工艺段" : "全部工艺段总览")
                 if sectionCode.isEmpty { Label(resetTitle, systemImage: "checkmark") }
-                else { Text(resetTitle) }
+                else { Label(resetTitle, systemImage: "square.grid.2x2") }
             }
             ForEach(sections) { section in
                 Button {
@@ -899,21 +899,7 @@ struct ProductionMonitoringScreen: View {
                                 .padding(.vertical, 4)
                                 .background(C.dangerRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
-                            VStack(spacing: 0) {
-                                ForEach(Array(points.enumerated()), id: \.element.id) { idx, point in
-                                    readingLink(point)
-                                        .onAppear {
-                                            if more && !loading && error == nil && point.id == points.last?.id {
-                                                Task { await load(page: page + 1) }
-                                            }
-                                        }
-                                    if idx + 1 < points.count {
-                                        Divider().padding(.leading, 52)
-                                    }
-                                }
-                            }
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                            groupedReadingsCards(points, triggerLoadMore: true)
 
                             if !sectionCode.isEmpty {
                                 ListPaginationFooter(
@@ -1084,16 +1070,7 @@ struct ProductionMonitoringScreen: View {
                             .padding(.vertical, 4)
                             .background(C.dangerRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
-                        VStack(spacing: 0) {
-                            ForEach(Array(centralPoints.enumerated()), id: \.element.id) { idx, pt in
-                                readingLink(pt)
-                                if idx + 1 < centralPoints.count {
-                                    Divider().padding(.leading, 52)
-                                }
-                            }
-                        }
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                        groupedReadingsCards(centralPoints, triggerLoadMore: false)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -1113,9 +1090,175 @@ struct ProductionMonitoringScreen: View {
         }
     }
 
-    private func readingLink(_ point: Reading) -> some View {
+    /// 将测点按「实时有效数据」与「待机 / 无数据」智能分组与优先级排序：
+    /// 有效非零水质/液位/流量/工艺参数及运行/告警状态排在前面；停止/正常待机及 0 值/空值无数据项统一沉底。
+    nonisolated static func sortAndPartitionReadings(_ items: [Reading]) -> (active: [Reading], inactive: [Reading]) {
+        func isZeroOrEmptyAnalog(_ r: Reading) -> Bool {
+            guard !r.digital else { return false }
+            let trimmed = r.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != "—", trimmed != "-", trimmed != "--" else { return true }
+            guard let num = SCADALimitStore.parseNumericValue(trimmed), num.isFinite else { return true }
+            return abs(num) <= 1e-9
+        }
+
+        func activeCategoryRank(_ r: Reading) -> Int {
+            let n = r.name.replacingOccurrences(of: " ", with: "").lowercased()
+            if !r.digital {
+                let isQuality = n.contains("cod") || n.contains("氨氮") || n.contains("nh3")
+                    || n.contains("总氮") || n.contains("tn") || n.contains("总磷") || n.contains("tp") || n.contains("ph")
+                if isQuality && (n.contains("出水") || n.contains("总排")) { return 0 }
+                if isQuality && (n.contains("进水") || n.contains("入水")) { return 1 }
+                if n.contains("流量") || n.contains("水量") || n.contains("液位") { return 2 }
+                if n.contains("do") || n.contains("溶氧") || n.contains("mlss") || n.contains("污泥浓度")
+                    || n.contains("温度") || n.contains("频率") || n.contains("电流") || n.contains("压力") { return 3 }
+                return 4
+            } else {
+                let st = PlantReadingValue.digitalStatus(name: r.name, value: r.value)
+                let isAlarm = n.contains("故障") || n.contains("报警") || n.contains("异常")
+                if isAlarm && st.active { return 5 }
+                return 6
+            }
+        }
+
+        func isActiveReading(_ r: Reading) -> Bool {
+            if !r.digital {
+                return !isZeroOrEmptyAnalog(r)
+            }
+            let st = PlantReadingValue.digitalStatus(name: r.name, value: r.value)
+            return st.active
+        }
+
+        let indexed = items.enumerated()
+        let active = indexed
+            .filter { isActiveReading($0.element) }
+            .sorted { lhs, rhs in
+                let lr = activeCategoryRank(lhs.element)
+                let rr = activeCategoryRank(rhs.element)
+                if lr != rr { return lr < rr }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+
+        let inactive = indexed
+            .filter { !isActiveReading($0.element) }
+            .sorted { lhs, rhs in
+                // 正常/停止的开关量排在零值/空值无数据模拟量之前
+                let lRank = lhs.element.digital ? 0 : (lhs.element.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 2 : 1)
+                let rRank = rhs.element.digital ? 0 : (rhs.element.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 2 : 1)
+                if lRank != rRank { return lRank < rRank }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+
+        return (active, inactive)
+    }
+
+    nonisolated static func sortProcessSections(_ items: [FormOption]) -> [FormOption] {
+        func sectionOrder(_ name: String) -> Int {
+            let n = name.replacingOccurrences(of: " ", with: "")
+            let orderTokens: [(String, Int)] = [
+                ("仪表", 0), ("进水", 1), ("粗格栅", 2), ("细格栅", 3), ("格栅", 3),
+                ("提升泵", 4), ("调节池", 5), ("沉砂", 6), ("生化", 7), ("厌氧", 7), ("好氧", 7),
+                ("二沉", 8), ("沉淀", 8), ("转盘", 9), ("滤池", 9), ("消毒", 10),
+                ("出水", 11), ("风机", 12), ("回流", 13), ("加药", 14), ("脱水", 15),
+                ("除臭", 16), ("配电", 17), ("泵站", 18)
+            ]
+            for (tok, rank) in orderTokens where n.contains(tok) {
+                return rank
+            }
+            return 50
+        }
+        return items.enumerated().sorted { lhs, rhs in
+            let lr = sectionOrder(lhs.element.name)
+            let rr = sectionOrder(rhs.element.name)
+            if lr != rr { return lr < rr }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    @ViewBuilder
+    private func groupedReadingsCards(_ items: [Reading], triggerLoadMore: Bool) -> some View {
+        let grouped = Self.sortAndPartitionReadings(items)
+        let showHeaders = !grouped.active.isEmpty && !grouped.inactive.isEmpty
+        let lastID = (grouped.inactive.last ?? grouped.active.last)?.id
+
+        if !grouped.active.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                if showHeaders {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(C.okGreen)
+                            .frame(width: 6.5, height: 6.5)
+                        Text("实时数据")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(C.bodyText)
+                        Text("\(grouped.active.count) 项")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(C.sub)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 4)
+                }
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(grouped.active.enumerated()), id: \.element.id) { idx, pt in
+                        readingLink(pt, dimmed: false)
+                            .onAppear {
+                                if triggerLoadMore && more && !loading && error == nil && pt.id == lastID {
+                                    Task { await load(page: page + 1) }
+                                }
+                            }
+                        if idx + 1 < grouped.active.count {
+                            Divider().padding(.leading, 52)
+                        }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+            }
+        }
+
+        if !grouped.inactive.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                if showHeaders {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(C.sub.opacity(0.65))
+                            .frame(width: 6.5, height: 6.5)
+                        Text("待机 / 无数据")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(C.sub)
+                        Text("\(grouped.inactive.count) 项")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(C.sub.opacity(0.85))
+                        Spacer()
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.top, 4)
+                }
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(grouped.inactive.enumerated()), id: \.element.id) { idx, pt in
+                        readingLink(pt, dimmed: !pt.digital)
+                            .onAppear {
+                                if triggerLoadMore && more && !loading && error == nil && pt.id == lastID {
+                                    Task { await load(page: page + 1) }
+                                }
+                            }
+                        if idx + 1 < grouped.inactive.count {
+                            Divider().padding(.leading, 52)
+                        }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.03, shadowRadius: 4, shadowY: 1.5)
+            }
+        }
+    }
+
+    private func readingLink(_ point: Reading, dimmed: Bool = false) -> some View {
         let violation = limitStore.evaluate(valueText: point.value, digital: point.digital, pointID: point.id, name: point.name)
         let configuredLimit = point.digital ? nil : limitStore.limit(forPointID: point.id, name: point.name)
+        let titleColor: Color = violation != nil ? C.dangerRed : (dimmed ? C.sub : C.bodyText)
+        let valColor: Color = violation != nil ? C.dangerRed : (dimmed ? C.sub : C.bodyText)
         return Button {
             app.pushRoot(.pointHistory(id: point.id, name: point.name, unit: point.unit))
         } label: {
@@ -1126,7 +1269,7 @@ struct ProductionMonitoringScreen: View {
                             PlantReadingIcon(name: point.name, size: 28).equatable()
                             Text(point.name)
                                 .font(.subheadline.weight(violation != nil ? .semibold : .regular))
-                                .foregroundColor(violation != nil ? C.dangerRed : C.bodyText)
+                                .foregroundColor(titleColor)
                                 .lineLimit(2)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 4)
@@ -1155,7 +1298,7 @@ struct ProductionMonitoringScreen: View {
                                 name: point.name,
                                 value: point.value,
                                 digital: point.digital,
-                                valueColor: violation != nil ? C.dangerRed : C.bodyText,
+                                valueColor: valColor,
                                 numberSize: 15,
                                 unitSize: 11.5,
                                 numberWeight: violation != nil ? .bold : .medium
@@ -1169,7 +1312,7 @@ struct ProductionMonitoringScreen: View {
                         VStack(alignment: .leading, spacing: 2.5) {
                             Text(point.name)
                                 .font(.subheadline.weight(violation != nil ? .semibold : .regular))
-                                .foregroundColor(violation != nil ? C.dangerRed : C.bodyText)
+                                .foregroundColor(titleColor)
                                 .lineLimit(2)
                                 .fixedSize(horizontal: false, vertical: true)
                             if let violation {
@@ -1197,7 +1340,7 @@ struct ProductionMonitoringScreen: View {
                             name: point.name,
                             value: point.value,
                             digital: point.digital,
-                            valueColor: violation != nil ? C.dangerRed : C.bodyText,
+                            valueColor: valColor,
                             numberSize: 14.5,
                             unitSize: 11.5,
                             numberWeight: violation != nil ? .bold : .medium
@@ -1564,7 +1707,7 @@ struct ProductionMonitoringScreen: View {
         let savedForUnit = MonitoringSelectionStore.savedSection(for: requestedUnit, userID: Net.shared.userid)
         let currentCodeMatchesUnit = (loadedSectionsUnit == requestedUnit) && !sectionCode.isEmpty
         let preferredCode = currentCodeMatchesUnit ? sectionCode : savedForUnit
-        sections = decoded
+        sections = Self.sortProcessSections(decoded)
         loadedSectionsUnit = requestedUnit
         if !preferredCode.isEmpty && sections.contains(where: { $0.id == preferredCode }) {
             if sectionCode != preferredCode {

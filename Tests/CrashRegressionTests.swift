@@ -1016,4 +1016,28 @@ final class CrashRegressionTests: XCTestCase {
         ]
         XCTAssertNil(HomeAggregateOverview.extractLiveInstantFlow(from: trulyStopped))
     }
+
+    func testQualityZeroValuesSinkToBottomAndMonitoringPartitionsActiveFirst() {
+        let quality: [HomePlantReadings.Reading] = [
+            .init(pointId: "1", name: "出水COD", value: "13.21 mg/L", digital: false),
+            .init(pointId: "2", name: "进水COD", value: "76.65 mg/L", digital: false),
+            .init(pointId: "3", name: "进水PH", value: "0", digital: false),
+            .init(pointId: "4", name: "进水氨氮", value: "16.84 mg/L", digital: false),
+            .init(pointId: "5", name: "进水TN", value: "", digital: false)
+        ]
+        let sortedQ = HomePlantReadings.sortQualityOrInstrumentReadings(quality).map(\.name)
+        XCTAssertEqual(sortedQ, ["出水COD", "进水COD", "进水氨氮", "进水PH", "进水TN"])
+
+        let mon: [ProductionMonitoringScreen.Reading] = [
+            .init(id: "m1", name: "好氧池MLSS", value: "0 mg/L", unit: "mg/L", digital: false),
+            .init(id: "m2", name: "进水PH", value: "0", unit: "", digital: false),
+            .init(id: "m3", name: "行车后退到位", value: "0", unit: "", digital: true),
+            .init(id: "m4", name: "出水TN", value: "11.188 mg/L", unit: "mg/L", digital: false),
+            .init(id: "m5", name: "当前液位", value: "2.8 m", unit: "m", digital: false),
+            .init(id: "m6", name: "好氧池DO", value: "1.04 mg/L", unit: "mg/L", digital: false)
+        ]
+        let part = ProductionMonitoringScreen.sortAndPartitionReadings(mon)
+        XCTAssertEqual(part.active.map(\.name), ["出水TN", "当前液位", "好氧池DO"])
+        XCTAssertEqual(part.inactive.map(\.name), ["行车后退到位", "好氧池MLSS", "进水PH"])
+    }
 }
