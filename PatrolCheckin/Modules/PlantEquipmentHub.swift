@@ -1869,11 +1869,13 @@ struct PlantEquipmentDetailScreen: View {
     @State private var runSummary: PlantEquipmentRunSummary?
     @State private var loadingRun = false
     @State private var runError: String?
+    @State private var runDisplayLimit = 60
 
     @State private var faultSummary: PlantEquipmentRunSummary?
     @State private var alarms: [AlarmParsedRecord] = []
     @State private var loadingFaults = false
     @State private var faultError: String?
+    @State private var faultDisplayLimit = 60
 
     @State private var activeRoute: DetailRoute?
     @State private var refreshNonce = 0
@@ -1882,7 +1884,7 @@ struct PlantEquipmentDetailScreen: View {
     @State private var lastLoadedRunKey = ""
     @State private var lastLoadedFaultKey = ""
 
-    private static let fullTimeFormatter = LockedDateFormatter { f in
+    nonisolated private static let fullTimeFormatter = LockedDateFormatter { f in
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone(identifier: "Asia/Shanghai")
         f.dateFormat = "yyyy-MM-dd HH:mm:ss"
@@ -2242,9 +2244,12 @@ struct PlantEquipmentDetailScreen: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                 } else {
-                    VStack(spacing: 0) {
+                    let totalEvents = summary.events.count
+                    let visibleEvents = Array(summary.events.prefix(runDisplayLimit))
+                    let remaining = max(0, totalEvents - visibleEvents.count)
+                    LazyVStack(spacing: 0) {
                         HStack {
-                            Text("启停时间轴（共 \(summary.events.count) 条）")
+                            Text("启停时间轴（共 \(totalEvents) 条）")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -2255,7 +2260,7 @@ struct PlantEquipmentDetailScreen: View {
                         .padding(.bottom, 8)
                         Divider()
 
-                        ForEach(Array(summary.events.enumerated()), id: \.element.id) { idx, ev in
+                        ForEach(Array(visibleEvents.enumerated()), id: \.element.id) { idx, ev in
                             let durBadge: String? = {
                                 guard let dur = ev.durationSeconds, dur >= 30 else { return nil }
                                 return ev.isOn
@@ -2313,12 +2318,35 @@ struct PlantEquipmentDetailScreen: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 11)
 
-                            if idx + 1 < summary.events.count {
+                            if idx + 1 < visibleEvents.count {
                                 Divider().padding(.leading, 38)
                             }
                         }
+
+                        if remaining > 0 {
+                            Divider()
+                            Button {
+                                Haptics.selection()
+                                runDisplayLimit += 100
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text("展开更多（还有 \(remaining) 条）")
+                                        .font(.footnote.weight(.medium).monospacedDigit())
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                .foregroundStyle(C.barAccent)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                    .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(C.cardHairline, lineWidth: 0.6)
+                    )
                 }
 
                 let curveIcon: String = {
@@ -2395,9 +2423,12 @@ struct PlantEquipmentDetailScreen: View {
         } else {
             // 1. PLC 故障信号跳变历史
             if let fSummary = faultSummary, !fSummary.events.isEmpty {
-                VStack(spacing: 0) {
+                let totalFaults = fSummary.events.count
+                let visibleFaults = Array(fSummary.events.prefix(faultDisplayLimit))
+                let remainingFaults = max(0, totalFaults - visibleFaults.count)
+                LazyVStack(spacing: 0) {
                     HStack {
-                        Text("PLC 故障信号记录（共 \(fSummary.events.count) 条）")
+                        Text("PLC 故障信号记录（共 \(totalFaults) 条）")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -2407,7 +2438,7 @@ struct PlantEquipmentDetailScreen: View {
                     .padding(.bottom, 8)
                     Divider()
 
-                    ForEach(Array(fSummary.events.enumerated()), id: \.element.id) { idx, ev in
+                    ForEach(Array(visibleFaults.enumerated()), id: \.element.id) { idx, ev in
                         HStack(spacing: 10) {
                             Circle()
                                 .fill(ev.isOn ? C.dangerRed : C.okGreen)
@@ -2434,17 +2465,40 @@ struct PlantEquipmentDetailScreen: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        if idx + 1 < fSummary.events.count {
+                        if idx + 1 < visibleFaults.count {
                             Divider().padding(.leading, 34)
                         }
                     }
+
+                    if remainingFaults > 0 {
+                        Divider()
+                        Button {
+                            Haptics.selection()
+                            faultDisplayLimit += 100
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text("展开更多（还有 \(remainingFaults) 条）")
+                                    .font(.footnote.weight(.medium).monospacedDigit())
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundStyle(C.barAccent)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(C.cardHairline, lineWidth: 0.6)
+                )
             }
 
             // 2. 平台报警记录
             if !alarms.isEmpty {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     HStack {
                         Text("平台历史报警（共 \(alarms.count) 条）")
                             .font(.caption.weight(.semibold))
@@ -2618,17 +2672,28 @@ struct PlantEquipmentDetailScreen: View {
         runRequestID = reqID
         loadingRun = true
         runError = nil
+        runDisplayLimit = 60
         defer { if runRequestID == reqID { loadingRun = false } }
+        let bizIDs = candidateBizIDs
+        let pointID = pt.pointID
+        let rawName = pt.rawName
+        let liveIsOn = device.isRunning
+        let invertStop = (pt.role == .stopOnly)
         do {
-            let samples = try await Self.fetchPointHistory(bizIDs: candidateBizIDs, pointID: pt.pointID, window: window)
+            let samples = try await Self.fetchPointHistory(bizIDs: bizIDs, pointID: pointID, window: window)
+            try Task.checkCancellation()
+            let computed = await Task.detached(priority: .userInitiated) {
+                PlantEquipmentAggregator.extractStateTransitions(
+                    samples: samples,
+                    pointName: rawName,
+                    windowEnd: window.end,
+                    liveIsOn: liveIsOn,
+                    invertStop: invertStop
+                )
+            }.value
             try Task.checkCancellation()
             guard runRequestID == reqID else { return }
-            runSummary = PlantEquipmentAggregator.extractStateTransitions(
-                samples: samples,
-                pointName: pt.rawName,
-                windowEnd: window.end,
-                liveIsOn: device.isRunning
-            )
+            runSummary = computed
             lastLoadedRunKey = key
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && runRequestID == reqID {
@@ -2642,21 +2707,25 @@ struct PlantEquipmentDetailScreen: View {
         faultRequestID = reqID
         loadingFaults = true
         faultError = nil
+        faultDisplayLimit = 60
         defer { if faultRequestID == reqID { loadingFaults = false } }
         let faultPt = device.faultPoint
         let allPIDs = Set(device.allPoints.map(\.pointID).filter { !$0.isEmpty })
         let bizIDs = candidateBizIDs
+        let liveIsFaulty = device.isFaulty
 
         async let plcTask: (summary: PlantEquipmentRunSummary?, error: Error?) = {
             guard let fpt = faultPt, !fpt.pointID.isEmpty else { return (nil, nil) }
             do {
                 let samples = try await Self.fetchPointHistory(bizIDs: bizIDs, pointID: fpt.pointID, window: window)
-                let summary = PlantEquipmentAggregator.extractStateTransitions(
-                    samples: samples,
-                    pointName: fpt.rawName,
-                    windowEnd: window.end,
-                    liveIsOn: device.isFaulty
-                )
+                let summary = await Task.detached(priority: .userInitiated) {
+                    PlantEquipmentAggregator.extractStateTransitions(
+                        samples: samples,
+                        pointName: fpt.rawName,
+                        windowEnd: window.end,
+                        liveIsOn: liveIsFaulty
+                    )
+                }.value
                 return (summary, nil)
             } catch {
                 return (nil, error)
@@ -2720,13 +2789,15 @@ struct PlantEquipmentDetailScreen: View {
         }
     }
 
-    private static func fetchSingleWindowPointHistory(
+    nonisolated private static func fetchSingleWindowPointHistory(
         bizIDs: [String],
         pointID: String,
         window: DateInterval
     ) async throws -> [(date: Date, value: Double)] {
         var lastError: Error?
         var foundRows: [[String: Any]] = []
+        let sdt = fullTimeFormatter.string(from: window.start)
+        let edt = fullTimeFormatter.string(from: window.end)
         for bizID in bizIDs {
             do {
                 let raw = try await Net.shared.query(
@@ -2736,8 +2807,8 @@ struct PlantEquipmentDetailScreen: View {
                         "ids": pointID,
                         "sort": "insdt",
                         "order": "desc",
-                        "sdt": fullTimeFormatter.string(from: window.start),
-                        "edt": fullTimeFormatter.string(from: window.end)
+                        "sdt": sdt,
+                        "edt": edt
                     ]
                 )
                 try Task.checkCancellation()
@@ -2776,7 +2847,7 @@ struct PlantEquipmentDetailScreen: View {
         return out
     }
 
-    private static func fetchPointHistory(bizIDs: [String], pointID: String, window: DateInterval) async throws -> [(date: Date, value: Double)] {
+    nonisolated private static func fetchPointHistory(bizIDs: [String], pointID: String, window: DateInterval) async throws -> [(date: Date, value: Double)] {
         let chunks = PointHistoryScreen.chunkedWindows(for: window, maxChunkDays: 7)
         if chunks.count <= 1 {
             return try await fetchSingleWindowPointHistory(bizIDs: bizIDs, pointID: pointID, window: window)

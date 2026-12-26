@@ -239,9 +239,9 @@ struct MyScreen: View {
                 heroOnlineDaysPill
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, isCompactH ? 10 : 16)
-        .padding(.bottom, colorScheme == .dark ? (isCompactH ? 14 : 18) : (isCompactH ? 24 : 30))
+        .padding(.horizontal, 18)
+        .padding(.top, isCompactH ? 18 : 28)
+        .padding(.bottom, colorScheme == .dark ? (isCompactH ? 22 : 28) : (isCompactH ? 30 : 44))
     }
 
     private var loginDurationParts: (number: String, unit: String)? {
@@ -325,11 +325,11 @@ struct MyScreen: View {
                     .foregroundStyle(.white)
             } else {
                 Text(avatarInitial)
-                    .font(.system(size: 24, weight: .bold, design: .rounded))
+                    .font(.system(size: 26, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
             }
         }
-        .frame(width: 58, height: 58)
+        .frame(width: 64, height: 64)
         .shadow(color: Color.black.opacity(0.14), radius: 6, y: 2)
         .accessibilityHidden(true)
     }
