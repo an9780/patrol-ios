@@ -64,9 +64,6 @@ struct MyScreen: View {
                         .background { HeaderArtwork(asset: "moudle_fifth_fg_bg", bottomFadeStart: 0.78) }
 
                     VStack(spacing: 12) {
-                        profileStatsCard
-                            .padding(.top, colorScheme == .dark ? 0 : -14)
-
                         VStack(spacing: 0) {
                             menuRow("关于软件", systemName: "info.circle.fill", accent: C.barAccent, showArrow: true) {
                                 app.pushRoot(.about)
@@ -93,6 +90,7 @@ struct MyScreen: View {
                             cacheRow
                         }
                         .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                        .padding(.top, colorScheme == .dark ? 0 : -14)
 
                         Button {
                             activeAlert = .logout
@@ -167,67 +165,134 @@ struct MyScreen: View {
     }
 
     private func heroHeader(isCompactH: Bool) -> some View {
-        HStack(alignment: .center, spacing: 14) {
-            monogramAvatar
-            VStack(alignment: .leading, spacing: 6) {
-                if dynamicTypeSize.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(displayName)
-                            .font(.title3.bold())
-                            .foregroundStyle(.white)
-                            .lineLimit(2)
-                        if let badge = heroRoleBadge {
-                            Text(badge)
-                                .font(.caption2.weight(.semibold))
+        let hasOnlineDuration = loginDurationParts != nil
+        let lastLoginText = formattedLastLogin
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 14) {
+                monogramAvatar
+                VStack(alignment: .leading, spacing: 6) {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(displayName)
+                                .font(.title3.bold())
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                            if let badge = heroRoleBadge {
+                                Text(badge)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.22), in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6))
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 7) {
+                            Text(displayName)
+                                .font(.system(size: 21, weight: .bold))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.22), in: Capsule())
-                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6))
+                                .minimumScaleFactor(0.80)
+                            if let badge = heroRoleBadge {
+                                Text(badge)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.22), in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6))
+                            }
                         }
                     }
-                } else {
-                    HStack(spacing: 8) {
-                        Text(displayName)
-                            .font(.system(size: 21, weight: .bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.82)
-                        if let badge = heroRoleBadge {
-                            Text(badge)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.white)
+                    if !app.unitName.isEmpty {
+                        HStack(spacing: 5) {
+                            Image(systemName: app.isAggregateUnit ? "building.2.fill" : "building.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(app.unitName)
+                                .font(.footnote.weight(.medium))
                                 .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.22), in: Capsule())
-                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6))
+                                .truncationMode(.tail)
                         }
+                        .foregroundStyle(Color.white.opacity(0.92))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(Color.white.opacity(colorScheme == .dark ? 0.12 : 0.16), in: Capsule())
+                    }
+                    if lastLoginText != "—" {
+                        Text("上次登录 \(lastLoginText)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Color.white.opacity(0.76))
+                            .lineLimit(1)
                     }
                 }
-                if !app.unitName.isEmpty {
-                    HStack(spacing: 5) {
-                        Image(systemName: app.isAggregateUnit ? "building.2.fill" : "building.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(app.unitName)
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    .foregroundStyle(Color.white.opacity(0.92))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color.white.opacity(colorScheme == .dark ? 0.12 : 0.16), in: Capsule())
+                Spacer(minLength: 6)
+                if hasOnlineDuration && !dynamicTypeSize.isAccessibilitySize {
+                    heroOnlineDaysPill
                 }
             }
-            Spacer(minLength: 4)
+            if hasOnlineDuration && dynamicTypeSize.isAccessibilitySize {
+                heroOnlineDaysPill
+            }
         }
         .padding(.horizontal, 16)
         .padding(.top, isCompactH ? 10 : 16)
-        .padding(.bottom, colorScheme == .dark ? (isCompactH ? 14 : 18) : (isCompactH ? 22 : 28))
+        .padding(.bottom, colorScheme == .dark ? (isCompactH ? 14 : 18) : (isCompactH ? 24 : 30))
+    }
+
+    private var loginDurationParts: (number: String, unit: String)? {
+        let raw = app.totalLoginHours.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        if let hours = Double(raw), hours.isFinite {
+            if hours >= 24 {
+                let days = Int(floor(hours / 24.0))
+                return ("\(days)", "天")
+            }
+            return (raw, "小时")
+        }
+        return (raw, "")
+    }
+
+    @ViewBuilder
+    private var heroOnlineDaysPill: some View {
+        if let parts = loginDurationParts {
+            VStack(spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text(parts.number)
+                        .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    if !parts.unit.isEmpty {
+                        Text(parts.unit)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.white.opacity(0.88))
+                            .lineLimit(1)
+                    }
+                }
+                Text("累计在线")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.80))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 8)
+            .background(
+                Color.white.opacity(colorScheme == .dark ? 0.12 : 0.17),
+                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.22 : 0.32), lineWidth: 0.7)
+            )
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("累计在线 \(parts.number)\(parts.unit)")
+        }
     }
 
     private var heroRoleBadge: String? {
@@ -275,121 +340,6 @@ struct MyScreen: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty || cleaned.hasPrefix("1900-") || cleaned.hasPrefix("0000-") { return "—" }
         return cleaned.count > 16 ? String(cleaned.prefix(16)) : cleaned
-    }
-
-    private var loginDurationPrimary: String {
-        let raw = app.totalLoginHours.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return "—" }
-        if let hours = Double(raw), hours.isFinite {
-            if hours >= 24 {
-                let days = Int(floor(hours / 24.0))
-                return "\(days) 天"
-            }
-            return "\(raw) 小时"
-        }
-        return raw
-    }
-
-    private var secondaryStatInfo: (icon: String, accent: Color, title: String, value: String, subtitle: String?)? {
-        let last = formattedLastLogin
-        if last != "—" {
-            return ("calendar.badge.clock", C.okGreen, "上次登录", last, nil)
-        }
-        if app.plants.count > 1 {
-            return ("building.2.fill", Color(hex: 0x6366F1), "管辖规模", "\(app.plants.count) 座厂区", app.isAggregateUnit ? "多厂区汇总权限" : "可切换全部厂区")
-        }
-        return nil
-    }
-
-    private var profileStatsCard: some View {
-        let secondary = secondaryStatInfo
-        return Group {
-            if let secondary {
-                if dynamicTypeSize >= .xLarge {
-                    VStack(alignment: .leading, spacing: 12) {
-                        profileMetricColumn(
-                            icon: "clock.fill",
-                            accent: C.barAccent,
-                            title: "累计在线",
-                            value: loginDurationPrimary,
-                            subtitle: nil
-                        )
-                        Divider()
-                        profileMetricColumn(
-                            icon: secondary.icon,
-                            accent: secondary.accent,
-                            title: secondary.title,
-                            value: secondary.value,
-                            subtitle: secondary.subtitle
-                        )
-                    }
-                } else {
-                    HStack(spacing: 12) {
-                        profileMetricColumn(
-                            icon: "clock.fill",
-                            accent: C.barAccent,
-                            title: "累计在线",
-                            value: loginDurationPrimary,
-                            subtitle: nil,
-                            compactWidth: true
-                        )
-                        Rectangle()
-                            .fill(Color(uiColor: .separator).opacity(0.55))
-                            .frame(width: 0.7, height: 34)
-                        profileMetricColumn(
-                            icon: secondary.icon,
-                            accent: secondary.accent,
-                            title: secondary.title,
-                            value: secondary.value,
-                            subtitle: secondary.subtitle
-                        )
-                    }
-                }
-            } else {
-                HStack(spacing: 10) {
-                    AdaptiveIconBadge(content: .symbol("clock.fill"), accent: C.barAccent, size: 28)
-                    Text("累计在线")
-                        .font(.body)
-                        .foregroundStyle(C.text)
-                    Spacer(minLength: 8)
-                    Text(loginDurationPrimary)
-                        .font(.system(.headline, design: .rounded).bold().monospacedDigit())
-                        .foregroundStyle(C.barAccent)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-            }
-        }
-        .padding(.vertical, 13)
-        .padding(.horizontal, 14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.05, shadowRadius: 7, shadowY: 2)
-    }
-
-    private func profileMetricColumn(icon: String, accent: Color, title: String, value: String, subtitle: String?, compactWidth: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(accent)
-                Text(title)
-                    .font(.caption)
-                    .foregroundStyle(C.sub)
-            }
-            Text(value)
-                .font(.system(.headline, design: .rounded).bold().monospacedDigit())
-                .foregroundStyle(C.text)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            if let subtitle, !subtitle.isEmpty {
-                Text(subtitle)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(C.sub)
-                    .lineLimit(1)
-            }
-        }
-        .frame(minWidth: compactWidth ? 88 : nil, maxWidth: compactWidth ? nil : .infinity, alignment: .leading)
     }
 
     @ViewBuilder
