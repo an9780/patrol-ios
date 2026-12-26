@@ -2298,7 +2298,7 @@ struct PointHistoryScreen: View {
             orderedBizIDs.remove(at: idx)
             orderedBizIDs.insert(preferred, at: 0)
         }
-        let chunks = chunkedWindows(for: window, maxChunkDays: max(1, maxChunkDays))
+        let chunks = chunkedWindows(for: window, maxChunkDays: Double(max(1, maxChunkDays)))
         if chunks.count <= 1 {
             let res = try await fetchSingleWindowSamples(
                 pointID: pointID,
