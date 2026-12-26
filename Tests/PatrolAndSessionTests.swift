@@ -519,48 +519,6 @@ final class PatrolAndSessionTests: XCTestCase {
             VLCVideoAspectHelper.stretchTransform(fitSize: portFit, containerSize: CGSize(width: 393, height: 393 * 9.0 / 16.0), fillScreen: true),
             .identity
         )
-
-        let manager = FloatingCameraPIPManager.shared
-        manager.clearAll()
-        CameraLiveURLPrefetcher.shared.clear()
-        defer {
-            manager.clearAll()
-            CameraLiveURLPrefetcher.shared.clear()
-        }
-
-        // 1. Hikvision ISC camera: single-use token must NEVER be handed back; starts nil & returns nil so CameraDetail fetches fresh token.
-        let hikCam = GenericRow(id: "cam-1", title: "1号生化池", subtitle: "", status: "", raw: ["cameraIndexCode": "cam-1"])
-        let url = URL(string: "rtsp://127.0.0.1:18554/live")!
-        manager.present(camera: hikCam, cameras: [hikCam], plantName: "测试厂区", unitId: "u1", url: url, preferSoftwareDecode: true)
-        XCTAssertEqual(manager.activeStream?.cameraID, "cam-1")
-        XCTAssertNil(manager.activeStream?.url)
-        XCTAssertEqual(manager.softwareDecode, true)
-
-        manager.openPlayer(fullscreen: true)
-        XCTAssertNil(manager.activeStream)
-        for _ in 0..<25 where manager.returnTarget == nil {
-            try? await Task.sleep(nanoseconds: 25_000_000)
-        }
-        XCTAssertEqual(manager.returnTarget?.camera.id, "cam-1")
-        XCTAssertNil(manager.returnTarget?.initialStreamURL)
-        XCTAssertEqual(manager.returnTarget?.startInFullscreen, true)
-        manager.returnTarget = nil
-
-        // 2. Direct RTSP camera (no cameraIndexCode): preserves reusable RTSP URL across PiP <-> player.
-        let directCam = GenericRow(id: "cam-direct", title: "直连监控", subtitle: "", status: "", raw: ["url": url.absoluteString])
-        manager.present(camera: directCam, cameras: [directCam], plantName: "测试厂区", unitId: "u1", url: url, preferSoftwareDecode: false)
-        XCTAssertEqual(manager.activeStream?.cameraID, "cam-direct")
-        XCTAssertEqual(manager.activeStream?.url, url)
-
-        manager.openPlayer(fullscreen: false)
-        XCTAssertNil(manager.activeStream)
-        for _ in 0..<25 where manager.returnTarget == nil {
-            try? await Task.sleep(nanoseconds: 25_000_000)
-        }
-        XCTAssertEqual(manager.returnTarget?.camera.id, "cam-direct")
-        XCTAssertEqual(manager.returnTarget?.initialStreamURL, url)
-        XCTAssertEqual(manager.returnTarget?.startInFullscreen, false)
-        manager.returnTarget = nil
     }
 
     @MainActor
@@ -796,19 +754,6 @@ final class PatrolAndSessionTests: XCTestCase {
             for x in 0..<Int(Double(w) * 0.15) { irCutJump[y * w + x] = base[y * w + x] }
         }
         XCTAssertFalse(CameraMotionDetector.compareLuma(previous: base, current: irCutJump, sensitivity: .high).triggered)
-
-        // 3. FloatingCameraPIPManager.clearAll() cancels pending openPlayer return transition
-        let manager = FloatingCameraPIPManager.shared
-        manager.clearAll()
-        let cam = GenericRow(id: "cam-cancel", title: "大门监控", subtitle: "", status: "", raw: ["cameraIndexCode": "cam-cancel"])
-        let url = URL(string: "rtsp://127.0.0.1:18554/live")!
-        manager.present(camera: cam, cameras: [cam], plantName: "测试厂区", unitId: "u1", url: url, urlFetchedAt: Date(), preferSoftwareDecode: true)
-        manager.openPlayer(fullscreen: true)
-        manager.clearAll()
-        CameraLiveURLPrefetcher.shared.clear()
-        try? await Task.sleep(nanoseconds: 160_000_000)
-        XCTAssertNil(manager.activeStream)
-        XCTAssertNil(manager.returnTarget)
     }
 
     func testRTSPStreamProberParsesResponsesSDPInterleavedRTPAndDigestAuth() throws {

@@ -846,8 +846,8 @@ final class CameraReachabilityStore: ObservableObject {
         guard !ProcessInfo.processInfo.arguments.contains("--camera-playback-test"),
               !ProcessInfo.processInfo.arguments.contains("--ui-visual-audit") else { return }
         hydrateFromDiskIfNeeded()
-        // Never fight an actively playing/resolving/transitioning PiP or live video session for NVR slots
-        if !force && (FloatingCameraPIPManager.shared.isTransitioningOrActive || CameraAudioSessionCoordinator.shared.hasActivePlayback) {
+        // Never fight an actively playing live video session for NVR slots
+        if !force && CameraAudioSessionCoordinator.shared.hasActivePlayback {
             pauseProbing()
             return
         }
@@ -867,7 +867,6 @@ final class CameraReachabilityStore: ObservableObject {
                 guard !Task.isCancelled, self.activeProbeToken == token else { return }
             }
 
-            let activePipCameraID = FloatingCameraPIPManager.shared.activeStream?.cameraID
             let favs = CameraUserPreferences.favoriteKeys()
             let recents = Set(CameraUserPreferences.recentKeys())
             var seenSKeys = Set<String>()
@@ -878,8 +877,6 @@ final class CameraReachabilityStore: ObservableObject {
                 guard !skey.isEmpty, seenSKeys.insert(skey).inserted else { return false }
                 // 若先前误标为离线（entries[skey]?.isOnline == false），绝不能因 staticState == true 永久跳过复测导致 24h 假离线！
                 if !force && staticState == true && self.entries[skey]?.isOnline != false { return false }
-                let camKey = CameraUserPreferences.cameraKey(cam)
-                if let activePipCameraID, !activePipCameraID.isEmpty, camKey == activePipCameraID { return false }
                 if !force, let entry = self.entries[skey] {
                     let ttl = entry.isOnline ? self.onlineTTL : self.offlineTTL
                     if Date().timeIntervalSince(entry.updatedAt) < ttl { return false }
@@ -951,19 +948,12 @@ final class CameraReachabilityStore: ObservableObject {
             var nextIndex = 0
             await withTaskGroup(of: (Int, Bool?).self) { group in
                 @MainActor func enqueueNext() {
-                    if !force && (FloatingCameraPIPManager.shared.isTransitioningOrActive || CameraAudioSessionCoordinator.shared.hasActivePlayback) {
+                    if !force && CameraAudioSessionCoordinator.shared.hasActivePlayback {
                         return
                     }
-                    let activePipID = FloatingCameraPIPManager.shared.activeStream?.cameraID
                     while nextIndex < tasks.count {
                         let item = tasks[nextIndex]
                         nextIndex += 1
-                        if let activePipID, activePipID == item.camKey {
-                            completed += 1
-                            self.probingKeys.remove(item.skey)
-                            self.progress.probedCount = completed
-                            continue
-                        }
                         group.addTask {
                             // 若当前用户正在加载前台接口或工单照片，轻微退让避免抢占慢服务端并发
                             if !force {
@@ -1223,7 +1213,6 @@ struct VideoCatalogScreen: View {
     }
 
     private func openCamera(_ camera: GenericRow) {
-        FloatingCameraPIPManager.shared.dismiss()
         reachability.pauseProbing()
         let code = Net.str(camera.raw, "cameraIndexCode")
         CameraLiveURLPrefetcher.shared.cancelSpeculativePrefetches(except: code)
@@ -2810,7 +2799,6 @@ struct CameraDetail: View {
     @State private var pendingInitialFullscreen: Bool
     @State private var pendingFullscreenTarget: Bool? = nil
     @State private var isDismissing = false
-    @State private var isMinimizingToPIP = false
     @State private var fullscreenTransitionTask: Task<Void, Never>?
     @State private var portraitSlotRect: CGRect = .zero
     @State private var isFullscreenLocked = false
@@ -3493,7 +3481,6 @@ struct CameraDetail: View {
         .onAppear {
             CameraAudioSessionCoordinator.shared.beginVideoSession(token: audioToken)
             if !Self.isCameraUITest {
-                FloatingCameraPIPManager.shared.dismiss()
                 CameraReachabilityStore.shared.pauseProbing()
             }
             if resumeLiveOnAppear && isLiveMode && !Self.isCameraUITest && request == nil {
@@ -3531,7 +3518,6 @@ struct CameraDetail: View {
             cleanupTemporaryClipIfUnpresented(recentClip?.fileURL)
             recentClip = nil
             brightnessHUD.value = nil
-            isMinimizingToPIP = false
             resumeLiveOnForeground = false
             if reportSnapshot == nil {
                 resumeReplayAnchor = nil
@@ -3639,62 +3625,6 @@ struct CameraDetail: View {
             }
         } else {
             reportSnapshot = snapshot
-        }
-    }
-
-    private func minimizeToFloatingPIP() {
-        guard !isMinimizingToPIP else { return }
-        guard isLiveMode, let url = lastStreamURL else {
-            showBanner("仅实时监控支持开启悬浮小窗")
-            return
-        }
-        isMinimizingToPIP = true
-        CameraReachabilityStore.shared.pauseProbing()
-        stopVideoRecording(silent: true, saveManualToPhotos: true)
-        stopMotionGuard()
-        stopAutoTour(silent: true)
-        Haptics.light()
-        let camRow = activeRow
-        let camList = cameras
-        let resolvedPlant = activePlantName
-        let plant = resolvedPlant.isEmpty ? "厂区监控" : resolvedPlant
-        let uid = activeUnitId
-        let useSoft = ((session?.profile ?? preferredProfile) == .rtspTCPSoftware)
-        let fetchedAt = lastStreamURLFetchedAt ?? .distantPast
-        let savedPoster = CameraThumbnailCache.shared.cachedImage(for: activeRow)
-        let wasFullscreen = isFullscreen || fullscreenMounted || AppOrientationDelegate.isAnySceneLandscape
-        exitFullscreenIfNeeded(forDismiss: true)
-        // 先停止当前播放器释放海康 NVR 并发通道，保留缩略图定格避免黑屏闪现
-        reset(keepPoster: savedPoster != nil)
-        if let savedPoster { transitionPoster = savedPoster }
-        deferredTransitionTask?.cancel()
-        let closeAction = onClose
-        let expectedToken = Net.shared.token
-        deferredTransitionTask = Task { @MainActor in
-            if wasFullscreen {
-                do { try await Task.sleep(nanoseconds: 260_000_000) } catch { return }
-            }
-            guard !Task.isCancelled, !Net.shared.token.isEmpty, Net.shared.token == expectedToken else { return }
-            // Clear reference BEFORE dismissing so `.onDisappear` never cancels the post-dismiss PiP presentation!
-            deferredTransitionTask = nil
-            if let closeAction {
-                closeAction()
-            } else {
-                dismiss()
-            }
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 40_000_000)
-                guard !Net.shared.token.isEmpty, Net.shared.token == expectedToken else { return }
-                FloatingCameraPIPManager.shared.present(
-                    camera: camRow,
-                    cameras: camList,
-                    plantName: plant,
-                    unitId: uid,
-                    url: url,
-                    urlFetchedAt: fetchedAt,
-                    preferSoftwareDecode: useSoft
-                )
-            }
         }
     }
 
@@ -3972,7 +3902,7 @@ struct CameraDetail: View {
                 }
             ))
 
-            if error == nil && (request != nil || isDismissing || isMinimizingToPIP) && !Self.isCameraUITest, let poster = transitionPoster {
+            if error == nil && (request != nil || isDismissing) && !Self.isCameraUITest, let poster = transitionPoster {
                 Color.black
                     .overlay {
                         Image(uiImage: poster)
@@ -3996,7 +3926,7 @@ struct CameraDetail: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("camera-start")
-            } else if request == nil && !isDismissing && !isMinimizingToPIP {
+            } else if request == nil && !isDismissing {
                 Button { startPlayback() } label: {
                     VStack(spacing: 10) {
                         Image(systemName: "play.circle.fill")
@@ -4320,11 +4250,6 @@ struct CameraDetail: View {
                             }
                             .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
                             .accessibilityLabel(isRecordingVideo ? "停止录屏" : "开始录屏")
-                        }
-                        if !Self.isCameraUITest && isLiveMode && lastStreamURL != nil {
-                            hudButton("pip.enter", label: "悬浮小窗") {
-                                minimizeToFloatingPIP()
-                            }
                         }
                         hudButton(controller.zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放") {
                             cycleZoom()
@@ -4678,11 +4603,6 @@ struct CameraDetail: View {
                                 }
                                 .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
                                 .accessibilityLabel(isRecordingVideo ? "停止录屏" : "开始录屏")
-                            }
-                            if !Self.isCameraUITest && isLiveMode && lastStreamURL != nil {
-                                hudButton("pip.enter", label: "悬浮小窗", iconSize: iconSz, frameSize: btnSz) {
-                                    minimizeToFloatingPIP()
-                                }
                             }
                             hudButton(controller.zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass", label: "缩放", iconSize: iconSz, frameSize: btnSz) {
                                 cycleZoom()
@@ -5337,17 +5257,7 @@ struct CameraDetail: View {
                 setMotionGuardEnabled(!motionGuardEnabled)
             }
 
-            if isLiveMode {
-                quickToolButton(
-                    icon: "pip.enter",
-                    title: "悬浮窗",
-                    tint: C.infoTeal,
-                    active: false,
-                    disabled: lastStreamURL == nil
-                ) {
-                    minimizeToFloatingPIP()
-                }
-            } else {
+            if !isLiveMode {
                 quickToolButton(
                     icon: "clock.arrow.circlepath",
                     title: "回到实时",
@@ -8879,7 +8789,6 @@ private struct QuadCameraWallScreen: View {
             ProMotion120Hz.shared.boost(duration: 0.9)
             CameraAudioSessionCoordinator.shared.beginVideoSession(token: audioToken)
             CameraStreamPlayer.prewarm()
-            FloatingCameraPIPManager.shared.dismiss()
             CameraReachabilityStore.shared.pauseProbing()
             CameraVLCLogStore.shared.setCapturing(false)
             if !hasInitialized {

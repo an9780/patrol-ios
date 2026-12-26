@@ -564,7 +564,7 @@ enum PlantEquipmentAggregator {
     }
 
     nonisolated static func normalizedDeviceKey(_ name: String) -> String {
-        var s = name.lowercased()
+        let s = name.lowercased()
             .replacingOccurrences(of: " ", with: "")
             .replacingOccurrences(of: "＃", with: "#")
             .replacingOccurrences(of: "号", with: "#")

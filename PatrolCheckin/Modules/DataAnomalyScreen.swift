@@ -2019,9 +2019,6 @@ final class DataAnomalyStore: ObservableObject {
         self.legacyRecordsFileURL = dir.appendingPathComponent("records_v1.json")
         self.legacyConfigFileURL = dir.appendingPathComponent("config_v1.json")
         self.isIsolatedTestInstance = loadSync
-        if loadSync {
-            reloadAccountSidecarCaches()
-        }
 
         if loadSync {
             let decoder = JSONDecoder()
@@ -2059,6 +2056,7 @@ final class DataAnomalyStore: ObservableObject {
                 self.records = []
                 self.isRecordsLoaded = true
             }
+            self.reloadAccountSidecarCaches()
         } else {
             // 生产环境严格按「账号 + 厂区」分目录、分文件独立隔离：未绑定账号会话前内存保持空集，绝不读取任何其他账号或厂区的历史档案
             self.config = DataAnomalyConfig()
@@ -4096,8 +4094,6 @@ final class DataAnomalyStore: ObservableObject {
 
     private static var isCameraVideoBusy: Bool {
         CameraAudioSessionCoordinator.shared.hasActivePlayback
-            || FloatingCameraPIPManager.shared.activeStream != nil
-            || FloatingCameraPIPManager.shared.returnTarget != nil
     }
 
     /// 静默后台巡检必须避让所有前台页面加载、图片下载与监控探活，绝不与用户操作争抢慢服务器带宽

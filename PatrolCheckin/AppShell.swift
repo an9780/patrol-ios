@@ -175,7 +175,6 @@ struct TabScopedPoller<Key: Equatable>: View {
                     let effectiveInterval = throttle ? max(intervalSeconds * 3, 90) : intervalSeconds
                     do { try await Task.sleep(nanoseconds: effectiveInterval * 1_000_000_000) } catch { return }
                     guard !Task.isCancelled else { return }
-                    if FloatingCameraPIPManager.shared.activeStream != nil || FloatingCameraPIPManager.shared.returnTarget != nil { continue }
                     await action()
                 }
             }
@@ -267,9 +266,6 @@ final class AppState: ObservableObject {
     }
 
     func pushRoot(_ destination: RootDestination) {
-        if FloatingCameraPIPManager.shared.returnTarget != nil {
-            FloatingCameraPIPManager.shared.returnTarget = nil
-        }
         if let existing = tabRouter.rootDestination {
             if existing.id == destination.id { return }
             // Avoid swapping a parent view under active pushed child views: pop cleanly to root first,
@@ -454,7 +450,6 @@ final class AppState: ObservableObject {
 
         // 1. 先停媒体、释放常亮与横屏锁定
         UIApplication.shared.isIdleTimerDisabled = false
-        FloatingCameraPIPManager.shared.clearAll()
         AppOrientationDelegate.returnToPortrait()
 
         // 2. 先清空认证态（确保 Net.shared.userid/token 先置空，再清各类用户隔离缓存）
@@ -1466,7 +1461,6 @@ struct RootView: View {
 
     private func openDataAnomalyFromDeepLink() {
         AppOrientationDelegate.returnToPortrait()
-        FloatingCameraPIPManager.shared.returnTarget = nil
         // Dismiss any active presented UIKit modal/fullScreenCover before navigating to dataAnomaly.
         for scene in UIApplication.shared.connectedScenes {
             guard let ws = scene as? UIWindowScene else { continue }
@@ -2316,9 +2310,6 @@ struct MainTabView: View {
     var body: some View {
         ZStack {
             tabScaffold
-            FloatingCameraPIPReturnHost()
-                .environmentObject(app)
-            FloatingCameraPIPOverlay()
             DataAnomalyAlertToastBridge()
                 .environmentObject(app)
         }
