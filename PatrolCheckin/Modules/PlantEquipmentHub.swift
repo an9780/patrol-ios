@@ -220,7 +220,7 @@ enum PlantEquipmentAggregator {
     /// 刮吸泥机、纤维转盘、叠螺/脱水机、紫外消毒、除臭装置等；不展示加药/PAC/PAM、循环水泵、阀门及手自动指令点）
     nonisolated private static let equipmentKeywords = [
         "泵", "鼓风", "风机", "搅拌", "推流", "格栅", "除污机", "转盘",
-        "刮泥", "吸泥", "刮吸泥", "行车吸泥", "行车刮泥", "行车", "桁车", "撇渣",
+        "刮泥", "吸泥", "刮吸泥", "行车吸泥", "行车刮泥", "行车", "桁车",
         "吸砂", "除砂", "砂水分离",
         "脱水", "叠螺", "压滤", "板框", "除臭", "紫外", "消毒", "曝气机", "曝气器",
         "空压机", "输送机", "压榨机", "滗水", "转刷", "转碟",
@@ -329,7 +329,7 @@ enum PlantEquipmentAggregator {
         let onTokens: Set<String> = [
             "true", "yes", "on", "运行", "运行中", "启动", "运转", "开", "开启",
             "开到位", "故障", "故障报警", "报警", "告警", "异常", "远程", "自动",
-            "合", "合闸", "正转", "反转", "前进", "后退", "左行", "右行", "行走", "触发"
+            "合", "合闸", "触发"
         ]
         if onTokens.contains(lower) { return 1.0 }
         let offTokens: Set<String> = [
@@ -416,11 +416,7 @@ enum PlantEquipmentAggregator {
     nonisolated private static func isLikelyDigitalName(_ name: String, unit: String) -> Bool {
         if !unit.isEmpty { return false }
         if analogTelemetryTokens.contains(where: { name.contains($0) }) { return false }
-        let digitalHints = [
-            "运行", "运转", "停止", "停机", "故障", "远程", "就地", "本地",
-            "手自动", "手动", "自动", "启停", "开到位", "关到位", "开阀", "关阀",
-            "前进", "后退", "正转", "反转", "左行", "右行", "行走", "前移", "后移"
-        ]
+        let digitalHints = ["运行", "运转", "停止", "停机", "故障", "远程", "就地", "本地", "手自动", "手动", "自动", "启停", "开到位", "关到位", "开阀", "关阀"]
         return digitalHints.contains { name.contains($0) }
     }
 
@@ -472,9 +468,7 @@ enum PlantEquipmentAggregator {
                 || name.contains("开控制") || name.contains("关控制") {
                 return .valveState
             }
-            if name.contains("运行") || name.contains("运转") || name.contains("正转") || name.contains("反转")
-                || name.contains("前进") || name.contains("后退") || name.contains("左行") || name.contains("右行")
-                || name.contains("行走") || name.contains("前移") || name.contains("后移")
+            if name.contains("运行") || name.contains("运转")
                 || name.contains("停止") || name.contains("停机") {
                 return .run
             }
@@ -495,14 +489,7 @@ enum PlantEquipmentAggregator {
     nonisolated private static func shortRoleLabel(for role: PlantEquipmentPoint.Role, rawName: String) -> String {
         switch role {
         case .run:
-            if (rawName.contains("停止") || rawName.contains("停机")) && !rawName.contains("运行") { return "停止" }
-            if rawName.contains("前进") || rawName.contains("前移") { return "前进" }
-            if rawName.contains("后退") || rawName.contains("后移") { return "后退" }
-            if rawName.contains("正转") { return "正转" }
-            if rawName.contains("反转") { return "反转" }
-            if rawName.contains("左行") { return "左行" }
-            if rawName.contains("右行") { return "右行" }
-            return "运行"
+            return (rawName.contains("停止") || rawName.contains("停机")) && !rawName.contains("运行") ? "停止" : "运行"
         case .fault: return "故障"
         case .remote: return (rawName.contains("就地") || rawName.contains("本地")) && !rawName.contains("远程") ? "就地" : "远程"
         case .autoMode: return "手自动"
@@ -533,9 +520,7 @@ enum PlantEquipmentAggregator {
 
         let statusWords = [
             "累计运行时间", "运行时间", "运行时长", "工作时间", "运行频率",
-            "前进运行", "后退运行", "正转运行", "反转运行",
             "运行状态", "运行信号", "运行反馈", "运行", "运转",
-            "前进", "后退", "正转", "反转", "左行", "右行", "行走", "前移", "后移",
             "运行/停止", "运行/停机", "运行停止",
             "故障报警", "故障信号", "故障", "报警",
             "远程控制", "远程就地", "远程/就地", "就地/远程", "本地/远程", "远程/本地", "远程", "就地", "本地",
@@ -547,7 +532,7 @@ enum PlantEquipmentAggregator {
         ]
 
         // 剥离尾部括号内的状态/遥测说明，绝不破坏设备名本身合法括号
-        let parenKeywords = ["运行时间", "运行时长", "运行频率", "运行", "前进", "后退", "正转", "反转", "左行", "右行", "行走", "故障", "远程", "就地", "本地", "手动", "自动", "频率", "电流", "功率", "电压", "开到位", "关到位", "开度", "阀位", "启停", "启动", "停止", "状态", "反馈", "设定", "给定", "报警", "控制", "信号", "开阀", "关阀"]
+        let parenKeywords = ["运行时间", "运行时长", "运行频率", "运行", "故障", "远程", "就地", "本地", "手动", "自动", "频率", "电流", "功率", "电压", "开到位", "关到位", "开度", "阀位", "启停", "启动", "停止", "状态", "反馈", "设定", "给定", "报警", "控制", "信号", "开阀", "关阀"]
         var strippedParen = true
         while strippedParen {
             strippedParen = false
