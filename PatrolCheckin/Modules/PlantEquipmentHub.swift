@@ -201,19 +201,24 @@ struct PlantEquipmentRunSummary: Equatable, Sendable {
 // MARK: - 纯函数聚合器与启停记录提取器（可独立单测）
 
 enum PlantEquipmentAggregator {
-    /// 仅保留水厂核心重点机电主机（泵类、鼓风机、搅拌/推流器、格栅除污机、刮吸泥机、
-    /// 纤维转盘、叠螺/脱水机、紫外消毒、除臭装置等；不展示各类阀门、通风扇与辅助杂项）
+    /// 仅保留水厂核心重点机电主机（提升/回流/污泥/排泥/吸砂泵、鼓风机、池体搅拌/推流器、格栅除污机、
+    /// 刮吸泥机、纤维转盘、叠螺/脱水机、紫外消毒、除臭装置等；不展示加药/PAC/PAM、循环水泵、阀门及手自动指令点）
     nonisolated private static let equipmentKeywords = [
         "泵", "鼓风", "风机", "搅拌", "推流", "格栅", "除污机", "转盘",
         "刮泥", "吸泥", "行车吸泥", "行车刮泥", "桁车", "吸砂", "除砂", "砂水分离",
         "脱水", "叠螺", "压滤", "板框", "除臭", "紫外", "消毒", "曝气机", "曝气器",
         "空压机", "输送机", "压榨机", "滗水", "转刷", "转碟",
-        "臭氧机", "臭氧发生", "浓缩机", "溶药机", "加药机", "加药装置", "破碎机", "离心机"
+        "臭氧机", "臭氧发生", "浓缩机", "破碎机", "离心机"
     ]
 
-    /// 明确排除的 PLC 计数、间歇计时、系统参数、各类阀门、房间通风扇、行程限位、柜体与非核心辅助信号
+    /// 明确排除的 PLC 计数、间歇计时、手自动运行指令、单独停止线圈、PAC/PAM 加药辅助、阀门与非核心杂项
     nonisolated private static let excludedNonDeviceTokens = [
         "台数", "数量", "个数", "次数", "间歇", "停止分", "运行分", "停止秒", "运行秒",
+        "手动运行", "自动运行", "手动启动", "自动启动", "手动停止", "自动停止",
+        "远程启动", "远程停止", "就地启动", "就地停止", "停止", "停机",
+        "单动", "联动", "点动", "启动指令", "停止指令", "手动控制", "自动控制",
+        "加药泵", "加药机", "加药装置", "溶药", "循环水泵", "除臭循环",
+        "PAC", "PAM", "pac", "pam",
         "轮换", "轮值", "计时", "定时", "延时", "周期", "设定值", "参数", "保护",
         "急停", "联锁", "总故障", "综合故障", "综合报警", "通讯", "通信", "心跳",
         "电源", "母线", "空开", "断路器", "网关", "电表", "电量", "电能", "功率因数",
@@ -231,7 +236,7 @@ enum PlantEquipmentAggregator {
     ]
 
     nonisolated private static let nonEquipmentASCIITokens = [
-        "cod", "nh4", "nh3", "tn", "tp", "ph", "ss", "orp", "ups"
+        "cod", "nh4", "nh3", "tn", "tp", "ph", "ss", "orp", "ups", "pac", "pam"
     ]
 
     nonisolated private static let analogTelemetryTokens = [
@@ -699,6 +704,8 @@ enum PlantEquipmentAggregator {
                     extraParams: extras,
                     allPoints: pts
                 )
+                // 过滤无实时运行/停止且无故障状态的空壳幽灵行（如除臭循环水泵无状态读数）
+                guard device.isRunning != nil || device.isFaulty == true else { continue }
                 devices.append(device)
                 coveredDeviceKeys.insert(key)
                 for p in pts where !p.pointID.isEmpty { coveredPointIDs.insert(p.pointID) }
@@ -1421,7 +1428,7 @@ struct HomePlantEquipmentSection: View {
     }
 
     private func cacheKey(for unitID: String) -> String {
-        "plant_eq_hub_v1|\(unitID)"
+        "plant_eq_hub_v2|\(unitID)"
     }
 
     private func hydrateFromCacheIfNeeded() {

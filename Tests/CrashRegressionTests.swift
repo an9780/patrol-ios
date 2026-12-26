@@ -824,7 +824,7 @@ final class CrashRegressionTests: XCTestCase {
         XCTAssertTrue(EquipmentCardScreen.matchesEquipmentName(pointName: "提升泵10#运行", equipmentName: "10#提升泵"))
         XCTAssertTrue(EquipmentCardScreen.matchesEquipmentName(pointName: "B402_IN_1_鼓风机2（频率反馈）", equipmentName: "罗茨鼓风机2#"))
 
-        // 重点设备过滤与 S_/A_ 前缀合并：排除间歇参数/运行台数/轴流风机/行车限位/附属阀门等杂项，同类前缀加药泵合并为 1 台
+        // 重点设备过滤与 S_/A_ 前缀合并：排除手自动运行指令、停止线圈、PAC/PAM 加药、循环水泵、阀门及空壳无状态行
         let junkAndDupRaw: [[String: Any]] = [
             ["id": "j1", "parmname": "2#设备间歇停止分", "parmvalue": "1", "signaltype": "DI"],
             ["id": "j2", "parmname": "2#设备间歇运行分", "parmvalue": "0", "signaltype": "DI"],
@@ -834,9 +834,17 @@ final class CrashRegressionTests: XCTestCase {
             ["id": "j6", "parmname": "行车前进到位", "parmvalue": "0", "signaltype": "DI"],
             ["id": "j7", "parmname": "1#反洗阀开到位", "parmvalue": "1", "signaltype": "DI"],
             ["id": "j8", "parmname": "转盘反洗电磁阀开", "parmvalue": "1", "signaltype": "DI"],
-            ["id": "d1", "parmname": "加药泵1运行", "parmvalue": "1", "signaltype": "DI"],
-            ["id": "d2", "parmname": "S_加药泵1停止", "parmvalue": "0", "signaltype": "DI"],
-            ["id": "d3", "parmname": "A_加药泵1自动", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "j9", "parmname": "出水提升泵手动运行1", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "j10", "parmname": "混合液回流泵自动运行2", "parmvalue": "0", "signaltype": "DI"],
+            ["id": "j11", "parmname": "鼓风机停止1", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "j12", "parmname": "PAC1#加药泵运行", "parmvalue": "0", "signaltype": "DI"],
+            ["id": "j13", "parmname": "PAM2#搅拌机运行", "parmvalue": "0", "signaltype": "DI"],
+            ["id": "j14", "parmname": "加药泵1运行", "parmvalue": "0", "signaltype": "DI"],
+            ["id": "j15", "parmname": "除臭循环水泵1运行", "parmvalue": "0", "signaltype": "DI"],
+            ["id": "j16", "parmname": "除臭风机运行", "parmvalue": "", "signaltype": "DI"],
+            ["id": "d1", "parmname": "出水提升泵1运行", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "d2", "parmname": "S_出水提升泵1运行", "parmvalue": "1", "signaltype": "DI"],
+            ["id": "d3", "parmname": "A_出水提升泵1自动", "parmvalue": "1", "signaltype": "DI"],
             ["id": "d4", "parmname": "混合液回流泵P1运行", "parmvalue": "1", "signaltype": "DI"],
             ["id": "d5", "parmname": "管道式紫外消毒1#运行", "parmvalue": "1", "signaltype": "DI"],
             ["id": "d6", "parmname": "生物滤池除臭装置1#运行", "parmvalue": "1", "signaltype": "DI"],
@@ -845,14 +853,15 @@ final class CrashRegressionTests: XCTestCase {
         let filteredPts = junkAndDupRaw.compactMap {
             PlantEquipmentAggregator.parseRawSectionPoint($0, sectionCode: "sec-2", sectionName: "工艺主机")
         }
-        XCTAssertFalse(filteredPts.contains(where: { ["j1", "j2", "j3", "j4", "j5", "j6", "j7", "j8"].contains($0.id) }),
-                       "间歇停止/运行分、运行台数、房间轴流风机、行车限位、反洗阀/电磁阀等非重点设备应被过滤")
+        let excludedIDs = Set((1...15).map { "j\($0)" })
+        XCTAssertFalse(filteredPts.contains(where: { excludedIDs.contains($0.id) }),
+                       "手自动运行指令、停止线圈、PAC/PAM、加药泵、循环水泵、反洗阀/电磁阀等冗余项应全部过滤")
         let dosingGroups = PlantEquipmentAggregator.aggregate(sectionPoints: [
             (sectionCode: "sec-2", sectionName: "工艺主机", points: filteredPts)
         ])
         XCTAssertEqual(dosingGroups.count, 1)
-        XCTAssertEqual(dosingGroups[0].devices.count, 5, "加药泵1(含S_/A_合并)、混合液回流泵P1、紫外消毒1#、除臭装置1# 与纤维转盘1#等重点主机应精准保留")
-        XCTAssertTrue(dosingGroups[0].devices.contains(where: { $0.name.contains("加药泵1") }))
+        XCTAssertEqual(dosingGroups[0].devices.count, 5, "出水提升泵1(含S_/A_合并)、混合液回流泵P1、紫外消毒1#、除臭装置1# 与纤维转盘1#等重点主机应精准保留，空壳无状态行应过滤")
+        XCTAssertTrue(dosingGroups[0].devices.contains(where: { $0.name.contains("出水提升泵1") }))
         XCTAssertTrue(dosingGroups[0].devices.contains(where: { $0.name.contains("混合液回流泵P1") }))
         XCTAssertTrue(dosingGroups[0].devices.contains(where: { $0.name.contains("纤维转盘1#") }))
 
@@ -870,6 +879,19 @@ final class CrashRegressionTests: XCTestCase {
         let flatEpisodes = DataAnomalyDetector.detectFlatlineEpisodes(samples: microJitterSamples, minDurationHours: 6.0)
         XCTAssertEqual(flatEpisodes.count, 1, "带 0.14% 极细微噪声的 10+ 小时卡死同值应完整检出为 1 段")
         XCTAssertEqual(flatEpisodes.first?.recoveredValue ?? 0, 2.474, accuracy: 0.001)
+
+        // 低浓度出水氨氮正常小幅波动（0.0868 -> 0.0723 -> 0.0781 -> 0.0694 -> 0.0723 -> 0.0694 -> 0.0926）绝不得误判为同值
+        let nh3NormalSamples: [HistorySample] = [
+            HistorySample(time: flatT0, value: 0.0868),
+            HistorySample(time: flatT0.addingTimeInterval(80 * 60), value: 0.0723),
+            HistorySample(time: flatT0.addingTimeInterval(120 * 60), value: 0.0781),
+            HistorySample(time: flatT0.addingTimeInterval(180 * 60), value: 0.0694),
+            HistorySample(time: flatT0.addingTimeInterval(280 * 60), value: 0.0723),
+            HistorySample(time: flatT0.addingTimeInterval(360 * 60), value: 0.0694),
+            HistorySample(time: flatT0.addingTimeInterval(420 * 60), value: 0.0926)
+        ]
+        let nh3FalseFlat = DataAnomalyDetector.detectFlatlineEpisodes(samples: nh3NormalSamples, minDurationHours: 6.0, pointName: "出水氨氮")
+        XCTAssertEqual(nh3FalseFlat.count, 0, "低浓度出水氨氮 0.0694~0.0926 属正常波动，不得误判为同值")
     }
 
     @MainActor

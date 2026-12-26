@@ -759,10 +759,10 @@ enum DataAnomalyDetector {
         return deduped
     }
 
-    /// 计算工业仪表同值容差：
-    /// - 出水氨氮：允许相对 3.0% 或绝对 0.02（如 0.50 mg/L 在 ±0.02 内算同值）
-    /// - 出水总磷：允许相对 4.0% 或绝对 0.015（如 0.15 mg/L 在 ±0.015 内算同值）
-    /// - 其他测点（出水 TN/COD、进水 COD/氨氮等）：允许相对 1.5% 或绝对 0.005
+    /// 计算工业仪表同值容差（以相对比例为主 + 0.002 极小量化底限，避免低浓度正常波动被误判为同值）：
+    /// - 出水氨氮：相对 2.0%（底限 0.002），低浓度如 0.0868→0.0723→0.0694 属正常变化不误报；0.50 时约 ±0.01
+    /// - 出水总磷：相对 2.5%（底限 0.002），低浓度如 0.10→0.11 属正常变化不误报；0.40 时约 ±0.01
+    /// - 其他测点（出水 TN/COD、进水 COD/氨氮等）：相对 1.0%（底限 0.002），如 10.5768↔10.5903 仍稳定检出
     nonisolated static func flatlineTolerance(
         for anchor: Double,
         pointName: String = "",
@@ -772,14 +772,14 @@ enum DataAnomalyDetector {
         let isInflow = isInflowPoint(pointName)
         if !isInflow {
             if pointName.contains("氨氮") || lower.contains("nh3") || lower.contains("nh4") {
-                return max(baseEpsilon, max(0.02, abs(anchor) * 0.03))
+                return max(baseEpsilon, max(0.002, abs(anchor) * 0.02))
             }
             if pointName.contains("总磷") || lower.contains("tp") {
-                return max(baseEpsilon, max(0.015, abs(anchor) * 0.04))
+                return max(baseEpsilon, max(0.002, abs(anchor) * 0.025))
             }
         }
-        let rel = abs(anchor) * 0.015
-        return max(baseEpsilon, max(0.005, rel))
+        let rel = abs(anchor) * 0.01
+        return max(baseEpsilon, max(0.002, rel))
     }
 
     /// 检测历史序列中连续 N 小时以上数值不变（或仅存在极细微 4–20mA 噪声漂移）的同值卡死异常区间，并识别何时恢复变化
