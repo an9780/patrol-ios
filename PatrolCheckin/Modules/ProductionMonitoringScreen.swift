@@ -1125,7 +1125,7 @@ struct ProductionMonitoringScreen: View {
                 return !isZeroOrEmptyAnalog(r)
             }
             let st = PlantReadingValue.digitalStatus(name: r.name, value: r.value)
-            return st.active
+            return st.label == "运行" || st.label == "故障报警" || st.label == "预警"
         }
 
         let indexed = items.enumerated()
