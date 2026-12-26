@@ -991,4 +991,29 @@ final class CrashRegressionTests: XCTestCase {
             "进水总累计", "出水总累计"
         ])
     }
+
+    func testHomeAggregateLiveInstantFlowExtraction() {
+        let withOutflow: [HomePlantReadings.Reading] = [
+            .init(pointId: "1", name: "出水昨日累计", value: "16567 m³", digital: false),
+            .init(pointId: "2", name: "出水总累计", value: "1594944 m³", digital: false),
+            .init(pointId: "3", name: "进水瞬时流量", value: "612.4 m³/h", digital: false),
+            .init(pointId: "4", name: "出水瞬时流量", value: "688.5 m³/h", digital: false),
+            .init(pointId: "5", name: "回流瞬时流量", value: "900 m³/h", digital: false)
+        ]
+        XCTAssertEqual(HomeAggregateOverview.extractLiveInstantFlow(from: withOutflow) ?? 0, 688.5, accuracy: 0.01)
+
+        let inflowOnly: [HomePlantReadings.Reading] = [
+            .init(pointId: "1", name: "出水瞬时流量", value: "0 m³/h", digital: false),
+            .init(pointId: "2", name: "进水瞬时流量", value: "420.2 m³/h", digital: false),
+            .init(pointId: "3", name: "出水昨日累计", value: "16567 m³", digital: false)
+        ]
+        XCTAssertEqual(HomeAggregateOverview.extractLiveInstantFlow(from: inflowOnly) ?? 0, 420.2, accuracy: 0.01)
+
+        let trulyStopped: [HomePlantReadings.Reading] = [
+            .init(pointId: "1", name: "出水瞬时流量", value: "0 m³/h", digital: false),
+            .init(pointId: "2", name: "进水瞬时流量", value: "0 m³/h", digital: false),
+            .init(pointId: "3", name: "出水昨日累计", value: "16567 m³", digital: false)
+        ]
+        XCTAssertNil(HomeAggregateOverview.extractLiveInstantFlow(from: trulyStopped))
+    }
 }

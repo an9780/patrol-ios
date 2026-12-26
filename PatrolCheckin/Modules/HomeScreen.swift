@@ -90,6 +90,8 @@ final class HomeStore: ObservableObject {
         guard !unit.isEmpty else { return }
         let reqID = UUID()
         loadID = reqID
+        flowBackfillTask?.cancel()
+        flowBackfillTask = nil
         let ns = DiskSWRCache.currentNamespace()
         if loadedUnit != unit || loadedDate != date {
             if !restoreCached(unit: unit, date: date) {
@@ -851,7 +853,7 @@ struct HomeScreen: View {
 
 // MARK: - 高权限多厂区首页总览（对照原版 MainFragment C/B/CE 布局）
 
-private struct HomeAggregateOverview: View {
+struct HomeAggregateOverview: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let unit: String
@@ -903,6 +905,7 @@ private struct HomeAggregateOverview: View {
     @State private var lastHandledRefreshTrigger = -1
     @State private var lastHandledForegroundRefresh = -1
     @State private var loadID = UUID()
+    @State private var flowBackfillTask: Task<Void, Never>?
 
     private var sortedPlants: [PlantSummary] {
         let q = plantQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1078,6 +1081,10 @@ private struct HomeAggregateOverview: View {
             if displayedUnit != unit, !unit.isEmpty, restoreCached() {
                 displayedUnit = unit
             }
+        }
+        .onDisappear {
+            flowBackfillTask?.cancel()
+            flowBackfillTask = nil
         }
         .task(id: [unit, String(showsRunOverview), String(foregroundRefresh), String(refreshTrigger), String(isTabActive)]) {
             guard isTabActive else { return }
@@ -1424,6 +1431,8 @@ private struct HomeAggregateOverview: View {
         guard !requestedUnit.isEmpty else { return }
         let reqID = UUID()
         loadID = reqID
+        flowBackfillTask?.cancel()
+        flowBackfillTask = nil
         let ns = DiskSWRCache.currentNamespace()
         let dKey = Self.diskKey(unit: requestedUnit)
         var cacheIsFresh = false
@@ -1490,13 +1499,21 @@ private struct HomeAggregateOverview: View {
             if !Net.shared.userid.isEmpty && !list.isEmpty {
                 DiskSWRCache.shared.save(CachePayload(runOverview: runOverview, plants: list), namespace: ns, key: dKey)
             }
+            scheduleLiveFlowBackfillIfNeeded(
+                list: list,
+                reqID: reqID,
+                requestedUnit: requestedUnit,
+                namespace: ns,
+                diskKey: dKey,
+                forceRefresh: forceRefresh
+            )
             if let runTask {
                 if let overview = await runTask.value {
                     guard !Task.isCancelled, loadID == reqID, displayedUnit == requestedUnit else { return }
                     runOverview = overview
                     runOverviewError = false
                     if !Net.shared.userid.isEmpty {
-                        DiskSWRCache.shared.save(CachePayload(runOverview: overview, plants: list), namespace: ns, key: dKey)
+                        DiskSWRCache.shared.save(CachePayload(runOverview: overview, plants: plants), namespace: ns, key: dKey)
                     }
                 } else if !Task.isCancelled && loadID == reqID && displayedUnit == requestedUnit {
                     runOverviewError = true
@@ -1511,6 +1528,109 @@ private struct HomeAggregateOverview: View {
                !Task.isCancelled, loadID == reqID, displayedUnit == requestedUnit {
                 runOverview = overview
                 runOverviewError = false
+            }
+        }
+    }
+
+    /// 从单厂实时水量读数中精准提取「瞬时流量（m³/h）」：
+    /// 仅匹配真实瞬时流量测点（优先出水瞬时，次选进水瞬时），严格排除累计水量/回流/排泥；若现场确实为 0 则返回 nil。
+    nonisolated static func extractLiveInstantFlow(from readings: [HomePlantReadings.Reading]) -> Double? {
+        var bestOutflow: Double?
+        var bestInflow: Double?
+        var bestOther: Double?
+        let excludedTokens = ["累计", "累积", "昨日", "昨天", "今日", "今天", "当日", "本月", "当月", "月量", "总量", "排泥", "回流", "加药", "药剂", "液位", "压力"]
+        for r in readings where !r.digital {
+            let norm = r.name.replacingOccurrences(of: " ", with: "")
+            guard !norm.isEmpty else { continue }
+            if excludedTokens.contains(where: { norm.contains($0) }) { continue }
+            let valLower = r.value.lowercased()
+            let hasInstantName = norm.contains("瞬时")
+            let hasFlowRateUnit = valLower.contains("/h") || valLower.contains("/s") || valLower.contains("/min") || valLower.contains("每小时")
+            let hasPlainVolumeUnit = (valLower.contains("m³") || valLower.contains("m3") || valLower.contains("吨")) && !hasFlowRateUnit
+            if hasPlainVolumeUnit && !hasInstantName { continue }
+            guard hasInstantName || (norm.contains("流量") && hasFlowRateUnit) else { continue }
+            guard let rawNum = SCADALimitStore.parseNumericValue(r.value), rawNum.isFinite, rawNum > 0 else { continue }
+            let m3PerHour: Double = {
+                if valLower.contains("l/s") || valLower.contains("升/秒") { return rawNum * 3.6 }
+                if valLower.contains("/s") { return rawNum * 3600.0 }
+                if valLower.contains("/min") { return rawNum * 60.0 }
+                return rawNum
+            }()
+            guard m3PerHour.isFinite, m3PerHour > 0 else { continue }
+            if norm.contains("出水") || norm.contains("总排") || norm.contains("排放") {
+                if bestOutflow == nil || m3PerHour > (bestOutflow ?? 0) { bestOutflow = m3PerHour }
+            } else if norm.contains("进水") || norm.contains("入水") {
+                if bestInflow == nil || m3PerHour > (bestInflow ?? 0) { bestInflow = m3PerHour }
+            } else if bestOther == nil || m3PerHour > (bestOther ?? 0) {
+                bestOther = m3PerHour
+            }
+        }
+        return bestOutflow ?? bestInflow ?? bestOther
+    }
+
+    /// 后台低优兜底补查：仅针对「总览接口返回 0 m³/h 但昨日有水量」的少数下属厂区，
+    /// 复用 60s 单厂缓存从真实 SCADA 实时读数补全瞬时流量，绝不阻塞主通道、绝不编造数据。
+    private func scheduleLiveFlowBackfillIfNeeded(
+        list: [PlantSummary],
+        reqID: UUID,
+        requestedUnit: String,
+        namespace: String,
+        diskKey: String,
+        forceRefresh: Bool
+    ) {
+        let candidates = list.filter { item in
+            !item.id.isEmpty
+                && selectablePlantIDs.contains(item.id)
+                && item.flowValue <= 0
+                && (Self.finiteDouble(item.yesterdayFlow) ?? 0) > 0
+        }
+        guard !candidates.isEmpty else { return }
+        let maxAge: TimeInterval = forceRefresh ? 0 : 60
+        flowBackfillTask = Task { @MainActor in
+            var updatedAny = false
+            await withTaskGroup(of: (String, Double?).self) { group in
+                let maxConcurrent = 2
+                var nextIdx = 0
+                func enqueue() {
+                    guard nextIdx < candidates.count else { return }
+                    let plantID = candidates[nextIdx].id
+                    nextIdx += 1
+                    group.addTask {
+                        guard !Task.isCancelled else { return (plantID, nil) }
+                        guard let map = try? await HomePlantReadings.fetchOrCached(unit: plantID, maxAge: maxAge, background: true) else {
+                            return (plantID, nil)
+                        }
+                        let liveFlow = Self.extractLiveInstantFlow(from: map[.flow] ?? [])
+                        return (plantID, liveFlow)
+                    }
+                }
+                for _ in 0..<min(maxConcurrent, candidates.count) { enqueue() }
+                for await (plantID, liveFlow) in group {
+                    guard !Task.isCancelled, loadID == reqID, displayedUnit == requestedUnit else {
+                        group.cancelAll()
+                        return
+                    }
+                    if let liveFlow, liveFlow > 0,
+                       let idx = plants.firstIndex(where: { $0.id == plantID }),
+                       plants[idx].flowValue <= 0 {
+                        let old = plants[idx]
+                        plants[idx] = PlantSummary(
+                            id: old.id,
+                            name: old.name,
+                            flow: Self.roundedIntText(liveFlow),
+                            flowValue: liveFlow,
+                            yesterdayFlow: old.yesterdayFlow,
+                            designScale: old.designScale,
+                            loadRate: old.loadRate,
+                            loadRateText: old.loadRateText
+                        )
+                        updatedAny = true
+                    }
+                    enqueue()
+                }
+            }
+            if updatedAny, !Task.isCancelled, loadID == reqID, displayedUnit == requestedUnit, !Net.shared.userid.isEmpty {
+                DiskSWRCache.shared.save(CachePayload(runOverview: runOverview, plants: plants), namespace: namespace, key: diskKey)
             }
         }
     }

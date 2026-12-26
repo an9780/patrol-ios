@@ -1014,9 +1014,19 @@ struct HomePlantEquipmentSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if loading && sections.isEmpty {
+            if sections.isEmpty && (loading || (loadedUnit != unit && error == nil && !unit.isEmpty)) {
                 let placeholderAlpha: Double = colorScheme == .dark ? 0.13 : 0.08
                 VStack(spacing: 0) {
+                    HStack(spacing: 6) {
+                        ProgressView().scaleEffect(0.75)
+                        Text("正在同步全厂工艺段设备…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
                     ForEach(0..<4, id: \.self) { idx in
                         HStack(spacing: 10) {
                             RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -1164,14 +1174,6 @@ struct HomePlantEquipmentSection: View {
         }
         .onAppear {
             hydrateFromCacheIfNeeded()
-        }
-        .onChange(of: fallbackHomeEquipment.count) { _ in
-            if sections.isEmpty && !fallbackHomeEquipment.isEmpty {
-                let seeded = PlantEquipmentAggregator.aggregate(sectionPoints: [], fallbackHomeEquipment: fallbackHomeEquipment)
-                if !seeded.isEmpty {
-                    sections = seeded
-                }
-            }
         }
         .task(id: "\(unit)|\(refreshTrigger)|\(isActive)") {
             guard isActive, !unit.isEmpty else { return }
@@ -1637,12 +1639,7 @@ struct HomePlantEquipmentSection: View {
             loadedUnit = unit
             return
         }
-        if sections.isEmpty && !fallbackHomeEquipment.isEmpty {
-            let seeded = PlantEquipmentAggregator.aggregate(sectionPoints: [], fallbackHomeEquipment: fallbackHomeEquipment)
-            if !seeded.isEmpty {
-                sections = seeded
-            }
-        }
+        // 不再用首页 7 条精简设备预填充，避免切换新厂时先闪现「厂区设备 运行 2/7」再跳变全厂工艺段
     }
 
     private func load(forceRefresh: Bool) async {
