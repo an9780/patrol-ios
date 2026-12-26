@@ -63,49 +63,34 @@ struct MyScreen: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background { HeaderArtwork(asset: "moudle_fifth_fg_bg", bottomFadeStart: 0.78) }
 
-                    VStack(spacing: 14) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("运维服务")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(C.sub)
-                                .padding(.leading, 6)
-                            VStack(spacing: 0) {
-                                MyDataAnomalyMenuRow(
-                                    plantID: app.isMultiPlantLeader ? nil : (app.plants.first?.id ?? (app.unit.isEmpty ? nil : app.unit))
-                                ) {
-                                    app.pushRoot(.dataAnomaly)
-                                }
-                                rowDivider
-                                menuRow("知识库", systemName: "book.closed.fill", accent: C.barAccent, showArrow: true) {
-                                    app.pushRoot(.knowledge)
-                                }
+                    VStack(spacing: 12) {
+                        VStack(spacing: 0) {
+                            MyDataAnomalyMenuRow(
+                                plantID: app.isMultiPlantLeader ? nil : (app.plants.first?.id ?? (app.unit.isEmpty ? nil : app.unit))
+                            ) {
+                                app.pushRoot(.dataAnomaly)
                             }
-                            .elevatedCard(cornerRadius: 15, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
-                        }
-                        .padding(.top, colorScheme == .dark ? 6 : 12)
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("偏好与账号")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(C.sub)
-                                .padding(.leading, 6)
-                            VStack(spacing: 0) {
-                                appearanceRow
-                                rowDivider
-                                alarmSoundRow
-                                rowDivider
-                                menuRow("修改密码", systemName: "key.fill", accent: C.barAccent, showArrow: true) {
-                                    app.pushRoot(.changePwd)
-                                }
-                                rowDivider
-                                cacheRow
-                                rowDivider
-                                menuRow("关于软件", systemName: "info.circle.fill", accent: C.barAccent, showArrow: true) {
-                                    app.pushRoot(.about)
-                                }
+                            rowDivider
+                            menuRow("知识库", systemName: "book.closed.fill", accent: C.barAccent, showArrow: true) {
+                                app.pushRoot(.knowledge)
                             }
-                            .elevatedCard(cornerRadius: 15, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                            rowDivider
+                            appearanceRow
+                            rowDivider
+                            alarmSoundRow
+                            rowDivider
+                            menuRow("修改密码", systemName: "key.fill", accent: C.barAccent, showArrow: true) {
+                                app.pushRoot(.changePwd)
+                            }
+                            rowDivider
+                            cacheRow
+                            rowDivider
+                            menuRow("关于软件", systemName: "info.circle.fill", accent: C.barAccent, showArrow: true) {
+                                app.pushRoot(.about)
+                            }
                         }
+                        .elevatedCard(cornerRadius: 15, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                        .padding(.top, colorScheme == .dark ? 0 : -14)
 
                         Button {
                             activeAlert = .logout
@@ -122,11 +107,10 @@ struct MyScreen: View {
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                         .elevatedCard(cornerRadius: 15, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
-                        .padding(.top, 4)
 
-                        Spacer(minLength: 28)
+                        Spacer(minLength: 24)
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 12)
                     .background(colorScheme == .dark ? Color.clear : C.bg)
                     .zIndex(1)
                 }
@@ -257,7 +241,7 @@ struct MyScreen: View {
         }
         .padding(.horizontal, 18)
         .padding(.top, isCompactH ? 24 : 46)
-        .padding(.bottom, colorScheme == .dark ? (isCompactH ? 24 : 34) : (isCompactH ? 30 : 42))
+        .padding(.bottom, colorScheme == .dark ? (isCompactH ? 24 : 34) : (isCompactH ? 34 : 52))
     }
 
     private var loginDurationParts: (number: String, unit: String)? {
