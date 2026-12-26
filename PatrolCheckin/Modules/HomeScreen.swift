@@ -90,8 +90,6 @@ final class HomeStore: ObservableObject {
         guard !unit.isEmpty else { return }
         let reqID = UUID()
         loadID = reqID
-        flowBackfillTask?.cancel()
-        flowBackfillTask = nil
         let ns = DiskSWRCache.currentNamespace()
         if loadedUnit != unit || loadedDate != date {
             if !restoreCached(unit: unit, date: date) {

@@ -4288,7 +4288,7 @@ final class DataAnomalyStore: ObservableObject {
 
             var failedPlantIDs = Set<String>()
             var targetPoints: [(plantID: String, plantName: String, id: String, name: String, unit: String, customLimit: SCADALimitRange?)] = []
-            let discoveryConcurrency = min(silentBackground ? 1 : 4, plantsToScan.count)
+            let discoveryConcurrency = min(silentBackground ? 1 : 6, plantsToScan.count)
             var nextPlantIdx = 0
             var discoveredPlantsCount = 0
             await withTaskGroup(of: (String, String, Result<[HomePlantReadings.Category: [HomePlantReadings.Reading]], Error>).self) { group in
@@ -4304,7 +4304,7 @@ final class DataAnomalyStore: ObservableObject {
                         do {
                             let grouped = try await HomePlantReadings.fetchOrCached(
                                 unit: plant.id,
-                                maxAge: 180,
+                                maxAge: 600,
                                 background: true
                             )
                             return (plant.id, plant.name, .success(grouped))
@@ -4367,7 +4367,7 @@ final class DataAnomalyStore: ObservableObject {
             var completedWork = 0
 
             if !targetPoints.isEmpty {
-                let concurrency = min(silentBackground ? 1 : 4, targetPoints.count)
+                let concurrency = min(silentBackground ? 1 : 6, targetPoints.count)
                 var nextIdx = 0
 
                 await withTaskGroup(of: (Int, String, Result<[DataAnomalyRecord], Error>).self) { group in
@@ -4392,7 +4392,10 @@ final class DataAnomalyStore: ObservableObject {
                                 let fetchWindow: DateInterval = SCADALimitPresets.isPHName(pt.name)
                                     ? DateInterval(start: window.start.addingTimeInterval(-3600), end: window.end)
                                     : window
-                                let chunkDays = DataAnomalyDetector.isFlowPoint(pt.name) ? 7 : 16
+                                // 小时频次水质分析仪（COD/氨氮/TN/TP）整月仅 ~720 条，32 天单次直拉免拆分；pH 16 天，高频流量 7 天
+                                let chunkDays: Int = DataAnomalyDetector.isFlowPoint(pt.name)
+                                    ? 7
+                                    : (SCADALimitPresets.isPHName(pt.name) ? 16 : 32)
                                 // 批量历史扫描统一走独立后台连接池（background: true），绝不挤占首页/板块/巡检/监控的主交互连接池
                                 let list = try await PointHistoryScreen.fetchSeries(
                                     pointID: pt.id,
@@ -4604,7 +4607,7 @@ final class DataAnomalyStore: ObservableObject {
 
             var targetPoints: [(plantID: String, plantName: String, id: String, name: String, unit: String, customLimit: SCADALimitRange?)] = []
             var firstError: String?
-            let yearDiscoveryConcurrency = min(4, plantsToScan.count)
+            let yearDiscoveryConcurrency = min(6, plantsToScan.count)
             var nextYearPlantIdx = 0
             var yearDiscoveredCount = 0
             await withTaskGroup(of: (String, String, Result<[HomePlantReadings.Category: [HomePlantReadings.Reading]], Error>).self) { group in
@@ -4614,7 +4617,7 @@ final class DataAnomalyStore: ObservableObject {
                     nextYearPlantIdx += 1
                     group.addTask(priority: .userInitiated) {
                         do {
-                            let grouped = try await HomePlantReadings.fetchOrCached(unit: plant.id, maxAge: 180, background: true)
+                            let grouped = try await HomePlantReadings.fetchOrCached(unit: plant.id, maxAge: 600, background: true)
                             return (plant.id, plant.name, .success(grouped))
                         } catch {
                             return (plant.id, plant.name, .failure(error))
@@ -4704,7 +4707,7 @@ final class DataAnomalyStore: ObservableObject {
                 var monthInserted = 0
                 var monthUpdated = 0
                 var monthFailedPlants = Set<String>()
-                let concurrency = min(4, monthPoints.count)
+                let concurrency = min(6, monthPoints.count)
                 var nextIdx = 0
 
                 await withTaskGroup(of: (String, String, Result<[DataAnomalyRecord], Error>).self) { group in
@@ -4714,7 +4717,9 @@ final class DataAnomalyStore: ObservableObject {
                         nextIdx += 1
                         let bizIDs: [String] = !pt.plantID.isEmpty ? [pt.plantID] : (defaultBizID.isEmpty ? [] : [defaultBizID])
                         let plantFlowUpper = config.effectiveOutflowFlowUpperLimit(forPlantID: pt.plantID)
-                        let chunkDays = DataAnomalyDetector.isFlowPoint(pt.name) ? 7 : 16
+                        let chunkDays: Int = DataAnomalyDetector.isFlowPoint(pt.name)
+                            ? 7
+                            : (SCADALimitPresets.isPHName(pt.name) ? 16 : 32)
                         group.addTask(priority: .userInitiated) {
                             do {
                                 // 全年扫描走独立后台连接池（background: true）+ 4 路控并发，既防压垮水厂后台也不阻塞其他页面加载

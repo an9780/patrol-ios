@@ -2675,7 +2675,6 @@ struct PlantEquipmentDetailScreen: View {
         let pointID = pt.pointID
         let rawName = pt.rawName
         let liveIsOn = device.isRunning
-        let invertStop = (pt.role == .stopOnly)
         do {
             let samples = try await Self.fetchPointHistory(bizIDs: bizIDs, pointID: pointID, window: window)
             try Task.checkCancellation()
@@ -2684,8 +2683,7 @@ struct PlantEquipmentDetailScreen: View {
                     samples: samples,
                     pointName: rawName,
                     windowEnd: window.end,
-                    liveIsOn: liveIsOn,
-                    invertStop: invertStop
+                    liveIsOn: liveIsOn
                 )
             }.value
             try Task.checkCancellation()
