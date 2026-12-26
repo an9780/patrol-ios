@@ -73,28 +73,40 @@ final class ScheduleListStore: ObservableObject {
         statusEnrichTask = nil
         syncCachedStatuses()
         let hasAnyTasksField = rows.contains(where: { $0["tasks"] != nil })
-        let ambiguousIDs: [String] = rows.compactMap { row in
-            let id = Net.str(row, "id")
-            guard !id.isEmpty else { return nil }
-            if !forceRefresh && resolvedStatuses[id] != nil { return nil }
-            let rawSt = PlantReadingValue.clean(Net.str(row, "status"))
-            guard rawSt == "1" else { return nil }
-            if row["tasks"] != nil || hasAnyTasksField || DispatchStore.detectEnded(in: [row]) {
-                return nil
+        let allRowSnapshot = rows
+        statusEnrichTask = Task(priority: .userInitiated) { @MainActor [weak self] in
+            // 优先一步到位加载本地持久化的终态（已完成/已驳回）映射表，已办结单据 0ms 瞬显无需发网
+            await DispatchStore.hydrateTerminalStatusMapIfNeeded()
+            guard !Task.isCancelled, let self else { return }
+            self.syncCachedStatuses()
+
+            let ambiguousEntries: [(id: String, isTopVisible: Bool)] = allRowSnapshot.enumerated().compactMap { idx, row in
+                let id = Net.str(row, "id")
+                guard !id.isEmpty else { return nil }
+                if !forceRefresh && self.resolvedStatuses[id] != nil { return nil }
+                let rawSt = PlantReadingValue.clean(Net.str(row, "status"))
+                guard rawSt == "1" else { return nil }
+                if row["tasks"] != nil || hasAnyTasksField || DispatchStore.detectEnded(in: [row]) {
+                    return nil
+                }
+                return (id, idx < 6)
             }
-            return id
-        }
-        guard !ambiguousIDs.isEmpty else { return }
-        statusEnrichTask = Task(priority: .utility) { @MainActor [weak self] in
+            guard !ambiguousEntries.isEmpty else { return }
+
+            // 首屏前 6 张卡片走前台 6 路并发，单次 RTT（约 0.3~0.5s）全部亮出「已完成」；其余滑出屏外卡片走后台通道
             var idx = 0
-            let maxConcurrent = 3
+            let maxConcurrent = 6
             await withTaskGroup(of: (String, String?).self) { group in
-                while idx < min(maxConcurrent, ambiguousIDs.count) {
-                    let id = ambiguousIDs[idx]
+                while idx < min(maxConcurrent, ambiguousEntries.count) {
+                    let entry = ambiguousEntries[idx]
                     idx += 1
-                    group.addTask(priority: .utility) {
-                        let st = await DispatchStore.fetchAndCacheResolvedStatus(for: id, forceRefresh: forceRefresh)
-                        return (id, st)
+                    group.addTask(priority: entry.isTopVisible ? .userInitiated : .utility) {
+                        let st = await DispatchStore.fetchAndCacheResolvedStatus(
+                            for: entry.id,
+                            forceRefresh: forceRefresh,
+                            background: !entry.isTopVisible
+                        )
+                        return (entry.id, st)
                     }
                 }
                 for await (id, st) in group {
@@ -103,12 +115,16 @@ final class ScheduleListStore: ObservableObject {
                        self.rows.contains(where: { Net.str($0, "id") == id }) {
                         self.resolvedStatuses[id] = st
                     }
-                    if idx < ambiguousIDs.count {
-                        let nextID = ambiguousIDs[idx]
+                    if idx < ambiguousEntries.count {
+                        let nextEntry = ambiguousEntries[idx]
                         idx += 1
-                        group.addTask(priority: .utility) {
-                            let nextSt = await DispatchStore.fetchAndCacheResolvedStatus(for: nextID, forceRefresh: forceRefresh)
-                            return (nextID, nextSt)
+                        group.addTask(priority: nextEntry.isTopVisible ? .userInitiated : .utility) {
+                            let nextSt = await DispatchStore.fetchAndCacheResolvedStatus(
+                                for: nextEntry.id,
+                                forceRefresh: forceRefresh,
+                                background: !nextEntry.isTopVisible
+                            )
+                            return (nextEntry.id, nextSt)
                         }
                     }
                 }
@@ -208,8 +224,9 @@ final class ScheduleListStore: ObservableObject {
                     hasMore = parsed.hasMore
                     Self.cachedDiskKeys.insert(diskKey)
                     UserDirectoryCache.shared.learn(from: parsed.rows)
+                    // 无论缓存是否过期，首屏渲染后立即回填/核实「已完成」状态，不傻等 getlist.do 返回
+                    scheduleStatusEnrichment(forceRefresh: false)
                     if !force && hit.isFresh {
-                        scheduleStatusEnrichment(forceRefresh: false)
                         return
                     }
                 }

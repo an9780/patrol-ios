@@ -1040,4 +1040,48 @@ final class CrashRegressionTests: XCTestCase {
         XCTAssertEqual(part.active.map(\.name), ["出水TN", "当前液位", "好氧池DO"])
         XCTAssertEqual(part.inactive.map(\.name), ["行车后退到位", "好氧池MLSS", "进水PH"])
     }
+
+    func testBridgeScraperRecognizedAndBidirectionalRunState() {
+        let rows: [[String: Any]] = [
+            ["mpointid": "sc1", "parmname": "二沉池行车前进", "parmvalue": "0", "signaltype": "DI"],
+            ["mpointid": "sc2", "parmname": "二沉池行车后退", "parmvalue": "1", "signaltype": "DI"],
+            ["mpointid": "sc3", "parmname": "二沉池行车故障", "parmvalue": "0", "signaltype": "DI"],
+            ["mpointid": "sc4", "parmname": "二沉池行车远程", "parmvalue": "1", "signaltype": "DI"],
+            ["mpointid": "sc5", "parmname": "二沉池行车后退到位", "parmvalue": "1", "signaltype": "DI"],
+            ["mpointid": "sc6", "parmname": "行车刮泥机1#前进", "parmvalue": "0", "signaltype": ""],
+            ["mpointid": "sc7", "parmname": "行车刮泥机1#后退", "parmvalue": "0", "signaltype": ""]
+        ]
+        let parsed = rows.compactMap {
+            PlantEquipmentAggregator.parseRawSectionPoint($0, sectionCode: "sec_2", sectionName: "二沉池")
+        }
+        // 限位开关「行车后退到位」必须被排除，但行车前进/后退/故障/远程和行车刮泥机1#均被正确识别
+        XCTAssertFalse(parsed.contains(where: { $0.rawName.contains("后退到位") }))
+        let groups = PlantEquipmentAggregator.aggregate(
+            sectionPoints: [(sectionCode: "sec_2", sectionName: "二沉池", points: parsed)]
+        )
+        XCTAssertEqual(groups.count, 1)
+        let devices = groups[0].devices
+        XCTAssertEqual(devices.count, 2)
+
+        let bridge = devices.first(where: { $0.name == "二沉池行车" })
+        XCTAssertNotNil(bridge)
+        // 前进=0 且 后退=1 时，行车正在反向移动，必须判定为「运行」而非「停止」
+        XCTAssertEqual(bridge?.isRunning, true)
+        XCTAssertEqual(bridge?.isFaulty, false)
+        XCTAssertEqual(bridge?.controlModeBadge, "远程")
+
+        let scraper1 = devices.first(where: { $0.name == "行车刮泥机1#" })
+        XCTAssertNotNil(scraper1)
+        XCTAssertEqual(scraper1?.isRunning, false)
+
+        // 核心机电工艺段优先于仪表/配电房拉取
+        XCTAssertLessThan(
+            HomePlantEquipmentSection.sectionFetchPriority("二沉池"),
+            HomePlantEquipmentSection.sectionFetchPriority("在线仪表房")
+        )
+        XCTAssertLessThan(
+            HomePlantEquipmentSection.sectionFetchPriority("风机房"),
+            HomePlantEquipmentSection.sectionFetchPriority("配电房")
+        )
+    }
 }

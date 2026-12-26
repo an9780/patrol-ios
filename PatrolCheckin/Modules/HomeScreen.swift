@@ -1587,7 +1587,7 @@ struct HomeAggregateOverview: View {
         flowBackfillTask = Task { @MainActor in
             var updatedAny = false
             await withTaskGroup(of: (String, Double?).self) { group in
-                let maxConcurrent = 2
+                let maxConcurrent = 4
                 var nextIdx = 0
                 func enqueue() {
                     guard nextIdx < candidates.count else { return }

@@ -372,12 +372,12 @@ final class PatrolStore: ObservableObject {
             if let cached = Self.sharedShiftsCache[ckey] {
                 shifts = cached.shifts
                 updatedAt = cached.savedAt
-                freshlySeeded = !forceRefresh && Date().timeIntervalSince(cached.savedAt) < 15
+                freshlySeeded = !forceRefresh && Date().timeIntervalSince(cached.savedAt) < 45
             } else if let disk = await DiskSWRCache.shared.load(
                 [Shift].self,
                 namespace: DiskSWRCache.currentNamespace(),
                 key: Self.diskCacheKey(unit: unit, date: date),
-                freshTTL: 15,
+                freshTTL: 45,
                 maxStaleTTL: 24 * 3600
             ) {
                 guard !Task.isCancelled, loadRequestID == reqID else { return }

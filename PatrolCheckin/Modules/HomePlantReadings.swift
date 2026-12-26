@@ -929,6 +929,12 @@ struct HomePlantReadings: View {
                     isAggregate: app.isAggregateUnit
                 )
             }
+            if !app.isAggregateUnit {
+                PlantEquipmentHubPrewarmer.shared.prewarmIfNeeded(
+                    unit: unit,
+                    fallbackHomeEquipment: next[.equipment] ?? []
+                )
+            }
             return true
         } catch {
             if !Task.isCancelled && !(error is CancellationError) && loadID == id && unit == app.unit {
@@ -1645,7 +1651,8 @@ struct PlantReadingIcon: View, Equatable {
             }
         }
         if equipText.contains("格栅") || equipText.contains("搅拌") || equipText.contains("推流")
-            || equipText.contains("刮泥") || equipText.contains("吸泥") || equipText.contains("转盘")
+            || equipText.contains("刮泥") || equipText.contains("吸泥") || equipText.contains("行车") || equipText.contains("桁车")
+            || equipText.contains("转盘")
             || equipText.contains("转刷") || equipText.contains("转碟") || equipText.contains("脱水")
             || equipText.contains("离心机") || equipText.contains("压滤") || equipText.contains("叠螺")
             || equipText.contains("板框") || equipText.contains("滗水器") || equipText.contains("砂水分离")

@@ -143,26 +143,96 @@ final class DispatchStore: ObservableObject {
 
     private static var detailCache: [String: CachedDetailSnapshot] = [:]
     private static var resolvedStatusCache: [String: CachedResolvedStatus] = [:]
+    private static var terminalStatusMap: [String: String] = [:]
+    private static var terminalMapLoadedNamespace = ""
+    private static var terminalMapSaveTask: Task<Void, Never>?
     private static var statusCacheEpoch: UInt64 = 0
     private var detailRequestID = UUID()
     private var prefetchDetailsTask: Task<Void, Never>?
 
     private struct RawBox: @unchecked Sendable { let value: Any }
 
+    private static let terminalStatusDiskKey = "dispatch_terminal_statuses_v1"
+
     private static func detailCacheKey(for orderId: String) -> String {
         "\(Net.server)|\(Net.shared.userid)|\(orderId)"
+    }
+
+    private static func isTerminalStatus(_ status: String) -> Bool {
+        status == "已完成" || status == "已驳回"
+    }
+
+    /// 0ms 同步将内存已加载的终态字典并入查询；未加载时从 L1 内存零阻塞读取，绝不触发主线程磁盘 I/O。
+    private static func hydrateTerminalMapFromMemoryIfNeeded() {
+        let ns = DiskSWRCache.currentNamespace()
+        guard terminalMapLoadedNamespace != ns else { return }
+        if let hit = DiskSWRCache.shared.peekMemory([String: String].self, namespace: ns, key: terminalStatusDiskKey, freshTTL: 30 * 86400, maxStaleTTL: 30 * 86400) {
+            terminalStatusMap = hit.value
+            terminalMapLoadedNamespace = ns
+        }
+    }
+
+    /// 首次打开调度单列表时单次异步加载持久化终态映射表（已完成/已驳回单据 30 天内 0ms 瞬显，彻底免去重复 showView.do 探测）。
+    static func hydrateTerminalStatusMapIfNeeded() async {
+        let ns = DiskSWRCache.currentNamespace()
+        if terminalMapLoadedNamespace == ns { return }
+        hydrateTerminalMapFromMemoryIfNeeded()
+        if terminalMapLoadedNamespace == ns { return }
+        let startEpoch = statusCacheEpoch
+        if let hit = await DiskSWRCache.shared.load([String: String].self, namespace: ns, key: terminalStatusDiskKey, freshTTL: 30 * 86400, maxStaleTTL: 30 * 86400) {
+            guard statusCacheEpoch == startEpoch, DiskSWRCache.currentNamespace() == ns else { return }
+            var merged = hit.value
+            for (k, v) in terminalStatusMap where isTerminalStatus(v) {
+                merged[k] = v
+            }
+            terminalStatusMap = merged
+            terminalMapLoadedNamespace = ns
+        } else if statusCacheEpoch == startEpoch, DiskSWRCache.currentNamespace() == ns {
+            terminalMapLoadedNamespace = ns
+        }
+    }
+
+    private static func recordTerminalStatusIfApplicable(_ status: String, for orderId: String) {
+        guard !orderId.isEmpty, isTerminalStatus(status) else { return }
+        let ns = DiskSWRCache.currentNamespace()
+        if terminalMapLoadedNamespace != ns {
+            terminalStatusMap = [:]
+            terminalMapLoadedNamespace = ns
+        }
+        guard terminalStatusMap[orderId] != status else { return }
+        terminalStatusMap[orderId] = status
+        if terminalStatusMap.count > 600 {
+            let overflow = terminalStatusMap.count - 500
+            for dropKey in terminalStatusMap.keys.prefix(overflow) where dropKey != orderId {
+                terminalStatusMap.removeValue(forKey: dropKey)
+            }
+        }
+        let snapshot = terminalStatusMap
+        terminalMapSaveTask?.cancel()
+        terminalMapSaveTask = Task(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            DiskSWRCache.shared.save(snapshot, namespace: ns, key: terminalStatusDiskKey)
+        }
     }
 
     static func cachedResolvedStatus(for orderId: String) -> String? {
         guard !orderId.isEmpty else { return nil }
         let key = detailCacheKey(for: orderId)
-        guard let entry = resolvedStatusCache[key] else { return nil }
-        let isTerminal = (entry.status == "已完成" || entry.status == "已驳回")
-        if !isTerminal && Date().timeIntervalSince(entry.savedAt) > 120 {
-            resolvedStatusCache.removeValue(forKey: key)
-            return nil
+        if let entry = resolvedStatusCache[key] {
+            let isTerminal = isTerminalStatus(entry.status)
+            if !isTerminal && Date().timeIntervalSince(entry.savedAt) > 120 {
+                resolvedStatusCache.removeValue(forKey: key)
+            } else {
+                return entry.status
+            }
         }
-        return entry.status
+        hydrateTerminalMapFromMemoryIfNeeded()
+        if terminalMapLoadedNamespace == DiskSWRCache.currentNamespace(),
+           let terminal = terminalStatusMap[orderId], isTerminalStatus(terminal) {
+            return terminal
+        }
+        return nil
     }
 
     static func clearDetailCache(orderId: String? = nil) {
@@ -172,10 +242,18 @@ final class DispatchStore: ObservableObject {
             let key = detailCacheKey(for: orderId)
             detailCache.removeValue(forKey: key)
             resolvedStatusCache.removeValue(forKey: key)
+            if terminalStatusMap.removeValue(forKey: orderId) != nil {
+                let snapshot = terminalStatusMap
+                DiskSWRCache.shared.save(snapshot, namespace: ns, key: terminalStatusDiskKey)
+            }
             DiskSWRCache.shared.remove(namespace: ns, key: "dispatch_detail|\(orderId)")
         } else {
             detailCache.removeAll()
             resolvedStatusCache.removeAll()
+            terminalStatusMap.removeAll()
+            terminalMapLoadedNamespace = ""
+            terminalMapSaveTask?.cancel()
+            terminalMapSaveTask = nil
         }
     }
 
@@ -248,7 +326,11 @@ final class DispatchStore: ObservableObject {
         return resolved.isEmpty ? nil : resolved
     }
 
-    static func fetchAndCacheResolvedStatus(for orderId: String, forceRefresh: Bool = false) async -> String? {
+    static func fetchAndCacheResolvedStatus(
+        for orderId: String,
+        forceRefresh: Bool = false,
+        background: Bool = true
+    ) async -> String? {
         guard !orderId.isEmpty else { return nil }
         let key = detailCacheKey(for: orderId)
         let startEpoch = statusCacheEpoch
@@ -257,31 +339,32 @@ final class DispatchStore: ObservableObject {
         }
         let ns = DiskSWRCache.currentNamespace()
         if !forceRefresh,
-           let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: "dispatch_detail|\(orderId)", freshTTL: 120, maxStaleTTL: 24 * 3600) {
+           let hit = await DiskSWRCache.shared.loadRawData(namespace: ns, key: "dispatch_detail|\(orderId)", freshTTL: 120, maxStaleTTL: 7 * 24 * 3600) {
             let rawData = hit.value
-            let statusFromDisk: String? = await Task.detached(priority: .utility) {
+            let statusFromDisk: String? = await Task.detached(priority: background ? .utility : .userInitiated) {
                 guard let obj = try? JSONSerialization.jsonObject(with: rawData) else { return nil }
                 return Self.resolveDetailStatus(from: obj)
             }.value
-            if let statusFromDisk, hit.isFresh,
+            if let statusFromDisk, (hit.isFresh || isTerminalStatus(statusFromDisk)),
                !Task.isCancelled, statusCacheEpoch == startEpoch, detailCacheKey(for: orderId) == key {
                 resolvedStatusCache[key] = CachedResolvedStatus(status: statusFromDisk, savedAt: hit.savedAt)
+                recordTerminalStatusIfApplicable(statusFromDisk, for: orderId)
                 return statusFromDisk
             }
         }
         do {
-            // 后台状态核实走独立后台连接池 + 禁用推测重登，绝不挤占主交互通道
+            // 首屏可见卡片可走前台高速池，其余走独立后台连接池；统一禁用推测重登
             let raw = try await Net.shared.getQuery(
                 "SIPAIIS_DataCenter/work/processAdjustment/showView.do",
                 ["id": orderId],
-                background: true,
+                background: background,
                 timeoutInterval: 10,
                 allowSpeculativeRelogin: false,
                 retryOnConnectionLost: false
             )
             try Task.checkCancellation()
             let box = RawBox(value: raw)
-            let statusFromNet: String? = await Task.detached(priority: .utility) {
+            let statusFromNet: String? = await Task.detached(priority: background ? .utility : .userInitiated) {
                 Self.resolveDetailStatus(from: box.value)
             }.value
             guard let statusFromNet, !statusFromNet.isEmpty else { return nil }
@@ -289,6 +372,7 @@ final class DispatchStore: ObservableObject {
                 return nil
             }
             resolvedStatusCache[key] = CachedResolvedStatus(status: statusFromNet, savedAt: Date())
+            recordTerminalStatusIfApplicable(statusFromNet, for: orderId)
             Task.detached(priority: .utility) {
                 if JSONSerialization.isValidJSONObject(box.value),
                    let data = try? JSONSerialization.data(withJSONObject: box.value) {
@@ -496,10 +580,19 @@ final class DispatchStore: ObservableObject {
                 ) {
                     guard !Task.isCancelled else { return }
                     let box = RawBox(value: raw)
-                    Task.detached(priority: .utility) {
-                        guard JSONSerialization.isValidJSONObject(box.value),
-                              let data = try? JSONSerialization.data(withJSONObject: box.value) else { return }
-                        DiskSWRCache.shared.saveRawData(data, namespace: ns, key: "dispatch_detail|\(id)")
+                    let resolved: String? = await Task.detached(priority: .utility) {
+                        if JSONSerialization.isValidJSONObject(box.value),
+                           let data = try? JSONSerialization.data(withJSONObject: box.value) {
+                            DiskSWRCache.shared.saveRawData(data, namespace: ns, key: "dispatch_detail|\(id)")
+                        }
+                        return Self.resolveDetailStatus(from: box.value)
+                    }.value
+                    if let resolved, !resolved.isEmpty {
+                        await MainActor.run {
+                            let ckey = Self.detailCacheKey(for: id)
+                            Self.resolvedStatusCache[ckey] = CachedResolvedStatus(status: resolved, savedAt: Date())
+                            Self.recordTerminalStatusIfApplicable(resolved, for: id)
+                        }
                     }
                 }
             }
@@ -713,6 +806,7 @@ final class DispatchStore: ObservableObject {
         )
         if !resolvedNow.isEmpty {
             Self.resolvedStatusCache[cacheKey] = CachedResolvedStatus(status: resolvedNow, savedAt: savedAt)
+            Self.recordTerminalStatusIfApplicable(resolvedNow, for: id)
         }
         Self.detailCache[cacheKey] = CachedDetailSnapshot(
             contents: contents,

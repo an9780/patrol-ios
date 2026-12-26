@@ -63,34 +63,49 @@ struct MyScreen: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background { HeaderArtwork(asset: "moudle_fifth_fg_bg", bottomFadeStart: 0.78) }
 
-                    VStack(spacing: 12) {
-                        VStack(spacing: 0) {
-                            menuRow("关于软件", systemName: "info.circle.fill", accent: C.barAccent, showArrow: true) {
-                                app.pushRoot(.about)
+                    VStack(spacing: 14) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("运维服务")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(C.sub)
+                                .padding(.leading, 6)
+                            VStack(spacing: 0) {
+                                MyDataAnomalyMenuRow(
+                                    plantID: app.isMultiPlantLeader ? nil : (app.plants.first?.id ?? (app.unit.isEmpty ? nil : app.unit))
+                                ) {
+                                    app.pushRoot(.dataAnomaly)
+                                }
+                                rowDivider
+                                menuRow("知识库", systemName: "book.closed.fill", accent: C.barAccent, showArrow: true) {
+                                    app.pushRoot(.knowledge)
+                                }
                             }
-                            rowDivider
-                            menuRow("知识库", systemName: "book.closed.fill", accent: C.barAccent, showArrow: true) {
-                                app.pushRoot(.knowledge)
-                            }
-                            rowDivider
-                            MyDataAnomalyMenuRow(
-                                plantID: app.isMultiPlantLeader ? nil : (app.plants.first?.id ?? (app.unit.isEmpty ? nil : app.unit))
-                            ) {
-                                app.pushRoot(.dataAnomaly)
-                            }
-                            rowDivider
-                            menuRow("修改密码", systemName: "key.fill", accent: C.barAccent, showArrow: true) {
-                                app.pushRoot(.changePwd)
-                            }
-                            rowDivider
-                            appearanceRow
-                            rowDivider
-                            alarmSoundRow
-                            rowDivider
-                            cacheRow
+                            .elevatedCard(cornerRadius: 15, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
                         }
-                        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
-                        .padding(.top, colorScheme == .dark ? 0 : -14)
+                        .padding(.top, colorScheme == .dark ? 6 : 12)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("偏好与账号")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(C.sub)
+                                .padding(.leading, 6)
+                            VStack(spacing: 0) {
+                                appearanceRow
+                                rowDivider
+                                alarmSoundRow
+                                rowDivider
+                                menuRow("修改密码", systemName: "key.fill", accent: C.barAccent, showArrow: true) {
+                                    app.pushRoot(.changePwd)
+                                }
+                                rowDivider
+                                cacheRow
+                                rowDivider
+                                menuRow("关于软件", systemName: "info.circle.fill", accent: C.barAccent, showArrow: true) {
+                                    app.pushRoot(.about)
+                                }
+                            }
+                            .elevatedCard(cornerRadius: 15, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                        }
 
                         Button {
                             activeAlert = .logout
@@ -102,15 +117,16 @@ struct MyScreen: View {
                                     .font(.headline)
                             }
                             .foregroundStyle(C.dangerRed)
-                            .frame(maxWidth: .infinity, minHeight: 50)
+                            .frame(maxWidth: .infinity, minHeight: 52)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
-                        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                        .elevatedCard(cornerRadius: 15, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+                        .padding(.top, 4)
 
-                        Spacer(minLength: 24)
+                        Spacer(minLength: 28)
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 14)
                     .background(colorScheme == .dark ? Color.clear : C.bg)
                     .zIndex(1)
                 }
@@ -240,8 +256,8 @@ struct MyScreen: View {
             }
         }
         .padding(.horizontal, 18)
-        .padding(.top, isCompactH ? 18 : 28)
-        .padding(.bottom, colorScheme == .dark ? (isCompactH ? 22 : 28) : (isCompactH ? 30 : 44))
+        .padding(.top, isCompactH ? 24 : 46)
+        .padding(.bottom, colorScheme == .dark ? (isCompactH ? 24 : 34) : (isCompactH ? 30 : 42))
     }
 
     private var loginDurationParts: (number: String, unit: String)? {
@@ -329,7 +345,7 @@ struct MyScreen: View {
                     .foregroundStyle(.white)
             }
         }
-        .frame(width: 64, height: 64)
+        .frame(width: 68, height: 68)
         .shadow(color: Color.black.opacity(0.14), radius: 6, y: 2)
         .accessibilityHidden(true)
     }
@@ -378,7 +394,7 @@ struct MyScreen: View {
                     .frame(minWidth: 156, maxWidth: 184)
             }
             .padding(.horizontal, 14)
-            .frame(minHeight: 52)
+            .frame(minHeight: 54)
         }
     }
 
@@ -426,7 +442,7 @@ struct MyScreen: View {
                 }
             }
             .padding(.horizontal, 14)
-            .frame(minHeight: 52)
+            .frame(minHeight: 54)
             .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
@@ -454,7 +470,7 @@ struct MyScreen: View {
                 }
             }
             .padding(.horizontal, 14)
-            .frame(minHeight: 52)
+            .frame(minHeight: 54)
             .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
@@ -500,6 +516,7 @@ struct MyScreen: View {
             // 同步清理内存缓存（保留知识库离线收藏清单与监控收藏）
             UserDirectoryCache.shared.resetForNewSession()
             HomePlantReadings.clearMemoryCache()
+            PlantEquipmentHubPrewarmer.shared.cancel()
             DispatchStore.clearDetailCache()
             PatrolStore.clearCache()
             UserPickerScreen.clearCache()
@@ -692,7 +709,7 @@ private struct MyDataAnomalyMenuRow: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .frame(minHeight: 52)
+            .frame(minHeight: 54)
             .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))

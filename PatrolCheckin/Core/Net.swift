@@ -244,20 +244,20 @@ final class Net {
             return
         }
         let redirectDelegate = SameOriginHTTPSRedirectDelegate()
-        // 前台交互专用热连接池（8 连接独占，绝不被后台巡检、监控批量探活或大附件下载堵死）
+        // 前台交互专用热连接池（10 连接独占，绝不被后台巡检、监控批量探活或大附件下载堵死）
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 35
-        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.httpMaximumConnectionsPerHost = 10
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.session = URLSession(configuration: cfg, delegate: redirectDelegate, delegateQueue: nil)
 
-        // 独立后台会话（6 连接，供监控在线探活快速并发且与前台 8 连接 API 池完全物理隔离；后台曲线巡检已限单路并避让探活）
+        // 独立后台会话（8 连接，供监控在线探活与预热快速并发且与前台 10 连接 API 池完全物理隔离）
         let bgCfg = URLSessionConfiguration.default
         bgCfg.timeoutIntervalForRequest = 15
         bgCfg.timeoutIntervalForResource = 35
-        bgCfg.httpMaximumConnectionsPerHost = 6
+        bgCfg.httpMaximumConnectionsPerHost = 8
         bgCfg.urlCache = nil
         bgCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.backgroundSession = URLSession(configuration: bgCfg, delegate: redirectDelegate, delegateQueue: nil)

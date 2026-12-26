@@ -98,10 +98,18 @@ struct PlantEquipmentDevice: Identifiable, Codable, Equatable, Sendable {
 
     /// `true` 运行中/开启，`false` 已停止/关闭，`nil` 未知/无运行测点
     var isRunning: Bool? {
-        if let r = runPoint, let active = r.isActiveDigital {
-            let isStop = (r.rawName.contains("停止") || r.rawName.contains("停机")) && !r.rawName.contains("运行") && !r.rawName.contains("启停")
-            return isStop ? !active : active
+        let runCandidates = allPoints.filter { $0.role == .run }
+        let effectiveRuns = runCandidates.isEmpty ? [runPoint].compactMap { $0 } : runCandidates
+        var sawRunReading = false
+        for r in effectiveRuns {
+            guard let active = r.isActiveDigital else { continue }
+            sawRunReading = true
+            let isStop = (r.rawName.contains("停止") || r.rawName.contains("停机"))
+                && !r.rawName.contains("运行") && !r.rawName.contains("启停")
+            let running = isStop ? !active : active
+            if running { return true }
         }
+        if sawRunReading { return false }
         if let c = controlPoint?.isActiveDigital { return c }
         // 阀门/闸门类设备回退使用开到位/关到位/开度判定开启或关闭
         if let openPt = allPoints.first(where: { $0.role == .valveState && $0.digital && $0.rawName.contains("开") }),
@@ -163,7 +171,14 @@ struct PlantEquipmentDevice: Identifiable, Codable, Equatable, Sendable {
     }
 
     var primaryStartStopPoint: PlantEquipmentPoint? {
-        runPoint ?? controlPoint
+        let runCandidates = allPoints.filter { $0.role == .run }
+        if let activeRun = runCandidates.first(where: { $0.isActiveDigital == true && !($0.rawName.contains("停止") && !$0.rawName.contains("运行")) }) {
+            return activeRun
+        }
+        if let explicitRun = runCandidates.first(where: { $0.rawName.contains("运行") || $0.rawName.contains("运转") }) {
+            return explicitRun
+        }
+        return runPoint ?? controlPoint
             ?? allPoints.first(where: { $0.digital && $0.role == .valveState && $0.rawName.contains("开") })
             ?? allPoints.first(where: { $0.digital && $0.role == .valveState })
     }
@@ -205,7 +220,8 @@ enum PlantEquipmentAggregator {
     /// 刮吸泥机、纤维转盘、叠螺/脱水机、紫外消毒、除臭装置等；不展示加药/PAC/PAM、循环水泵、阀门及手自动指令点）
     nonisolated private static let equipmentKeywords = [
         "泵", "鼓风", "风机", "搅拌", "推流", "格栅", "除污机", "转盘",
-        "刮泥", "吸泥", "行车吸泥", "行车刮泥", "桁车", "吸砂", "除砂", "砂水分离",
+        "刮泥", "吸泥", "刮吸泥", "行车吸泥", "行车刮泥", "行车", "桁车", "撇渣",
+        "吸砂", "除砂", "砂水分离",
         "脱水", "叠螺", "压滤", "板框", "除臭", "紫外", "消毒", "曝气机", "曝气器",
         "空压机", "输送机", "压榨机", "滗水", "转刷", "转碟",
         "臭氧机", "臭氧发生", "浓缩机", "破碎机", "离心机"
@@ -313,7 +329,7 @@ enum PlantEquipmentAggregator {
         let onTokens: Set<String> = [
             "true", "yes", "on", "运行", "运行中", "启动", "运转", "开", "开启",
             "开到位", "故障", "故障报警", "报警", "告警", "异常", "远程", "自动",
-            "合", "合闸", "正转", "反转", "触发"
+            "合", "合闸", "正转", "反转", "前进", "后退", "左行", "右行", "行走", "触发"
         ]
         if onTokens.contains(lower) { return 1.0 }
         let offTokens: Set<String> = [
@@ -400,7 +416,11 @@ enum PlantEquipmentAggregator {
     nonisolated private static func isLikelyDigitalName(_ name: String, unit: String) -> Bool {
         if !unit.isEmpty { return false }
         if analogTelemetryTokens.contains(where: { name.contains($0) }) { return false }
-        let digitalHints = ["运行", "停止", "停机", "故障", "远程", "就地", "本地", "手自动", "手动", "自动", "启停", "开到位", "关到位", "开阀", "关阀"]
+        let digitalHints = [
+            "运行", "运转", "停止", "停机", "故障", "远程", "就地", "本地",
+            "手自动", "手动", "自动", "启停", "开到位", "关到位", "开阀", "关阀",
+            "前进", "后退", "正转", "反转", "左行", "右行", "行走", "前移", "后移"
+        ]
         return digitalHints.contains { name.contains($0) }
     }
 
@@ -453,6 +473,8 @@ enum PlantEquipmentAggregator {
                 return .valveState
             }
             if name.contains("运行") || name.contains("运转") || name.contains("正转") || name.contains("反转")
+                || name.contains("前进") || name.contains("后退") || name.contains("左行") || name.contains("右行")
+                || name.contains("行走") || name.contains("前移") || name.contains("后移")
                 || name.contains("停止") || name.contains("停机") {
                 return .run
             }
@@ -472,7 +494,15 @@ enum PlantEquipmentAggregator {
 
     nonisolated private static func shortRoleLabel(for role: PlantEquipmentPoint.Role, rawName: String) -> String {
         switch role {
-        case .run: return (rawName.contains("停止") || rawName.contains("停机")) && !rawName.contains("运行") ? "停止" : "运行"
+        case .run:
+            if (rawName.contains("停止") || rawName.contains("停机")) && !rawName.contains("运行") { return "停止" }
+            if rawName.contains("前进") || rawName.contains("前移") { return "前进" }
+            if rawName.contains("后退") || rawName.contains("后移") { return "后退" }
+            if rawName.contains("正转") { return "正转" }
+            if rawName.contains("反转") { return "反转" }
+            if rawName.contains("左行") { return "左行" }
+            if rawName.contains("右行") { return "右行" }
+            return "运行"
         case .fault: return "故障"
         case .remote: return (rawName.contains("就地") || rawName.contains("本地")) && !rawName.contains("远程") ? "就地" : "远程"
         case .autoMode: return "手自动"
@@ -503,7 +533,9 @@ enum PlantEquipmentAggregator {
 
         let statusWords = [
             "累计运行时间", "运行时间", "运行时长", "工作时间", "运行频率",
+            "前进运行", "后退运行", "正转运行", "反转运行",
             "运行状态", "运行信号", "运行反馈", "运行", "运转",
+            "前进", "后退", "正转", "反转", "左行", "右行", "行走", "前移", "后移",
             "运行/停止", "运行/停机", "运行停止",
             "故障报警", "故障信号", "故障", "报警",
             "远程控制", "远程就地", "远程/就地", "就地/远程", "本地/远程", "远程/本地", "远程", "就地", "本地",
@@ -515,7 +547,7 @@ enum PlantEquipmentAggregator {
         ]
 
         // 剥离尾部括号内的状态/遥测说明，绝不破坏设备名本身合法括号
-        let parenKeywords = ["运行时间", "运行时长", "运行频率", "运行", "故障", "远程", "就地", "本地", "手动", "自动", "频率", "电流", "功率", "电压", "开到位", "关到位", "开度", "阀位", "启停", "启动", "停止", "状态", "反馈", "设定", "给定", "报警", "控制", "信号", "开阀", "关阀"]
+        let parenKeywords = ["运行时间", "运行时长", "运行频率", "运行", "前进", "后退", "正转", "反转", "左行", "右行", "行走", "故障", "远程", "就地", "本地", "手动", "自动", "频率", "电流", "功率", "电压", "开到位", "关到位", "开度", "阀位", "启停", "启动", "停止", "状态", "反馈", "设定", "给定", "报警", "控制", "信号", "开阀", "关阀"]
         var strippedParen = true
         while strippedParen {
             strippedParen = false
@@ -714,7 +746,10 @@ enum PlantEquipmentAggregator {
                 // 仅具有核心状态信号（运行/启停/故障/阀位）才成独立设备，避免单挂频率反馈生成幽灵卡片
                 let hasCoreSignal = pts.contains(where: isCoreSignal)
                 guard hasCoreSignal else { continue }
-                let runPt = pts.first(where: { $0.role == .run })
+                let runPoints = pts.filter { $0.role == .run }
+                let runPt = runPoints.first(where: { $0.rawName.contains("运行") || $0.rawName.contains("运转") })
+                    ?? runPoints.first(where: { $0.isActiveDigital == true })
+                    ?? runPoints.first
                 let faultPt = pts.first(where: { $0.role == .fault })
                 let remotePt = pts.first(where: { $0.role == .remote })
                 let autoPt = pts.first(where: { $0.role == .autoMode })
@@ -971,6 +1006,7 @@ struct HomePlantEquipmentSection: View {
     @State private var loadID = UUID()
     @State private var updatedAt: Date?
     @State private var partialSyncWarning: String?
+    @State private var syncProgressText: String?
 
     private static let clockFormatter = LockedDateFormatter { f in
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -1144,8 +1180,8 @@ struct HomePlantEquipmentSection: View {
                     if loading {
                         ProgressView()
                             .scaleEffect(0.72)
-                        Text("正在同步全厂设备状态…")
-                            .font(.caption2)
+                        Text(syncProgressText ?? "正在同步全厂设备状态…")
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     } else if let warn = error ?? partialSyncWarning {
                         Button {
@@ -1626,17 +1662,26 @@ struct HomePlantEquipmentSection: View {
         .accessibilityHint("点击查看启停记录与故障信息")
     }
 
-    private func cacheKey(for unitID: String) -> String {
-        "plant_eq_hub_v2|\(unitID)"
+    static func cacheKey(for unitID: String) -> String {
+        "plant_eq_hub_v3|\(unitID)"
+    }
+
+    nonisolated static func sectionFetchPriority(_ name: String) -> Int {
+        let lowYield = ["在线仪表", "仪表房", "仪表间", "配电", "化验", "加药", "办公", "综合楼", "监控", "门卫"]
+        if lowYield.contains(where: { name.contains($0) }) { return 2 }
+        let coreMechanical = ["风机", "鼓风", "二沉", "刮泥", "吸泥", "回流", "转盘", "生化", "好氧", "厌氧", "缺氧", "沉砂", "格栅", "提升", "进水泵", "污泥", "脱水", "叠螺", "消毒", "除臭", "泵"]
+        if coreMechanical.contains(where: { name.contains($0) }) { return 0 }
+        return 1
     }
 
     private func hydrateFromCacheIfNeeded() {
         guard !unit.isEmpty else { return }
         let ns = DiskSWRCache.currentNamespace()
-        if let hit = DiskSWRCache.shared.peekMemory([PlantEquipmentSectionGroup].self, namespace: ns, key: cacheKey(for: unit), freshTTL: 45),
+        if let hit = DiskSWRCache.shared.peekMemory([PlantEquipmentSectionGroup].self, namespace: ns, key: Self.cacheKey(for: unit), freshTTL: 90),
            !hit.value.isEmpty {
             sections = hit.value
             loadedUnit = unit
+            updatedAt = hit.savedAt
             return
         }
         // 不再用首页 7 条精简设备预填充，避免切换新厂时先闪现「厂区设备 运行 2/7」再跳变全厂工艺段
@@ -1648,20 +1693,21 @@ struct HomePlantEquipmentSection: View {
         let reqID = UUID()
         loadID = reqID
         let ns = DiskSWRCache.currentNamespace()
-        let key = cacheKey(for: targetUnit)
+        let key = Self.cacheKey(for: targetUnit)
 
         if !forceRefresh {
-            if let mem = DiskSWRCache.shared.peekMemory([PlantEquipmentSectionGroup].self, namespace: ns, key: key, freshTTL: 45, maxStaleTTL: 24 * 3600),
+            if let mem = DiskSWRCache.shared.peekMemory([PlantEquipmentSectionGroup].self, namespace: ns, key: key, freshTTL: 90, maxStaleTTL: 24 * 3600),
                !mem.value.isEmpty {
                 sections = mem.value
                 loadedUnit = targetUnit
                 updatedAt = mem.savedAt
                 if mem.isFresh {
                     loading = false
+                    syncProgressText = nil
                     error = nil
                     return
                 }
-            } else if let disk = await DiskSWRCache.shared.load([PlantEquipmentSectionGroup].self, namespace: ns, key: key, freshTTL: 45, maxStaleTTL: 24 * 3600),
+            } else if let disk = await DiskSWRCache.shared.load([PlantEquipmentSectionGroup].self, namespace: ns, key: key, freshTTL: 90, maxStaleTTL: 24 * 3600),
                       !disk.value.isEmpty {
                 guard loadID == reqID else { return }
                 sections = disk.value
@@ -1669,6 +1715,7 @@ struct HomePlantEquipmentSection: View {
                 updatedAt = disk.savedAt
                 if disk.isFresh {
                     loading = false
+                    syncProgressText = nil
                     error = nil
                     return
                 }
@@ -1676,16 +1723,33 @@ struct HomePlantEquipmentSection: View {
         }
 
         loading = true
+        syncProgressText = nil
         error = nil
         partialSyncWarning = nil
-        defer { if loadID == reqID { loading = false } }
+        defer {
+            if loadID == reqID {
+                loading = false
+                syncProgressText = nil
+            }
+        }
 
+        let fastForeground = sections.isEmpty
         do {
-            let rawSections = try await ProcessSectionStore.shared.fetch(unitId: targetUnit, forceRefresh: forceRefresh, background: true)
+            let rawSections = try await ProcessSectionStore.shared.fetch(
+                unitId: targetUnit,
+                forceRefresh: forceRefresh,
+                background: !fastForeground
+            )
             try Task.checkCancellation()
             let visibleSections = rawSections.filter { !$0.code.isEmpty && FormOption.showsProcessItem($0.name) }
+            // 核心机电工艺段优先调度，首波 0.5 秒内即可渐进渲染全厂主力设备，配电/仪表房置后拉取不阻塞首屏
+            let prioritizedIndices = visibleSections.indices.sorted { lhs, rhs in
+                let lp = Self.sectionFetchPriority(visibleSections[lhs].name)
+                let rp = Self.sectionFetchPriority(visibleSections[rhs].name)
+                if lp != rp { return lp < rp }
+                return lhs < rhs
+            }
 
-            // 有界并发（最多 3 路走后台连接池）分页拉取本厂各工艺段全部测点，绝不挤占主交互通道
             enum SectionFetchOutcome: Sendable {
                 case success(order: Int, code: String, name: String, points: [PlantEquipmentPoint])
                 case failure(order: Int, error: Error)
@@ -1694,27 +1758,29 @@ struct HomePlantEquipmentSection: View {
             var successCount = 0
             var failedCount = 0
             var firstError: Error?
+            var lastStreamPublishUptime: TimeInterval = 0
 
             try await withThrowingTaskGroup(of: SectionFetchOutcome.self) { group in
-                let maxConcurrent = 3
-                var nextIdx = 0
+                let maxConcurrent = fastForeground ? 6 : 4
+                let useBackground = !fastForeground
+                var nextPos = 0
                 func enqueueNext() {
-                    guard nextIdx < visibleSections.count else { return }
-                    let idx = nextIdx
-                    let sec = visibleSections[idx]
-                    nextIdx += 1
+                    guard nextPos < prioritizedIndices.count else { return }
+                    let originalIdx = prioritizedIndices[nextPos]
+                    let sec = visibleSections[originalIdx]
+                    nextPos += 1
                     group.addTask {
                         do {
-                            let pts = try await Self.fetchSectionPoints(unitID: targetUnit, section: sec)
-                            return .success(order: idx, code: sec.code, name: sec.name, points: pts)
+                            let pts = try await Self.fetchSectionPoints(unitID: targetUnit, section: sec, background: useBackground)
+                            return .success(order: originalIdx, code: sec.code, name: sec.name, points: pts)
                         } catch {
                             if error is CancellationError { throw error }
                             if case APIError.authenticationRequired = error { throw error }
-                            return .failure(order: idx, error: error)
+                            return .failure(order: originalIdx, error: error)
                         }
                     }
                 }
-                for _ in 0..<min(maxConcurrent, visibleSections.count) {
+                for _ in 0..<min(maxConcurrent, prioritizedIndices.count) {
                     enqueueNext()
                 }
                 while let outcome = try await group.next() {
@@ -1727,6 +1793,28 @@ struct HomePlantEquipmentSection: View {
                         if firstError == nil { firstError = err }
                     }
                     enqueueNext()
+
+                    // 首次空屏进入设备页签时启用渐进流式渲染：首批工艺段到位即秒出设备卡片，其余分段无缝补齐
+                    let doneCount = successCount + failedCount
+                    if fastForeground && loadID == reqID && doneCount < visibleSections.count {
+                        let nowUptime = ProcessInfo.processInfo.systemUptime
+                        let shouldPublish = sections.isEmpty || (nowUptime - lastStreamPublishUptime >= 0.25)
+                        if shouldPublish {
+                            let partialOrdered = results
+                                .sorted { $0.order < $1.order }
+                                .map { (sectionCode: $0.code, sectionName: $0.name, points: $0.points) }
+                            let partialAgg = PlantEquipmentAggregator.aggregate(
+                                sectionPoints: partialOrdered,
+                                fallbackHomeEquipment: []
+                            )
+                            if !partialAgg.isEmpty {
+                                sections = partialAgg
+                                loadedUnit = targetUnit
+                                lastStreamPublishUptime = nowUptime
+                            }
+                        }
+                        syncProgressText = "正在同步其余工艺段 (\(doneCount)/\(visibleSections.count))…"
+                    }
                 }
             }
             try Task.checkCancellation()
@@ -1771,7 +1859,7 @@ struct HomePlantEquipmentSection: View {
         }
     }
 
-    private static func fetchSectionPoints(unitID: String, section: ProcessSectionItem) async throws -> [PlantEquipmentPoint] {
+    static func fetchSectionPoints(unitID: String, section: ProcessSectionItem, background: Bool = true) async throws -> [PlantEquipmentPoint] {
         let pageSize = 100
         let maxPages = 8
         var seen = Set<String>()
@@ -1790,7 +1878,7 @@ struct HomePlantEquipmentSection: View {
                     "sort": "ParmName",
                     "signaltype": ""
                 ],
-                background: true
+                background: background
             )
             try Task.checkCancellation()
             let root = Net.dict(raw)
@@ -1823,6 +1911,104 @@ struct HomePlantEquipmentSection: View {
             if page > 1 && newRawInPage == 0 { break }
         }
         return allPoints
+    }
+}
+
+/// 首页单厂水质载入后低优静默预热全厂工艺段设备至 L1/L2 缓存，用户切换至「设备」页签即可 0ms 秒开。
+@MainActor
+final class PlantEquipmentHubPrewarmer {
+    static let shared = PlantEquipmentHubPrewarmer()
+    private var activeUnit: String?
+    private var task: Task<Void, Never>?
+
+    func prewarmIfNeeded(unit: String, fallbackHomeEquipment: [HomePlantReadings.Reading]) {
+        guard !unit.isEmpty, !Net.shared.token.isEmpty else { return }
+        let info = ProcessInfo.processInfo
+        if info.isLowPowerModeEnabled || info.thermalState == .serious || info.thermalState == .critical {
+            return
+        }
+        let ns = DiskSWRCache.currentNamespace()
+        let key = HomePlantEquipmentSection.cacheKey(for: unit)
+        if let mem = DiskSWRCache.shared.peekMemory([PlantEquipmentSectionGroup].self, namespace: ns, key: key, freshTTL: 90),
+           mem.isFresh, !mem.value.isEmpty {
+            return
+        }
+        if activeUnit == unit, task != nil { return }
+        task?.cancel()
+        activeUnit = unit
+        task = Task(priority: .utility) { @MainActor [weak self] in
+            defer {
+                if self?.activeUnit == unit {
+                    self?.activeUnit = nil
+                    self?.task = nil
+                }
+            }
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled else { return }
+            if let disk = await DiskSWRCache.shared.load([PlantEquipmentSectionGroup].self, namespace: ns, key: key, freshTTL: 90),
+               disk.isFresh, !disk.value.isEmpty {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            guard let rawSections = try? await ProcessSectionStore.shared.fetch(unitId: unit, forceRefresh: false, background: true) else {
+                return
+            }
+            let visibleSections = rawSections.filter { !$0.code.isEmpty && FormOption.showsProcessItem($0.name) }
+            guard !visibleSections.isEmpty else { return }
+            let prioritizedIndices = visibleSections.indices.sorted { lhs, rhs in
+                let lp = HomePlantEquipmentSection.sectionFetchPriority(visibleSections[lhs].name)
+                let rp = HomePlantEquipmentSection.sectionFetchPriority(visibleSections[rhs].name)
+                if lp != rp { return lp < rp }
+                return lhs < rhs
+            }
+            var results: [(order: Int, code: String, name: String, points: [PlantEquipmentPoint])] = []
+            var failed = 0
+            await withTaskGroup(of: (Int, String, String, [PlantEquipmentPoint]?).self) { group in
+                let maxConcurrent = 4
+                var nextPos = 0
+                func enqueue() {
+                    guard nextPos < prioritizedIndices.count else { return }
+                    let idx = prioritizedIndices[nextPos]
+                    let sec = visibleSections[idx]
+                    nextPos += 1
+                    group.addTask {
+                        let pts = try? await HomePlantEquipmentSection.fetchSectionPoints(unitID: unit, section: sec, background: true)
+                        return (idx, sec.code, sec.name, pts)
+                    }
+                }
+                for _ in 0..<min(maxConcurrent, prioritizedIndices.count) { enqueue() }
+                for await (idx, code, name, pts) in group {
+                    guard !Task.isCancelled else {
+                        group.cancelAll()
+                        return
+                    }
+                    if let pts {
+                        results.append((idx, code, name, pts))
+                    } else {
+                        failed += 1
+                    }
+                    enqueue()
+                }
+            }
+            guard !Task.isCancelled, failed == 0, !results.isEmpty else { return }
+            guard DiskSWRCache.currentNamespace() == ns else { return }
+            let ordered = results
+                .sorted { $0.order < $1.order }
+                .map { (sectionCode: $0.code, sectionName: $0.name, points: $0.points) }
+            let aggregated = PlantEquipmentAggregator.aggregate(
+                sectionPoints: ordered,
+                fallbackHomeEquipment: fallbackHomeEquipment
+            )
+            if !aggregated.isEmpty {
+                DiskSWRCache.shared.save(aggregated, namespace: ns, key: key)
+            }
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        activeUnit = nil
     }
 }
 
