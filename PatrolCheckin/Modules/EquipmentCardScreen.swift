@@ -1076,9 +1076,9 @@ struct EquipmentCardScreen: View {
             if points.isEmpty {
                 listStatus(
                     loading: ((loadingDetail && !hasLoadedDetail) || loadingFallbackPoints || (hasLoadedDetail && !hasLoadedFallbackPoints && detailError == nil)) && allPoints.isEmpty,
-                    error: allPoints.isEmpty ? detailError : nil,
+                    error: nil,
                     empty: q.isEmpty ? "暂无测量点" : "未找到匹配「\(q)」的测量点",
-                    onRetry: allPoints.isEmpty ? { Task { await reload(forceRefresh: true) } } : nil
+                    onRetry: nil
                 )
             } else {
                 let hasLimits = !limitStore.limits.isEmpty
@@ -1544,11 +1544,9 @@ struct EquipmentCardScreen: View {
             detailError = nil
         }
         defer { if detailRequestID == reqID { loadingDetail = false } }
+        let hasBasicListArchive = !value(equipment, "equipmentname").isEmpty
+            || !value(equipment, "equipmentcardid").isEmpty
         do {
-            let raw = try await Net.shared.query(
-                "SIPAIIS_Equipment/equipment/doview4Id.do", ["id": equipmentId])
-            try Task.checkCancellation()
-            guard detailRequestID == reqID else { return }
             func decodeDict(_ value: Any?) -> [String: Any] {
                 let d = Net.dict(value)
                 if !d.isEmpty { return d }
@@ -1559,55 +1557,97 @@ struct EquipmentCardScreen: View {
                 }
                 return [:]
             }
-            let root = decodeDict(raw)
-            let result = decodeDict(root["result"])
-            let dataDict = decodeDict(root["data"])
-            let resultEq = decodeDict(result["equipment"])
-            let resultData = decodeDict(result["data"])
-            let rootEq = decodeDict(root["equipment"])
-            let siblingPoints = Self.extractMeasurementPoints(from: [result, root, dataDict, resultEq, resultData, rootEq])
-            let payloads: [Any?] = [root["rows"], result["rows"], resultEq, resultData, rootEq, result, dataDict, raw]
-            for payload in payloads {
-                var row = Net.array(payload).first ?? Net.dict(payload)
-                let returnedId = value(row, "id")
-                if returnedId == equipmentId && !returnedId.isEmpty
-                    || returnedId.isEmpty && !value(row, "equipmentname").isEmpty {
-                    // 关键修复：若后端将 `mPoint4APP` 放在外层 `root` / `result` 同级节点而非设备对象内部，
-                    // 合并回 `detail["mPoint4APP"]` 避免拆箱时丢弃全部设备测量点！
-                    if Self.extractMeasurementPoints(from: [row]).isEmpty && !siblingPoints.isEmpty {
-                        row["mPoint4APP"] = siblingPoints
-                    }
-                    if Net.array(row, key: "equipmentCardPropList").isEmpty {
-                        let siblingProps = Net.array(result, key: "equipmentCardPropList").isEmpty
-                            ? Net.array(root, key: "equipmentCardPropList")
-                            : Net.array(result, key: "equipmentCardPropList")
-                        if !siblingProps.isEmpty {
-                            row["equipmentCardPropList"] = siblingProps
+            func extractMatchingDetail(from raw: Any) -> [String: Any]? {
+                let root = decodeDict(raw)
+                let result = decodeDict(root["result"])
+                let dataDict = decodeDict(root["data"])
+                let resultEq = decodeDict(result["equipment"])
+                let resultCard = decodeDict(result["equipmentCard"])
+                let resultData = decodeDict(result["data"])
+                let resultObj = decodeDict(result["obj"])
+                let rootEq = decodeDict(root["equipment"])
+                let rootCard = decodeDict(root["equipmentCard"])
+                let rootObj = decodeDict(root["obj"])
+                let siblingPoints = Self.extractMeasurementPoints(from: [result, root, dataDict, resultEq, resultCard, resultData, resultObj, rootEq, rootCard, rootObj])
+                let payloads: [Any?] = [
+                    root["rows"], result["rows"], resultEq, resultCard, resultData, resultObj,
+                    rootEq, rootCard, rootObj, result, dataDict, raw
+                ]
+                for payload in payloads {
+                    var row = Net.array(payload).first ?? Net.dict(payload)
+                    let returnedId = [value(row, "id"), value(row, "equipmentId"), value(row, "equId")].first { !$0.isEmpty } ?? ""
+                    let hasArchiveContent = !value(row, "equipmentname").isEmpty || !value(row, "equipmentcardid").isEmpty
+                    if (returnedId == equipmentId && !returnedId.isEmpty) || hasArchiveContent {
+                        if Self.extractMeasurementPoints(from: [row]).isEmpty && !siblingPoints.isEmpty {
+                            row["mPoint4APP"] = siblingPoints
                         }
-                    }
-                    detail = row
-                    hasLoadedDetail = true
-                    Self.detailMemoryCache[memKey] = (row, Date())
-                    if Self.detailMemoryCache.count > 24,
-                       let oldest = Self.detailMemoryCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key,
-                       oldest != memKey {
-                        Self.detailMemoryCache.removeValue(forKey: oldest)
-                    }
-                    let ns = DiskSWRCache.currentNamespace()
-                    let rowToPersist = row
-                    Task.detached(priority: .utility) {
-                        if JSONSerialization.isValidJSONObject(rowToPersist),
-                           let data = try? JSONSerialization.data(withJSONObject: rowToPersist) {
-                            DiskSWRCache.shared.saveRawData(data, namespace: ns, key: diskKey)
+                        if Net.array(row, key: "equipmentCardPropList").isEmpty {
+                            let siblingProps = Net.array(result, key: "equipmentCardPropList").isEmpty
+                                ? Net.array(root, key: "equipmentCardPropList")
+                                : Net.array(result, key: "equipmentCardPropList")
+                            if !siblingProps.isEmpty {
+                                row["equipmentCardPropList"] = siblingProps
+                            }
                         }
+                        return row
                     }
-                    return
+                }
+                return nil
+            }
+
+            let postRaw = try? await Net.shared.query(
+                "SIPAIIS_Equipment/equipment/doview4Id.do", ["id": equipmentId]
+            )
+            try Task.checkCancellation()
+            guard detailRequestID == reqID else { return }
+
+            var matchedRow = postRaw.flatMap(extractMatchingDetail(from:))
+            var lastRaw: Any? = postRaw
+            if matchedRow == nil {
+                if let getRaw = try? await Net.shared.getQuery(
+                    "SIPAIIS_Equipment/equipment/doview4Id.do", ["id": equipmentId]
+                ) {
+                    try Task.checkCancellation()
+                    guard detailRequestID == reqID else { return }
+                    lastRaw = getRaw
+                    matchedRow = extractMatchingDetail(from: getRaw)
                 }
             }
-            throw APIError.message(Net.message(raw, fallback: "未获取到设备档案"))
+
+            if let row = matchedRow {
+                detail = row
+                detailError = nil
+                hasLoadedDetail = true
+                Self.detailMemoryCache[memKey] = (row, Date())
+                if Self.detailMemoryCache.count > 24,
+                   let oldest = Self.detailMemoryCache.min(by: { $0.value.savedAt < $1.value.savedAt })?.key,
+                   oldest != memKey {
+                    Self.detailMemoryCache.removeValue(forKey: oldest)
+                }
+                let ns = DiskSWRCache.currentNamespace()
+                let rowToPersist = row
+                Task.detached(priority: .utility) {
+                    if JSONSerialization.isValidJSONObject(rowToPersist),
+                       let data = try? JSONSerialization.data(withJSONObject: rowToPersist) {
+                        DiskSWRCache.shared.saveRawData(data, namespace: ns, key: diskKey)
+                    }
+                }
+                return
+            }
+
+            if hasBasicListArchive {
+                // 列表传入的设备档案已完整（名称/编号/类型/工艺段等），后端详情接口无补充数据时直接展示，不弹误导性报错条
+                detailError = nil
+                hasLoadedDetail = true
+                return
+            }
+            throw APIError.message(Net.message(lastRaw ?? [:], fallback: "未获取到设备档案"))
         } catch {
-            if detailRequestID == reqID && !Task.isCancelled && !(error is CancellationError) && (!quiet || detail.isEmpty) {
-                detailError = error.localizedDescription
+            if detailRequestID == reqID && !Task.isCancelled && !(error is CancellationError) {
+                hasLoadedDetail = true
+                if !quiet && detail.isEmpty && !hasBasicListArchive {
+                    detailError = error.localizedDescription
+                }
             }
         }
     }
@@ -1801,6 +1841,43 @@ struct EquipmentCardScreen: View {
         case .failure(let error):
             if !(error is CancellationError) {
                 maintainError = error.localizedDescription
+            }
+        }
+
+        // 部分厂区后端对 getMaintenanceDetailList.do(type=1) 报服务端异常，自动回退历史维保查询接口并按当前设备过滤
+        if !maintainOK, !Task.isCancelled, recordsRequestID == reqID {
+            let eqName = field("equipmentname")
+            let eqCode = field("equipmentcardid")
+            if let fbRaw = try? await Net.shared.query(
+                "SIPAIIS_Equipment/maintenance/getMDetailList.do",
+                ["page": "1", "rows": "50", "sort": "insdt", "order": "desc",
+                 "type": "1", "search_code": targetUnit, "search_name": eqName, "status": ""]
+            ) {
+                guard !Task.isCancelled, recordsRequestID == reqID else { return }
+                let root = Net.dict(fbRaw)
+                let result = Net.dict(root["result"])
+                if let rows = Net.objectRows(root["rows"]) ?? Net.objectRows(result["rows"]) {
+                    let filtered = rows.filter { row in
+                        let rEqID = [
+                            value(row, "equipmentId"),
+                            value(row, "equipmentid"),
+                            value(Net.dict(row["equipment"]), "id")
+                        ].first { !$0.isEmpty } ?? ""
+                        if !rEqID.isEmpty { return rEqID == equipmentId }
+                        let rCode = [value(row, "equipmentcardid"), value(Net.dict(row["equipment"]), "equipmentcardid")].first { !$0.isEmpty } ?? ""
+                        if !rCode.isEmpty && !eqCode.isEmpty { return rCode == eqCode }
+                        let rName = [value(row, "equipmentname"), value(row, "equipmentName"), value(Net.dict(row["equipment"]), "equipmentname")].first { !$0.isEmpty } ?? ""
+                        return !eqName.isEmpty && rName.localizedCaseInsensitiveContains(eqName)
+                    }
+                    maintainRecords = filtered
+                    userDirectory.learn(from: filtered)
+                    maintainError = nil
+                    maintainOK = true
+                } else if root["rows"] is NSNull || result["rows"] is NSNull || Net.isOK(fbRaw) {
+                    maintainRecords = []
+                    maintainError = nil
+                    maintainOK = true
+                }
             }
         }
         hasLoadedRecords = true

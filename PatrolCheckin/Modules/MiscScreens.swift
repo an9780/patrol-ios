@@ -283,138 +283,235 @@ struct ChangePasswordScreen: View {
 
 struct AboutScreen: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "运营管理"
     private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+    private let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+
+    private enum DetailSheet: Identifiable {
+        case features
+        case versionInfo
+        var id: Self { self }
+    }
+
+    @State private var activeSheet: DetailSheet?
 
     private struct FeatureItem: Identifiable {
         var id: String { title }
         let icon: String
-        let color: Color
         let title: String
         let detail: String
     }
 
     private let features: [FeatureItem] = [
-        FeatureItem(icon: "checkmark.seal.fill", color: C.barAccent,
-                    title: "巡检打卡", detail: "现场定位与巡检记录"),
-        FeatureItem(icon: "video.fill", color: C.barAccent,
-                    title: "视频监控", detail: "实时预览与录像回放"),
-        FeatureItem(icon: "waveform.path.ecg", color: C.barAccent,
-                    title: "生产监视", detail: "水质水量与趋势曲线"),
-        FeatureItem(icon: "wrench.and.screwdriver.fill", color: C.barAccent,
-                    title: "异常工单", detail: "上报审批与备件登记"),
-        FeatureItem(icon: "arrow.triangle.branch", color: C.barAccent,
-                    title: "调度管理", detail: "调度申请与流程审核"),
-        FeatureItem(icon: "bell.badge.fill", color: C.barAccent,
-                    title: "报警与知识库", detail: "历史报警与工艺规程")
+        FeatureItem(icon: "checkmark.seal.fill", title: "巡检打卡", detail: "现场定位核验、日常/临时任务与设备点检"),
+        FeatureItem(icon: "waveform.path.ecg", title: "生产监视", detail: "水质水量实时监测、历史趋势曲线与警戒线提醒"),
+        FeatureItem(icon: "video.fill", title: "视频监控", detail: "厂区摄像头实时预览、云台控制与录像回放"),
+        FeatureItem(icon: "wrench.and.screwdriver.fill", title: "异常工单", detail: "设备故障上报、维保工单处理与备件登记"),
+        FeatureItem(icon: "arrow.triangle.branch", title: "调度管理", detail: "调度申请发起、附件审批与流程追踪"),
+        FeatureItem(icon: "bell.badge.fill", title: "报警与知识库", detail: "历史报警追踪、数据异常报告与工艺规程查询")
     ]
+
+    private var canvasBackground: Color {
+        colorScheme == .dark ? Color(hex: 0x111111) : Color(hex: 0xFFFFFF)
+    }
+
+    private var rowSeparatorColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.08)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            BlueHeader(title: "关于软件", back: { dismiss() })
-            ScrollView {
-                VStack(spacing: 16) {
-                    let heroLogo = Image("moudle_ipatrol_logo")
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 68, height: 68)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(C.cardHairline, lineWidth: 0.7)
-                        )
-                        .accessibilityHidden(true)
-
-                    Group {
-                        if verticalSizeClass == .compact {
-                            HStack(spacing: 14) {
-                                heroLogo
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(displayName)
-                                        .font(.title3.weight(.semibold))
-                                        .accessibilityAddTraits(.isHeader)
-                                    Text("当前版本 \(version)")
-                                        .font(.footnote)
-                                        .monospacedDigit()
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .multilineTextAlignment(.leading)
-                        } else {
-                            VStack(spacing: 8) {
-                                heroLogo
-                                Text(displayName)
-                                    .font(.title3.weight(.semibold))
-                                    .accessibilityAddTraits(.isHeader)
-                                Text("智慧水务 · 厂区运营与巡检平台")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                                Text("当前版本 \(version)")
-                                    .font(.caption)
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 3)
-                                    .background(C.cardBg, in: Capsule())
-                            }
-                            .multilineTextAlignment(.center)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, verticalSizeClass == .compact ? 14 : 22)
-                    .padding(.horizontal, 16)
-                    .elevatedCard(cornerRadius: 16, shadowOpacity: 0.04, shadowRadius: 5)
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("核心功能")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        let colCount = dynamicTypeSize >= .xxLarge ? 1 : (verticalSizeClass == .compact ? 3 : 2)
-                        LazyVGrid(
-                            columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: colCount),
-                            spacing: 10
-                        ) {
-                            ForEach(features) { item in
-                                HStack(spacing: 10) {
-                                    AdaptiveIconBadge(content: .symbol(item.icon), accent: item.color, size: 30, cornerRatio: 0.28)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.title)
-                                            .font(.footnote.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.82)
-                                        Text(item.detail)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(2)
-                                            .minimumScaleFactor(0.85)
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 9)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                                .background(C.cardBg.opacity(0.75), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .elevatedCard(cornerRadius: 16, shadowOpacity: 0.04, shadowRadius: 5)
+            // 极简无框返回栏（对齐微信「关于」页清爽留白风格）
+            HStack {
+                Button {
+                    Haptics.selection()
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundStyle(C.text)
+                        .frame(width: 44, height: 44, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
-                .padding(.bottom, 24)
-                .frame(maxWidth: verticalSizeClass == .compact ? 680 : 540)
-                .frame(maxWidth: .infinity)
+                .buttonStyle(.plain)
+                .accessibilityLabel("返回")
+                Spacer()
             }
-            .softScrollEdges(.vertical)
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+
+            GeometryReader { geo in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        // 品牌图标 + 名称 + 版本号（纯背景无多余外框与胶囊）
+                        VStack(spacing: 10) {
+                            Image("moudle_ipatrol_logo")
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 68, height: 68)
+                                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .strokeBorder(C.cardHairline, lineWidth: 0.7)
+                                )
+                                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.08), radius: 8, y: 3)
+                                .accessibilityHidden(true)
+
+                            VStack(spacing: 5) {
+                                Text(displayName)
+                                    .font(.system(size: 22, weight: .semibold))
+                                    .foregroundStyle(C.text)
+                                    .accessibilityAddTraits(.isHeader)
+                                Text("Version \(version)")
+                                    .font(.system(size: 15, weight: .regular).monospacedDigit())
+                                    .foregroundStyle(C.sub)
+                            }
+                            .padding(.top, 4)
+                        }
+                        .padding(.top, verticalSizeClass == .compact ? 14 : 44)
+                        .padding(.bottom, verticalSizeClass == .compact ? 22 : 44)
+
+                        // 微信风极简细线列表项
+                        VStack(spacing: 0) {
+                            aboutRow(title: "功能介绍") {
+                                activeSheet = .features
+                            }
+                            Rectangle()
+                                .fill(rowSeparatorColor)
+                                .frame(height: 0.5)
+                            aboutRow(title: "版本信息", trailingText: build.isEmpty ? nil : "Build \(build)") {
+                                activeSheet = .versionInfo
+                            }
+                            Rectangle()
+                                .fill(rowSeparatorColor)
+                                .frame(height: 0.5)
+                        }
+                        .padding(.horizontal, 26)
+                        .frame(maxWidth: 520)
+
+                        Spacer(minLength: verticalSizeClass == .compact ? 24 : 48)
+
+                        // 底部克制版权与平台信息
+                        VStack(spacing: 5) {
+                            Text("智慧水务 · 厂区运营与巡检平台")
+                                .font(.system(size: 12))
+                                .foregroundStyle(C.sub.opacity(0.75))
+                            Text("广东广业环保产业集团有限公司")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(C.sub.opacity(0.60))
+                            Text("Copyright © 广业环保. All Rights Reserved.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(C.sub.opacity(0.50))
+                        }
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 22)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: max(1, geo.size.height))
+                }
+                .softScrollEdges(.bottom)
+            }
         }
-        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .background(canvasBackground.ignoresSafeArea())
         .hideSystemNavBar()
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .features:
+                StackNavigation(lightStatusBar: false) {
+                    List(features) { item in
+                        HStack(spacing: 12) {
+                            AdaptiveIconBadge(content: .symbol(item.icon), accent: C.barAccent, size: 34, cornerRatio: 0.28)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(C.text)
+                                Text(item.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(C.sub)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        .listRowBackground(C.surface)
+                    }
+                    .listStyle(.insetGrouped)
+                    .hideScrollBackground()
+                    .background(C.bg)
+                    .navigationTitle("功能介绍")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { activeSheet = nil }
+                        }
+                    }
+                }
+            case .versionInfo:
+                StackNavigation(lightStatusBar: false) {
+                    List {
+                        Section {
+                            HStack {
+                                Text("应用名称").foregroundStyle(C.sub)
+                                Spacer()
+                                Text(displayName).foregroundStyle(C.text)
+                            }
+                            HStack {
+                                Text("版本号").foregroundStyle(C.sub)
+                                Spacer()
+                                Text(build.isEmpty ? "v\(version)" : "v\(version) (Build \(build))")
+                                    .monospacedDigit()
+                                    .foregroundStyle(C.text)
+                            }
+                            HStack {
+                                Text("运行平台").foregroundStyle(C.sub)
+                                Spacer()
+                                Text("iOS \(UIDevice.current.systemVersion)")
+                                    .monospacedDigit()
+                                    .foregroundStyle(C.text)
+                            }
+                        }
+                        .listRowBackground(C.surface)
+                    }
+                    .listStyle(.insetGrouped)
+                    .hideScrollBackground()
+                    .background(C.bg)
+                    .navigationTitle("版本信息")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { activeSheet = nil }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func aboutRow(title: String, trailingText: String? = nil, action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.selection()
+            action()
+        } label: {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: 16, weight: .regular))
+                    .foregroundStyle(C.text)
+                Spacer()
+                if let trailingText, !trailingText.isEmpty {
+                    Text(trailingText)
+                        .font(.system(size: 13.5).monospacedDigit())
+                        .foregroundStyle(C.sub)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(C.sub.opacity(0.55))
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 54)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

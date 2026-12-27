@@ -441,7 +441,7 @@ final class SCADALimitStore: ObservableObject {
                 if !soundPlayed && self.nowProvider().timeIntervalSince(self.lastAlertSoundDate) >= 3.0 {
                     self.lastAlertSoundDate = self.nowProvider()
                     UINotificationFeedbackGenerator().notificationOccurred(.warning)
-                    let soundEnabled = UserDefaults.standard.object(forKey: "alarmSoundEnabled") as? Bool ?? true
+                    let soundEnabled = UserDefaults.standard.object(forKey: "alarmSoundEnabled") as? Bool ?? false
                     if soundEnabled {
                         AudioServicesPlaySystemSound(1007)
                     }
@@ -635,7 +635,7 @@ final class SCADALimitStore: ObservableObject {
         lastAlertSoundDate = now
         if playFeedback {
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
-            let soundEnabled = UserDefaults.standard.object(forKey: "alarmSoundEnabled") as? Bool ?? true
+            let soundEnabled = UserDefaults.standard.object(forKey: "alarmSoundEnabled") as? Bool ?? false
             if soundEnabled {
                 AudioServicesPlaySystemSound(1007)
             }

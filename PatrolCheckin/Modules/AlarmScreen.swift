@@ -645,7 +645,7 @@ final class AlarmStore: ObservableObject {
             guard !rec.key.isEmpty && rec.key != "|" else { return false }
             return !knownAlarmKeys.contains(rec.key) && !AlarmHiddenStore.shared.isHidden(rec.key)
         }
-        let soundEnabled = UserDefaults.standard.object(forKey: "alarmSoundEnabled") as? Bool ?? true
+        let soundEnabled = UserDefaults.standard.object(forKey: "alarmSoundEnabled") as? Bool ?? false
         if hasNewUnconfirmed && soundEnabled {
             AudioServicesPlaySystemSound(1007)
         }

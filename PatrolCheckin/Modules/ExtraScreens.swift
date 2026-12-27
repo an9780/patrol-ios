@@ -251,35 +251,74 @@ struct ScheduleCreateScreen: View {
         optionsRow("调度厂区", options: plants, selection: $plant)
     }
 
+    @ViewBuilder
     private var reviewerPickerRow: some View {
         let selectedName = reviewerOptions.first { $0.id == reviewer }?.name
-        return Button {
-            UIApplication.shared.endEditing()
-            Haptics.selection()
-            reviewerQuery = ""
-            activeSheet = .reviewer
-        } label: {
+        if reviewerOptions.count <= 25 {
             HStack(spacing: 8) {
                 Text("审核人")
                     .foregroundStyle(C.text)
                     .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 8)
-                Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
-                    .foregroundStyle(selectedName == nil ? C.sub : C.barAccent)
-                    .lineLimit(1)
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
+                Menu {
+                    ForEach(reviewerOptions) { option in
+                        Button {
+                            Haptics.selection()
+                            selectedReviewer = option.id
+                        } label: {
+                            if reviewer == option.id {
+                                Label(option.name, systemImage: "checkmark")
+                            } else {
+                                Text(option.name)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
+                            .foregroundStyle(selectedName == nil ? C.sub : C.barAccent)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(C.sub)
+                            .accessibilityHidden(true)
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .disabled(reviewerOptions.isEmpty)
+                .accessibilityLabel("审核人")
+                .accessibilityValue(selectedName ?? "未选择")
             }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+        } else {
+            Button {
+                UIApplication.shared.endEditing()
+                Haptics.selection()
+                reviewerQuery = ""
+                activeSheet = .reviewer
+            } label: {
+                HStack(spacing: 8) {
+                    Text("审核人")
+                        .foregroundStyle(C.text)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 8)
+                    Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
+                        .foregroundStyle(selectedName == nil ? C.sub : C.barAccent)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(reviewerOptions.isEmpty)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("审核人")
+            .accessibilityValue(selectedName ?? "未选择")
         }
-        .buttonStyle(.plain)
-        .disabled(reviewerOptions.isEmpty)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("审核人")
-        .accessibilityValue(selectedName ?? "未选择")
     }
 
     private var reviewerPickerSheet: some View {

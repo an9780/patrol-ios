@@ -8,7 +8,7 @@ struct MyScreen: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @AppStorage("alarmSoundEnabled") private var voiceOn = true
+    @AppStorage("alarmSoundEnabled") private var voiceOn = false
     @AppStorage("appAppearanceMode") private var appearanceModeRaw = 0
     @State private var activeAlert: ActiveAlert?
     @State private var clearingCache = false

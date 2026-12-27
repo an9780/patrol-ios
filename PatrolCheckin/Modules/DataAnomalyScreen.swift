@@ -3728,7 +3728,7 @@ final class DataAnomalyStore: ObservableObject {
         if playFeedback && now.timeIntervalSince(lastAlarmFeedbackAt) >= 5.0 {
             lastAlarmFeedbackAt = now
             Haptics.warning()
-            let soundEnabled = UserDefaults.standard.object(forKey: "alarmSoundEnabled") as? Bool ?? true
+            let soundEnabled = UserDefaults.standard.object(forKey: "alarmSoundEnabled") as? Bool ?? false
             if soundEnabled {
                 AudioServicesPlaySystemSound(1007)
             }

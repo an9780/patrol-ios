@@ -98,14 +98,8 @@ struct FaultReportScreen: View {
     @State private var busy = false
     @State private var message: String?
     private enum PickerRoute: Identifiable {
-        case section
         case equipment
-        var id: String {
-            switch self {
-            case .section: return "section"
-            case .equipment: return "equipment"
-            }
-        }
+        var id: String { "equipment" }
     }
 
     @State private var activePickerRoute: PickerRoute?
@@ -202,12 +196,6 @@ struct FaultReportScreen: View {
         }
         .push(item: $activePickerRoute) { route in
             switch route {
-            case .section:
-                OptionPicker(title: "选择工艺段", options: sections, selectedID: sectionId) { o in
-                    guard sectionId != o.id else { return }
-                    sectionId = o.id
-                    clearEquipment()
-                }
             case .equipment:
                 EquipmentSearchScreen(
                     unitOverride: targetUnit,
@@ -387,31 +375,52 @@ struct FaultReportScreen: View {
             Section("上报信息") {
                 workOrderValue("所属厂区", targetUnitName)
                 workOrderValue("上报人", app.currentUserName)
-                Button { activePickerRoute = .section } label: {
-                    let chosenName = sections.first { $0.id == sectionId }?.name
-                    HStack(spacing: 6) {
-                        Text("工艺段")
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: true, vertical: false)
-                        Spacer(minLength: 8)
-                        if loadingSections && sections.isEmpty {
-                            ProgressView()
-                                .scaleEffect(0.75)
-                                .accessibilityLabel("正在读取工艺段")
-                        } else {
-                            let fallbackName = !sectionId.isEmpty && !initialSectionName.isEmpty ? initialSectionName : nil
-                            Text(chosenName ?? fallbackName ?? "请选择")
-                                .foregroundColor((chosenName != nil || fallbackName != nil) ? C.text : C.sub)
-                                .lineLimit(1)
-                                .multilineTextAlignment(.trailing)
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                                .accessibilityHidden(true)
+                let chosenName = sections.first { $0.id == sectionId }?.name
+                let fallbackName = !sectionId.isEmpty && !initialSectionName.isEmpty ? initialSectionName : nil
+                HStack(spacing: 8) {
+                    Text("工艺段")
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 8)
+                    if loadingSections && sections.isEmpty {
+                        ProgressView()
+                            .scaleEffect(0.75)
+                            .accessibilityLabel("正在读取工艺段")
+                    } else {
+                        Menu {
+                            ForEach(sections) { option in
+                                Button {
+                                    Haptics.selection()
+                                    guard sectionId != option.id else { return }
+                                    sectionId = option.id
+                                    clearEquipment()
+                                } label: {
+                                    if sectionId == option.id {
+                                        Label(option.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(option.name)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(chosenName ?? fallbackName ?? "请选择")
+                                    .foregroundColor((chosenName != nil || fallbackName != nil) ? C.barAccent : C.sub)
+                                    .lineLimit(1)
+                                    .multilineTextAlignment(.trailing)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(C.sub)
+                                    .accessibilityHidden(true)
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
+                        .disabled(loadingSections || sections.isEmpty)
+                        .accessibilityLabel("选择工艺段")
+                        .accessibilityValue(chosenName ?? fallbackName ?? "未选择")
                     }
                 }
-                .disabled(loadingSections || sections.isEmpty)
                 if let sectionsError {
                     Text(sectionsError).font(.footnote).foregroundColor(C.dangerRed)
                     Button("重新读取") { Task { await loadSections() } }
@@ -781,51 +790,5 @@ struct FaultReportScreen: View {
                 message = saved ? "工单已保存，附件上传失败。\(error.localizedDescription)" : error.localizedDescription
             }
         }
-    }
-}
-
-private struct OptionPicker: View {
-    let title: String
-    let options: [FormOption]
-    let selectedID: String
-    let onPick: (FormOption) -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        VStack(spacing: 0) {
-            BlueHeader(title: title, back: { dismiss() })
-            if options.isEmpty {
-                EmptyHint(text: "暂无可选工艺段")
-            } else {
-                List {
-                    ForEach(options) { option in
-                        Button {
-                            Haptics.selection()
-                            onPick(option)
-                            dismiss()
-                        } label: {
-                            HStack {
-                                Text(option.name).foregroundColor(C.text)
-                                Spacer()
-                                if option.id == selectedID {
-                                    Image(systemName: "checkmark").foregroundColor(C.barAccent)
-                                }
-                            }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .listRowBackground(C.surface)
-                        .accessibilityAddTraits(option.id == selectedID ? .isSelected : [])
-                    }
-                }
-                .listStyle(.plain)
-                .hideScrollBackground()
-                .background(C.bg)
-                .softScrollEdges(.vertical)
-            }
-        }
-        .background(C.bg.ignoresSafeArea(edges: .bottom))
-        .hideSystemNavBar()
     }
 }
