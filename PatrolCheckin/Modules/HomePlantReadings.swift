@@ -780,7 +780,8 @@ struct HomePlantReadings: View {
             if let cat = Category(rawValue: k) {
                 switch cat {
                 case .flow: mapped[cat] = Self.sortFlowReadings(v)
-                case .quality, .instrument: mapped[cat] = Self.sortQualityOrInstrumentReadings(v)
+                case .quality: mapped[cat] = Self.sortQualityOrInstrumentReadings(v, keepOutflowZeroInPlace: true)
+                case .instrument: mapped[cat] = Self.sortQualityOrInstrumentReadings(v, keepOutflowZeroInPlace: false)
                 case .equipment: mapped[cat] = v
                 }
             }
@@ -1108,11 +1109,41 @@ struct HomePlantReadings: View {
             guard !trimmed.isEmpty, trimmed != "—", trimmed != "-", trimmed != "--" else { return false }
             return SCADALimitStore.parseNumericValue(trimmed)?.isFinite == true
         }
-        let valid = readings.filter { staysInPrimary($0) }
+        let valid = placePHAfterAmmonia(readings.filter { staysInPrimary($0) })
         let deferred = readings.filter { !staysInPrimary($0) }
-        let zeroOnly = deferred.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        let emptyOnly = deferred.filter { $0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let zeroOnly = placePHAfterAmmonia(deferred.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        let emptyOnly = placePHAfterAmmonia(deferred.filter { $0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
         return valid + zeroOnly + emptyOnly
+    }
+
+    /// 首页「水质」页签：将「出水 PH」与「进水 PH」分别调整到「出水氨氮」和「进水氨氮」后面（其他测点保持原序）
+    nonisolated private static func placePHAfterAmmonia(_ list: [Reading]) -> [Reading] {
+        var reordered = list
+        for prefixes in [["出水"], ["进水", "入水"]] {
+            func matchesPrefix(_ name: String) -> Bool {
+                let n = name.replacingOccurrences(of: " ", with: "")
+                return prefixes.contains { n.hasPrefix($0) }
+            }
+            func isPH(_ r: Reading) -> Bool {
+                let n = r.name.replacingOccurrences(of: " ", with: "").lowercased()
+                return matchesPrefix(r.name) && n.contains("ph")
+            }
+            func isAmmonia(_ r: Reading) -> Bool {
+                let n = r.name.replacingOccurrences(of: " ", with: "").lowercased()
+                return matchesPrefix(r.name) && (n.contains("氨氮") || n.contains("nh3"))
+            }
+            if let phIdx = reordered.firstIndex(where: isPH),
+               let nhIdx = reordered.firstIndex(where: isAmmonia),
+               phIdx < nhIdx {
+                let phItem = reordered.remove(at: phIdx)
+                if let newNHIdx = reordered.firstIndex(where: isAmmonia) {
+                    reordered.insert(phItem, at: newNHIdx + 1)
+                } else {
+                    reordered.insert(phItem, at: min(phIdx, reordered.count))
+                }
+            }
+        }
+        return reordered
     }
 
 }

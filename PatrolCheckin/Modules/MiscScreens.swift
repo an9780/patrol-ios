@@ -287,7 +287,6 @@ struct AboutScreen: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     private let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "运营管理"
     private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
-    private let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
 
     private enum DetailSheet: Identifiable {
         case features
@@ -381,7 +380,7 @@ struct AboutScreen: View {
                             Rectangle()
                                 .fill(rowSeparatorColor)
                                 .frame(height: 0.5)
-                            aboutRow(title: "版本信息", trailingText: build.isEmpty ? nil : "Build \(build)") {
+                            aboutRow(title: "版本信息") {
                                 activeSheet = .versionInfo
                             }
                             Rectangle()
@@ -392,22 +391,6 @@ struct AboutScreen: View {
                         .frame(maxWidth: 520)
 
                         Spacer(minLength: verticalSizeClass == .compact ? 24 : 48)
-
-                        // 底部克制版权与平台信息
-                        VStack(spacing: 5) {
-                            Text("智慧水务 · 厂区运营与巡检平台")
-                                .font(.system(size: 12))
-                                .foregroundStyle(C.sub.opacity(0.75))
-                            Text("广东广业环保产业集团有限公司")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(C.sub.opacity(0.60))
-                            Text("Copyright © 广业环保. All Rights Reserved.")
-                                .font(.system(size: 11))
-                                .foregroundStyle(C.sub.opacity(0.50))
-                        }
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 22)
                     }
                     .frame(maxWidth: .infinity, minHeight: max(1, geo.size.height))
                 }
@@ -459,7 +442,7 @@ struct AboutScreen: View {
                             HStack {
                                 Text("版本号").foregroundStyle(C.sub)
                                 Spacer()
-                                Text(build.isEmpty ? "v\(version)" : "v\(version) (Build \(build))")
+                                Text("v\(version)")
                                     .monospacedDigit()
                                     .foregroundStyle(C.text)
                             }
