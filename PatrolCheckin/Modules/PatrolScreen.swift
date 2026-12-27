@@ -173,13 +173,19 @@ struct Shift: Identifiable, Codable {
         return serverStatus == "2" || doneCount > 0 ? .active : .unknown
     }
 
+    /// 对齐原版安卓逻辑：进行中与已过期班次均允许补打卡与直接提交（由服务端最终判定已完成/部分巡检）；
+    /// 仅已提交、未开始与不可用状态禁止打卡和提交。
     func checkInRestriction(at now: Date) -> String? {
         let phase = phase(at: now)
         switch phase {
-        case .active: return nil
+        case .active, .expired: return nil
         case .done, .partial: return "任务已提交"
         default: return phase.rawValue
         }
+    }
+
+    func submissionRestriction(at now: Date) -> String? {
+        checkInRestriction(at: now)
     }
 }
 
@@ -599,14 +605,11 @@ final class PatrolStore: ObservableObject {
         guard submittingShiftID == nil, checkingInRecords.isEmpty else {
             throw APIError.message("请等当前打卡结束后再提交")
         }
-        guard let shift = shifts.first(where: { $0.id == shiftID }), !shift.points.isEmpty else {
-            throw APIError.message("点位未加载，请先刷新")
+        guard let shift = shifts.first(where: { $0.id == shiftID }) else {
+            throw APIError.message("任务列表已刷新，请先返回刷新")
         }
-        if let restriction = shift.checkInRestriction(at: Date()) { throw APIError.message(restriction) }
+        if let restriction = shift.submissionRestriction(at: Date()) { throw APIError.message(restriction) }
         try checkAutomaticSubmission(shiftID, enabled: automatic)
-        guard shift.allPointsDone || !remarks.isEmpty else {
-            throw APIError.message("请填写未巡检点位的原因")
-        }
 
         submittingShiftID = shiftID
         locatingForSubmission = true
@@ -621,10 +624,7 @@ final class PatrolStore: ObservableObject {
         guard let liveShift = shifts.first(where: { $0.id == shiftID }) else {
             throw APIError.message("任务列表已刷新，请返回重新进入后再提交")
         }
-        if let restriction = liveShift.checkInRestriction(at: Date()) { throw APIError.message(restriction) }
-        guard liveShift.allPointsDone || !remarks.isEmpty else {
-            throw APIError.message("请填写未巡检点位的原因")
-        }
+        if let restriction = liveShift.submissionRestriction(at: Date()) { throw APIError.message(restriction) }
         try checkAutomaticSubmission(shiftID, enabled: automatic)
         let result = try await Net.shared.postJSONArray(
             "SIPAIIS_Patrol/timeEfficiency/workerPosition/saveBatch.do",
@@ -634,7 +634,7 @@ final class PatrolStore: ObservableObject {
         }
         guard Net.shared.userid == workerID else { throw APIError.authenticationRequired }
         if let latestShift = shifts.first(where: { $0.id == shiftID }),
-           let restriction = latestShift.checkInRestriction(at: Date()) {
+           let restriction = latestShift.submissionRestriction(at: Date()) {
             throw APIError.message(restriction)
         }
         try checkAutomaticSubmission(shiftID, enabled: automatic)
@@ -1275,13 +1275,11 @@ struct PatrolDetailScreen: View {
                 }
             }
             .background {
-                Color.clear.alert("确认提交巡检任务", isPresented: $confirmSubmission) {
+                Color.clear.alert("是否确认提交任务？", isPresented: $confirmSubmission) {
                     Button("取消", role: .cancel) { }
-                    Button("提交") { Task { await submit(remarks: pendingRemarks) } }
+                    Button("确定") { Task { await submit(remarks: pendingRemarks) } }
                 } message: {
-                    Text(shift?.allPointsDone == true
-                         ? "提交时将上传本次现场定位。"
-                         : "还有点位未检查。提交时会一并上传备注和本次现场定位。")
+                    Text(submissionConfirmMessage)
                 }
             }
             .background {
@@ -1602,7 +1600,7 @@ struct PatrolDetailScreen: View {
             app.show(shift.allPointsDone ? "本地演示已完成" : "请先点选所有示例点位")
             return
         }
-        if let restriction = shift.checkInRestriction(at: Date()) {
+        if let restriction = shift.submissionRestriction(at: Date()) {
             submissionMessage = restriction
             return
         }
@@ -1614,8 +1612,8 @@ struct PatrolDetailScreen: View {
             submissionMessage = "尚有 \(failedUploadPhotos.count) 张现场照片上传失败，请先重试或处理后再提交"
             return
         }
-        guard !loadingDetails, !shift.points.isEmpty else {
-            submissionMessage = "点位未加载完成，请稍后重试"
+        guard !loadingDetails else {
+            submissionMessage = "点位正在加载，请稍后重试"
             return
         }
         guard store.checkingInRecords.isEmpty else {
@@ -1623,12 +1621,23 @@ struct PatrolDetailScreen: View {
             return
         }
         pendingRemarks = currentRemarks
-        guard shift.allPointsDone || !pendingRemarks.isEmpty else {
-            submissionMessage = "还有 \(shift.points.count - shift.doneCount) 个未巡检点位。请完成打卡，或填写备注说明原因后提交。"
-            return
-        }
         PatrolSubmissionLocation.warmUpIfAuthorized()
         confirmSubmission = true
+    }
+
+    private var submissionConfirmMessage: String {
+        let isExpired = shift?.phase(at: Date()) == .expired
+        let remaining = max(0, (shift?.points.count ?? 0) - (shift?.doneCount ?? 0))
+        if shift?.allPointsDone == true {
+            return "提交时将上传本次现场定位。"
+        }
+        if isExpired {
+            return "当前任务已过期，确认直接提交吗？提交后将记为「部分巡检」，同时上传本次现场定位。"
+        }
+        if remaining > 0 {
+            return "还有 \(remaining) 个点位未巡检，确认直接提交吗？提交后将记为「部分巡检」，同时上传备注和本次现场定位。"
+        }
+        return "提交时将上传备注和本次现场定位。"
     }
 
     private var currentRemarks: String {

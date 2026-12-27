@@ -100,26 +100,62 @@ enum SCADALimitViolation: Equatable {
 final class SCADALimitStore: ObservableObject {
     static let shared = SCADALimitStore()
 
+    struct PointMetadata: Codable, Equatable, Sendable {
+        var plantID: String
+        var plantName: String
+        var unit: String
+    }
+
+    /// 独立的自定义警戒线触发日志（不混入「数据异常报告」，仅供操作员随时回看哪一刻触发了哪条警戒线）
+    struct AlarmLogEntry: Identifiable, Codable, Equatable, Sendable {
+        let id: String
+        let pointID: String
+        let pointName: String
+        let plantID: String
+        let plantName: String
+        let valueText: String
+        let limitText: String
+        let detailText: String
+        let triggeredAt: Date
+        let signature: String
+    }
+
+    struct AlertBannerEvent: Identifiable, Equatable {
+        let id = UUID()
+        let message: String
+    }
+
     struct ManagedLimitEntry: Identifiable, Equatable {
         let key: String
         let pointID: String?
         let displayName: String
         let range: SCADALimitRange
+        var plantID: String? = nil
+        var plantName: String? = nil
+        var unit: String? = nil
         var id: String { key }
     }
 
     @Published private(set) var limits: [String: SCADALimitRange] = [:]
     @Published private(set) var pointNames: [String: String] = [:]
+    @Published private(set) var pointMeta: [String: PointMetadata] = [:]
+    @Published private(set) var alarmLogs: [AlarmLogEntry] = []
+    @Published private(set) var activeOffHomeAlerts: [SCADALimitAlarmBanner.AlertItem] = []
+    @Published private(set) var latestAlertBanner: AlertBannerEvent?
 
     private let defaults: UserDefaults
     private let storageKey: String
     private let namesStorageKey: String
+    private let metaStorageKey: String
+    private let alarmLogsStorageKey: String
     private let namespaceProvider: @MainActor () -> String
     private let cooldownInterval: TimeInterval
     private let nowProvider: () -> Date
     private var notifiedSignatures: [String: String] = [:]
     private var lastNotifiedAt: [String: Date] = [:]
     private var lastAlertSoundDate: Date = .distantPast
+    private var lastOffHomePollAt: Date = .distantPast
+    private var offHomePollTask: Task<Void, Never>?
 
     nonisolated private static let leadingNumberRegex = try? NSRegularExpression(
         pattern: #"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"#
@@ -135,6 +171,8 @@ final class SCADALimitStore: ObservableObject {
         self.defaults = defaults
         self.storageKey = storageKey
         self.namesStorageKey = storageKey + ".names"
+        self.metaStorageKey = storageKey + ".meta"
+        self.alarmLogsStorageKey = storageKey + ".alarmLogs"
         self.namespaceProvider = namespaceProvider ?? { Net.server }
         self.cooldownInterval = cooldownInterval
         self.nowProvider = nowProvider
@@ -181,16 +219,235 @@ final class SCADALimitStore: ObservableObject {
             }
             let storedName = pointNames[key]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let displayName = storedName.isEmpty ? fallbackTitle : storedName
-            return ManagedLimitEntry(key: key, pointID: pointID, displayName: displayName, range: range)
+            let meta = pointMeta[key]
+            return ManagedLimitEntry(
+                key: key,
+                pointID: pointID,
+                displayName: displayName,
+                range: range,
+                plantID: meta?.plantID.isEmpty == false ? meta?.plantID : nil,
+                plantName: meta?.plantName.isEmpty == false ? meta?.plantName : nil,
+                unit: meta?.unit.isEmpty == false ? meta?.unit : nil
+            )
         }
         .sorted { $0.displayName.localizedCompare($1.displayName) == .orderedAscending }
     }
 
     func resetForNewSession() {
+        cancelOffHomePolling()
         notifiedSignatures.removeAll()
         lastNotifiedAt.removeAll()
         lastAlertSoundDate = .distantPast
+        lastOffHomePollAt = .distantPast
+        activeOffHomeAlerts = []
+        latestAlertBanner = nil
         objectWillChange.send()
+    }
+
+    func cancelOffHomePolling() {
+        offHomePollTask?.cancel()
+        offHomePollTask = nil
+    }
+
+    func clearAlarmLogs() {
+        alarmLogs = []
+        defaults.removeObject(forKey: alarmLogsStorageKey)
+    }
+
+    @discardableResult
+    func recordAlarmLogIfNew(
+        pointID: String,
+        pointName: String,
+        plantID: String,
+        plantName: String,
+        valueText: String,
+        range: SCADALimitRange,
+        violation: SCADALimitViolation,
+        triggeredAt: Date
+    ) -> Bool {
+        let cleanID = PlantReadingValue.clean(pointID)
+        let cleanName = PlantReadingValue.clean(pointName)
+        let ptKey = cleanID.isEmpty ? cleanName : cleanID
+        guard !ptKey.isEmpty else { return false }
+        // 15 分钟同测点同方向去重，既保证每次超限有独立报警记录，又不刷屏
+        let dupWindow: TimeInterval = 15 * 60
+        if alarmLogs.contains(where: { entry in
+            let ek = entry.pointID.isEmpty ? entry.pointName : entry.pointID
+            return ek == ptKey
+                && entry.signature == violation.signature
+                && abs(entry.triggeredAt.timeIntervalSince(triggeredAt)) < dupWindow
+        }) {
+            return false
+        }
+        let log = AlarmLogEntry(
+            id: UUID().uuidString,
+            pointID: cleanID,
+            pointName: cleanName.isEmpty ? "测点 \(cleanID)" : cleanName,
+            plantID: PlantReadingValue.clean(plantID),
+            plantName: plantName == "正在加载…" ? "" : PlantReadingValue.clean(plantName),
+            valueText: PlantReadingValue.displayValue(valueText),
+            limitText: range.badgeText,
+            detailText: violation.detailText,
+            triggeredAt: triggeredAt,
+            signature: violation.signature
+        )
+        alarmLogs.insert(log, at: 0)
+        alarmLogs.sort { $0.triggeredAt > $1.triggeredAt }
+        if alarmLogs.count > 100 {
+            alarmLogs = Array(alarmLogs.prefix(100))
+        }
+        saveAlarmLogsToDisk()
+        return true
+    }
+
+    /// 前台轻量盯盘「用户已设自定义警戒线、但不在首页接口里」的测点（如「监视 → 所有点 → 水丰农场泵站 当前液位 1~4 m」）：
+    /// 60 秒冷却、仅查近 30 分钟、2 路后台轻并发，完全不写入「数据异常报告」；触发超限时响铃+震动+顶部横幅+记录至「警戒线报警记录」。
+    func pollOffHomeLimitsIfNeeded(
+        plantID: String,
+        plantName: String,
+        seenHomePointIDs: Set<String>
+    ) {
+        guard !plantID.isEmpty, !Net.shared.token.isEmpty else { return }
+        let now = nowProvider()
+        guard now.timeIntervalSince(lastOffHomePollAt) >= 60 else { return }
+        let info = ProcessInfo.processInfo
+        if info.isLowPowerModeEnabled || info.thermalState == .serious || info.thermalState == .critical {
+            return
+        }
+        if CameraAudioSessionCoordinator.shared.hasActivePlayback || offHomePollTask != nil { return }
+
+        let safePlantName = plantName == "正在加载…" ? "" : plantName
+        var targets: [(plantID: String, plantName: String, pointID: String, name: String, unit: String, range: SCADALimitRange)] = []
+        for entry in currentNamespaceEntries {
+            guard let pid = entry.pointID, !pid.isEmpty, !seenHomePointIDs.contains(pid) else { continue }
+            if let metaPID = entry.plantID, !metaPID.isEmpty, metaPID != plantID {
+                continue
+            }
+            targets.append((
+                plantID: entry.plantID ?? plantID,
+                plantName: entry.plantName ?? safePlantName,
+                pointID: pid,
+                name: entry.displayName,
+                unit: entry.unit ?? "",
+                range: entry.range
+            ))
+            if targets.count >= 8 { break }
+        }
+        guard !targets.isEmpty else {
+            if !activeOffHomeAlerts.isEmpty { activeOffHomeAlerts = [] }
+            return
+        }
+
+        lastOffHomePollAt = now
+        let defaultBizID = Net.shared.bizid
+        offHomePollTask = Task(priority: .utility) { @MainActor [weak self] in
+            defer { self?.offHomePollTask = nil }
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if CameraAudioSessionCoordinator.shared.hasActivePlayback { return }
+
+            let end = Date()
+            let window = DateInterval(start: end.addingTimeInterval(-30 * 60), end: end)
+            var nextActiveAlerts: [SCADALimitAlarmBanner.AlertItem] = []
+            var liveReadings: [(pointID: String, name: String, valueText: String, digital: Bool)] = []
+            var newlyLoggedBanner: String?
+
+            await withTaskGroup(of: (Int, [HistorySample]?).self) { group in
+                let maxConcurrent = min(2, targets.count)
+                var nextIdx = 0
+                func enqueue() {
+                    guard !Task.isCancelled, nextIdx < targets.count else { return }
+                    let idx = nextIdx
+                    let t = targets[idx]
+                    nextIdx += 1
+                    let bizIDs = !t.plantID.isEmpty ? [t.plantID] : (defaultBizID.isEmpty ? [] : [defaultBizID])
+                    group.addTask(priority: .utility) {
+                        let series = try? await PointHistoryScreen.fetchSeries(
+                            pointID: t.pointID,
+                            bizIDs: bizIDs,
+                            window: window,
+                            background: true,
+                            maxChunkDays: 1
+                        )
+                        return (idx, series)
+                    }
+                }
+                for _ in 0..<maxConcurrent { enqueue() }
+                for await (idx, series) in group {
+                    guard !Task.isCancelled else {
+                        group.cancelAll()
+                        return
+                    }
+                    let t = targets[idx]
+                    guard let samples = series, !samples.isEmpty else {
+                        enqueue()
+                        continue
+                    }
+                    if let latest = samples.last {
+                        let latestText = t.unit.isEmpty
+                            ? PlantReadingValue.displayValue(String(latest.value))
+                            : "\(PlantReadingValue.displayValue(String(latest.value))) \(t.unit)"
+                        liveReadings.append((pointID: t.pointID, name: t.name, valueText: latestText, digital: false))
+                        if let v = t.range.violation(for: latest.value) {
+                            nextActiveAlerts.append(SCADALimitAlarmBanner.AlertItem(
+                                id: "offhome|\(t.pointID)",
+                                pointID: t.pointID,
+                                name: t.name,
+                                valueText: latestText,
+                                violation: v
+                            ))
+                        }
+                    }
+                    // 检查近 30 分钟内是否发生过短时超限（如当前液位跌到 0.95 m 后又回升），记入独立警戒线报警日志并提醒
+                    var worstSample: (sample: HistorySample, violation: SCADALimitViolation, severity: Double)?
+                    for s in samples {
+                        guard let v = t.range.violation(for: s.value) else { continue }
+                        let sev: Double = {
+                            if let u = t.range.upper, s.value > u { return s.value - u }
+                            if let l = t.range.lower, s.value < l { return l - s.value }
+                            return 0
+                        }()
+                        if worstSample == nil || sev > (worstSample?.severity ?? -1) {
+                            worstSample = (s, v, sev)
+                        }
+                    }
+                    if let worst = worstSample {
+                        let valText = t.unit.isEmpty
+                            ? PlantReadingValue.displayValue(String(worst.sample.value))
+                            : "\(PlantReadingValue.displayValue(String(worst.sample.value))) \(t.unit)"
+                        let logged = self.recordAlarmLogIfNew(
+                            pointID: t.pointID,
+                            pointName: t.name,
+                            plantID: t.plantID,
+                            plantName: t.plantName,
+                            valueText: valText,
+                            range: t.range,
+                            violation: worst.violation,
+                            triggeredAt: worst.sample.time
+                        )
+                        if logged && newlyLoggedBanner == nil {
+                            newlyLoggedBanner = "警戒线报警：\(t.name) \(valText)（\(worst.violation.detailText)）"
+                        }
+                    }
+                    enqueue()
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+            self.activeOffHomeAlerts = nextActiveAlerts
+            let soundPlayed = !liveReadings.isEmpty && self.notifyIfNewlyExceeded(liveReadings)
+            if let msg = newlyLoggedBanner {
+                self.latestAlertBanner = AlertBannerEvent(message: msg)
+                if !soundPlayed && self.nowProvider().timeIntervalSince(self.lastAlertSoundDate) >= 3.0 {
+                    self.lastAlertSoundDate = self.nowProvider()
+                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                    let soundEnabled = UserDefaults.standard.object(forKey: "alarmSoundEnabled") as? Bool ?? true
+                    if soundEnabled {
+                        AudioServicesPlaySystemSound(1007)
+                    }
+                }
+            }
+        }
     }
 
     func limit(forPointID pointID: String, name: String) -> SCADALimitRange? {
@@ -201,33 +458,76 @@ final class SCADALimitStore: ObservableObject {
         return nil
     }
 
-    func setLimit(_ range: SCADALimitRange?, forPointID pointID: String, name: String) {
+    func setLimit(
+        _ range: SCADALimitRange?,
+        forPointID pointID: String,
+        name: String,
+        plantID: String = "",
+        plantName: String = "",
+        unit: String = ""
+    ) {
         let keys = normalizedKeys(pointID: pointID, name: name)
         guard let targetKey = keys.primary ?? keys.fallback else { return }
         let cleanName = PlantReadingValue.clean(name)
+        let cleanPlantID = PlantReadingValue.clean(plantID)
+        let cleanPlantName = PlantReadingValue.clean(plantName)
+        let cleanUnit = PlantReadingValue.clean(unit)
         if let range {
             guard Self.isValidRange(range) else { return }
             limits[targetKey] = range
             if !cleanName.isEmpty {
                 pointNames[targetKey] = cleanName
             }
+            if !cleanPlantID.isEmpty || !cleanPlantName.isEmpty || !cleanUnit.isEmpty {
+                var meta = pointMeta[targetKey] ?? PointMetadata(plantID: "", plantName: "", unit: "")
+                if !cleanPlantID.isEmpty { meta.plantID = cleanPlantID }
+                if !cleanPlantName.isEmpty { meta.plantName = cleanPlantName }
+                if !cleanUnit.isEmpty { meta.unit = cleanUnit }
+                pointMeta[targetKey] = meta
+            }
             // Clean legacy name-only key if saving under canonical ID
             if keys.primary != nil, let fallback = keys.fallback {
                 limits.removeValue(forKey: fallback)
                 pointNames.removeValue(forKey: fallback)
+                pointMeta.removeValue(forKey: fallback)
             }
             notifiedSignatures.removeValue(forKey: targetKey)
             lastNotifiedAt.removeValue(forKey: targetKey)
         } else {
             limits.removeValue(forKey: targetKey)
             pointNames.removeValue(forKey: targetKey)
+            pointMeta.removeValue(forKey: targetKey)
             if let fallback = keys.fallback {
                 limits.removeValue(forKey: fallback)
                 pointNames.removeValue(forKey: fallback)
+                pointMeta.removeValue(forKey: fallback)
             }
             notifiedSignatures.removeValue(forKey: targetKey)
             lastNotifiedAt.removeValue(forKey: targetKey)
         }
+        saveToDisk()
+    }
+
+    /// 静默补齐已有警戒线测点的所属厂区与单位元数据（不改变警戒线数值与冷却态）
+    func recordPointMetadata(forPointID pointID: String, name: String, plantID: String, plantName: String, unit: String) {
+        let keys = normalizedKeys(pointID: pointID, name: name)
+        let targetKey: String? = {
+            if let p = keys.primary, limits[p] != nil { return p }
+            if let f = keys.fallback, limits[f] != nil { return f }
+            return nil
+        }()
+        guard let key = targetKey else { return }
+        let cleanPlantID = PlantReadingValue.clean(plantID)
+        let cleanPlantName = PlantReadingValue.clean(plantName)
+        let cleanUnit = PlantReadingValue.clean(unit)
+        guard !cleanPlantID.isEmpty || !cleanPlantName.isEmpty || !cleanUnit.isEmpty else { return }
+        var meta = pointMeta[key] ?? PointMetadata(plantID: "", plantName: "", unit: "")
+        let prev = meta
+        if !cleanPlantID.isEmpty { meta.plantID = cleanPlantID }
+        if !cleanPlantName.isEmpty && cleanPlantName != "正在加载…" { meta.plantName = cleanPlantName }
+        if !cleanUnit.isEmpty { meta.unit = cleanUnit }
+        guard meta != prev else { return }
+        pointMeta[key] = meta
         saveToDisk()
     }
 
@@ -242,6 +542,7 @@ final class SCADALimitStore: ObservableObject {
     func removeLimit(forStorageKey key: String) {
         limits.removeValue(forKey: key)
         pointNames.removeValue(forKey: key)
+        pointMeta.removeValue(forKey: key)
         notifiedSignatures.removeValue(forKey: key)
         lastNotifiedAt.removeValue(forKey: key)
         saveToDisk()
@@ -254,6 +555,7 @@ final class SCADALimitStore: ObservableObject {
         for key in doomed {
             limits.removeValue(forKey: key)
             pointNames.removeValue(forKey: key)
+            pointMeta.removeValue(forKey: key)
             notifiedSignatures.removeValue(forKey: key)
             lastNotifiedAt.removeValue(forKey: key)
         }
@@ -283,20 +585,21 @@ final class SCADALimitStore: ObservableObject {
         return range.violation(for: numeric)
     }
 
-    /// 检测新触发的超限测点并给出单次震动与警示音提醒（同测点 5 分钟冷却，避免临界值抖动反复响铃）。
+    /// 检测新触发的超限测点并给出单次震动、警示音与独立警戒线报警记录（同测点 5 分钟冷却，不写入数据异常报告）。
     @discardableResult
     func notifyIfNewlyExceeded(_ readings: [(pointID: String, name: String, valueText: String, digital: Bool)], playFeedback: Bool = true) -> Bool {
         guard !limits.isEmpty else { return false }
         let now = nowProvider()
-        var pendingCommits: [(key: String, signature: String)] = []
+        var pendingCommits: [(key: String, signature: String, item: (pointID: String, name: String, valueText: String, digital: Bool), range: SCADALimitRange, violation: SCADALimitViolation)] = []
         for item in readings {
             let keys = normalizedKeys(pointID: item.pointID, name: item.name)
             guard let key = keys.primary ?? keys.fallback else { continue }
-            if let violation = evaluate(valueText: item.valueText, digital: item.digital, pointID: item.pointID, name: item.name) {
+            if let range = limit(forPointID: item.pointID, name: item.name),
+               let violation = evaluate(valueText: item.valueText, digital: item.digital, pointID: item.pointID, name: item.name) {
                 if notifiedSignatures[key] != violation.signature {
                     let lastTime = lastNotifiedAt[key] ?? .distantPast
                     if now.timeIntervalSince(lastTime) >= cooldownInterval {
-                        pendingCommits.append((key, violation.signature))
+                        pendingCommits.append((key, violation.signature, item, range, violation))
                     } else {
                         notifiedSignatures[key] = violation.signature
                     }
@@ -310,6 +613,24 @@ final class SCADALimitStore: ObservableObject {
         for entry in pendingCommits {
             notifiedSignatures[entry.key] = entry.signature
             lastNotifiedAt[entry.key] = now
+            let meta = pointMeta[entry.key]
+            _ = recordAlarmLogIfNew(
+                pointID: entry.item.pointID,
+                pointName: entry.item.name,
+                plantID: meta?.plantID ?? "",
+                plantName: meta?.plantName ?? "",
+                valueText: entry.item.valueText,
+                range: entry.range,
+                violation: entry.violation,
+                triggeredAt: now
+            )
+        }
+        if let first = pendingCommits.first {
+            let extra = pendingCommits.count > 1 ? " 等 \(pendingCommits.count) 项" : ""
+            let valDisp = PlantReadingValue.displayValue(first.item.valueText)
+            latestAlertBanner = AlertBannerEvent(
+                message: "警戒线报警：\(first.item.name) \(valDisp)（\(first.violation.detailText)）\(extra)"
+            )
         }
         lastAlertSoundDate = now
         if playFeedback {
@@ -334,6 +655,18 @@ final class SCADALimitStore: ObservableObject {
             pointNames = decodedNames.filter { limits[$0.key] != nil }
         } else {
             pointNames = [:]
+        }
+        if let metaData = defaults.data(forKey: metaStorageKey),
+           let decodedMeta = try? JSONDecoder().decode([String: PointMetadata].self, from: metaData) {
+            pointMeta = decodedMeta.filter { limits[$0.key] != nil }
+        } else {
+            pointMeta = [:]
+        }
+        if let logData = defaults.data(forKey: alarmLogsStorageKey),
+           let decodedLogs = try? JSONDecoder().decode([AlarmLogEntry].self, from: logData) {
+            alarmLogs = decodedLogs.sorted { $0.triggeredAt > $1.triggeredAt }
+        } else {
+            alarmLogs = []
         }
         // 一次性安全迁移旧版按账号隔离的键（server|userid|id:xxx -> server|id:xxx），切换账号后无需重新设置警戒线
         let migrationFlagKey = storageKey + ".migratedServerWide.v1"
@@ -390,9 +723,13 @@ final class SCADALimitStore: ObservableObject {
                     if let nm = pointNames[key] {
                         pointNames[canonicalKey] = nm
                     }
+                    if let mt = pointMeta[key] {
+                        pointMeta[canonicalKey] = mt
+                    }
                 }
                 limits.removeValue(forKey: key)
                 pointNames.removeValue(forKey: key)
+                pointMeta.removeValue(forKey: key)
                 migrated = true
             }
             defaults.set(true, forKey: migrationFlagKey)
@@ -402,16 +739,28 @@ final class SCADALimitStore: ObservableObject {
         }
     }
 
+    private func saveAlarmLogsToDisk() {
+        if alarmLogs.isEmpty {
+            defaults.removeObject(forKey: alarmLogsStorageKey)
+        } else if let data = try? JSONEncoder().encode(alarmLogs) {
+            defaults.set(data, forKey: alarmLogsStorageKey)
+        }
+    }
+
     private func saveToDisk() {
         if limits.isEmpty {
             defaults.removeObject(forKey: storageKey)
             defaults.removeObject(forKey: namesStorageKey)
+            defaults.removeObject(forKey: metaStorageKey)
         } else {
             if let data = try? JSONEncoder().encode(limits) {
                 defaults.set(data, forKey: storageKey)
             }
             if let nameData = try? JSONEncoder().encode(pointNames) {
                 defaults.set(nameData, forKey: namesStorageKey)
+            }
+            if let metaData = try? JSONEncoder().encode(pointMeta) {
+                defaults.set(metaData, forKey: metaStorageKey)
             }
         }
     }
@@ -546,10 +895,18 @@ struct SCADALimitManagerSheet: View {
         limitStore.currentNamespaceEntries
     }
 
+    private static let alarmLogTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
+
     var body: some View {
         StackNavigation(lightStatusBar: false) {
             Group {
-                if entries.isEmpty {
+                if entries.isEmpty && limitStore.alarmLogs.isEmpty {
                     EmptyHint(
                         text: "当前账号尚未设置任何测点警戒线，可在历史曲线页点击「警戒线」添加",
                         systemImage: "bell.slash"
@@ -557,6 +914,61 @@ struct SCADALimitManagerSheet: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List {
+                        if !limitStore.alarmLogs.isEmpty {
+                            Section {
+                                ForEach(limitStore.alarmLogs.prefix(30)) { log in
+                                    HStack(alignment: .top, spacing: 10) {
+                                        PlantReadingIcon(name: log.pointName, size: 28)
+                                            .equatable()
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 6) {
+                                                Text(log.pointName)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundColor(C.text)
+                                                    .lineLimit(1)
+                                                if !log.plantName.isEmpty {
+                                                    Text(log.plantName)
+                                                        .font(.caption2)
+                                                        .foregroundColor(C.sub)
+                                                        .lineLimit(1)
+                                                }
+                                                Spacer(minLength: 4)
+                                                Text(Self.alarmLogTimeFormatter.string(from: log.triggeredAt))
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundColor(C.sub)
+                                            }
+                                            HStack(spacing: 6) {
+                                                Text(log.valueText)
+                                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                                    .foregroundColor(C.dangerRed)
+                                                Text(log.detailText)
+                                                    .font(.caption)
+                                                    .foregroundColor(C.dangerRed)
+                                                    .lineLimit(1)
+                                                Text("· 警戒 \(log.limitText)")
+                                                    .font(.caption2)
+                                                    .foregroundColor(C.sub)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            } header: {
+                                HStack {
+                                    Text("近期警戒线报警记录（\(limitStore.alarmLogs.count) 条 · 独立记录不进异常报告）")
+                                    Spacer()
+                                    Button("清空") {
+                                        Haptics.selection()
+                                        limitStore.clearAlarmLogs()
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .foregroundColor(C.barAccent)
+                                }
+                            }
+                            .listRowBackground(C.surface)
+                        }
+                        if !entries.isEmpty {
                         Section(header: Text("已保存 \(entries.count) 条测点警戒线（重启应用自动保留）")) {
                             ForEach(entries) { entry in
                                 Button {
@@ -598,6 +1010,7 @@ struct SCADALimitManagerSheet: View {
                             }
                         }
                         .listRowBackground(C.surface)
+                        }
                     }
                     .listStyle(.insetGrouped)
                     .hideScrollBackground()
@@ -1001,7 +1414,15 @@ struct PointHistoryScreen: View {
 
     private func applyLimit(_ next: SCADALimitRange?) {
         activeLimit = next
-        limitStore.setLimit(next, forPointID: pointId, name: pointName)
+        let plant = resolvedCurvePlant
+        limitStore.setLimit(
+            next,
+            forPointID: pointId,
+            name: pointName,
+            plantID: plant.id,
+            plantName: plant.name,
+            unit: unit
+        )
         if let latest = samples.last, next != nil, isNearRealTime {
             limitStore.notifyIfNewlyExceeded([(pointID: pointId, name: pointName, valueText: String(latest.value), digital: false)])
         }
@@ -2030,6 +2451,15 @@ struct PointHistoryScreen: View {
         let pname = pointName
         let unitText = unit
         let lim = activeLimit
+        if lim != nil {
+            limitStore.recordPointMetadata(
+                forPointID: pid,
+                name: pname,
+                plantID: plant.id,
+                plantName: plant.name,
+                unit: unitText
+            )
+        }
         let op = app.currentUserName
         let computed = await Task.detached(priority: .userInitiated) {
             DataAnomalyDetector.analyzeSeries(

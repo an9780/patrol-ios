@@ -116,10 +116,12 @@ struct HomePlantReadings: View {
 
     private var activeThresholdAlerts: [SCADALimitAlarmBanner.AlertItem] {
         guard !limitStore.limits.isEmpty else { return [] }
-        return allReadingsList.compactMap { row in
+        var seenPointIDs = Set<String>()
+        var out: [SCADALimitAlarmBanner.AlertItem] = allReadingsList.compactMap { row in
             guard let violation = limitStore.evaluate(valueText: row.value, digital: row.digital, pointID: row.pointId, name: row.name) else {
                 return nil
             }
+            if !row.pointId.isEmpty { seenPointIDs.insert(row.pointId) }
             return SCADALimitAlarmBanner.AlertItem(
                 id: row.id,
                 pointID: row.pointId,
@@ -128,6 +130,12 @@ struct HomePlantReadings: View {
                 violation: violation
             )
         }
+        for extra in limitStore.activeOffHomeAlerts {
+            if extra.pointID.isEmpty || seenPointIDs.insert(extra.pointID).inserted {
+                out.append(extra)
+            }
+        }
+        return out
     }
 
     /// 根据首页已拉取的进水/出水实测值自动计算 COD、氨氮、TN、TP 去除率（%）
@@ -398,6 +406,9 @@ struct HomePlantReadings: View {
             }
         }
         .onChange(of: limitStore.limits) { _ in
+            publishSnapshot()
+        }
+        .onChange(of: limitStore.activeOffHomeAlerts) { _ in
             publishSnapshot()
         }
         .task(id: [unit, String(app.foregroundRefresh), String(refreshTrigger), String(isTabActive)]) {
@@ -920,6 +931,13 @@ struct HomePlantReadings: View {
                 operatorName: app.currentUserName,
                 playFeedback: !limitSoundPlayed
             )
+            if !limitStore.limits.isEmpty && !app.isAggregateUnit {
+                limitStore.pollOffHomeLimitsIfNeeded(
+                    plantID: unit,
+                    plantName: resolvedPlantName,
+                    seenHomePointIDs: seenLiveKeys
+                )
+            }
             if !app.orgUnits.isEmpty || !app.plants.isEmpty {
                 DataAnomalyStore.shared.scheduleAutoScanIfNeeded(
                     plantID: unit,

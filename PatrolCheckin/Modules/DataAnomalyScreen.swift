@@ -85,6 +85,8 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
     var endedAt: Date
     var recoveredAt: Date?
     var recoveredValue: String
+    /// 标记恢复时刻是否由前台实时监测按当前墙钟临时盖戳（后续权威历史曲线巡检到来时可自动纠正为精确恢复时刻）
+    var recoveryStampedByLive: Bool?
     var peakNumeric: Double?
     var violatedUpper: Bool
     /// 出水 pH 专属：受影响自然小时中最差的小时均值（如 5.44 或 6.68）
@@ -118,6 +120,7 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
         endedAt: Date,
         recoveredAt: Date? = nil,
         recoveredValue: String = "",
+        recoveryStampedByLive: Bool? = nil,
         peakNumeric: Double? = nil,
         violatedUpper: Bool = true,
         hourlyAverage: Double? = nil,
@@ -146,6 +149,7 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
         self.endedAt = max(startedAt, endedAt)
         self.recoveredAt = recoveredAt.map { max(startedAt, $0) }
         self.recoveredValue = recoveredValue
+        self.recoveryStampedByLive = recoveryStampedByLive
         self.peakNumeric = (peakNumeric?.isFinite == true) ? peakNumeric : nil
         self.violatedUpper = violatedUpper
         self.hourlyAverage = (hourlyAverage?.isFinite == true) ? hourlyAverage : nil
@@ -164,7 +168,7 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, dedupKey, kind, source, status
         case plantID, plantName, pointID, pointName, unitText
-        case startedAt, endedAt, recoveredAt, recoveredValue, peakNumeric, violatedUpper
+        case startedAt, endedAt, recoveredAt, recoveredValue, recoveryStampedByLive, peakNumeric, violatedUpper
         case hourlyAverage, hourlyAverageCompliant, hourlyAverageDetail
         case detectedAt, durationMinutes, sampleCount
         case observedValue, thresholdText, reason, operatorName
@@ -189,6 +193,7 @@ struct DataAnomalyRecord: Identifiable, Codable, Equatable, Sendable {
         let decodedRec = try c.decodeIfPresent(Date.self, forKey: .recoveredAt)
         recoveredAt = decodedRec.map { max(decodedStart, $0) }
         recoveredValue = try c.decodeIfPresent(String.self, forKey: .recoveredValue) ?? ""
+        recoveryStampedByLive = try c.decodeIfPresent(Bool.self, forKey: .recoveryStampedByLive)
         let rawPeak = try c.decodeIfPresent(Double.self, forKey: .peakNumeric)
         peakNumeric = (rawPeak?.isFinite == true) ? rawPeak : nil
         violatedUpper = try c.decodeIfPresent(Bool.self, forKey: .violatedUpper) ?? true
@@ -3103,20 +3108,30 @@ final class DataAnomalyStore: ObservableObject {
             let incomingIsAuthoritativeCurve = (incoming.source == .autoScan || incoming.source == .curveImport)
             var didComputeAuthoritativeRecoverySpan = false
 
-            // 恢复时间与恢复数值合并：优先精确的历史曲线恢复时刻，且纠正 passiveLive 的早退/延迟时间戳
+            // 恢复时间与恢复数值合并：优先精确的历史曲线恢复时刻，自动纠正实时监测滞后盖戳（即使原记录来源是 autoScan）
             if let inRec = incoming.recoveredAt {
                 if existing.recoveredAt == nil {
                     existing.recoveredAt = max(existing.startedAt, inRec)
+                    existing.recoveryStampedByLive = (incoming.source == .passiveLive)
                     if incomingIsAuthoritativeCurve {
                         existing.endedAt = max(incoming.endedAt, existing.recoveredAt ?? inRec)
                         existing.durationMinutes = max(0, Int(((existing.recoveredAt ?? inRec).timeIntervalSince(existing.startedAt) / 60.0).rounded()))
                         didComputeAuthoritativeRecoverySpan = true
                     }
                     if !incoming.recoveredValue.isEmpty { existing.recoveredValue = incoming.recoveredValue }
-                } else if existing.source == .passiveLive && incomingIsAuthoritativeCurve && !existing.reason.hasPrefix("同日合并") {
-                    existing.recoveredAt = max(existing.startedAt, inRec)
-                    existing.endedAt = max(incoming.endedAt, inRec)
-                    existing.durationMinutes = max(0, Int((inRec.timeIntervalSince(existing.startedAt) / 60.0).rounded()))
+                } else if incomingIsAuthoritativeCurve
+                            && existing.source != .manual
+                            && !existing.reason.hasPrefix("同日合并")
+                            && (
+                                existing.source == .passiveLive
+                                || existing.recoveryStampedByLive == true
+                                || (existing.status != .confirmed && existing.recoveredAt.map { inRec < $0.addingTimeInterval(-60) } == true)
+                            ) {
+                    let correctedRec = max(existing.startedAt, inRec)
+                    existing.recoveredAt = correctedRec
+                    existing.recoveryStampedByLive = false
+                    existing.endedAt = max(incoming.endedAt, correctedRec)
+                    existing.durationMinutes = max(0, Int((correctedRec.timeIntervalSince(existing.startedAt) / 60.0).rounded()))
                     didComputeAuthoritativeRecoverySpan = true
                     if !incoming.recoveredValue.isEmpty { existing.recoveredValue = incoming.recoveredValue }
                 } else if existing.recoveredValue.isEmpty && !incoming.recoveredValue.isEmpty {
@@ -3128,6 +3143,7 @@ final class DataAnomalyStore: ObservableObject {
                       incoming.endedAt > exRec {
                 // passiveLive 在短暂抖动时误标恢复，而权威历史曲线表明仍在持续异常 -> 清除误标恢复
                 existing.recoveredAt = nil
+                existing.recoveryStampedByLive = false
                 existing.recoveredValue = ""
             }
 
@@ -3266,6 +3282,7 @@ final class DataAnomalyStore: ObservableObject {
         records[idx].reason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
         if let wrappedRecovery = recoveredAt {
             records[idx].recoveredAt = wrappedRecovery.map { max(records[idx].startedAt, $0) }
+            records[idx].recoveryStampedByLive = false
             if let recAt = records[idx].recoveredAt {
                 records[idx].endedAt = recAt
                 let dur = max(0, Int((recAt.timeIntervalSince(records[idx].startedAt) / 60.0).rounded()))
@@ -3631,6 +3648,7 @@ final class DataAnomalyStore: ObservableObject {
         scheduledAutoScanTask?.cancel()
         scheduledAutoScanTask = nil
         scheduledAutoScanPlantID = nil
+        SCADALimitStore.shared.cancelOffHomePolling()
         if scanInFlight && !scanState.isScanning {
             cancelScan()
         }
@@ -3924,6 +3942,7 @@ final class DataAnomalyStore: ObservableObject {
                             records[idx].pointID = item.pointID
                         }
                         records[idx].recoveredAt = recAt
+                        records[idx].recoveryStampedByLive = true
                         records[idx].endedAt = recAt
                         records[idx].recoveredValue = resolveFormatted()
                         records[idx].durationMinutes = max(r.durationMinutes, max(1, Int((recAt.timeIntervalSince(r.startedAt) / 60.0).rounded())))
@@ -3953,6 +3972,7 @@ final class DataAnomalyStore: ObservableObject {
                     if abs(numeric - stuckVal) > liveTol {
                         let recAt = max(r.endedAt, now)
                         records[idx].recoveredAt = recAt
+                        records[idx].recoveryStampedByLive = true
                         records[idx].endedAt = recAt
                         records[idx].recoveredValue = resolveFormatted()
                         records[idx].durationMinutes = max(r.durationMinutes, max(1, Int((recAt.timeIntervalSince(r.startedAt) / 60.0).rounded())))
@@ -10443,6 +10463,7 @@ struct DataAnomalyOngoingBanner: View {
 struct DataAnomalyAlertToastBridge: View {
     @EnvironmentObject private var app: AppState
     @ObservedObject private var alertChannel = DataAnomalyStore.shared.alertChannel
+    @ObservedObject private var limitStore = SCADALimitStore.shared
 
     var body: some View {
         Color.clear
@@ -10452,6 +10473,10 @@ struct DataAnomalyAlertToastBridge: View {
             .onChange(of: alertChannel.latestAlertEvent?.id) { _ in
                 guard app.loggedIn, let event = alertChannel.latestAlertEvent else { return }
                 app.show(event.message, style: .warning)
+            }
+            .onChange(of: limitStore.latestAlertBanner?.id) { _ in
+                guard app.loggedIn, let banner = limitStore.latestAlertBanner else { return }
+                app.show(banner.message, style: .warning)
             }
     }
 }

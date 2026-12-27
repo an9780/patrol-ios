@@ -1091,4 +1091,157 @@ final class CrashRegressionTests: XCTestCase {
             HomePlantEquipmentSection.sectionFetchPriority("配电房")
         )
     }
+
+    @MainActor
+    func testAuthoritativeCurveCorrectsLiveStampedRecoveryAndLimitAlarmLogsStaySeparate() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("patrol-v155-anomaly-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let limitSuite = "patrol.v155.limits.\(UUID().uuidString)"
+        let limitDefaults = UserDefaults(suiteName: limitSuite)!
+        defer { limitDefaults.removePersistentDomain(forName: limitSuite) }
+
+        let t0 = Date(timeIntervalSince1970: 1_798_300_000)
+        let limitStore = SCADALimitStore(
+            defaults: limitDefaults,
+            storageKey: "limits",
+            namespaceProvider: { "https://v155.test" },
+            nowProvider: { t0 }
+        )
+        let levelRange = SCADALimitRange(lower: 1.0, upper: 4.0, label: "自定义")
+        limitStore.setLimit(levelRange, forPointID: "lvl-1", name: "当前液位", plantID: "p1", plantName: "那霍镇", unit: "m")
+
+        // 1. 自定义液位警戒线（1~4 m）绝不混入「数据异常报告」，但独立触发警戒线报警记录与顶部提醒横幅
+        XCTAssertNil(DataAnomalyDetector.effectiveStandardLimit(for: "当前液位", customLimit: levelRange, unitText: "m"))
+        let notified = limitStore.notifyIfNewlyExceeded(
+            [(pointID: "lvl-1", name: "当前液位", valueText: "0.95 m", digital: false)],
+            playFeedback: false
+        )
+        XCTAssertTrue(notified)
+        XCTAssertEqual(limitStore.alarmLogs.count, 1)
+        XCTAssertEqual(limitStore.alarmLogs.first?.pointName, "当前液位")
+        XCTAssertEqual(limitStore.alarmLogs.first?.valueText, "0.95 m")
+        XCTAssertTrue(limitStore.latestAlertBanner?.message.contains("当前液位") == true)
+
+        // 15 分钟内重复同方向不刷屏
+        XCTAssertFalse(limitStore.recordAlarmLogIfNew(
+            pointID: "lvl-1",
+            pointName: "当前液位",
+            plantID: "p1",
+            plantName: "那霍镇",
+            valueText: "0.94 m",
+            range: levelRange,
+            violation: levelRange.violation(for: 0.94)!,
+            triggeredAt: t0.addingTimeInterval(120)
+        ))
+        XCTAssertEqual(limitStore.alarmLogs.count, 1)
+
+        // 2. 自动巡检先建档「未恢复」出水 TP，早上 06:56 实时监测滞后盖戳，随后权威历史曲线查出真实恢复 05:47 -> 必须自动纠正为 05:47！
+        let store = DataAnomalyStore(directory: tempDir, limitStore: limitStore)
+        store.updateAuthorizedPlants(["p1"])
+
+        let startTP = t0
+        let trueRecoveryTP = t0.addingTimeInterval(6 * 3600)                 // +6h (05:47)
+        let delayedLiveRecoveryTP = t0.addingTimeInterval(7 * 3600 + 9 * 60) // +7h9m (06:56)
+
+        let openAutoScan = DataAnomalyRecord(
+            id: UUID().uuidString,
+            dedupKey: "exceed|p1|tp-1|hi|start",
+            kind: .exceedance,
+            source: .autoScan,
+            status: .pending,
+            plantID: "p1",
+            plantName: "那霍镇",
+            pointID: "tp-1",
+            pointName: "出水 TP",
+            unitText: "mg/L",
+            startedAt: startTP,
+            endedAt: t0.addingTimeInterval(5 * 3600),
+            recoveredAt: nil,
+            recoveredValue: "",
+            peakNumeric: 0.7765,
+            violatedUpper: true,
+            detectedAt: t0.addingTimeInterval(5 * 3600),
+            durationMinutes: 300,
+            sampleCount: 40,
+            observedValue: "峰值 0.7765 mg/L",
+            thresholdText: "≤0.5",
+            reason: "",
+            operatorName: "测试"
+        )
+        XCTAssertEqual(store.upsert(openAutoScan, persistImmediately: false), .inserted)
+
+        // 06:56 打开 App，实时监测读到正常值 0.1992 mg/L，临时按 06:56 盖戳
+        store.observeLiveReadings(
+            plantID: "p1",
+            plantName: "那霍镇",
+            readings: [(pointID: "tp-1", name: "出水 TP", valueText: "0.1992 mg/L", digital: false)],
+            operatorName: "测试",
+            now: delayedLiveRecoveryTP,
+            playFeedback: false
+        )
+        XCTAssertEqual(store.records.first?.recoveredAt, delayedLiveRecoveryTP)
+        XCTAssertEqual(store.records.first?.recoveryStampedByLive, true)
+
+        // 后续权威历史曲线巡检算出了精确恢复时刻 05:47 (0.4154 mg/L) -> 必须纠正回 05:47、6 小时、0.4154 mg/L！
+        let authoritativeCurve = DataAnomalyRecord(
+            id: UUID().uuidString,
+            dedupKey: "exceed|p1|tp-1|hi|start",
+            kind: .exceedance,
+            source: .autoScan,
+            status: .pending,
+            plantID: "p1",
+            plantName: "那霍镇",
+            pointID: "tp-1",
+            pointName: "出水 TP",
+            unitText: "mg/L",
+            startedAt: startTP,
+            endedAt: trueRecoveryTP,
+            recoveredAt: trueRecoveryTP,
+            recoveredValue: "0.4154 mg/L",
+            peakNumeric: 0.7765,
+            violatedUpper: true,
+            detectedAt: delayedLiveRecoveryTP.addingTimeInterval(3600),
+            durationMinutes: 360,
+            sampleCount: 53,
+            observedValue: "峰值 0.7765 mg/L",
+            thresholdText: "≤0.5",
+            reason: "",
+            operatorName: "测试"
+        )
+        XCTAssertEqual(store.upsert(authoritativeCurve, persistImmediately: false), .updated)
+        XCTAssertEqual(store.records.count, 1)
+        XCTAssertEqual(store.records.first?.recoveredAt, trueRecoveryTP)
+        XCTAssertEqual(store.records.first?.recoveredValue, "0.4154 mg/L")
+        XCTAssertEqual(store.records.first?.durationMinutes, 360)
+        XCTAssertEqual(store.records.first?.recoveryStampedByLive, false)
+    }
+
+    func testExpiredPatrolShiftAllowsDirectSubmissionWithoutRemarks() {
+        var shift = Shift(
+            id: "s-exp",
+            name: "那霍生产巡检",
+            start: "2026-12-27 08:00:00",
+            end: "2026-12-27 10:00:00",
+            resultId: ""
+        )
+        let afterEnd = Shift.parseTime("2026-12-27 20:15:00")!
+        let duringShift = Shift.parseTime("2026-12-27 09:00:00")!
+        let beforeStart = Shift.parseTime("2026-12-27 07:30:00")!
+
+        XCTAssertEqual(shift.phase(at: afterEnd), .expired)
+        // 已过期班次允许补打卡与直接点「完成」提交（最终状态由服务端判定），但仍不自动静默提交
+        XCTAssertNil(shift.checkInRestriction(at: afterEnd))
+        XCTAssertNil(shift.submissionRestriction(at: afterEnd))
+        XCTAssertFalse(shift.canAutomaticallySubmit(at: afterEnd))
+        XCTAssertNil(shift.checkInRestriction(at: duringShift))
+        XCTAssertNil(shift.submissionRestriction(at: duringShift))
+        XCTAssertNotNil(shift.checkInRestriction(at: beforeStart))
+        XCTAssertNotNil(shift.submissionRestriction(at: beforeStart))
+
+        shift.serverStatus = "4"
+        XCTAssertEqual(shift.submissionRestriction(at: afterEnd), "任务已提交")
+        shift.serverStatus = "3"
+        XCTAssertEqual(shift.submissionRestriction(at: afterEnd), "任务已提交")
+    }
 }
