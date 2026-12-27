@@ -262,6 +262,31 @@ private enum PlantCoordinateDatum: String, CaseIterable, Identifiable {
     }
 }
 
+private enum PlantCustomPinStore {
+    private static func key(for unit: String) -> String { "pipeline.customPlantPin.\(unit)" }
+
+    static func saved(for unit: String) -> CLLocationCoordinate2D? {
+        guard !unit.isEmpty,
+              let raw = UserDefaults.standard.string(forKey: key(for: unit)) else { return nil }
+        let parts = raw.split(separator: ",")
+        guard parts.count == 2,
+              let lat = Double(parts[0]),
+              let lon = Double(parts[1]) else { return nil }
+        let coord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+        return PipelineGeometry.isValidNonZeroCoordinate(coord) ? coord : nil
+    }
+
+    static func save(_ gcj02: CLLocationCoordinate2D, for unit: String) {
+        guard !unit.isEmpty, PipelineGeometry.isValidNonZeroCoordinate(gcj02) else { return }
+        UserDefaults.standard.set("\(gcj02.latitude),\(gcj02.longitude)", forKey: key(for: unit))
+    }
+
+    static func clear(for unit: String) {
+        guard !unit.isEmpty else { return }
+        UserDefaults.standard.removeObject(forKey: key(for: unit))
+    }
+}
+
 private struct MapNavigationTarget {
     let name: String
     let gcjCoordinate: CLLocationCoordinate2D
@@ -357,6 +382,9 @@ struct PipelineMapScreen: View {
     @State private var planRequestID = UUID()
     @State private var recordRequestID = UUID()
     @State private var plantDatum: PlantCoordinateDatum = .wgs84
+    @State private var showPlantPinCallout = false
+    @State private var isPickingPlantPin = false
+    @State private var hasCustomPlantPin = false
     @State private var navTarget: MapNavigationTarget?
     @State private var showNavChooser = false
     @State private var legendHeight: CGFloat = 50
@@ -504,10 +532,26 @@ struct PipelineMapScreen: View {
                             bottomMargin: estimatedBottomInset,
                             showsUserLocation: scenePhase == .active && isScreenVisible,
                             focusCommand: focusCommand,
+                            isPickingPlantPin: isPickingPlantPin,
+                            onSelectPlantPin: {
+                                guard !locationOnly else { return }
+                                Haptics.selection()
+                                let apply = {
+                                    selectedFeature = nil
+                                    panelExpanded = false
+                                    showPlantPinCallout = true
+                                }
+                                if reduceMotion { apply() }
+                                else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86), apply) }
+                            },
+                            onPickPlantPin: { coord in
+                                applyCustomPlantPin(coord)
+                            },
                             onSelectFeature: { feature in
                                 if let feature {
                                     Haptics.selection()
                                     let apply = {
+                                        showPlantPinCallout = false
                                         selectedFeature = feature
                                         if !locationOnly && panelExpanded {
                                             panelExpanded = false
@@ -515,9 +559,13 @@ struct PipelineMapScreen: View {
                                     }
                                     if reduceMotion { apply() }
                                     else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86), apply) }
-                                } else if selectedFeature != nil {
-                                    if reduceMotion { selectedFeature = nil }
-                                    else { withAnimation(.easeInOut(duration: 0.16)) { selectedFeature = nil } }
+                                } else if selectedFeature != nil || showPlantPinCallout {
+                                    let clear = {
+                                        selectedFeature = nil
+                                        showPlantPinCallout = false
+                                    }
+                                    if reduceMotion { clear() }
+                                    else { withAnimation(.easeInOut(duration: 0.16), clear) }
                                 }
                             }
                         )
@@ -540,7 +588,7 @@ struct PipelineMapScreen: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 // ── 顶部悬浮地图工具与图例 ──
-                VStack {
+                VStack(spacing: 8) {
                     HStack(alignment: .top, spacing: 8) {
                         if let map, !locationOnly {
                             mapLegendPill(map)
@@ -555,6 +603,34 @@ struct PipelineMapScreen: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 10)
+
+                    if isPickingPlantPin {
+                        HStack(spacing: 8) {
+                            Image(systemName: "mappin.and.ellipse")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                            Text("请点击地图上的真实厂区位置")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Button("取消") {
+                                Haptics.selection()
+                                isPickingPlantPin = false
+                            }
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.white.opacity(0.22), in: Capsule())
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(C.okGreenSolid, in: Capsule())
+                        .shadow(color: Color.black.opacity(0.26), radius: 8, y: 3)
+                        .padding(.horizontal, 16)
+                    }
+
                     Spacer()
                 }
                 .onPreferenceChange(LegendHeightKey.self) { nextHeight in
@@ -569,7 +645,11 @@ struct PipelineMapScreen: View {
                 if map != nil {
                     AdaptiveGlassContainer(spacing: 8) {
                         VStack(spacing: 6) {
-                            if let feature = selectedFeature {
+                            if showPlantPinCallout && !locationOnly {
+                                plantPinCalibrationCard
+                                    .padding(.horizontal, 16)
+                                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                            } else if let feature = selectedFeature {
                                 featureCalloutCard(feature)
                                     .padding(.horizontal, 16)
                                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -734,6 +814,9 @@ struct PipelineMapScreen: View {
         .task(id: activeUnit) {
             if map != nil && lastLoadedMapUnit == activeUnit { return }
             plantDatum = PlantCoordinateDatum.saved(for: activeUnit)
+            hasCustomPlantPin = PlantCustomPinStore.saved(for: activeUnit) != nil
+            showPlantPinCallout = false
+            isPickingPlantPin = false
             selectedFeature = nil
             if !locationOnly, let cached = Self.cachedMapData(for: activeUnit) {
                 map = cached
@@ -1346,30 +1429,58 @@ struct PipelineMapScreen: View {
                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                 }
             }
-            if map?.rawCenter != nil {
-                HStack(spacing: 8) {
-                    Text("已自动纠偏至中国地图底图")
+            if map?.rawCenter != nil || hasCustomPlantPin {
+                HStack(spacing: 6) {
+                    Text(hasCustomPlantPin ? "已手动校准厂区位置" : "已自动纠偏至中国地图底图")
                         .font(.caption2)
                         .foregroundColor(panelSubText)
                         .lineLimit(1)
                         .minimumScaleFactor(0.84)
                     Spacer(minLength: 4)
+                    Button {
+                        Haptics.selection()
+                        isPickingPlantPin.toggle()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "mappin.and.ellipse").font(.caption2)
+                            Text(isPickingPlantPin ? "点击地图…" : "手动标点")
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundColor(isPickingPlantPin ? .white : panelGreenText)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            isPickingPlantPin
+                                ? C.okGreenSolid
+                                : (isImageryMap ? Color.white.opacity(0.16) : C.okGreen.opacity(0.12)),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
                     Menu {
                         ForEach(PlantCoordinateDatum.allCases) { datum in
                             Button {
                                 applyPlantDatum(datum)
                             } label: {
-                                if plantDatum == datum {
+                                if !hasCustomPlantPin && plantDatum == datum {
                                     Label(datum.title, systemImage: "checkmark")
                                 } else {
                                     Text(datum.title)
                                 }
                             }
                         }
+                        if hasCustomPlantPin && map?.rawCenter != nil {
+                            Divider()
+                            Button("恢复后台默认坐标") {
+                                resetPlantPinToBackend()
+                            }
+                        }
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "scope").font(.caption2)
-                            Text("坐标制式: \(plantDatum.shortTitle)")
+                            Text(hasCustomPlantPin ? "已校准" : plantDatum.shortTitle)
                                 .font(.caption2.weight(.medium))
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
@@ -1385,25 +1496,170 @@ struct PipelineMapScreen: View {
         }
     }
 
+    private var plantPinCalibrationCard: some View {
+        let title: String = {
+            let trimmed = activePlant.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return "厂区位置" }
+            return (trimmed.hasSuffix("厂") || trimmed.hasSuffix("厂区") || trimmed.hasSuffix("站")) ? trimmed : "\(trimmed)厂区"
+        }()
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "building.2.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 24, height: 24)
+                    .background(C.okGreenSolid, in: Circle())
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(panelPrimaryText)
+                        .lineLimit(1)
+                    Text(hasCustomPlantPin ? "已手动校准位置（永久保存）" : "后台坐标 · \(plantDatum.shortTitle)（位置偏了可切换制式或手动标点）")
+                        .font(.caption2)
+                        .foregroundStyle(panelSubText)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    Haptics.selection()
+                    showPlantPinCallout = false
+                    isPickingPlantPin = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(panelSubText)
+                        .frame(width: 28, height: 28)
+                        .background(panelChipBg, in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(PlantCoordinateDatum.allCases) { datum in
+                    let active = !hasCustomPlantPin && plantDatum == datum
+                    Button {
+                        applyPlantDatum(datum)
+                    } label: {
+                        Text(datum.shortTitle)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(active ? .white : panelPrimaryText)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(active ? C.bar : panelChipBg, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 2)
+                Button {
+                    Haptics.selection()
+                    isPickingPlantPin = true
+                    showPlantPinCallout = false
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "mappin.and.ellipse")
+                            .font(.caption2.weight(.semibold))
+                        Text("手动标点")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(C.okGreenSolid, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background {
+            if isImageryMap {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Self.imageryGlassFallback)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.7)
+                    )
+            } else {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(C.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(C.cardHairline, lineWidth: 0.7)
+                    )
+            }
+        }
+        .shadow(color: Color.black.opacity(0.20), radius: 8, y: 3)
+    }
+
     private func applyPlantDatum(_ datum: PlantCoordinateDatum) {
         Haptics.selection()
         plantDatum = datum
         PlantCoordinateDatum.save(datum, for: activeUnit)
-        guard locationOnly, let raw = map?.rawCenter else { return }
+        PlantCustomPinStore.clear(for: activeUnit)
+        hasCustomPlantPin = false
+        isPickingPlantPin = false
+        guard let currentMap = map, let raw = currentMap.rawCenter else { return }
         let display = datum.toMapDisplay(raw)
         let wgs = datum.toWGS84(raw)
-        let marker = MKPointAnnotation()
-        marker.coordinate = display
-        marker.title = activePlant
-        map = PipelineMapData(
-            rawCenter: raw,
-            displayCenter: display,
-            wgsCenter: wgs,
-            lines: [],
-            points: [.init(id: activeUnit, name: activePlant, kind: .point,
-                           shapes: [marker], wgsCenter: wgs, displayCenter: display)]
-        )
-        focusCommand = PipelineFocusCommand(coordinate: display, spanMeters: 1000, fitAll: false)
+        if locationOnly {
+            let marker = MKPointAnnotation()
+            marker.coordinate = display
+            marker.title = activePlant
+            map = PipelineMapData(
+                id: currentMap.id,
+                metadataVersion: currentMap.metadataVersion + 1,
+                rawCenter: raw,
+                displayCenter: display,
+                wgsCenter: wgs,
+                lines: [],
+                points: [.init(id: activeUnit, name: activePlant, kind: .point,
+                               shapes: [marker], wgsCenter: wgs, displayCenter: display)]
+            )
+            focusCommand = PipelineFocusCommand(coordinate: display, spanMeters: 1000, fitAll: false)
+        } else {
+            let updated = currentMap.withPlantCenter(displayCenter: display, wgsCenter: wgs)
+            map = updated
+            Self.mapDataCache[Self.mapCacheKey(for: activeUnit)] = (updated, Date())
+            focusCommand = PipelineFocusCommand(coordinate: display, spanMeters: 800, fitAll: false)
+        }
+    }
+
+    private func applyCustomPlantPin(_ gcj02: CLLocationCoordinate2D) {
+        guard PipelineGeometry.isValidNonZeroCoordinate(gcj02) else { return }
+        Haptics.success()
+        PlantCustomPinStore.save(gcj02, for: activeUnit)
+        hasCustomPlantPin = true
+        isPickingPlantPin = false
+        showPlantPinCallout = false
+        let wgs = PatrolLocationFix.gcj02ToWgs84(gcj02)
+        guard let currentMap = map else { return }
+        if locationOnly {
+            let marker = MKPointAnnotation()
+            marker.coordinate = gcj02
+            marker.title = activePlant
+            map = PipelineMapData(
+                id: currentMap.id,
+                metadataVersion: currentMap.metadataVersion + 1,
+                rawCenter: currentMap.rawCenter,
+                displayCenter: gcj02,
+                wgsCenter: wgs,
+                lines: [],
+                points: [.init(id: activeUnit, name: activePlant, kind: .point,
+                               shapes: [marker], wgsCenter: wgs, displayCenter: gcj02)]
+            )
+        } else {
+            let updated = currentMap.withPlantCenter(displayCenter: gcj02, wgsCenter: wgs)
+            map = updated
+            Self.mapDataCache[Self.mapCacheKey(for: activeUnit)] = (updated, Date())
+        }
+        app.show("已保存\(activePlant)厂区位置")
+    }
+
+    private func resetPlantPinToBackend() {
+        PlantCustomPinStore.clear(for: activeUnit)
+        hasCustomPlantPin = false
+        applyPlantDatum(plantDatum)
+        app.show("已恢复后台默认坐标")
     }
 
     // MARK: - 管网巡检底部控制面板（可折叠 + 进度 + 点位聚焦 + 打卡/异常/拍照/备注/提交）
@@ -2265,11 +2521,13 @@ struct PipelineMapScreen: View {
             let rawCandidate = CLLocationCoordinate2D(latitude: Double(latText) ?? .nan,
                                                       longitude: Double(lonText) ?? .nan)
             let safeRaw = PipelineGeometry.sanitizeCoordinate(rawCandidate)
+            let customDisplay = PlantCustomPinStore.saved(for: requestedUnit)
+            hasCustomPlantPin = (customDisplay != nil)
             let datum = plantDatum
-            let displayCoordinate = safeRaw.map { datum.toMapDisplay($0) }
-            let wgsCoordinate = safeRaw.map { datum.toWGS84($0) }
+            let displayCoordinate = customDisplay ?? safeRaw.map { datum.toMapDisplay($0) }
+            let wgsCoordinate = customDisplay.map { PatrolLocationFix.gcj02ToWgs84($0) } ?? safeRaw.map { datum.toWGS84($0) }
             if locationOnly {
-                guard let safeRaw, let displayCoordinate, let wgsCoordinate else {
+                guard let displayCoordinate, let wgsCoordinate else {
                     throw APIError.message("当前厂区未配置位置坐标")
                 }
                 let marker = MKPointAnnotation()
@@ -2849,6 +3107,19 @@ private struct PipelineMapData {
         )
     }
 
+    /// 厂区位置就地更新：保持同一 `id`，免重下 GeoJSON，仅即时移动绿色厂区标
+    func withPlantCenter(displayCenter: CLLocationCoordinate2D?, wgsCenter: CLLocationCoordinate2D?) -> PipelineMapData {
+        PipelineMapData(
+            id: id,
+            metadataVersion: metadataVersion + 1,
+            rawCenter: rawCenter,
+            displayCenter: displayCenter,
+            wgsCenter: wgsCenter,
+            lines: lines,
+            points: points
+        )
+    }
+
     func feature(for recordID: String) -> Feature? {
         featureLookup[recordID]
     }
@@ -3260,9 +3531,18 @@ private struct PipelineMap: UIViewRepresentable {
     let bottomMargin: CGFloat
     let showsUserLocation: Bool
     let focusCommand: PipelineFocusCommand?
+    let isPickingPlantPin: Bool
+    let onSelectPlantPin: () -> Void
+    let onPickPlantPin: (CLLocationCoordinate2D) -> Void
     let onSelectFeature: (PipelineMapData.Feature?) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(onSelectFeature: onSelectFeature) }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            onSelectFeature: onSelectFeature,
+            onSelectPlantPin: onSelectPlantPin,
+            onPickPlantPin: onPickPlantPin
+        )
+    }
 
     /// iOS 16+ 必须统一通过 `preferredConfiguration` 切换底图，禁止混用已废弃的 `mapType` / `pointOfInterestFilter`
     /// （iOS 26 下混用旧属性会导致从卫星/混合切回标准矢量底图时画面卡死在卫星图）。
@@ -3347,6 +3627,9 @@ private struct PipelineMap: UIViewRepresentable {
     func updateUIView(_ map: MKMapView, context: Context) {
         let coordinator = context.coordinator
         coordinator.onSelectFeature = onSelectFeature
+        coordinator.onSelectPlantPin = onSelectPlantPin
+        coordinator.onPickPlantPin = onPickPlantPin
+        coordinator.isPickingPlantPin = isPickingPlantPin
         let previousStyle = coordinator.appliedMapStyle
         let styleChanged = (previousStyle != mapStyle)
         let wasImagery = (previousStyle == .satellite || previousStyle == .hybrid)
@@ -3448,6 +3731,31 @@ private struct PipelineMap: UIViewRepresentable {
             if coordinator.lastMetadataVersion != data.metadataVersion {
                 coordinator.lastMetadataVersion = data.metadataVersion
                 coordinator.refreshFeatureMetadata(from: data)
+                if showPlantPin,
+                   let plantCenter = data.displayCenter,
+                   PipelineGeometry.isValidNonZeroCoordinate(plantCenter) {
+                    if let existingPin = map.annotations.first(where: { $0 is PlantCenterAnnotation }) as? PlantCenterAnnotation {
+                        existingPin.coordinate = plantCenter
+                    } else {
+                        let pin = PlantCenterAnnotation()
+                        pin.coordinate = plantCenter
+                        let trimmed = plantName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.isEmpty {
+                            pin.title = "厂区"
+                        } else if trimmed.hasSuffix("厂") || trimmed.hasSuffix("厂区") || trimmed.hasSuffix("站") {
+                            pin.title = trimmed
+                        } else {
+                            pin.title = "\(trimmed)厂区"
+                        }
+                        map.addAnnotation(pin)
+                    }
+                } else if !showPlantPin,
+                          let plantCenter = data.displayCenter,
+                          PipelineGeometry.isValidNonZeroCoordinate(plantCenter),
+                          data.lines.isEmpty,
+                          let marker = map.annotations.first(where: { !($0 is MKUserLocation) && !($0 is MKClusterAnnotation) }) as? MKPointAnnotation {
+                    marker.coordinate = plantCenter
+                }
             }
             let stateChanged = coordinator.completed != completed || coordinator.selectedFeatureID != selectedFeatureID
             var didRebuildOverlays = false
@@ -3553,12 +3861,21 @@ private struct PipelineMap: UIViewRepresentable {
         var overlayFeatures: [(MKOverlay, PipelineMapData.Feature)] = []
         var annotationsByFeatureID: [String: [MKPointAnnotation]] = [:]
         var annotationToFeature: [ObjectIdentifier: PipelineMapData.Feature] = [:]
+        var onSelectPlantPin: () -> Void
+        var onPickPlantPin: (CLLocationCoordinate2D) -> Void
+        var isPickingPlantPin = false
         var pipePointAnnotations: [MKPointAnnotation] = []
         var appliedShowPipePoints = false
         private var lastDidSelectTime: CFTimeInterval = 0
 
-        init(onSelectFeature: @escaping (PipelineMapData.Feature?) -> Void) {
+        init(
+            onSelectFeature: @escaping (PipelineMapData.Feature?) -> Void,
+            onSelectPlantPin: @escaping () -> Void,
+            onPickPlantPin: @escaping (CLLocationCoordinate2D) -> Void
+        ) {
             self.onSelectFeature = onSelectFeature
+            self.onSelectPlantPin = onSelectPlantPin
+            self.onPickPlantPin = onPickPlantPin
         }
 
         func refreshFeatureMetadata(from data: PipelineMapData) {
@@ -3961,6 +4278,7 @@ private struct PipelineMap: UIViewRepresentable {
             if let plantPin = view.annotation as? PlantCenterAnnotation {
                 lastDidSelectTime = CACurrentMediaTime()
                 mapView.deselectAnnotation(plantPin, animated: false)
+                onSelectPlantPin()
                 return
             }
             guard let marker = view.annotation as? MKPointAnnotation,
@@ -3972,6 +4290,14 @@ private struct PipelineMap: UIViewRepresentable {
 
         @objc func handleMapTap(_ recognizer: UITapGestureRecognizer) {
             guard recognizer.state == .ended, let mapView else { return }
+            if isPickingPlantPin {
+                let tapPoint = recognizer.location(in: mapView)
+                let coord = mapView.convert(tapPoint, toCoordinateFrom: mapView)
+                if PipelineGeometry.isValidNonZeroCoordinate(coord) {
+                    onPickPlantPin(coord)
+                }
+                return
+            }
             // 防止与 didSelect 双重触发同一节点的选中回调
             if CACurrentMediaTime() - lastDidSelectTime < 0.16 { return }
             let tapPoint = recognizer.location(in: mapView)

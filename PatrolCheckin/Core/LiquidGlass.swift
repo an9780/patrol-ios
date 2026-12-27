@@ -634,14 +634,11 @@ extension View {
         }
     }
 
-    /// Presents a sheet with Apple's native iOS 18+/26 zoom-morph transition from its trigger button/card
-    /// (plus refined drag indicator and corner radius); falls back cleanly to standard sheet on iOS 15–17.
+    /// Presents a sheet with smooth native iOS slide presentation and refined drag indicator
+    /// (avoids iOS 18+/26 zoom-morph stretching tiny toolbar icons into heavy Form sheets).
     @ViewBuilder
     func adaptiveZoomSheetTransition<ID: Hashable>(sourceID: ID, in namespace: Namespace.ID) -> some View {
-        if #available(iOS 18.0, *) {
-            navigationTransition(.zoom(sourceID: sourceID, in: namespace))
-                .presentationDragIndicator(.visible)
-        } else if #available(iOS 16.0, *) {
+        if #available(iOS 16.0, *) {
             presentationDragIndicator(.visible)
         } else {
             self

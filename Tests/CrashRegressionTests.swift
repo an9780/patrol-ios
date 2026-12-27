@@ -1288,4 +1288,28 @@ final class CrashRegressionTests: XCTestCase {
             ["风机房", "纤维转盘", "脱水机房", "消毒池", "细格栅", "水丰农场泵站", "外围泵站2"]
         )
     }
+
+    func testProcessSectionSortPrioritizesCoreProcessAndSinksPowerRoomLast() {
+        let raw: [FormOption] = [
+            .init(id: "1", name: "配电房"),
+            .init(id: "2", name: "出水在线仪表房"),
+            .init(id: "3", name: "进水在线仪表房"),
+            .init(id: "4", name: "除臭"),
+            .init(id: "5", name: "应急池"),
+            .init(id: "6", name: "风机房"),
+            .init(id: "7", name: "脱水机房"),
+            .init(id: "8", name: "尾水泵房"),
+            .init(id: "9", name: "消毒池"),
+            .init(id: "10", name: "深度处理池"),
+            .init(id: "11", name: "中间提升泵房"),
+            .init(id: "12", name: "生化池"),
+            .init(id: "13", name: "提升泵房")
+        ]
+        let sorted = ProductionMonitoringScreen.sortProcessSections(raw).map(\.name)
+        XCTAssertEqual(sorted.first, "出水在线仪表房")
+        XCTAssertEqual(sorted.last, "配电房")
+        XCTAssertLessThan(sorted.firstIndex(of: "提升泵房")!, sorted.firstIndex(of: "风机房")!)
+        XCTAssertLessThan(sorted.firstIndex(of: "生化池")!, sorted.firstIndex(of: "脱水机房")!)
+        XCTAssertLessThan(sorted.firstIndex(of: "应急池")!, sorted.firstIndex(of: "配电房")!)
+    }
 }

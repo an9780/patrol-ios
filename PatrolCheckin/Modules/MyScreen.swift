@@ -39,11 +39,11 @@ struct MyScreen: View {
                 C.bg.ignoresSafeArea()
                 VStack(spacing: 0) {
                     LinearGradient(
-                        colors: [Color(hex: 0x16223D).opacity(0.75), C.bg],
+                        colors: [Color(hex: 0x172542), Color(hex: 0x121A2C), C.bg],
                         startPoint: .top,
                         endPoint: .bottom
                     )
-                    .frame(height: 220)
+                    .frame(height: isCompactH ? 200 : 260)
                     Spacer(minLength: 0)
                 }
                 .ignoresSafeArea(edges: .top)
@@ -62,37 +62,6 @@ struct MyScreen: View {
                     if colorScheme == .dark {
                         heroHeader(isCompactH: isCompactH)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background {
-                                ZStack {
-                                    LinearGradient(
-                                        colors: [Color(hex: 0x1D3263), Color(hex: 0x14203C), Color(hex: 0x141824)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    )
-                                    RadialGradient(
-                                        colors: [C.barAccent.opacity(0.28), Color.clear],
-                                        center: .topLeading,
-                                        startRadius: 8,
-                                        endRadius: 190
-                                    )
-                                }
-                            }
-                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .strokeBorder(
-                                        LinearGradient(
-                                            colors: [Color.white.opacity(0.20), Color.white.opacity(0.06)],
-                                            startPoint: .topLeading,
-                                            endPoint: .bottomTrailing
-                                        ),
-                                        lineWidth: 0.75
-                                    )
-                            )
-                            .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
-                            .padding(.horizontal, 12)
-                            .padding(.top, isCompactH ? 12 : 22)
-                            .padding(.bottom, 14)
                     } else {
                         heroHeader(isCompactH: isCompactH)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -266,9 +235,9 @@ struct MyScreen: View {
                 heroOnlineDaysPill
             }
         }
-        .padding(.horizontal, isDark ? 16 : 18)
-        .padding(.top, isDark ? (isCompactH ? 16 : 20) : (isCompactH ? 24 : 44))
-        .padding(.bottom, isDark ? (isCompactH ? 16 : 20) : (isCompactH ? 34 : 50))
+        .padding(.horizontal, 18)
+        .padding(.top, isCompactH ? 24 : 44)
+        .padding(.bottom, isDark ? (isCompactH ? 20 : 30) : (isCompactH ? 34 : 44))
     }
 
     private var loginDurationParts: (number: String, unit: String)? {

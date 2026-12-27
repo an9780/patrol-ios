@@ -834,11 +834,11 @@ struct PatrolScreen: View {
                        ),
                        back: store.demonstration ? nil : { dismiss() })
 
-            // 日常 / 临时 分段切换（清透白底胶囊轨道 + 实心品牌蓝滑块，消除磨砂发雾感）
+            // 日常 / 临时 分段切换（轻薄精巧比例，与下方立体卡片协调对齐）
             patrolSegmentedBar
                 .padding(.horizontal, 12)
-                .padding(.top, 10)
-                .padding(.bottom, 6)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
                 .background(C.bg)
 
             // 列表（采用 PullRefreshScrollView + LazyVStack，消除 iOS 15 List + TimelineView 刷新跳动）
@@ -895,13 +895,13 @@ struct PatrolScreen: View {
                             .padding(.horizontal, 2)
                         }
                         TimelineView(.everyMinute) { clock in
-                            LazyVStack(spacing: 14) {
+                            LazyVStack(spacing: 12) {
                                 ForEach(visibleShifts) { shift in
                                     Button { selectedShiftID = shift.id } label: {
                                         shiftCard(shift, phase: shift.phase(at: clock.date))
-                                            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                                     }
-                                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.98))
+                                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
                                     .accessibilityIdentifier("shift-" + shift.id)
                                 }
                             }
@@ -930,7 +930,7 @@ struct PatrolScreen: View {
     private var patrolSegmentedBar: some View {
         let isDark = colorScheme == .dark
         GeometryReader { geo in
-            let inset: CGFloat = 4
+            let inset: CGFloat = 3
             let halfWidth = max(1, (geo.size.width - inset * 2) / 2)
             let baseOffset: CGFloat = tabIndex == 0 ? 0 : halfWidth
             let clampedOffset = min(max(baseOffset + tabDragOffset, 0), halfWidth)
@@ -962,17 +962,29 @@ struct PatrolScreen: View {
 
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(C.surface)
-                    .shadow(color: Color.black.opacity(isDark ? 0 : 0.045), radius: 4, x: 0, y: 1.5)
-                    .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.75))
+                    .fill(isDark ? Color(hex: 0x16181F) : C.surface)
+                    .shadow(color: Color.black.opacity(isDark ? 0.32 : 0.045), radius: 3, x: 0, y: 1.5)
+                    .overlay(
+                        Capsule().strokeBorder(
+                            LinearGradient(
+                                colors: isDark
+                                    ? [Color.black.opacity(0.45), Color.white.opacity(0.10)]
+                                    : [Color.black.opacity(0.08), Color.white.opacity(0.85)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.85
+                        )
+                    )
 
-                // 实心品牌蓝立体滑块（顶亮底稳，全代际 iOS 15–27 清透锐利、无磨砂发雾）
+                // 实心品牌蓝立体滑块（轻薄 32pt，与下方 3D 卡片同源光影）
                 Capsule()
                     .fill(
                         LinearGradient(
                             colors: [
-                                isDark ? Color(hex: 0x3F6DFF) : Color(hex: 0x3B63FF),
-                                C.bar
+                                isDark ? Color(hex: 0x4876FF) : Color(hex: 0x426CFF),
+                                C.bar,
+                                isDark ? Color(hex: 0x1E3CE0) : Color(hex: 0x1E3BE0)
                             ],
                             startPoint: .top,
                             endPoint: .bottom
@@ -981,15 +993,15 @@ struct PatrolScreen: View {
                     .overlay(
                         Capsule().strokeBorder(
                             LinearGradient(
-                                colors: [Color.white.opacity(isDark ? 0.24 : 0.34), Color.clear],
+                                colors: [Color.white.opacity(isDark ? 0.34 : 0.44), Color.clear, Color.black.opacity(0.18)],
                                 startPoint: .top,
                                 endPoint: .bottom
                             ),
-                            lineWidth: 0.75
+                            lineWidth: 0.85
                         )
                     )
-                    .shadow(color: C.bar.opacity(isDark ? 0.36 : 0.28), radius: 5, x: 0, y: 2)
-                    .frame(width: halfWidth, height: 36)
+                    .shadow(color: C.bar.opacity(isDark ? 0.42 : 0.30), radius: 5, x: 0, y: 2)
+                    .frame(width: halfWidth, height: 32)
                     .padding(.leading, inset)
                     .offset(x: clampedOffset)
                     .allowsHitTesting(false)
@@ -1004,7 +1016,7 @@ struct PatrolScreen: View {
             .animation(reduceMotion ? nil : .interactiveSpring(response: 0.24, dampingFraction: 0.86), value: tabIndex)
             .animation(reduceMotion ? nil : .interactiveSpring(response: 0.24, dampingFraction: 0.86), value: tabDragOffset == 0)
         }
-        .frame(height: 44)
+        .frame(height: 38)
     }
 
     private func patrolTabButton(title: String, index: Int, visualActive: Bool, id: String) -> some View {
@@ -1015,8 +1027,8 @@ struct PatrolScreen: View {
             tabIndex = index
         } label: {
             Text(title)
-                .tracking(2)
-                .font(.system(size: 14.5, weight: visualActive ? .semibold : .medium))
+                .tracking(1.5)
+                .font(.system(size: 14, weight: visualActive ? .semibold : .medium))
                 .foregroundColor(visualActive ? .white : C.bodyText)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
@@ -1032,108 +1044,112 @@ struct PatrolScreen: View {
         if store.updatedAt != previous { didPullToRefresh = true }
     }
 
-    /// 照 item_pro_patrol_task_list.xml（微 3D 立体质感卡片版）
+    /// 照 item_pro_patrol_task_list.xml（原尺寸与间距 + 真实浮雕 3D 立体质感）
     private func shiftCard(_ s: Shift, phase: Shift.Phase) -> some View {
         let isDark = colorScheme == .dark
         let accent = statusColor(phase)
-        let cardShape = RoundedRectangle(cornerRadius: 15, style: .continuous)
+        let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         let surfaceColors: [Color] = isDark
-            ? [Color(hex: 0x22242A), Color(hex: 0x16181D)]
-            : [Color(hex: 0xFFFFFF), Color(hex: 0xF7F9FC)]
+            ? [Color(hex: 0x2B2F3A), Color(hex: 0x1D2028), Color(hex: 0x15171E)]
+            : [Color(hex: 0xFFFFFF), Color(hex: 0xF9FBFE), Color(hex: 0xECF1F8)]
         let bevelColors: [Color] = isDark
-            ? [Color.white.opacity(0.22), Color.white.opacity(0.07), Color.black.opacity(0.55)]
-            : [Color.white.opacity(0.95), Color.black.opacity(0.055), Color.black.opacity(0.13)]
-        let timeWellFill: Color = isDark ? Color.black.opacity(0.26) : Color(hex: 0xF1F4F9)
-        let timeWellStroke: Color = isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.045)
+            ? [Color.white.opacity(0.32), Color.white.opacity(0.10), Color.black.opacity(0.65)]
+            : [Color.white, Color.black.opacity(0.05), Color.black.opacity(0.16)]
+        let baseSlabColor: Color = isDark ? Color(hex: 0x090A0E) : Color(hex: 0xC9D3E4)
+        let bandLeading = statusBand(phase, trailing: false)
+        let bandTrailing = statusBand(phase, trailing: true)
 
         return VStack(spacing: 0) {
-            // 顶部 5pt 立体高光色带 + 细微折痕线
+            // 顶部 6pt 立体倒角状态色带（上亮下暗 + 细微折痕）
             ZStack(alignment: .top) {
                 HStack(spacing: 0) {
-                    Rectangle().fill(statusBand(phase, trailing: false))
-                        .frame(height: 5)
-                    Rectangle().fill(statusBand(phase, trailing: true))
-                        .frame(height: 5)
+                    Rectangle().fill(bandLeading)
+                        .frame(height: 6)
+                    Rectangle().fill(bandTrailing)
+                        .frame(height: 6)
                 }
                 LinearGradient(
-                    colors: [Color.white.opacity(isDark ? 0.26 : 0.38), .clear],
+                    colors: [Color.white.opacity(isDark ? 0.36 : 0.46), .clear, Color.black.opacity(isDark ? 0.25 : 0.10)],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: 2)
+                .frame(height: 6)
                 .allowsHitTesting(false)
             }
-            Rectangle()
-                .fill(Color.black.opacity(isDark ? 0.36 : 0.06))
-                .frame(height: 0.5)
 
-            VStack(alignment: .leading, spacing: 9) {
-                HStack(alignment: .center, spacing: 8) {
-                    Text(s.name)
-                        .font(.system(size: 16.5, weight: .semibold))
-                        .foregroundColor(C.text)
-                        .multilineTextAlignment(.leading)
+            ZStack(alignment: .top) {
+                // 状态色带向下投射的微弱环境反光
+                HStack(spacing: 0) {
+                    LinearGradient(colors: [bandLeading.opacity(isDark ? 0.14 : 0.07), .clear], startPoint: .top, endPoint: .bottom)
+                    LinearGradient(colors: [bandTrailing.opacity(isDark ? 0.14 : 0.07), .clear], startPoint: .top, endPoint: .bottom)
+                }
+                .frame(height: 22)
+                .allowsHitTesting(false)
+
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(s.name)
+                            .font(.system(size: 16.5, weight: .semibold))
+                            .foregroundColor(C.text)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        StatusPill(text: phase.rawValue, color: accent)
+                    }
+
+                    Text("任务时间：" + s.rangeText)
+                        .font(.system(size: 13).monospacedDigit())
+                        .foregroundColor(C.sub)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    StatusPill(text: phase.rawValue, color: accent)
-                }
-
-                // 轻内凹时间槽，与凸起卡片表面形成层次反差
-                HStack(spacing: 6) {
-                    Image(systemName: "clock")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(C.sub)
-                        .accessibilityHidden(true)
-                    Text(s.rangeText)
-                        .font(.system(size: 13, weight: .medium).monospacedDigit())
-                        .foregroundColor(C.bodyText)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(timeWellFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(timeWellStroke, lineWidth: 0.6)
-                )
-
-                HStack(alignment: .center, spacing: 6) {
                     Text(s.content.isEmpty ? "生产巡检" : s.content)
-                        .font(.system(size: 14, weight: .regular))
-                        .foregroundColor(C.sub)
+                        .font(.system(size: 14.5))
+                        .foregroundColor(C.bodyText)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
-
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(C.mutedIcon.opacity(0.75))
-                        .accessibilityHidden(true)
                 }
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+                .padding(.bottom, 15)
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 12)
-            .padding(.bottom, 13)
         }
         .background(LinearGradient(colors: surfaceColors, startPoint: .top, endPoint: .bottom))
         .clipShape(cardShape)
+        // 顶部受光内高光 + 四周斜切 3D 倒角边
         .overlay(
             cardShape.strokeBorder(
                 LinearGradient(colors: bevelColors, startPoint: .top, endPoint: .bottom),
-                lineWidth: 1.0
+                lineWidth: 1.15
             )
         )
+        .overlay(
+            cardShape
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(isDark ? 0.18 : 0.70), .clear, .clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1.0
+                )
+                .padding(1)
+                .allowsHitTesting(false)
+        )
+        // 底部 3D 物理厚度底座 + 深层悬空投影（贴合卡片真实尺寸，零撑高风险）
         .background {
-            if isDark {
-                cardShape
-                    .fill(Color(hex: 0x16181D))
-                    .shadow(color: Color.black.opacity(0.55), radius: 7, x: 0, y: 4)
-            } else {
-                cardShape
-                    .fill(Color.white)
-                    .shadow(color: Color.black.opacity(0.065), radius: 1.5, x: 0, y: 1)
-                    .shadow(color: Color(hex: 0x102040).opacity(0.085), radius: 10, x: 0, y: 5)
-            }
+            cardShape
+                .fill(baseSlabColor)
+                .overlay(
+                    cardShape.strokeBorder(
+                        Color.white.opacity(isDark ? 0.06 : 0.35),
+                        lineWidth: 0.6
+                    )
+                )
+                .offset(y: 3)
+                .shadow(color: Color.black.opacity(isDark ? 0.62 : 0.14), radius: isDark ? 8 : 10, x: 0, y: 6)
+                .shadow(color: Color.black.opacity(isDark ? 0.45 : 0.07), radius: 2, x: 0, y: 2)
         }
+        .padding(.bottom, 3)
     }
 
     private func statusBand(_ phase: Shift.Phase, trailing: Bool) -> Color {
@@ -1141,7 +1157,7 @@ struct PatrolScreen: View {
         case .done:
             return C.doneBand
         case .partial:
-            return trailing ? C.warnOrange : C.bar
+            return trailing ? C.expiredBand : C.bar
         case .active:
             return C.bar
         case .expired:

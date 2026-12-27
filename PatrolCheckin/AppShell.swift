@@ -1589,19 +1589,21 @@ struct LoginView: View {
             )
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            HStack {
-                Spacer()
-                HeaderGlassCircleButton(
-                    systemName: "gearshape",
-                    accessibilityLabel: "设置",
-                    fontSize: 16,
-                    forceVividBackdrop: true
-                ) {
-                    showSettings = true
+            if ProcessInfo.processInfo.arguments.contains("--patrol-ui-test") {
+                HStack {
+                    Spacer()
+                    HeaderGlassCircleButton(
+                        systemName: "gearshape",
+                        accessibilityLabel: "设置",
+                        fontSize: 16,
+                        forceVividBackdrop: true
+                    ) {
+                        showSettings = true
+                    }
                 }
+                .padding(.top, isCompactHeight ? 2 : 4)
+                .padding(.trailing, 12)
             }
-            .padding(.top, isCompactHeight ? 2 : 4)
-            .padding(.trailing, 12)
         }
         .keyboardDoneToolbar()
         .background {
@@ -1720,7 +1722,11 @@ struct LoginView: View {
             }
         }
         .environmentObject(app)
-        .fullScreenCover(isPresented: $showAbout) { AboutScreen() }
+        .fullScreenCover(isPresented: $showAbout) {
+            StackNavigation(lightStatusBar: false) {
+                AboutScreen()
+            }
+        }
 
         if #available(iOS 16.0, *) {
             baseSheet.presentationDragIndicator(.visible)
@@ -1876,13 +1882,15 @@ struct LoginView: View {
         let sidePad = max(24, (viewportWidth - formWidth) / 2)
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: isCompactHeight ? 14 : 22) {
-                if !isCompactHeight { Spacer(minLength: 10) }
+                if !isCompactHeight {
+                    Color.clear.frame(height: max(28, min(92, viewportHeight * 0.10)))
+                }
                 loginLogoHeader(isCompactHeight: isCompactHeight)
                 if let expired = app.sessionExpiredMessage, !expired.isEmpty {
                     sessionExpiredBanner(expired)
                 }
                 loginForm
-                if !isCompactHeight { Spacer(minLength: 10) }
+                if !isCompactHeight { Spacer(minLength: 24) }
                 Text("本平台为互联网非涉密平台，严禁处理、传输国家秘密")
                     .font(.footnote)
                     .foregroundColor(Color(hex: 0xFFE5D5))
@@ -1892,7 +1900,7 @@ struct LoginView: View {
             .padding(.horizontal, sidePad)
             .padding(.vertical, isCompactHeight ? 10 : 16)
             .frame(width: viewportWidth)
-            .frame(minHeight: viewportHeight, alignment: .center)
+            .frame(minHeight: viewportHeight, alignment: isCompactHeight ? .center : .top)
             .background(
                 LoginVerticalScrollLock()
                     .frame(width: 0, height: 0)

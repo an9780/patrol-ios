@@ -22,6 +22,12 @@ struct ScheduleAuditScreen: View {
     @State private var typeNames: [String: String] = [:]
     @State private var organization: [OrganizationNode] = []
 
+    private struct UserDepartmentGroup: Identifiable {
+        let id: String
+        let title: String
+        let users: [FormOption]
+    }
+
     private struct OrganizationNode: Identifiable {
         let id: String
         let name: String
@@ -42,8 +48,45 @@ struct ScheduleAuditScreen: View {
                 return Self(id: path, name: name, user: user, children: children.isEmpty ? nil : children)
             }
         }
+
+        /// 将多层组织树自动展平为带部门路径的平铺分组（如「霞洞镇 · 运行班」），避免层层点开折叠树
+        static func flattenToGroups(_ nodes: [Self], fallbackUsers: [FormOption]) -> [UserDepartmentGroup] {
+            var buckets: [(id: String, title: String, users: [FormOption])] = []
+            var bucketIndexByTitle: [String: Int] = [:]
+
+            func walk(_ list: [Self], path: [String]) {
+                var directUsers: [FormOption] = []
+                for node in list {
+                    if let user = node.user {
+                        directUsers.append(user)
+                    } else if let kids = node.children, !kids.isEmpty {
+                        let nextPath = node.name.isEmpty ? path : (path + [node.name])
+                        walk(kids, path: nextPath)
+                    }
+                }
+                guard !directUsers.isEmpty else { return }
+                let trimmedPath = path.suffix(2)
+                let title = trimmedPath.isEmpty ? "全部人员" : trimmedPath.joined(separator: " · ")
+                if let idx = bucketIndexByTitle[title] {
+                    var existing = Set(buckets[idx].users.map(\.id))
+                    for u in directUsers where existing.insert(u.id).inserted {
+                        buckets[idx].users.append(u)
+                    }
+                } else {
+                    bucketIndexByTitle[title] = buckets.count
+                    buckets.append((id: title, title: title, users: directUsers))
+                }
+            }
+
+            walk(nodes, path: [])
+            if buckets.isEmpty && !fallbackUsers.isEmpty {
+                return [UserDepartmentGroup(id: "all", title: "全部人员", users: fallbackUsers)]
+            }
+            return buckets.map { UserDepartmentGroup(id: $0.id, title: $0.title, users: $0.users) }
+        }
     }
     @State private var userQuery = ""
+    @State private var selectedDeptFilter = ""
     @State private var loadingUsers = false
     @State private var usersError: String?
     @State private var selectedRecipients: Set<String>?
@@ -751,6 +794,7 @@ struct ScheduleAuditScreen: View {
         return Button {
             UIApplication.shared.endEditing()
             userQuery = ""
+            selectedDeptFilter = ""
             selecting = selection
         } label: {
             HStack(spacing: 8) {
@@ -775,19 +819,69 @@ struct ScheduleAuditScreen: View {
 
     private func userPicker(_ selection: UserSelection, selected: Binding<Set<String>>) -> some View {
         let query = userQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let visible = query.isEmpty ? users : users.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        let rawGroups = OrganizationNode.flattenToGroups(organization, fallbackUsers: users)
+        // 当前厂区所属部门自动置顶
+        let activePlantKeyword = app.unitName.replacingOccurrences(of: "水质净化厂", with: "")
+            .replacingOccurrences(of: "污水处理厂", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let groups: [UserDepartmentGroup] = {
+            guard !activePlantKeyword.isEmpty, rawGroups.count > 1 else { return rawGroups }
+            return rawGroups.enumerated().sorted { lhs, rhs in
+                let lm = lhs.element.title.contains(activePlantKeyword)
+                let rm = rhs.element.title.contains(activePlantKeyword)
+                if lm != rm { return lm }
+                return lhs.offset < rhs.offset
+            }.map(\.element)
+        }()
+        let displayedGroups: [UserDepartmentGroup] = {
+            let scoped = (!selectedDeptFilter.isEmpty && groups.contains(where: { $0.id == selectedDeptFilter }))
+                ? groups.filter { $0.id == selectedDeptFilter }
+                : groups
+            guard !query.isEmpty else { return scoped }
+            return scoped.compactMap { g in
+                let matched = g.users.filter {
+                    $0.name.localizedCaseInsensitiveContains(query)
+                        || g.title.localizedCaseInsensitiveContains(query)
+                }
+                return matched.isEmpty ? nil : UserDepartmentGroup(id: g.id, title: g.title, users: matched)
+            }
+        }()
+        let userByID = Dictionary(uniqueKeysWithValues: users.map { ($0.id, $0) })
+        let selectedOptions: [FormOption] = selected.wrappedValue
+            .compactMap { userByID[$0] }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let totalVisibleCount = displayedGroups.reduce(0) { $0 + $1.users.count }
+
         return VStack(spacing: 0) {
-            BlueHeader(title: "选择" + selection.rawValue, back: { selecting = nil })
+            BlueHeader(
+                title: "选择" + selection.rawValue,
+                trailing: selected.wrappedValue.isEmpty ? nil : AnyView(
+                    Button("清空") {
+                        Haptics.selection()
+                        selected.wrappedValue.removeAll()
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(minWidth: 44, minHeight: 44)
+                ),
+                back: { selecting = nil }
+            )
+
+            // 搜索框
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundColor(C.sub).accessibilityHidden(true)
-                TextField("搜索姓名", text: $userQuery)
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
+                    .foregroundColor(C.sub)
+                    .accessibilityHidden(true)
+                TextField("搜索姓名或部门", text: $userQuery)
+                    .font(.system(size: 15))
                     .submitLabel(.search)
-                    .accessibilityLabel("搜索姓名")
+                    .accessibilityLabel("搜索姓名或部门")
                 if !userQuery.isEmpty {
                     Button { userQuery = "" } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundColor(C.sub)
-                            .frame(width: 44, height: 44)
+                            .frame(width: 40, height: 40)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -795,45 +889,142 @@ struct ScheduleAuditScreen: View {
                 }
             }
             .padding(.leading, 12)
-            .padding(.trailing, userQuery.isEmpty ? 12 : 0)
-            .frame(minHeight: 44)
+            .padding(.trailing, userQuery.isEmpty ? 12 : 2)
+            .frame(minHeight: 42)
             .adaptiveSearchField()
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            List {
-                if loadingUsers {
-                    ProgressView("正在读取人员")
-                        .listRowBackground(C.surface)
-                } else if let error = usersError {
-                    Text(error).foregroundColor(C.sub)
-                        .listRowBackground(C.surface)
-                    Button("重试") { Task { await loadUsers() } }
-                        .listRowBackground(C.surface)
-                } else if visible.isEmpty {
-                    Text(query.isEmpty ? "暂无可选人员" : "未找到匹配姓名").foregroundColor(C.sub)
-                        .listRowBackground(C.surface)
-                }
-                if query.isEmpty && !organization.isEmpty {
-                    OutlineGroup(organization, children: \.children) { node in
-                        if let user = node.user { userOption(user, selected: selected) }
-                        else {
-                            Label(node.name, systemImage: "building.2")
-                                .listRowBackground(C.surface)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            // 已选人员快捷胶囊条（一目了然，点 × 即删）
+            if !selectedOptions.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(selectedOptions) { picked in
+                            Button {
+                                Haptics.selection()
+                                selected.wrappedValue.remove(picked.id)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(picked.name)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .opacity(0.75)
+                                }
+                                .foregroundStyle(C.barAccent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(C.barAccent.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
-                } else {
-                    ForEach(visible) { user in
-                        userOption(user, selected: selected)
-                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
                 }
             }
-            .listStyle(.plain)
-            .hideScrollBackground()
+
+            // 多部门时展示横向部门快捷切换胶囊
+            if groups.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        deptFilterPill(title: "全部（\(users.count)）", id: "")
+                        ForEach(groups) { g in
+                            deptFilterPill(title: "\(g.title)（\(g.users.count)）", id: g.id)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+                }
+            }
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 12) {
+                    if loadingUsers && groups.isEmpty {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在读取人员…")
+                                .font(.subheadline)
+                                .foregroundStyle(C.sub)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 36)
+                    } else if let error = usersError, groups.isEmpty {
+                        EmptyHint(
+                            text: error,
+                            isError: true,
+                            actionTitle: "重试",
+                            action: { Task { await loadUsers() } }
+                        )
+                        .padding(.top, 24)
+                    } else if totalVisibleCount == 0 {
+                        EmptyHint(
+                            text: query.isEmpty ? "暂无可选人员" : "未找到匹配姓名",
+                            systemImage: "magnifyingglass",
+                            actionTitle: query.isEmpty ? nil : "清空搜索",
+                            action: query.isEmpty ? nil : { userQuery = "" }
+                        )
+                        .padding(.top, 24)
+                    } else {
+                        ForEach(displayedGroups) { group in
+                            let groupIDs = Set(group.users.map(\.id))
+                            let allInGroupSelected = !groupIDs.isEmpty && groupIDs.isSubset(of: selected.wrappedValue)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(alignment: .center, spacing: 8) {
+                                    Text(group.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(C.sub)
+                                    Text("\(group.users.count)人")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(C.sub.opacity(0.75))
+                                    Spacer(minLength: 4)
+                                    Button {
+                                        Haptics.selection()
+                                        if allInGroupSelected {
+                                            selected.wrappedValue.subtract(groupIDs)
+                                        } else {
+                                            selected.wrappedValue.formUnion(groupIDs)
+                                        }
+                                    } label: {
+                                        Text(allInGroupSelected ? "取消全选" : "全选本组")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(C.barAccent)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 3)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 4)
+
+                                VStack(spacing: 0) {
+                                    ForEach(Array(group.users.enumerated()), id: \.element.id) { idx, user in
+                                        userOption(user, selected: selected)
+                                        if idx < group.users.count - 1 {
+                                            Divider().padding(.leading, 84)
+                                        }
+                                    }
+                                }
+                                .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(C.cardHairline, lineWidth: 0.6)
+                                )
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 20)
+            }
             .background(C.bg)
-            .softScrollEdges(.vertical)
+            .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
             .adaptiveBottomSubmitBar {
-                workOrderSubmit("完成（\(selected.wrappedValue.count)）", busy: false) {
+                let count = selected.wrappedValue.count
+                workOrderSubmit(count > 0 ? "确定（已选 \(count) 人）" : "完成", busy: false) {
                     UIApplication.shared.endEditing()
                     selecting = nil
                 }
@@ -845,27 +1036,62 @@ struct ScheduleAuditScreen: View {
         .task { if users.isEmpty { await loadUsers() } }
     }
 
+    private func deptFilterPill(title: String, id: String) -> some View {
+        let active = selectedDeptFilter == id
+        return Button {
+            Haptics.selection()
+            selectedDeptFilter = id
+        } label: {
+            Text(title)
+                .font(.caption.weight(active ? .semibold : .medium))
+                .foregroundStyle(active ? .white : C.bodyText)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(active ? C.barAccent : C.surface, in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(active ? Color.clear : C.cardHairline, lineWidth: 0.6)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
     private func userOption(_ user: FormOption, selected: Binding<Set<String>>) -> some View {
         let isSelected = selected.wrappedValue.contains(user.id)
+        let surname = user.name.trimmingCharacters(in: .whitespacesAndNewlines).first.map(String.init) ?? "人"
         return Button {
             Haptics.selection()
             if isSelected { selected.wrappedValue.remove(user.id) }
             else { selected.wrappedValue.insert(user.id) }
         } label: {
-            HStack {
-                Text(user.name)
-                    .foregroundStyle(.primary)
-                Spacer()
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(.body.weight(.semibold))
+            HStack(spacing: 12) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 21, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? C.barAccent : C.sub.opacity(0.45))
+                    .accessibilityHidden(true)
+
+                ZStack {
+                    Circle()
+                        .fill(isSelected ? C.barAccent.opacity(0.18) : C.barAccent.opacity(0.10))
+                    Text(surname)
+                        .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(C.barAccent)
                 }
+                .frame(width: 34, height: 34)
+                .accessibilityHidden(true)
+
+                Text(user.name)
+                    .font(.system(size: 15.5, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(C.text)
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
             }
-            .frame(minHeight: 44)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 54)
+            .background(isSelected ? C.barAccent.opacity(0.05) : Color.clear)
             .contentShape(Rectangle())
         }
-        .listRowBackground(C.surface)
+        .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 

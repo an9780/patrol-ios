@@ -93,23 +93,33 @@ final class ProcessSectionStore {
 
     func peekCached(unitId: String) -> DiskSWRCache.EntryResult<[ProcessSectionItem]>? {
         guard !unitId.isEmpty else { return nil }
-        return DiskSWRCache.shared.peekMemory(
+        guard let hit = DiskSWRCache.shared.peekMemory(
             [ProcessSectionItem].self,
             namespace: DiskSWRCache.currentNamespace(),
             key: Self.cacheKey(unitId: unitId),
             freshTTL: freshTTL,
             maxStaleTTL: maxStaleTTL
+        ) else { return nil }
+        return DiskSWRCache.EntryResult(
+            value: ProductionMonitoringScreen.sortProcessSectionItems(hit.value),
+            savedAt: hit.savedAt,
+            isFresh: hit.isFresh
         )
     }
 
     func loadCached(unitId: String) async -> DiskSWRCache.EntryResult<[ProcessSectionItem]>? {
         guard !unitId.isEmpty else { return nil }
-        return await DiskSWRCache.shared.load(
+        guard let hit = await DiskSWRCache.shared.load(
             [ProcessSectionItem].self,
             namespace: DiskSWRCache.currentNamespace(),
             key: Self.cacheKey(unitId: unitId),
             freshTTL: freshTTL,
             maxStaleTTL: maxStaleTTL
+        ) else { return nil }
+        return DiskSWRCache.EntryResult(
+            value: ProductionMonitoringScreen.sortProcessSectionItems(hit.value),
+            savedAt: hit.savedAt,
+            isFresh: hit.isFresh
         )
     }
 
@@ -190,7 +200,7 @@ final class ProcessSectionStore {
                     }
                 }
             }
-            return collected
+            return ProductionMonitoringScreen.sortProcessSectionItems(collected)
         }
         inFlight[flightKey] = (token: taskToken, task: task)
         defer {
@@ -550,7 +560,7 @@ struct ProductionMonitoringScreen: View {
                     sectionCode = rememberedSection
                 }
                 if let secHit = resolvedSectionHit, !secHit.value.isEmpty {
-                    sections = secHit.value.map(\.optionByCode)
+                    sections = Self.sortProcessSections(secHit.value.map(\.optionByCode))
                     sectionsLoaded = true
                     sectionsAreFresh = secHit.isFresh
                     loadedSectionsUnit = unitKey
@@ -697,6 +707,7 @@ struct ProductionMonitoringScreen: View {
         } label: {
             sectionLabel
         }
+        .modifier(FixedMenuOrderModifier())
         .accessibilityLabel("工艺段")
         .accessibilityValue(selectedSectionTitle)
         .onChange(of: sectionCode) { newCode in
@@ -1153,24 +1164,47 @@ struct ProductionMonitoringScreen: View {
         return (active, inactive)
     }
 
-    nonisolated static func sortProcessSections(_ items: [FormOption]) -> [FormOption] {
-        func sectionOrder(_ name: String) -> Int {
-            let n = name.replacingOccurrences(of: " ", with: "")
-            let orderTokens: [(String, Int)] = [
-                ("仪表", 0), ("进水", 1), ("粗格栅", 2), ("细格栅", 3), ("格栅", 3),
-                ("提升泵", 4), ("调节池", 5), ("沉砂", 6), ("生化", 7), ("厌氧", 7), ("好氧", 7),
-                ("二沉", 8), ("沉淀", 8), ("转盘", 9), ("滤池", 9), ("消毒", 10),
-                ("出水", 11), ("风机", 12), ("回流", 13), ("加药", 14), ("脱水", 15),
-                ("除臭", 16), ("配电", 17), ("泵站", 18)
-            ]
-            for (tok, rank) in orderTokens where n.contains(tok) {
-                return rank
-            }
-            return 50
+    nonisolated static func processSectionRank(_ name: String) -> Int {
+        let n = name.replacingOccurrences(of: " ", with: "").lowercased()
+        // 非核心/配电/外围泵站严格排到末尾（配电房绝不出现在前面）
+        if n.contains("配电") || n.contains("变电") || n.contains("高压") || n.contains("低压") || n.contains("变压器") {
+            return 95
         }
-        return items.enumerated().sorted { lhs, rhs in
-            let lr = sectionOrder(lhs.element.name)
-            let rr = sectionOrder(rhs.element.name)
+        // 在线水质仪表与核心主工艺按重要度与流程从前到后排序
+        if n.contains("出水") && n.contains("仪表") { return 0 }
+        if (n.contains("进水") || n.contains("入水")) && n.contains("仪表") { return 1 }
+        if n.contains("仪表") || n.contains("在线监测") { return 2 }
+        if (n.contains("进水") || n.contains("粗格栅") || n.contains("细格栅") || n.contains("格栅")) && !n.contains("尾水") { return 3 }
+        if n.contains("提升泵") && !n.contains("中间") && !n.contains("尾水") && !n.contains("回流") { return 4 }
+        if n.contains("沉砂") || n.contains("调节池") || n.contains("水解") { return 5 }
+        if n.contains("生化") || n.contains("厌氧") || n.contains("缺氧") || n.contains("好氧") || n.contains("氧化沟") || n.contains("生物池") || n.contains("mbr") || n.contains("aao") { return 6 }
+        if n.contains("二沉") || n.contains("终沉") || n.contains("沉淀池") { return 7 }
+        if n.contains("风机") || n.contains("鼓风") { return 8 }
+        if n.contains("回流") || n.contains("污泥泵") { return 9 }
+        if n.contains("中间提升") { return 10 }
+        if n.contains("深度处理") || n.contains("纤维转盘") || n.contains("转盘") || n.contains("滤池") || n.contains("高效沉淀") || n.contains("加药") { return 11 }
+        if n.contains("消毒") || n.contains("紫外") { return 12 }
+        if n.contains("尾水") || n.contains("出水") || n.contains("巴氏") { return 13 }
+        if n.contains("脱水") || n.contains("储泥") || n.contains("污泥") { return 20 }
+        if n.contains("除臭") { return 25 }
+        if n.contains("应急") || n.contains("事故") { return 30 }
+        if n.contains("泵站") { return 85 }
+        return 40
+    }
+
+    nonisolated static func sortProcessSections(_ items: [FormOption]) -> [FormOption] {
+        items.enumerated().sorted { lhs, rhs in
+            let lr = processSectionRank(lhs.element.name)
+            let rr = processSectionRank(rhs.element.name)
+            if lr != rr { return lr < rr }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    nonisolated static func sortProcessSectionItems(_ items: [ProcessSectionItem]) -> [ProcessSectionItem] {
+        items.enumerated().sorted { lhs, rhs in
+            let lr = processSectionRank(lhs.element.name)
+            let rr = processSectionRank(rhs.element.name)
             if lr != rr { return lr < rr }
             return lhs.offset < rhs.offset
         }.map(\.element)
@@ -1790,5 +1824,15 @@ struct MonitoringTabs: View {
         .padding(.vertical, verticalPadding)
         .background(backgroundColor)
         .zIndex(10)
+    }
+}
+
+private struct FixedMenuOrderModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.0, *) {
+            content.menuOrder(.fixed)
+        } else {
+            content
+        }
     }
 }

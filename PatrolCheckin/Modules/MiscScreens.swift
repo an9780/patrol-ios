@@ -288,29 +288,13 @@ struct AboutScreen: View {
     private let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "运营管理"
     private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
 
-    private enum DetailSheet: Identifiable {
+    private enum SubPage: String, Identifiable, Hashable {
         case features
-        case versionInfo
-        var id: Self { self }
+        case changelog
+        var id: String { rawValue }
     }
 
-    @State private var activeSheet: DetailSheet?
-
-    private struct FeatureItem: Identifiable {
-        var id: String { title }
-        let icon: String
-        let title: String
-        let detail: String
-    }
-
-    private let features: [FeatureItem] = [
-        FeatureItem(icon: "checkmark.seal.fill", title: "巡检打卡", detail: "现场定位核验、日常/临时任务与设备点检"),
-        FeatureItem(icon: "waveform.path.ecg", title: "生产监视", detail: "水质水量实时监测、历史趋势曲线与警戒线提醒"),
-        FeatureItem(icon: "video.fill", title: "视频监控", detail: "厂区摄像头实时预览、云台控制与录像回放"),
-        FeatureItem(icon: "wrench.and.screwdriver.fill", title: "异常工单", detail: "设备故障上报、维保工单处理与备件登记"),
-        FeatureItem(icon: "arrow.triangle.branch", title: "调度管理", detail: "调度申请发起、附件审批与流程追踪"),
-        FeatureItem(icon: "bell.badge.fill", title: "报警与知识库", detail: "历史报警追踪、数据异常报告与工艺规程查询")
-    ]
+    @State private var activePage: SubPage?
 
     private var canvasBackground: Color {
         colorScheme == .dark ? Color(hex: 0x111111) : Color(hex: 0xFFFFFF)
@@ -372,16 +356,16 @@ struct AboutScreen: View {
                         .padding(.top, verticalSizeClass == .compact ? 14 : 44)
                         .padding(.bottom, verticalSizeClass == .compact ? 22 : 44)
 
-                        // 微信风极简细线列表项
+                        // 微信风极简细线列表项（标准右推二级页，告别底部弹窗动画）
                         VStack(spacing: 0) {
                             aboutRow(title: "功能介绍") {
-                                activeSheet = .features
+                                activePage = .features
                             }
                             Rectangle()
                                 .fill(rowSeparatorColor)
                                 .frame(height: 0.5)
-                            aboutRow(title: "版本信息") {
-                                activeSheet = .versionInfo
+                            aboutRow(title: "更新日志") {
+                                activePage = .changelog
                             }
                             Rectangle()
                                 .fill(rowSeparatorColor)
@@ -399,74 +383,12 @@ struct AboutScreen: View {
         }
         .background(canvasBackground.ignoresSafeArea())
         .hideSystemNavBar()
-        .sheet(item: $activeSheet) { sheet in
-            switch sheet {
+        .push(item: $activePage) { page in
+            switch page {
             case .features:
-                StackNavigation(lightStatusBar: false) {
-                    List(features) { item in
-                        HStack(spacing: 12) {
-                            AdaptiveIconBadge(content: .symbol(item.icon), accent: C.barAccent, size: 34, cornerRatio: 0.28)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(C.text)
-                                Text(item.detail)
-                                    .font(.caption)
-                                    .foregroundStyle(C.sub)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        .padding(.vertical, 4)
-                        .listRowBackground(C.surface)
-                    }
-                    .listStyle(.insetGrouped)
-                    .hideScrollBackground()
-                    .background(C.bg)
-                    .navigationTitle("功能介绍")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("完成") { activeSheet = nil }
-                        }
-                    }
-                }
-            case .versionInfo:
-                StackNavigation(lightStatusBar: false) {
-                    List {
-                        Section {
-                            HStack {
-                                Text("应用名称").foregroundStyle(C.sub)
-                                Spacer()
-                                Text(displayName).foregroundStyle(C.text)
-                            }
-                            HStack {
-                                Text("版本号").foregroundStyle(C.sub)
-                                Spacer()
-                                Text("v\(version)")
-                                    .monospacedDigit()
-                                    .foregroundStyle(C.text)
-                            }
-                            HStack {
-                                Text("运行平台").foregroundStyle(C.sub)
-                                Spacer()
-                                Text("iOS \(UIDevice.current.systemVersion)")
-                                    .monospacedDigit()
-                                    .foregroundStyle(C.text)
-                            }
-                        }
-                        .listRowBackground(C.surface)
-                    }
-                    .listStyle(.insetGrouped)
-                    .hideScrollBackground()
-                    .background(C.bg)
-                    .navigationTitle("版本信息")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("完成") { activeSheet = nil }
-                        }
-                    }
-                }
+                AboutFeaturesScreen()
+            case .changelog:
+                AboutChangelogScreen(currentVersion: version)
             }
         }
     }
@@ -495,6 +417,211 @@ struct AboutScreen: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+private struct AboutSubPageHeader: View {
+    let title: String
+    let back: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                Text(title)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(C.text)
+                    .lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
+                HStack {
+                    Button {
+                        Haptics.selection()
+                        back()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 19, weight: .medium))
+                            .foregroundStyle(C.text)
+                            .frame(width: 44, height: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("返回")
+                    Spacer()
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+            .padding(.bottom, 4)
+
+            Rectangle()
+                .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.07))
+                .frame(height: 0.5)
+        }
+    }
+}
+
+private struct AboutFeaturesScreen: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    private struct FeatureItem: Identifiable {
+        var id: String { title }
+        let icon: String
+        let title: String
+        let detail: String
+    }
+
+    private let features: [FeatureItem] = [
+        FeatureItem(icon: "checkmark.seal.fill", title: "巡检打卡", detail: "现场定位核验、日常/临时任务与设备点检"),
+        FeatureItem(icon: "waveform.path.ecg", title: "生产监视", detail: "水质水量实时监测、历史趋势曲线与警戒线提醒"),
+        FeatureItem(icon: "video.fill", title: "视频监控", detail: "厂区摄像头实时预览、云台控制与录像回放"),
+        FeatureItem(icon: "wrench.and.screwdriver.fill", title: "异常工单", detail: "设备故障上报、维保工单处理与备件登记"),
+        FeatureItem(icon: "arrow.triangle.branch", title: "调度管理", detail: "调度申请发起、附件审批与流程追踪"),
+        FeatureItem(icon: "bell.badge.fill", title: "报警与知识库", detail: "历史报警追踪、数据异常报告与工艺规程查询")
+    ]
+
+    private var separatorColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            AboutSubPageHeader(title: "功能介绍") { dismiss() }
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 0) {
+                    ForEach(Array(features.enumerated()), id: \.element.id) { idx, item in
+                        HStack(spacing: 13) {
+                            AdaptiveIconBadge(content: .symbol(item.icon), accent: C.barAccent, size: 36, cornerRatio: 0.28)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(C.text)
+                                Text(item.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(C.sub)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+
+                        if idx < features.count - 1 {
+                            Rectangle()
+                                .fill(separatorColor)
+                                .frame(height: 0.5)
+                                .padding(.leading, 65)
+                        }
+                    }
+                }
+                .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(C.cardHairline, lineWidth: 0.5)
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 28)
+            }
+            .softScrollEdges(.bottom)
+        }
+        .background(C.bg.ignoresSafeArea())
+        .hideSystemNavBar()
+    }
+}
+
+private struct AboutChangelogScreen: View {
+    let currentVersion: String
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    private struct ReleaseNote: Identifiable {
+        var id: String { version }
+        let version: String
+        let items: [String]
+    }
+
+    private var releases: [ReleaseNote] {
+        [
+            ReleaseNote(
+                version: currentVersion == "—" ? "1.55" : currentVersion,
+                items: [
+                    "优化了部分页面排版与交互体验",
+                    "修复了一些已知问题"
+                ]
+            ),
+            ReleaseNote(
+                version: "1.54",
+                items: [
+                    "优化了数据加载速度与界面细节",
+                    "修复了部分已知问题"
+                ]
+            ),
+            ReleaseNote(
+                version: "1.53",
+                items: [
+                    "优化了系统兼容性与运行稳定性",
+                    "修复了一些已知问题"
+                ]
+            )
+        ]
+    }
+
+    private var separatorColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            AboutSubPageHeader(title: "更新日志") { dismiss() }
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 0) {
+                    ForEach(Array(releases.enumerated()), id: \.element.id) { idx, release in
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text("v\(release.version)")
+                                    .font(.system(size: 16, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(C.text)
+                                if idx == 0 {
+                                    Text("当前版本")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(C.sub)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            VStack(alignment: .leading, spacing: 5) {
+                                ForEach(release.items, id: \.self) { line in
+                                    Text("· \(line)")
+                                        .font(.subheadline)
+                                        .foregroundStyle(C.sub)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 15)
+
+                        if idx < releases.count - 1 {
+                            Rectangle()
+                                .fill(separatorColor)
+                                .frame(height: 0.5)
+                                .padding(.leading, 16)
+                        }
+                    }
+                }
+                .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(C.cardHairline, lineWidth: 0.5)
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 28)
+            }
+            .softScrollEdges(.bottom)
+        }
+        .background(C.bg.ignoresSafeArea())
+        .hideSystemNavBar()
     }
 }
 
