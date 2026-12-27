@@ -362,7 +362,7 @@ struct MaintainScreen: View {
                 .padding(.top, 4)
             }
 
-            let showInitialLoading = (store.loading || store.updatedAt == nil) && store.rows.isEmpty && store.error == nil
+            let showInitialLoading = store.updatedAt == nil && store.rows.isEmpty && store.error == nil
             PullRefreshScrollView(updatedAt: store.updatedAt,
                                   centerShortContent: !showInitialLoading && store.rows.isEmpty,
                                   refresh: { await reload(force: true) }) {

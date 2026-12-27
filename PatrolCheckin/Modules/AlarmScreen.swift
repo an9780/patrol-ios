@@ -1103,7 +1103,7 @@ struct AlarmScreen: View {
             }
 
             let hiddenTotal = hiddenStore.hiddenCount
-            let showInitialLoading = (store.loading || (store.updatedAt == nil && store.error == nil)) && store.rows.isEmpty
+            let showInitialLoading = store.updatedAt == nil && store.error == nil && store.rows.isEmpty
             let items = snapshot.items
             if !items.isEmpty && hiddenTotal > 0 {
                 HStack(spacing: 8) {

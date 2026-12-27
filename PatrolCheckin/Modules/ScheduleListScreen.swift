@@ -460,7 +460,7 @@ struct ScheduleListScreen: View {
             // 液态玻璃搜索胶囊
             searchBar
 
-            let showInitialLoading = (store.loading || store.updatedAt == nil) && store.rows.isEmpty && store.error == nil
+            let showInitialLoading = store.updatedAt == nil && store.rows.isEmpty && store.error == nil
             PullRefreshScrollView(updatedAt: store.updatedAt,
                                   centerShortContent: !showInitialLoading && store.rows.isEmpty,
                                   refresh: { await store.load(unit: app.unit, keyword: appliedKeyword, force: true) }) {

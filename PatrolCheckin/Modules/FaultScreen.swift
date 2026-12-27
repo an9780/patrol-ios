@@ -819,7 +819,7 @@ struct FaultScreen: View {
 
     private var faultList: some View {
         let items = visibleFaultRows
-        let showInitialLoading = (store.loading || !store.hasLoadedCurrent) && store.rows.isEmpty && store.error == nil
+        let showInitialLoading = !store.hasLoadedCurrent && store.rows.isEmpty && store.error == nil
         return PullRefreshScrollView(updatedAt: store.updatedAt,
                                      centerShortContent: !showInitialLoading && items.isEmpty,
                                      refresh: { await reload(force: true) }) {

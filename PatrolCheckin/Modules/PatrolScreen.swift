@@ -844,11 +844,11 @@ struct PatrolScreen: View {
             // 列表（采用 PullRefreshScrollView + LazyVStack，消除 iOS 15 List + TimelineView 刷新跳动）
             PullRefreshScrollView(
                 updatedAt: store.updatedAt,
-                centerShortContent: visibleShifts.isEmpty && !((store.loading || store.updatedAt == nil) && store.shifts.isEmpty && store.error == nil),
+                centerShortContent: visibleShifts.isEmpty && !(store.updatedAt == nil && store.shifts.isEmpty && store.error == nil),
                 softEdges: .bottom,
                 refresh: { await refreshTasks() }
             ) {
-                if (store.loading || store.updatedAt == nil) && store.shifts.isEmpty && store.error == nil {
+                if store.updatedAt == nil && store.shifts.isEmpty && store.error == nil {
                     WorkOrderSkeletonList(horizontalPadding: 12, topPadding: 6)
                 } else if visibleShifts.isEmpty {
                     let emptySymbol: String = {

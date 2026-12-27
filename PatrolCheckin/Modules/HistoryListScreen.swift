@@ -356,7 +356,7 @@ struct HistoryListScreen: View {
     }
 
     private var records: some View {
-        let showInitialLoading = (store.loading || !store.hasLoadedCurrent) && store.rows.isEmpty && store.error == nil
+        let showInitialLoading = !store.hasLoadedCurrent && store.rows.isEmpty && store.error == nil
         return PullRefreshScrollView(updatedAt: store.updatedAt,
                                      centerShortContent: !showInitialLoading && store.rows.isEmpty,
                                      refresh: { await reload(force: true) }) {

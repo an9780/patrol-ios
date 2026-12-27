@@ -1642,7 +1642,7 @@ struct EquipmentSearchScreen: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
 
-            let showInitialLoading = (loading || (updatedAt == nil && error == nil)) && rows.isEmpty
+            let showInitialLoading = updatedAt == nil && error == nil && rows.isEmpty
             PullRefreshScrollView(updatedAt: updatedAt,
                                   centerShortContent: !showInitialLoading && rows.isEmpty,
                                   refresh: {

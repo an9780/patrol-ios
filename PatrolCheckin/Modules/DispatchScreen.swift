@@ -926,7 +926,7 @@ struct DispatchScreen: View {
 
     var body: some View {
         let items = visibleOrders
-        let showInitialLoading = (store.loading || (store.updatedAt == nil && store.listError == nil)) && store.orders.isEmpty
+        let showInitialLoading = store.updatedAt == nil && store.listError == nil && store.orders.isEmpty
         return PullRefreshScrollView(updatedAt: store.updatedAt,
                                      centerShortContent: !showInitialLoading && items.isEmpty,
                                      refresh: { await store.loadList(forceRefresh: true) }) {

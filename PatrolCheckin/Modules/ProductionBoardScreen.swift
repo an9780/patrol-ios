@@ -554,7 +554,7 @@ struct ProductionBoardScreen: View {
                     }
 
                     let currentTaskKey = "\(app.unit)|\(kind.rawValue)|\(app.foregroundRefresh)"
-                    let showInitialLoading = (loading || (lastLoadedKey != currentTaskKey && message == nil)) && groups.isEmpty
+                    let showInitialLoading = lastLoadedKey != currentTaskKey && message == nil && groups.isEmpty
                     if showInitialLoading {
                         WorkOrderSkeletonList(count: 3, horizontalPadding: 0, topPadding: 2)
                     } else if let message {
