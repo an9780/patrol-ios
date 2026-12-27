@@ -834,17 +834,18 @@ struct PatrolScreen: View {
                        ),
                        back: store.demonstration ? nil : { dismiss() })
 
-            // 日常 / 临时 分代分段器（iOS 26/27 液态玻璃胶囊；iOS 15–25 经典灰槽滑块）
+            // 日常 / 临时 分段切换（清透白底胶囊轨道 + 实心品牌蓝滑块，消除磨砂发雾感）
             patrolSegmentedBar
-                .padding(.horizontal, 28)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
                 .background(C.bg)
 
             // 列表（采用 PullRefreshScrollView + LazyVStack，消除 iOS 15 List + TimelineView 刷新跳动）
             PullRefreshScrollView(
                 updatedAt: store.updatedAt,
                 centerShortContent: visibleShifts.isEmpty && !((store.loading || store.updatedAt == nil) && store.shifts.isEmpty && store.error == nil),
-                softEdges: .vertical,
+                softEdges: .bottom,
                 refresh: { await refreshTasks() }
             ) {
                 if (store.loading || store.updatedAt == nil) && store.shifts.isEmpty && store.error == nil {
@@ -894,13 +895,13 @@ struct PatrolScreen: View {
                             .padding(.horizontal, 2)
                         }
                         TimelineView(.everyMinute) { clock in
-                            LazyVStack(spacing: 12) {
+                            LazyVStack(spacing: 14) {
                                 ForEach(visibleShifts) { shift in
                                     Button { selectedShiftID = shift.id } label: {
                                         shiftCard(shift, phase: shift.phase(at: clock.date))
-                                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                                     }
-                                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+                                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.98))
                                     .accessibilityIdentifier("shift-" + shift.id)
                                 }
                             }
@@ -929,7 +930,7 @@ struct PatrolScreen: View {
     private var patrolSegmentedBar: some View {
         let isDark = colorScheme == .dark
         GeometryReader { geo in
-            let inset: CGFloat = 3
+            let inset: CGFloat = 4
             let halfWidth = max(1, (geo.size.width - inset * 2) / 2)
             let baseOffset: CGFloat = tabIndex == 0 ? 0 : halfWidth
             let clampedOffset = min(max(baseOffset + tabDragOffset, 0), halfWidth)
@@ -960,30 +961,38 @@ struct PatrolScreen: View {
                 }
 
             ZStack(alignment: .leading) {
-                Capsule().fill(isDark ? Color(hex: 0x1E1F24) : Color(uiColor: .secondarySystemFill))
+                Capsule()
+                    .fill(C.surface)
+                    .shadow(color: Color.black.opacity(isDark ? 0 : 0.045), radius: 4, x: 0, y: 1.5)
+                    .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.75))
 
-                // Single persistent sliding thumb (zero view teardown -> locked 120Hz across iOS 15–27)
-                Group {
-                    if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
-                        Color.clear
-                            .frame(width: halfWidth, height: 38)
-                            .liquidGlassChrome(in: Capsule(), tint: C.bar.opacity(0.68), interactive: false)
-                    } else {
-                        Capsule()
-                            .fill(
-                                LinearGradient(
-                                    colors: [C.bar, C.bar.opacity(isDark ? 0.88 : 0.94)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
-                            .shadow(color: isDark ? .clear : C.bar.opacity(0.24), radius: 5, x: 0, y: 2)
-                            .frame(width: halfWidth, height: 38)
-                    }
-                }
-                .padding(.leading, inset)
-                .offset(x: clampedOffset)
-                .allowsHitTesting(false)
+                // 实心品牌蓝立体滑块（顶亮底稳，全代际 iOS 15–27 清透锐利、无磨砂发雾）
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                isDark ? Color(hex: 0x3F6DFF) : Color(hex: 0x3B63FF),
+                                C.bar
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(isDark ? 0.24 : 0.34), Color.clear],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.75
+                        )
+                    )
+                    .shadow(color: C.bar.opacity(isDark ? 0.36 : 0.28), radius: 5, x: 0, y: 2)
+                    .frame(width: halfWidth, height: 36)
+                    .padding(.leading, inset)
+                    .offset(x: clampedOffset)
+                    .allowsHitTesting(false)
 
                 HStack(spacing: 0) {
                     patrolTabButton(title: "日常", index: 0, visualActive: visualActiveIndex == 0, id: "dailyTab")
@@ -1006,9 +1015,9 @@ struct PatrolScreen: View {
             tabIndex = index
         } label: {
             Text(title)
-                .tracking(3)
-                .font(.system(size: 14, weight: visualActive ? .semibold : .medium))
-                .foregroundColor(visualActive ? .white : C.tabUnsel)
+                .tracking(2)
+                .font(.system(size: 14.5, weight: visualActive ? .semibold : .medium))
+                .foregroundColor(visualActive ? .white : C.bodyText)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
         }
@@ -1023,20 +1032,43 @@ struct PatrolScreen: View {
         if store.updatedAt != previous { didPullToRefresh = true }
     }
 
-    /// 照 item_pro_patrol_task_list.xml（圆角卡片升级版）
+    /// 照 item_pro_patrol_task_list.xml（微 3D 立体质感卡片版）
     private func shiftCard(_ s: Shift, phase: Shift.Phase) -> some View {
+        let isDark = colorScheme == .dark
         let accent = statusColor(phase)
-        return VStack(spacing: 0) {
-            // 顶部 6pt 状态色带
-            HStack(spacing: 0) {
-                Rectangle().fill(statusBand(phase, trailing: false))
-                    .frame(height: 6)
-                Rectangle().fill(statusBand(phase, trailing: true))
-                    .frame(height: 6)
-            }
+        let cardShape = RoundedRectangle(cornerRadius: 15, style: .continuous)
+        let surfaceColors: [Color] = isDark
+            ? [Color(hex: 0x22242A), Color(hex: 0x16181D)]
+            : [Color(hex: 0xFFFFFF), Color(hex: 0xF7F9FC)]
+        let bevelColors: [Color] = isDark
+            ? [Color.white.opacity(0.22), Color.white.opacity(0.07), Color.black.opacity(0.55)]
+            : [Color.white.opacity(0.95), Color.black.opacity(0.055), Color.black.opacity(0.13)]
+        let timeWellFill: Color = isDark ? Color.black.opacity(0.26) : Color(hex: 0xF1F4F9)
+        let timeWellStroke: Color = isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.045)
 
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(alignment: .top, spacing: 8) {
+        return VStack(spacing: 0) {
+            // 顶部 5pt 立体高光色带 + 细微折痕线
+            ZStack(alignment: .top) {
+                HStack(spacing: 0) {
+                    Rectangle().fill(statusBand(phase, trailing: false))
+                        .frame(height: 5)
+                    Rectangle().fill(statusBand(phase, trailing: true))
+                        .frame(height: 5)
+                }
+                LinearGradient(
+                    colors: [Color.white.opacity(isDark ? 0.26 : 0.38), .clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 2)
+                .allowsHitTesting(false)
+            }
+            Rectangle()
+                .fill(Color.black.opacity(isDark ? 0.36 : 0.06))
+                .frame(height: 0.5)
+
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .center, spacing: 8) {
                     Text(s.name)
                         .font(.system(size: 16.5, weight: .semibold))
                         .foregroundColor(C.text)
@@ -1046,40 +1078,84 @@ struct PatrolScreen: View {
                     StatusPill(text: phase.rawValue, color: accent)
                 }
 
-                Text("任务时间：" + s.rangeText)
-                    .font(.system(size: 13).monospacedDigit())
-                    .foregroundColor(C.sub)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                // 轻内凹时间槽，与凸起卡片表面形成层次反差
+                HStack(spacing: 6) {
+                    Image(systemName: "clock")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(C.sub)
+                        .accessibilityHidden(true)
+                    Text(s.rangeText)
+                        .font(.system(size: 13, weight: .medium).monospacedDigit())
+                        .foregroundColor(C.bodyText)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(timeWellFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(timeWellStroke, lineWidth: 0.6)
+                )
 
-                Text(s.content.isEmpty ? "生产巡检" : s.content)
-                    .font(.system(size: 14.5))
-                    .foregroundColor(C.bodyText)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(alignment: .center, spacing: 6) {
+                    Text(s.content.isEmpty ? "生产巡检" : s.content)
+                        .font(.system(size: 14, weight: .regular))
+                        .foregroundColor(C.sub)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(C.mutedIcon.opacity(0.75))
+                        .accessibilityHidden(true)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.top, 12)
-            .padding(.bottom, 15)
+            .padding(.bottom, 13)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .elevatedCard(cornerRadius: 14, borderColor: C.cardHairline, shadowOpacity: 0.04, shadowRadius: 6)
+        .background(LinearGradient(colors: surfaceColors, startPoint: .top, endPoint: .bottom))
+        .clipShape(cardShape)
+        .overlay(
+            cardShape.strokeBorder(
+                LinearGradient(colors: bevelColors, startPoint: .top, endPoint: .bottom),
+                lineWidth: 1.0
+            )
+        )
+        .background {
+            if isDark {
+                cardShape
+                    .fill(Color(hex: 0x16181D))
+                    .shadow(color: Color.black.opacity(0.55), radius: 7, x: 0, y: 4)
+            } else {
+                cardShape
+                    .fill(Color.white)
+                    .shadow(color: Color.black.opacity(0.065), radius: 1.5, x: 0, y: 1)
+                    .shadow(color: Color(hex: 0x102040).opacity(0.085), radius: 10, x: 0, y: 5)
+            }
+        }
     }
 
     private func statusBand(_ phase: Shift.Phase, trailing: Bool) -> Color {
         switch phase {
-        case .done: return C.doneBand
-        case .partial: return trailing ? C.expiredBand : C.bar
-        case .active: return C.bar
-        case .expired: return C.expiredBand
-        default: return Color(uiColor: .systemGray3)
+        case .done:
+            return C.doneBand
+        case .partial:
+            return trailing ? C.warnOrange : C.bar
+        case .active:
+            return C.bar
+        case .expired:
+            return C.expiredBand
+        default:
+            return Color(uiColor: .systemGray3)
         }
     }
 
     private func statusColor(_ phase: Shift.Phase) -> Color {
         switch phase {
         case .done: return C.doneText
-        case .partial: return C.partialText
-        case .expired: return C.expiredText
+        case .partial: return C.warnOrange
+        case .expired: return C.dangerRed
         case .active: return C.barAccent
         default: return C.sub
         }
@@ -1156,8 +1232,8 @@ struct PatrolDetailScreen: View {
     private func phaseColor(_ phase: Shift.Phase) -> Color {
         switch phase {
         case .done: return C.doneText
-        case .partial: return C.partialText
-        case .expired: return C.expiredText
+        case .partial: return C.warnOrange
+        case .expired: return C.dangerRed
         case .active: return C.barAccent
         default: return C.sub
         }

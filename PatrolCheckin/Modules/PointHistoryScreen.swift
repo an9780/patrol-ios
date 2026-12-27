@@ -1488,34 +1488,11 @@ struct PointHistoryScreen: View {
         VStack(spacing: 0) {
             BlueHeader(
                 title: "历史曲线",
-                trailing: AnyView(
-                    Button {
-                        Haptics.selection()
-                        activeSheet = .compare
-                    } label: {
-                        HeaderGlassPill {
-                            HStack(spacing: 4) {
-                                Image(systemName: Self.chartCurveSymbol)
-                                    .font(.caption.weight(.semibold))
-                                Text(compareTargets.isEmpty ? "叠加对比" : "对比(\(compareTargets.count))")
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                        }
-                        .frame(minHeight: 44)
-                    }
-                    .buttonStyle(AdaptivePressButtonStyle(pressedScale: 0.94))
-                    .accessibilityLabel("叠加对比其他测点")
-                ),
                 back: { dismiss() }
             )
 
             GeometryReader { geo in
-                let minFixedHeight: CGFloat = (filtersExpanded ? 740 : 640)
+                let minFixedHeight: CGFloat = (filtersExpanded ? 690 : 620)
                     + (compareTargets.isEmpty ? 0 : 38)
                     + (latestViolation != nil ? 48 : 0)
                 let needsCompactChart = geo.size.height < minFixedHeight || verticalSizeClass == .compact || dynamicTypeSize >= .xxLarge
@@ -1604,7 +1581,7 @@ struct PointHistoryScreen: View {
     @ViewBuilder
     private func historyContent(chartMinHeight: CGFloat?) -> some View {
         VStack(spacing: 8) {
-            VStack(spacing: 9) {
+            VStack(spacing: 7) {
                 HStack(spacing: 8) {
                     AdaptiveIconBadge(
                         content: .symbol("waveform.path.ecg"),
@@ -1648,13 +1625,13 @@ struct PointHistoryScreen: View {
                         Image(systemName: filtersExpanded ? "chevron.up" : "chevron.down")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(C.sub)
-                            .frame(width: 30, height: 30)
+                            .frame(width: 28, height: 28)
                             .background(C.cardBg, in: Circle())
-                            .frame(minWidth: 44, minHeight: 44)
+                            .frame(minWidth: 36, minHeight: 34)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .padding(.trailing, -7)
+                    .padding(.trailing, -4)
                     .accessibilityLabel(filtersExpanded ? "收起时间筛选" : "展开时间筛选")
                 }
 
@@ -1675,7 +1652,7 @@ struct PointHistoryScreen: View {
                             thisMonthRangeChip
                         }
                         .padding(.horizontal, 2)
-                        .padding(.vertical, 2)
+                        .padding(.vertical, 1)
                     }
 
                     HStack(spacing: 6) {
@@ -1691,7 +1668,8 @@ struct PointHistoryScreen: View {
                     }
                 }
             }
-            .padding(12)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
             .elevatedCard(cornerRadius: 14, shadowRadius: 5)
             .padding(.horizontal, 12)
 
@@ -1832,12 +1810,12 @@ struct PointHistoryScreen: View {
             }
             .foregroundColor(activeLimit != nil ? C.dangerRed : C.barAccent)
             .padding(.horizontal, 9)
-            .padding(.vertical, 6)
+            .padding(.vertical, 5)
             .background(
                 (activeLimit != nil ? C.dangerRed : C.barAccent).opacity(colorScheme == .dark ? 0.20 : 0.13),
                 in: Capsule()
             )
-            .frame(minHeight: 44)
+            .frame(minHeight: 34)
             .contentShape(Rectangle())
             .fixedSize(horizontal: true, vertical: false)
         }
@@ -2084,10 +2062,10 @@ struct PointHistoryScreen: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(isSelected ? Color.white : C.barAccent)
                 .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .frame(minHeight: 36)
+                .padding(.vertical, 5)
+                .frame(minHeight: 30)
                 .liquidGlassChip(selected: isSelected, unselectedFill: C.cardBg)
-                .frame(minHeight: 44)
+                .frame(minHeight: 34)
                 .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
@@ -2110,10 +2088,10 @@ struct PointHistoryScreen: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(isSelected ? Color.white : C.barAccent)
                 .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .frame(minHeight: 36)
+                .padding(.vertical, 5)
+                .frame(minHeight: 30)
                 .liquidGlassChip(selected: isSelected, unselectedFill: C.cardBg)
-                .frame(minHeight: 44)
+                .frame(minHeight: 34)
                 .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
@@ -2129,7 +2107,7 @@ struct PointHistoryScreen: View {
                 .font(.system(size: 12)).monospacedDigit()
                 .lineLimit(1).minimumScaleFactor(0.72)
                 .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .frame(maxWidth: .infinity, minHeight: 36)
                 .padding(.horizontal, 6)
                 .background(C.cardBg, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(C.cardHairline, lineWidth: 0.6))
@@ -2156,9 +2134,9 @@ struct PointHistoryScreen: View {
     private func action(_ title: String, primary: Bool, disabled: Bool = false, perform: @escaping () -> Void) -> some View {
         Button(action: perform) {
             Text(title)
-                .font(.system(size: 14, weight: primary ? .semibold : .medium))
+                .font(.system(size: 13.5, weight: primary ? .semibold : .medium))
                 .foregroundColor(primary ? .white : (disabled ? C.sub.opacity(0.48) : C.barAccent))
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .frame(maxWidth: .infinity, minHeight: 36)
                 .background(
                     primary ? C.bar : (disabled ? C.cardBg : C.barAccent.opacity(colorScheme == .dark ? 0.20 : 0.12)),
                     in: RoundedRectangle(cornerRadius: 8)
@@ -4265,6 +4243,17 @@ private struct HistoryChart: View {
         }
     }
 
+    private func handleTap(at location: CGPoint, in size: CGSize, metrics: ChartPreparedMetrics) {
+        guard !isPinching else { return }
+        let previous = selectedTime
+        selectTime(at: location, in: size, metrics: metrics)
+        if let prev = previous, let curr = selectedTime, abs(curr.timeIntervalSince(prev)) < 1.0 {
+            selectedTime = nil
+        } else if selectedTime != nil {
+            Haptics.selection()
+        }
+    }
+
     private func markerPath(center: CGPoint, radius: CGFloat, seriesIndex: Int) -> Path {
         switch seriesIndex {
         case 0:
@@ -4450,12 +4439,9 @@ private struct HistoryChart: View {
                 GeometryReader { proxy in
                     Color.clear
                         .contentShape(Rectangle())
-                        .onTapGesture {
-                            guard !isPinching else { return }
-                            if selectedTime != nil {
-                                selectedTime = nil
-                            }
-                        }
+                        .modifier(ChartSpatialTapModifier { location in
+                            handleTap(at: location, in: proxy.size, metrics: metrics)
+                        })
                         .gesture(
                             DragGesture(minimumDistance: 8, coordinateSpace: .local)
                                 .onChanged { value in
@@ -4559,5 +4545,59 @@ private struct HistoryChart: View {
         }
         let unitSuffix = primaryUnit.isEmpty ? "" : " " + primaryUnit
         return PlantReadingValue.displayValue(String(sample.value)) + unitSuffix + "，" + HistoryChartMath.readingDate.string(from: sample.time)
+    }
+}
+
+/// 跨 iOS 15–27 统一坐标单击识别：iOS 16+ 使用原生 SpatialTapGesture，iOS 15 使用不阻断滚动/拖拽的 UITapGestureRecognizer。
+private struct ChartSpatialTapModifier: ViewModifier {
+    let onTap: (CGPoint) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 16.0, *) {
+            content.simultaneousGesture(
+                SpatialTapGesture(coordinateSpace: .local)
+                    .onEnded { value in
+                        onTap(value.location)
+                    }
+            )
+        } else {
+            content.overlay(
+                LegacyChartSpatialTapOverlay(onTap: onTap)
+            )
+        }
+    }
+}
+
+private struct LegacyChartSpatialTapOverlay: UIViewRepresentable {
+    let onTap: (CGPoint) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onTap: onTap) }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delegate = context.coordinator
+        view.addGestureRecognizer(tap)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onTap = onTap
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onTap: (CGPoint) -> Void
+        init(onTap: @escaping (CGPoint) -> Void) { self.onTap = onTap }
+
+        @objc func handleTap(_ gr: UITapGestureRecognizer) {
+            guard gr.state == .ended, let view = gr.view else { return }
+            onTap(gr.location(in: view))
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
+        }
     }
 }

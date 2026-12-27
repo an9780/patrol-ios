@@ -1244,4 +1244,48 @@ final class CrashRegressionTests: XCTestCase {
         shift.serverStatus = "3"
         XCTAssertEqual(shift.submissionRestriction(at: afterEnd), "任务已提交")
     }
+
+    func testPlantEquipmentSectionsSinkInactiveBeforePumpStations() {
+        func makeDevice(name: String, running: Bool) -> PlantEquipmentDevice {
+            let runPt = PlantEquipmentPoint(
+                id: "p-\(name)",
+                pointID: "p-\(name)",
+                rawName: "\(name)运行",
+                shortLabel: "运行",
+                value: running ? "1" : "0",
+                unit: "",
+                digital: true,
+                role: .run,
+                sectionCode: "s",
+                sectionName: "s"
+            )
+            return PlantEquipmentDevice(
+                id: "d-\(name)",
+                name: name,
+                sectionCode: "s",
+                sectionName: "s",
+                runPoint: runPt,
+                faultPoint: nil,
+                remotePoint: nil,
+                autoPoint: nil,
+                controlPoint: nil,
+                extraParams: [],
+                allPoints: [runPt]
+            )
+        }
+        let groups: [PlantEquipmentSectionGroup] = [
+            PlantEquipmentSectionGroup(id: "blower", code: "blower", name: "风机房", devices: [makeDevice(name: "鼓风机1", running: true)]),
+            PlantEquipmentSectionGroup(id: "dewater", code: "dewater", name: "脱水机房", devices: [makeDevice(name: "叠螺机", running: false)]),
+            PlantEquipmentSectionGroup(id: "uv", code: "uv", name: "消毒池", devices: [makeDevice(name: "紫外线消毒", running: false)]),
+            PlantEquipmentSectionGroup(id: "filter", code: "filter", name: "纤维转盘", devices: [makeDevice(name: "出水提升泵2", running: true)]),
+            PlantEquipmentSectionGroup(id: "pump1", code: "pump1", name: "水丰农场泵站", devices: [makeDevice(name: "提升泵1", running: true)]),
+            PlantEquipmentSectionGroup(id: "grid", code: "grid", name: "细格栅", devices: [makeDevice(name: "粗格栅1", running: false)]),
+            PlantEquipmentSectionGroup(id: "pump2", code: "pump2", name: "外围泵站2", devices: [makeDevice(name: "提升泵2", running: false)])
+        ]
+        let sorted = PlantEquipmentAggregator.sortSections(groups)
+        XCTAssertEqual(
+            sorted.map(\.name),
+            ["风机房", "纤维转盘", "脱水机房", "消毒池", "细格栅", "水丰农场泵站", "外围泵站2"]
+        )
+    }
 }

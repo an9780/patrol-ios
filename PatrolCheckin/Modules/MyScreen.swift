@@ -39,11 +39,11 @@ struct MyScreen: View {
                 C.bg.ignoresSafeArea()
                 VStack(spacing: 0) {
                     LinearGradient(
-                        colors: [Color(hex: 0x1A1E2B), C.bg],
+                        colors: [Color(hex: 0x16223D).opacity(0.75), C.bg],
                         startPoint: .top,
                         endPoint: .bottom
                     )
-                    .frame(height: 180)
+                    .frame(height: 220)
                     Spacer(minLength: 0)
                 }
                 .ignoresSafeArea(edges: .top)
@@ -59,9 +59,45 @@ struct MyScreen: View {
             }
             ScrollView {
                 VStack(spacing: 0) {
-                    heroHeader(isCompactH: isCompactH)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background { HeaderArtwork(asset: "moudle_fifth_fg_bg", bottomFadeStart: 0.78) }
+                    if colorScheme == .dark {
+                        heroHeader(isCompactH: isCompactH)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background {
+                                ZStack {
+                                    LinearGradient(
+                                        colors: [Color(hex: 0x1D3263), Color(hex: 0x14203C), Color(hex: 0x141824)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                    RadialGradient(
+                                        colors: [C.barAccent.opacity(0.28), Color.clear],
+                                        center: .topLeading,
+                                        startRadius: 8,
+                                        endRadius: 190
+                                    )
+                                }
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                    .strokeBorder(
+                                        LinearGradient(
+                                            colors: [Color.white.opacity(0.20), Color.white.opacity(0.06)],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        ),
+                                        lineWidth: 0.75
+                                    )
+                            )
+                            .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
+                            .padding(.horizontal, 12)
+                            .padding(.top, isCompactH ? 12 : 22)
+                            .padding(.bottom, 14)
+                    } else {
+                        heroHeader(isCompactH: isCompactH)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background { HeaderArtwork(asset: "moudle_fifth_fg_bg", bottomFadeStart: 0.78) }
+                    }
 
                     VStack(spacing: 12) {
                         VStack(spacing: 0) {
@@ -165,6 +201,7 @@ struct MyScreen: View {
     }
 
     private func heroHeader(isCompactH: Bool) -> some View {
+        let isDark = colorScheme == .dark
         let hasOnlineDuration = loginDurationParts != nil
         let lastLoginText = formattedLastLogin
         return VStack(alignment: .leading, spacing: 10) {
@@ -179,18 +216,14 @@ struct MyScreen: View {
                                 .lineLimit(2)
                             if let badge = heroRoleBadge {
                                 Text(badge)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.white)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(isDark ? Color(hex: 0x9CC2FF) : Color.white.opacity(0.86))
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.22), in: Capsule())
-                                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6))
                             }
                         }
                     } else {
-                        HStack(spacing: 7) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(displayName)
                                 .font(.system(size: 21, weight: .bold))
                                 .foregroundStyle(.white)
@@ -198,14 +231,10 @@ struct MyScreen: View {
                                 .minimumScaleFactor(0.80)
                             if let badge = heroRoleBadge {
                                 Text(badge)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.white)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(isDark ? Color(hex: 0x9CC2FF) : Color.white.opacity(0.84))
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2.5)
-                                    .background(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.22), in: Capsule())
-                                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6))
                             }
                         }
                     }
@@ -213,24 +242,22 @@ struct MyScreen: View {
                         HStack(spacing: 5) {
                             Image(systemName: app.isAggregateUnit ? "building.2.fill" : "building.fill")
                                 .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(isDark ? Color(hex: 0x9CC2FF).opacity(0.90) : Color.white.opacity(0.86))
                             Text(app.unitName)
-                                .font(.footnote.weight(.medium))
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Color.white.opacity(isDark ? 0.84 : 0.92))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
-                        .foregroundStyle(Color.white.opacity(0.92))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3.5)
-                        .background(Color.white.opacity(colorScheme == .dark ? 0.12 : 0.16), in: Capsule())
                     }
                     if lastLoginText != "—" {
                         Text("上次登录 \(lastLoginText)")
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(Color.white.opacity(0.76))
+                            .foregroundStyle(Color.white.opacity(0.68))
                             .lineLimit(1)
                     }
                 }
-                Spacer(minLength: 6)
+                Spacer(minLength: 8)
                 if hasOnlineDuration && !dynamicTypeSize.isAccessibilitySize {
                     heroOnlineDaysPill
                 }
@@ -239,9 +266,9 @@ struct MyScreen: View {
                 heroOnlineDaysPill
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.top, isCompactH ? 24 : 46)
-        .padding(.bottom, colorScheme == .dark ? (isCompactH ? 24 : 34) : (isCompactH ? 34 : 52))
+        .padding(.horizontal, isDark ? 16 : 18)
+        .padding(.top, isDark ? (isCompactH ? 16 : 20) : (isCompactH ? 24 : 44))
+        .padding(.bottom, isDark ? (isCompactH ? 16 : 20) : (isCompactH ? 34 : 50))
     }
 
     private var loginDurationParts: (number: String, unit: String)? {
@@ -260,35 +287,26 @@ struct MyScreen: View {
     @ViewBuilder
     private var heroOnlineDaysPill: some View {
         if let parts = loginDurationParts {
-            VStack(spacing: 2) {
+            VStack(alignment: .trailing, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 2) {
                     Text(parts.number)
-                        .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
+                        .font(.system(size: 23, weight: .bold, design: .rounded).monospacedDigit())
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
                     if !parts.unit.isEmpty {
                         Text(parts.unit)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Color.white.opacity(0.88))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.white.opacity(0.82))
                             .lineLimit(1)
                     }
                 }
                 Text("累计在线")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.80))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.68))
                     .lineLimit(1)
             }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 8)
-            .background(
-                Color.white.opacity(colorScheme == .dark ? 0.12 : 0.17),
-                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.22 : 0.32), lineWidth: 0.7)
-            )
+            .padding(.leading, 8)
             .fixedSize(horizontal: true, vertical: false)
             .accessibilityElement(children: .combine)
             .accessibilityLabel("累计在线 \(parts.number)\(parts.unit)")
@@ -306,31 +324,32 @@ struct MyScreen: View {
     }
 
     private var monogramAvatar: some View {
-        ZStack {
+        let isDark = colorScheme == .dark
+        return ZStack {
             Circle()
                 .fill(
                     LinearGradient(
-                        colors: colorScheme == .dark
-                            ? [C.bar.opacity(0.55), C.bar.opacity(0.28)]
+                        colors: isDark
+                            ? [Color(hex: 0x3A7BFF), Color(hex: 0x1E46A8)]
                             : [Color.white.opacity(0.32), Color.white.opacity(0.16)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
             Circle()
-                .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.30 : 0.55), lineWidth: 1.2)
+                .strokeBorder(Color.white.opacity(isDark ? 0.34 : 0.55), lineWidth: 1.2)
             if avatarInitial.isEmpty {
                 Image(systemName: "person.fill")
-                    .font(.system(size: 24, weight: .semibold))
+                    .font(.system(size: 23, weight: .semibold))
                     .foregroundStyle(.white)
             } else {
                 Text(avatarInitial)
-                    .font(.system(size: 26, weight: .bold, design: .rounded))
+                    .font(.system(size: 25, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
             }
         }
-        .frame(width: 68, height: 68)
-        .shadow(color: Color.black.opacity(0.14), radius: 6, y: 2)
+        .frame(width: 60, height: 60)
+        .shadow(color: (isDark ? C.barAccent : Color.black).opacity(isDark ? 0.34 : 0.14), radius: 8, y: 3)
         .accessibilityHidden(true)
     }
 

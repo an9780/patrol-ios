@@ -1718,9 +1718,9 @@ struct WeChatPhotoEditorView: View {
         var iconName: String {
             switch self {
             case .plain: return "a.square"
-            case .outlined: return "textformat"
+            case .outlined: return "a.circle"
             case .solidPill: return "a.square.fill"
-            case .softPill: return "textformat.alt"
+            case .softPill: return "a.circle.fill"
             case .engineeringCard:
                 if #available(iOS 16.0, *) { return "list.bullet.rectangle.portrait" }
                 return "list.bullet.rectangle"
@@ -2166,13 +2166,15 @@ struct WeChatPhotoEditorView: View {
         "💯", "✔️", "❌", "⚠️", "📌", "🔍"
     ]
 
-    private static let minTextScale: CGFloat = 0.45
-    private static let maxTextScale: CGFloat = 4.5
+    private static let minTextScale: CGFloat = 0.50
+    private static let maxTextScale: CGFloat = 3.00
     private static let minStickerScale: CGFloat = 0.45
     private static let maxStickerScale: CGFloat = 4.0
     nonisolated private static let baseTextRatio: CGFloat = 0.078
     nonisolated private static let baseStampRatio: CGFloat = 0.052
     nonisolated private static let baseEmojiRatio: CGFloat = 0.15
+
+    @State private var lastCanvasFrame: CGRect = .zero
 
     @State private var initialBaseImageID: UUID
     @State private var currentBaseImageID: UUID
@@ -2739,6 +2741,15 @@ struct WeChatPhotoEditorView: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .background(
+                Color.clear
+                    .onAppear {
+                        if lastCanvasFrame != frame { lastCanvasFrame = frame }
+                    }
+                    .onChange(of: frame) { next in
+                        if lastCanvasFrame != next { lastCanvasFrame = next }
+                    }
+            )
             .coordinateSpace(name: "editorCanvasSpace")
             .contentShape(Rectangle())
             // 仅在激活绘制工具且未选中文字/贴纸时启用画布涂鸦/标注手势，避免双指捏合旋转叠加层时误划出杂笔
@@ -3224,6 +3235,8 @@ struct WeChatPhotoEditorView: View {
     private func textAnnotationView(_ item: TextItem, in frame: CGRect, canvasSize: CGSize) -> some View {
         let minSide = min(frame.width, frame.height)
         let fontSize = max(14, minSide * Self.baseTextRatio * item.scale)
+        let maxBoxW = max(80, frame.width * 0.90)
+        let fittedTextW = Self.measuredTextWidth(item.text, fontSize: fontSize, maxWidth: maxBoxW)
         let pos = denormalize(item.position, in: frame)
         let isSelected = selectedTextID == item.id
         let isDarkText = Self.isLightColor(item.color) && (item.style == .solidPill || item.style == .softPill)
@@ -3238,6 +3251,8 @@ struct WeChatPhotoEditorView: View {
                 let barGap = max(7, headSize * 0.48)
                 let padH = max(10, headSize * 0.72)
                 let padV = max(7, headSize * 0.52)
+                let maxCardInnerW = max(90, frame.width * 0.84 - padH * 2 - barW - barGap)
+                let measuredCardInnerW = Self.measuredEngineeringCardInnerWidth(lines: lines, headSize: headSize, bodySize: bodySize, maxWidth: maxCardInnerW)
                 VStack(alignment: .leading, spacing: max(2, bodySize * 0.22)) {
                     if let first = lines.first {
                         Text(first)
@@ -3252,11 +3267,11 @@ struct WeChatPhotoEditorView: View {
                             .multilineTextAlignment(.leading)
                     }
                 }
+                .frame(width: measuredCardInnerW, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.leading, padH + barW + barGap)
                 .padding(.trailing, padH)
                 .padding(.vertical, padV)
-                .frame(maxWidth: max(140, frame.width * 0.86), alignment: .leading)
                 .background(
                     RoundedRectangle(cornerRadius: max(8, headSize * 0.55), style: .continuous)
                         .fill(Color.black.opacity(0.68))
@@ -3297,7 +3312,8 @@ struct WeChatPhotoEditorView: View {
                         )
                         .multilineTextAlignment(.center)
                 }
-                .frame(maxWidth: max(120, frame.width * 0.90))
+                .frame(width: fittedTextW)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, (item.style == .plain || item.style == .outlined) ? 8 : max(12, fontSize * 0.44))
                 .padding(.vertical, (item.style == .plain || item.style == .outlined) ? 6 : max(6, fontSize * 0.24))
                 .background {
@@ -3429,9 +3445,9 @@ struct WeChatPhotoEditorView: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.white)
                 .frame(width: 24, height: 24)
-                .background(Color.black.opacity(0.75), in: Circle())
-                .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 1.2))
-                .shadow(color: .black.opacity(0.4), radius: 3, y: 1)
+                .background(Color(white: 0.26).opacity(0.95), in: Circle())
+                .overlay(Circle().stroke(Color.white.opacity(0.92), lineWidth: 1.3))
+                .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
@@ -3792,11 +3808,10 @@ struct WeChatPhotoEditorView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .liquidGlassMedia(
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
-            tint: Color.black.opacity(0.42),
-            interactive: false,
-            fallbackFill: Color.black.opacity(0.72)
+        .background(Color.black.opacity(0.74), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
         )
         .padding(.horizontal, 12)
     }
@@ -3875,12 +3890,8 @@ struct WeChatPhotoEditorView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .liquidGlassMedia(
-            in: Capsule(),
-            tint: Color.black.opacity(0.42),
-            interactive: false,
-            fallbackFill: Color.black.opacity(0.72)
-        )
+        .background(Color.black.opacity(0.74), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
         .padding(.horizontal, 12)
     }
 
@@ -4854,17 +4865,22 @@ struct WeChatPhotoEditorView: View {
         }
     }
 
-    // MARK: - 升级版文字输入浮层（实时字号滑块 + 多行输入 + 4 风格 + 10 色 + 水务高频词 & 时间戳）
+    // MARK: - 升级版文字输入浮层（画布 1:1 实时字号 + 居中防跳动 + 真实描边预览 + 5 风格 + 10 色）
+
+    private func previewTextFontSize(compactHeight: Bool) -> CGFloat {
+        let minSide = min(lastCanvasFrame.width, lastCanvasFrame.height)
+        let base: CGFloat = minSide > 40 ? (minSide * Self.baseTextRatio) : (compactHeight ? 20 : 24)
+        return max(14, min(compactHeight ? 64 : 96, base * draftTextScale))
+    }
 
     @ViewBuilder
-    private func adaptiveDraftTextField(darkForeground: Bool, placeholder: String) -> some View {
+    private func adaptiveDraftTextField(darkForeground: Bool, placeholder: String, fontSize: CGFloat) -> some View {
         let compactHeight = verticalSizeClass == .compact
-        let previewFontSize = max(16, min(compactHeight ? 30 : 46, (compactHeight ? 22 : 28) * draftTextScale))
         let alignment: TextAlignment = draftTextStyle == .engineeringCard ? .leading : .center
         if #available(iOS 16.0, *) {
             TextField(placeholder, text: $draftText, axis: .vertical)
-                .lineLimit(1...(compactHeight ? 2 : 4))
-                .font(.system(size: previewFontSize, weight: .bold))
+                .lineLimit(1...(compactHeight ? 3 : 6))
+                .font(.system(size: fontSize, weight: .bold))
                 .multilineTextAlignment(alignment)
                 .focused($textFieldFocused)
                 .environment(\.colorScheme, darkForeground ? .light : .dark)
@@ -4872,16 +4888,16 @@ struct WeChatPhotoEditorView: View {
             ZStack(alignment: draftTextStyle == .engineeringCard ? .topLeading : .center) {
                 if draftText.isEmpty {
                     Text(placeholder)
-                        .font(.system(size: min(20, previewFontSize), weight: .bold))
+                        .font(.system(size: min(20, fontSize), weight: .bold))
                         .foregroundColor(darkForeground ? Color.black.opacity(0.42) : Color.white.opacity(0.45))
                         .multilineTextAlignment(alignment)
                         .allowsHitTesting(false)
                 }
                 TextEditor(text: $draftText)
-                    .font(.system(size: previewFontSize, weight: .bold))
+                    .font(.system(size: fontSize, weight: .bold))
                     .multilineTextAlignment(alignment)
                     .hideScrollBackground()
-                    .frame(minHeight: compactHeight ? 44 : 64, maxHeight: compactHeight ? 84 : 150)
+                    .frame(minHeight: compactHeight ? 44 : 64, maxHeight: compactHeight ? 96 : 180)
                     .focused($textFieldFocused)
             }
         }
@@ -4891,13 +4907,32 @@ struct WeChatPhotoEditorView: View {
         let chosenColor = palette.indices.contains(draftTextColorIndex) ? palette[draftTextColorIndex] : .systemRed
         let darkFg = Self.isLightColor(chosenColor) && (draftTextStyle == .solidPill || draftTextStyle == .softPill)
         let isNearBlackText = (draftTextStyle == .plain || draftTextStyle == .outlined) && draftTextColorIndex == 1
+        let outlineColor: Color = Self.isLightColor(chosenColor) ? Color.black.opacity(0.94) : Color.white.opacity(0.95)
         let compactHeight = verticalSizeClass == .compact
+        let previewFontSize = previewTextFontSize(compactHeight: compactHeight)
         let contextualChips = contextualQuickChips
         let placeholderText = contextualChips.isEmpty ? "输入文字" : "输入文字（或点下方快捷标签）"
         return GeometryReader { overlayGeo in
             let veryCompact = compactHeight && overlayGeo.size.height < 310
+            let maxPreviewBoxW: CGFloat = {
+                let stageLimit = max(140, overlayGeo.size.width - 36)
+                if lastCanvasFrame.width > 80 {
+                    return min(stageLimit, max(140, lastCanvasFrame.width * 0.90))
+                }
+                return stageLimit
+            }()
+            let outlineOffset = max(1.1, min(2.4, previewFontSize * 0.048))
+            let previewFillW: CGFloat? = {
+                guard !draftText.isEmpty else { return nil }
+                let measured = Self.measuredTextWidth(draftText, fontSize: previewFontSize, maxWidth: maxPreviewBoxW)
+                return min(maxPreviewBoxW, max(76, measured + 16))
+            }()
             ZStack {
-                Color.black.opacity(reduceTransparency ? 0.92 : 0.78).ignoresSafeArea()
+                Color.black.opacity(reduceTransparency ? 0.92 : 0.80)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        if textFieldFocused { textFieldFocused = false }
+                    }
 
                 VStack(spacing: 0) {
                     AdaptiveGlassContainer(spacing: 10) {
@@ -4950,10 +4985,15 @@ struct WeChatPhotoEditorView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, compactHeight ? 6 : 10)
 
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack {
-                            Spacer(minLength: compactHeight ? 4 : 12)
-                            adaptiveDraftTextField(darkForeground: darkFg, placeholder: placeholderText)
+                    // 固定垂直居中舞台：拖动字号滑块或收起键盘时文字稳居中央、绝不回弹乱跳
+                    GeometryReader { stageGeo in
+                        ScrollView(.vertical, showsIndicators: false) {
+                            VStack(spacing: 0) {
+                                adaptiveDraftTextField(
+                                    darkForeground: darkFg,
+                                    placeholder: placeholderText,
+                                    fontSize: previewFontSize
+                                )
                                 .foregroundColor(
                                     draftTextStyle == .engineeringCard
                                         ? .white
@@ -4961,9 +5001,33 @@ struct WeChatPhotoEditorView: View {
                                             ? Color(uiColor: chosenColor)
                                             : (darkFg ? .black : .white))
                                 )
-                                .padding(.leading, draftTextStyle == .engineeringCard ? 22 : 16)
-                                .padding(.trailing, 16)
-                                .padding(.vertical, compactHeight ? 6 : 10)
+                                .shadow(
+                                    color: (draftTextStyle == .outlined && !draftText.isEmpty) ? outlineColor : .clear,
+                                    radius: 0.6, x: outlineOffset, y: 0
+                                )
+                                .shadow(
+                                    color: (draftTextStyle == .outlined && !draftText.isEmpty) ? outlineColor : .clear,
+                                    radius: 0.6, x: -outlineOffset, y: 0
+                                )
+                                .shadow(
+                                    color: (draftTextStyle == .outlined && !draftText.isEmpty) ? outlineColor : .clear,
+                                    radius: 0.6, x: 0, y: outlineOffset
+                                )
+                                .shadow(
+                                    color: (draftTextStyle == .outlined && !draftText.isEmpty) ? outlineColor : .clear,
+                                    radius: 0.6, x: 0, y: -outlineOffset
+                                )
+                                .shadow(
+                                    color: draftTextStyle == .plain
+                                        ? (isNearBlackText ? Color.white.opacity(0.65) : Color.black.opacity(0.85))
+                                        : .clear,
+                                    radius: 3, x: 0, y: 1.2
+                                )
+                                .frame(width: previewFillW)
+                                .frame(maxWidth: maxPreviewBoxW)
+                                .padding(.leading, draftTextStyle == .engineeringCard ? 22 : (draftTextStyle == .plain || draftTextStyle == .outlined ? 10 : max(12, previewFontSize * 0.44)))
+                                .padding(.trailing, draftTextStyle == .plain || draftTextStyle == .outlined ? 10 : max(12, previewFontSize * 0.44))
+                                .padding(.vertical, draftTextStyle == .plain || draftTextStyle == .outlined ? 6 : max(6, previewFontSize * 0.24))
                                 .background {
                                     if draftTextStyle == .engineeringCard {
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -4976,50 +5040,41 @@ struct WeChatPhotoEditorView: View {
                                                     .padding(.leading, 8)
                                             }
                                     } else if draftTextStyle == .solidPill {
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        RoundedRectangle(cornerRadius: max(7, previewFontSize * 0.28), style: .continuous)
                                             .fill(Color(uiColor: chosenColor))
                                     } else if draftTextStyle == .softPill {
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        RoundedRectangle(cornerRadius: max(7, previewFontSize * 0.28), style: .continuous)
                                             .fill(Color(uiColor: chosenColor).opacity(0.66))
-                                    } else if draftTextStyle == .outlined {
+                                    } else if isNearBlackText && !draftText.isEmpty {
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(isNearBlackText ? Color.white.opacity(0.18) : Color.white.opacity(0.06))
-                                    } else if isNearBlackText {
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(Color.white.opacity(0.14))
+                                            .fill(Color.white.opacity(0.16))
                                     }
                                 }
                                 .overlay {
                                     if draftTextStyle == .engineeringCard {
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                                             .stroke(Color.white.opacity(0.28), lineWidth: 1)
-                                    } else if draftTextStyle == .outlined {
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .stroke(
-                                                Self.isLightColor(chosenColor) ? Color.black.opacity(0.85) : Color.white.opacity(0.82),
-                                                lineWidth: 1.5
-                                            )
                                     }
                                 }
-                                .shadow(
-                                    color: (draftTextStyle == .plain || draftTextStyle == .outlined)
-                                        ? (isNearBlackText ? Color.white.opacity(0.65) : Color.black.opacity(0.85))
-                                        : .clear,
-                                    radius: 3, x: 0, y: 1.2
-                                )
-                                .padding(.horizontal, 24)
+                                .transaction { $0.animation = nil }
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 12)
                                 .onAppear {
                                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                                         textFieldFocused = true
                                     }
                                 }
-                            Spacer(minLength: compactHeight ? 4 : 12)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: max(compactHeight ? 48 : 88, stageGeo.size.height), alignment: .center)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if textFieldFocused { textFieldFocused = false }
+                            }
                         }
-                        .frame(maxWidth: .infinity, minHeight: compactHeight ? 44 : 72)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    // 输入期实时字号滑块（极矮横屏自动收起以防挤扁输入框）
+                    // 输入期实时字号滑块（纯黑半透胶囊，杜绝 iOS 26 玻璃滑块嵌套玻璃变形；50%–300% 与画布 1:1 一致）
                     if !veryCompact {
                         HStack(spacing: 8) {
                             Text("小")
@@ -5040,17 +5095,13 @@ struct WeChatPhotoEditorView: View {
                                 .font(.caption2.weight(.semibold).monospacedDigit())
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
-                                .foregroundColor(.white.opacity(0.85))
-                                .frame(width: 38, alignment: .trailing)
+                                .foregroundColor(.white.opacity(0.88))
+                                .frame(width: 42, alignment: .trailing)
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, compactHeight ? 4 : 6)
-                        .liquidGlassMedia(
-                            in: Capsule(),
-                            tint: Color.black.opacity(0.42),
-                            interactive: false,
-                            fallbackFill: Color.black.opacity(0.72)
-                        )
+                        .background(Color.black.opacity(0.72), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
                         .padding(.horizontal, 14)
                         .padding(.bottom, compactHeight ? 5 : 8)
                     }
@@ -5217,7 +5268,7 @@ struct WeChatPhotoEditorView: View {
                         fallbackFill: Color.black.opacity(0.56)
                     )
                     .padding(.horizontal, 14)
-                    .padding(.bottom, compactHeight ? 6 : 12)
+                    .padding(.bottom, compactHeight ? 6 : 16)
                 }
             }
         }
@@ -5236,7 +5287,7 @@ struct WeChatPhotoEditorView: View {
         editingTextID = item.id
         draftText = item.text
         draftTextStyle = item.style
-        draftTextScale = item.scale
+        draftTextScale = min(Self.maxTextScale, max(Self.minTextScale, item.scale))
         if let idx = palette.firstIndex(where: { $0 == item.color }) {
             draftTextColorIndex = idx
         }
@@ -5476,6 +5527,42 @@ struct WeChatPhotoEditorView: View {
     }
 
     /// 线程安全的 CoreText 文本测量与绘制（可在任意后台队列执行，绝不触碰非线程安全的 UIKit TextKit）
+    nonisolated private static func measuredTextWidth(
+        _ text: String,
+        fontSize: CGFloat,
+        maxWidth: CGFloat
+    ) -> CGFloat {
+        let clampedMax = max(24, maxWidth)
+        let font = UIFont.systemFont(ofSize: fontSize, weight: .bold)
+        let para = NSMutableParagraphStyle()
+        para.alignment = .center
+        let attr = NSAttributedString(
+            string: text,
+            attributes: [.font: font, .paragraphStyle: para]
+        )
+        let measured = measureCoreText(attr, maxSize: CGSize(width: clampedMax, height: 4096))
+        return min(clampedMax, max(24, ceil(measured.width) + 4))
+    }
+
+    nonisolated private static func measuredEngineeringCardInnerWidth(
+        lines: [String],
+        headSize: CGFloat,
+        bodySize: CGFloat,
+        maxWidth: CGFloat
+    ) -> CGFloat {
+        let clampedMax = max(60, maxWidth)
+        var widest: CGFloat = 0
+        for (idx, line) in lines.enumerated() {
+            let font = idx == 0
+                ? UIFont.systemFont(ofSize: headSize, weight: .bold)
+                : UIFont.monospacedDigitSystemFont(ofSize: bodySize, weight: .medium)
+            let attr = NSAttributedString(string: line, attributes: [.font: font])
+            let m = measureCoreText(attr, maxSize: CGSize(width: clampedMax, height: 2048))
+            widest = max(widest, m.width)
+        }
+        return min(clampedMax, max(60, ceil(widest) + 4))
+    }
+
     nonisolated private static func measureCoreText(
         _ attrString: NSAttributedString,
         maxSize: CGSize

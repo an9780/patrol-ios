@@ -815,7 +815,31 @@ enum PlantEquipmentAggregator {
             ))
         }
 
-        return groups
+        return sortSections(groups)
+    }
+
+    /// 工艺段显示排序（稳定保留同档内原有工艺顺序）：
+    /// 0: 厂内有运行中或故障设备的工艺段
+    /// 1: 厂内全停止/无运行记录的工艺段（下沉到厂内尾部、泵站之前）
+    /// 2: 外围泵站（有运行/故障者在前）
+    /// 3: 外围泵站（全停止）
+    nonisolated static func sortSections(_ groups: [PlantEquipmentSectionGroup]) -> [PlantEquipmentSectionGroup] {
+        func tier(_ g: PlantEquipmentSectionGroup) -> Int {
+            let isPumpStation = g.name.contains("泵站")
+            let hasActivity = g.runningCount > 0 || g.faultCount > 0
+            if isPumpStation {
+                return hasActivity ? 2 : 3
+            }
+            return hasActivity ? 0 : 1
+        }
+        return groups.enumerated()
+            .sorted { a, b in
+                let ta = tier(a.element)
+                let tb = tier(b.element)
+                if ta != tb { return ta < tb }
+                return a.offset < b.offset
+            }
+            .map(\.element)
     }
 
     /// 从 PLC 历史采样点精确提取设备启停（或故障）跳变记录（0→1 启动/触发，1→0 停止/恢复）与累计时长。
@@ -1664,7 +1688,7 @@ struct HomePlantEquipmentSection: View {
         let ns = DiskSWRCache.currentNamespace()
         if let hit = DiskSWRCache.shared.peekMemory([PlantEquipmentSectionGroup].self, namespace: ns, key: Self.cacheKey(for: unit), freshTTL: 90),
            !hit.value.isEmpty {
-            sections = hit.value
+            sections = PlantEquipmentAggregator.sortSections(hit.value)
             loadedUnit = unit
             updatedAt = hit.savedAt
             return
@@ -1683,7 +1707,7 @@ struct HomePlantEquipmentSection: View {
         if !forceRefresh {
             if let mem = DiskSWRCache.shared.peekMemory([PlantEquipmentSectionGroup].self, namespace: ns, key: key, freshTTL: 90, maxStaleTTL: 24 * 3600),
                !mem.value.isEmpty {
-                sections = mem.value
+                sections = PlantEquipmentAggregator.sortSections(mem.value)
                 loadedUnit = targetUnit
                 updatedAt = mem.savedAt
                 if mem.isFresh {
@@ -1695,7 +1719,7 @@ struct HomePlantEquipmentSection: View {
             } else if let disk = await DiskSWRCache.shared.load([PlantEquipmentSectionGroup].self, namespace: ns, key: key, freshTTL: 90, maxStaleTTL: 24 * 3600),
                       !disk.value.isEmpty {
                 guard loadID == reqID else { return }
-                sections = disk.value
+                sections = PlantEquipmentAggregator.sortSections(disk.value)
                 loadedUnit = targetUnit
                 updatedAt = disk.savedAt
                 if disk.isFresh {
