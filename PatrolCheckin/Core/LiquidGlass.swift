@@ -1163,7 +1163,7 @@ private struct BottomSubmitBarHeightKey: PreferenceKey {
 
 @available(iOS 17.0, *)
 private struct KeyboardFixedBottomSubmitBarModifier<Bar: View>: ViewModifier {
-    @ViewBuilder let bar: () -> Bar
+    let bar: Bar
     @State private var barHeight: CGFloat = 0
 
     func body(content: Content) -> some View {
@@ -1174,7 +1174,7 @@ private struct KeyboardFixedBottomSubmitBarModifier<Bar: View>: ViewModifier {
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
                 VStack(spacing: 0) {
-                    bar()
+                    bar
                 }
                 .background(
                     GeometryReader { geo in
@@ -1206,7 +1206,7 @@ extension View {
     @ViewBuilder
     func adaptiveBottomSubmitBar<Bar: View>(@ViewBuilder _ bar: () -> Bar) -> some View {
         if #available(iOS 17.0, *) {
-            modifier(KeyboardFixedBottomSubmitBarModifier(bar: bar))
+            modifier(KeyboardFixedBottomSubmitBarModifier(bar: bar()))
         } else if #available(iOS 16.0, *) {
             self.safeAreaInset(edge: .bottom, spacing: 0) {
                 bar()
