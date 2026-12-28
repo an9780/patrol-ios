@@ -280,6 +280,20 @@ final class DispatchStore: ObservableObject {
             || rec.contains("审核结果为:不通过") || rec.contains("审核结果:不通过")
     }
 
+    nonisolated private static func mergedStepRecord(from row: [String: Any]) -> String {
+        let primary = Net.str(row, "record").trimmingCharacters(in: .whitespacesAndNewlines)
+        let extraKeys = ["auditopinion", "auditOpinion", "opinion", "remark", "comment"]
+        var extras: [String] = []
+        for key in extraKeys {
+            let val = Net.str(row, key).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !val.isEmpty else { continue }
+            if !primary.isEmpty && primary.contains(val) { continue }
+            if extras.contains(where: { $0.contains(val) }) { continue }
+            extras.append(val)
+        }
+        return ([primary] + extras).filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     nonisolated static func resolveDetailStatus(from raw: Any) -> String? {
         let root = Net.dict(raw)
         let res = Net.dict(root["result"])
@@ -300,7 +314,7 @@ final class DispatchStore: ObservableObject {
             return FlowStep(
                 id: Net.str(r, "id"),
                 taskName: Net.str(r, "taskName"),
-                record: Net.str(r, "record"),
+                record: mergedStepRecord(from: r),
                 userName: Net.str(u, "caption"),
                 time: Net.str(r, "insdt"),
                 processid: Net.str(r, "processid"),
@@ -737,7 +751,7 @@ final class DispatchStore: ObservableObject {
             let u = Net.dict(r["user"])
             let stepID = Net.str(r, "id")
             let taskName = Net.str(r, "taskName")
-            let record = Net.str(r, "record")
+            let record = Self.mergedStepRecord(from: r)
             let userName = Net.str(u, "caption")
             let time = Net.str(r, "insdt")
             let cleanTime = WorkOrderIssuerInfo.cleanTimestamp(time)

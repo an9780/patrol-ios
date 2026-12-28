@@ -585,11 +585,13 @@ struct ScheduleAuditScreen: View {
                 accessibilityTitle: "审核结果",
                 backgroundColor: .clear
             )
-            Picker("下一节点", selection: $route) {
-                if routes.isEmpty { Text("无").tag("") }
-                ForEach(routes) { Text($0.name).tag($0.id) }
+            StableFormPickerRow(
+                title: "下一节点",
+                valueText: routes.first(where: { $0.id == route })?.name ?? "无",
+                items: routes.map { StablePopoverMenuItem(id: $0.id, title: $0.name, isSelected: $0.id == route) }
+            ) { nextID in
+                route = nextID
             }
-            .pickerStyle(.menu)
             if needsRecipient {
                 let showSelectSelf = selectedRecipients != nil && recipients != ownRecipient && !ownRecipient.isEmpty
                 if dynamicTypeSize.isAccessibilitySize {

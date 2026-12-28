@@ -117,10 +117,17 @@ struct FaultDetailScreen: View {
                     if fault != nil {
                         Button("清除故障条目", role: .destructive) { fault = nil }
                     }
-                    Picker("处理方式", selection: $handling) {
-                        ForEach(methods.indices, id: \.self) { Text(methods[$0]).tag($0) }
+                    StableFormPickerRow(
+                        title: "处理方式",
+                        valueText: methods.indices.contains(handling) ? methods[handling] : "请选择",
+                        items: methods.indices.map { idx in
+                            StablePopoverMenuItem(id: String(idx), title: methods[idx], isSelected: idx == handling)
+                        }
+                    ) { raw in
+                        if let idx = Int(raw), methods.indices.contains(idx) {
+                            handling = idx
+                        }
                     }
-                    .pickerStyle(.menu)
                     LabeledContentRow("计划完成日期") {
                         BusinessDateButton(title: "计划完成日期", date: due) { due = $0 }
                     }
@@ -1081,13 +1088,13 @@ struct FaultAuditScreen: View {
                     return (id: id, name: name)
                 }
             }()
-            Picker("下一节点", selection: $selectedRoute) {
-                if uniqueRoutes.isEmpty { Text(readingRoutes ? "加载中…" : "暂无可选节点").tag("") }
-                ForEach(uniqueRoutes, id: \.id) { route in
-                    Text(route.name).tag(route.id)
-                }
+            StableFormPickerRow(
+                title: "下一节点",
+                valueText: uniqueRoutes.first(where: { $0.id == selectedRoute })?.name ?? (readingRoutes ? "加载中…" : "暂无可选节点"),
+                items: uniqueRoutes.map { StablePopoverMenuItem(id: $0.id, title: $0.name, isSelected: $0.id == selectedRoute) }
+            ) { nextID in
+                selectedRoute = nextID
             }
-            .pickerStyle(.menu)
             if requiresHandler {
                 Button { activeSheet = .handler } label: {
                     HStack(spacing: 6) {

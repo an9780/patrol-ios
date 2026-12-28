@@ -77,22 +77,20 @@ struct WorkOrderRepairItemsScreen: View {
             Form {
                 if !devices.isEmpty {
                     Section("设备") {
-                        Picker("设备", selection: Binding(
-                            get: { selectedID },
-                            set: { nextID in
-                                guard nextID != selectedID else { return }
-                                UIApplication.shared.endEditing()
-                                if hasUnsavedChanges {
-                                    activeAlert = .switchDevice(nextID)
-                                } else {
-                                    selectedID = nextID
-                                }
+                        StableFormPickerRow(
+                            title: "设备",
+                            valueText: devices.first(where: { $0.id == selectedID })?.name ?? "请选择",
+                            items: devices.map { StablePopoverMenuItem(id: $0.id, title: $0.name, isSelected: $0.id == selectedID) },
+                            disabled: saving
+                        ) { nextID in
+                            guard nextID != selectedID else { return }
+                            UIApplication.shared.endEditing()
+                            if hasUnsavedChanges {
+                                activeAlert = .switchDevice(nextID)
+                            } else {
+                                selectedID = nextID
                             }
-                        )) {
-                            ForEach(devices) { Text($0.name).tag($0.id) }
                         }
-                        .pickerStyle(.menu)
-                        .disabled(saving)
                     }
                     .listRowBackground(C.surface)
                 }

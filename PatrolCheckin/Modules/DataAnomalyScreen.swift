@@ -9202,13 +9202,15 @@ struct CurveAnomalyImportSheet: View {
                 Section {
                     workOrderValue("测点", pointName)
                     if plantOptions.count > 1 {
-                        Picker("所属厂区", selection: $selectedPlantID) {
-                            ForEach(plantOptions, id: \.id) { opt in
-                                Text(opt.name).tag(opt.id)
+                        StableFormPickerRow(
+                            title: "所属厂区",
+                            valueText: plantOptions.first(where: { $0.id == selectedPlantID })?.name ?? "请选择",
+                            items: plantOptions.map { opt in
+                                StablePopoverMenuItem(id: opt.id, title: opt.name, isSelected: opt.id == selectedPlantID)
                             }
-                        }
-                        .pickerStyle(.menu)
-                        .onChange(of: selectedPlantID) { _ in
+                        ) { nextID in
+                            guard nextID != selectedPlantID else { return }
+                            selectedPlantID = nextID
                             recomputeAutoDetections()
                         }
                     } else if !effectivePlantName.isEmpty {
@@ -9326,24 +9328,47 @@ struct CurveAnomalyImportSheet: View {
                                 .onChange(of: manualKind) { _ in Haptics.selection() }
                             }
 
-                            Picker("异常发生点", selection: startPickerBinding) {
-                                ForEach(Array(pickableSamples.indices), id: \.self) { idx in
-                                    Text(sampleLabel(at: idx)).tag(idx)
+                            StableFormPickerRow(
+                                title: "异常发生点",
+                                valueText: sampleLabel(at: startPickerBinding.wrappedValue),
+                                items: pickableSamples.indices.map { idx in
+                                    StablePopoverMenuItem(
+                                        id: String(idx),
+                                        title: sampleLabel(at: idx),
+                                        isSelected: idx == startPickerBinding.wrappedValue
+                                    )
+                                },
+                                minWidth: 220,
+                                maxWidth: 300
+                            ) { raw in
+                                if let idx = Int(raw) {
+                                    startPickerBinding.wrappedValue = idx
                                 }
                             }
-                            .pickerStyle(.menu)
 
                             if canPickRecoverySample {
                                 Toggle("同时导入恢复数据点", isOn: $hasRecoverySample)
                                     .tint(C.bar)
 
                                 if hasRecoverySample {
-                                    Picker("恢复正常点", selection: recoverPickerBinding) {
-                                        ForEach(Array((safeStartIndex + 1)..<pickableSamples.count), id: \.self) { idx in
-                                            Text(sampleLabel(at: idx)).tag(idx)
+                                    let recoverIndices = Array((safeStartIndex + 1)..<pickableSamples.count)
+                                    StableFormPickerRow(
+                                        title: "恢复正常点",
+                                        valueText: sampleLabel(at: recoverPickerBinding.wrappedValue),
+                                        items: recoverIndices.map { idx in
+                                            StablePopoverMenuItem(
+                                                id: String(idx),
+                                                title: sampleLabel(at: idx),
+                                                isSelected: idx == recoverPickerBinding.wrappedValue
+                                            )
+                                        },
+                                        minWidth: 220,
+                                        maxWidth: 300
+                                    ) { raw in
+                                        if let idx = Int(raw) {
+                                            recoverPickerBinding.wrappedValue = idx
                                         }
                                     }
-                                    .pickerStyle(.menu)
                                 }
                             } else {
                                 Text("当前已选曲线最后一个采样点，将按「尚未恢复」导入。")
@@ -9662,12 +9687,15 @@ struct AddManualAnomalySheet: View {
             Form {
                 Section("异常基本信息") {
                     if plantOptions.count > 1 {
-                        Picker("所属厂区", selection: $plantID) {
-                            ForEach(plantOptions, id: \.id) { opt in
-                                Text(opt.name).tag(opt.id)
+                        StableFormPickerRow(
+                            title: "所属厂区",
+                            valueText: plantOptions.first(where: { $0.id == plantID })?.name ?? "请选择",
+                            items: plantOptions.map { opt in
+                                StablePopoverMenuItem(id: opt.id, title: opt.name, isSelected: opt.id == plantID)
                             }
+                        ) { nextID in
+                            plantID = nextID
                         }
-                        .pickerStyle(.menu)
                     } else {
                         workOrderValue("所属厂区", resolvedPlantName)
                     }
@@ -10038,12 +10066,23 @@ private struct DataAnomalySettingsSheet: View {
                     header: Text("数据同值（恒值）报警时长"),
                     footer: Text("仅连续达到或超过设定时长（默认 6 小时）才记录「数据同值」异常并报警，低于设定时长一律不记录；调高时长时自动清除历史短同值记录（出水 pH 不统计同值）。")
                 ) {
-                    Picker("连续同值时长", selection: $store.config.flatlineHours) {
-                        ForEach(hourChoices, id: \.self) { h in
-                            Text("连续 \(h) 小时同值无变化").tag(h)
+                    StableFormPickerRow(
+                        title: "连续同值时长",
+                        valueText: "连续 \(store.config.flatlineHours) 小时同值无变化",
+                        items: hourChoices.map { h in
+                            StablePopoverMenuItem(
+                                id: String(h),
+                                title: "连续 \(h) 小时同值无变化",
+                                isSelected: h == store.config.flatlineHours
+                            )
+                        },
+                        minWidth: 210,
+                        maxWidth: 280
+                    ) { raw in
+                        if let h = Int(raw) {
+                            store.config.flatlineHours = h
                         }
                     }
-                    .pickerStyle(.menu)
                     .onChange(of: store.config.flatlineHours) { newHours in
                         let purged = store.lastAutoPurgedShortFlatlineCount
                         if purged > 0 {

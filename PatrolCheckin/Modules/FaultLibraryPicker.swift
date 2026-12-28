@@ -160,11 +160,13 @@ struct FaultLibraryPicker: View {
                 List {
                     if !categories.isEmpty {
                         Section("设备分类") {
-                            Picker("设备分类", selection: $categoryID) {
-                                ForEach(categories) { Text($0.name).tag($0.id) }
+                            StableFormPickerRow(
+                                title: "设备分类",
+                                valueText: categories.first(where: { $0.id == categoryID })?.name ?? "请选择",
+                                items: categories.map { StablePopoverMenuItem(id: $0.id, title: $0.name, isSelected: $0.id == categoryID) }
+                            ) { nextID in
+                                categoryID = nextID
                             }
-                            .pickerStyle(.menu)
-                            .onChange(of: categoryID) { _ in Haptics.selection() }
                         }
                         .listRowBackground(C.surface)
                     }

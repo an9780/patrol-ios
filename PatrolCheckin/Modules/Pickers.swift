@@ -1023,6 +1023,41 @@ struct StablePopoverMenuItem: Identifiable {
     var systemImage: String? = nil
 }
 
+private final class PopoverAnchorBox {
+    weak var view: UIView?
+
+    @MainActor
+    func preferredDirectionAndMaxHeight() -> (edge: Edge, maxHeight: CGFloat) {
+        guard let anchor = view, let window = anchor.window else {
+            return (.top, 340)
+        }
+        let frame = anchor.convert(anchor.bounds, to: window)
+        let insets = window.safeAreaInsets
+        let spaceAbove = max(0, frame.minY - insets.top - 20)
+        let spaceBelow = max(0, window.bounds.height - frame.maxY - insets.bottom - 20)
+        if spaceBelow < 240 && spaceAbove > spaceBelow {
+            return (.bottom, min(340, max(120, spaceAbove - 16)))
+        }
+        return (.top, min(340, max(120, spaceBelow - 16)))
+    }
+}
+
+private struct PopoverAnchorProbe: UIViewRepresentable {
+    let box: PopoverAnchorBox
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        box.view = view
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        box.view = uiView
+    }
+}
+
 struct StablePopoverMenu<Label: View>: View {
     let items: [StablePopoverMenuItem]
     var disabled: Bool = false
@@ -1032,6 +1067,9 @@ struct StablePopoverMenu<Label: View>: View {
     @ViewBuilder let label: () -> Label
 
     @State private var isPresented = false
+    @State private var anchorBox = PopoverAnchorBox()
+    @State private var resolvedArrowEdge: Edge = .top
+    @State private var resolvedMaxHeight: CGFloat = 340
 
     var body: some View {
         if #available(iOS 16.4, *) {
@@ -1039,14 +1077,18 @@ struct StablePopoverMenu<Label: View>: View {
                 guard !disabled, !items.isEmpty else { return }
                 UIApplication.shared.endEditing()
                 Haptics.selection()
+                let resolved = anchorBox.preferredDirectionAndMaxHeight()
+                resolvedArrowEdge = resolved.edge
+                resolvedMaxHeight = resolved.maxHeight
                 isPresented = true
             } label: {
                 label()
             }
             .buttonStyle(.plain)
+            .background(PopoverAnchorProbe(box: anchorBox).allowsHitTesting(false))
             .disabled(disabled)
             .opacity(disabled ? 0.45 : 1)
-            .popover(isPresented: $isPresented, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
+            .popover(isPresented: $isPresented, attachmentAnchor: .rect(.bounds), arrowEdge: resolvedArrowEdge) {
                 popoverContent
                     .presentationCompactAdaptation(.popover)
             }
@@ -1078,8 +1120,9 @@ struct StablePopoverMenu<Label: View>: View {
 
     @available(iOS 16.4, *)
     private var popoverContent: some View {
-        let estimatedHeight = min(CGFloat(max(items.count, 1)) * 44 + 8, 340)
-        return ScrollView(.vertical, showsIndicators: items.count > 7) {
+        let naturalHeight = CGFloat(max(items.count, 1)) * 44 + 8
+        let estimatedHeight = min(naturalHeight, resolvedMaxHeight)
+        return ScrollView(.vertical, showsIndicators: naturalHeight > resolvedMaxHeight) {
             VStack(spacing: 0) {
                 ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
                     Button {
@@ -1137,6 +1180,52 @@ struct StablePopoverMenu<Label: View>: View {
         .frame(minWidth: minWidth, idealWidth: min(maxWidth, 236), maxWidth: maxWidth)
         .frame(height: estimatedHeight)
         .background(C.surface)
+    }
+}
+
+struct StableFormPickerRow: View {
+    let title: String
+    let valueText: String
+    let items: [StablePopoverMenuItem]
+    var disabled: Bool = false
+    var minWidth: CGFloat = 196
+    var maxWidth: CGFloat = 280
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: true, vertical: false)
+            Spacer(minLength: 8)
+            if disabled || items.count <= 1 {
+                Text(valueText)
+                    .foregroundStyle(C.sub)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else {
+                StablePopoverMenu(
+                    items: items,
+                    disabled: disabled,
+                    minWidth: minWidth,
+                    maxWidth: maxWidth,
+                    onSelect: onSelect
+                ) {
+                    HStack(spacing: 4) {
+                        Text(valueText)
+                            .foregroundStyle(C.barAccent)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(C.barAccent)
+                    }
+                    .frame(minHeight: 36, alignment: .trailing)
+                    .contentShape(Rectangle())
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
