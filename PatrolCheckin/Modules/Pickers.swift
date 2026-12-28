@@ -1021,35 +1021,66 @@ struct StablePopoverMenuItem: Identifiable {
 
 private final class PopoverAnchorBox {
     weak var view: UIView?
+    @MainActor var lastTouchXRatio: CGFloat?
+    @MainActor var lastTouchDate: Date?
 
     @MainActor
-    func preferredDirectionAndMaxHeight() -> (edge: Edge, maxHeight: CGFloat) {
+    func preferredDirectionAndMaxHeight(desiredHeight: CGFloat) -> (edge: Edge, maxHeight: CGFloat) {
         guard let anchor = view, let window = anchor.window else {
             return (.top, 340)
         }
         let frame = anchor.convert(anchor.bounds, to: window)
         let insets = window.safeAreaInsets
-        let spaceAbove = max(0, frame.minY - insets.top - 20)
-        let spaceBelow = max(0, window.bounds.height - frame.maxY - insets.bottom - 20)
-        if spaceBelow < 240 && spaceAbove > spaceBelow {
+        let spaceAbove = max(0, frame.minY - insets.top - 24)
+        let spaceBelow = max(0, window.bounds.height - frame.maxY - insets.bottom - 24)
+        let neededHeight = max(120, min(340, desiredHeight))
+        if spaceBelow < neededHeight + 16 && spaceAbove > spaceBelow {
             return (.bottom, min(340, max(120, spaceAbove - 16)))
         }
         return (.top, min(340, max(120, spaceBelow - 16)))
+    }
+
+    @MainActor
+    func preferredAnchorPoint(for arrowEdge: Edge) -> UnitPoint {
+        let x: CGFloat
+        if let ratio = lastTouchXRatio,
+           let date = lastTouchDate,
+           Date().timeIntervalSince(date) < 1.5 {
+            x = min(max(ratio, 0.12), 0.88)
+        } else {
+            x = 0.5
+        }
+        return UnitPoint(x: x, y: arrowEdge == .bottom ? 0.08 : 0.92)
+    }
+}
+
+private final class PopoverAnchorProbeView: UIView {
+    weak var box: PopoverAnchorBox?
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if event?.type == .touches, bounds.width > 1, self.point(inside: point, with: event) {
+            let ratio = min(max(point.x / bounds.width, 0.12), 0.88)
+            box?.lastTouchXRatio = ratio
+            box?.lastTouchDate = Date()
+        }
+        return nil
     }
 }
 
 private struct PopoverAnchorProbe: UIViewRepresentable {
     let box: PopoverAnchorBox
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView(frame: .zero)
-        view.isUserInteractionEnabled = false
+    func makeUIView(context: Context) -> PopoverAnchorProbeView {
+        let view = PopoverAnchorProbeView(frame: .zero)
+        view.isUserInteractionEnabled = true
         view.backgroundColor = .clear
+        view.box = box
         box.view = view
         return view
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
+    func updateUIView(_ uiView: PopoverAnchorProbeView, context: Context) {
+        uiView.box = box
         box.view = uiView
     }
 }
@@ -1066,6 +1097,7 @@ struct StablePopoverMenu<Label: View>: View {
     @State private var anchorBox = PopoverAnchorBox()
     @State private var resolvedArrowEdge: Edge = .top
     @State private var resolvedMaxHeight: CGFloat = 340
+    @State private var resolvedAnchor: UnitPoint = .center
 
     var body: some View {
         if #available(iOS 16.4, *) {
@@ -1073,9 +1105,11 @@ struct StablePopoverMenu<Label: View>: View {
                 guard !disabled, !items.isEmpty else { return }
                 UIApplication.shared.endEditing()
                 Haptics.selection()
-                let resolved = anchorBox.preferredDirectionAndMaxHeight()
+                let desiredHeight = min(CGFloat(max(items.count, 1)) * 44 + 16, 340)
+                let resolved = anchorBox.preferredDirectionAndMaxHeight(desiredHeight: desiredHeight)
                 resolvedArrowEdge = resolved.edge
                 resolvedMaxHeight = resolved.maxHeight
+                resolvedAnchor = anchorBox.preferredAnchorPoint(for: resolved.edge)
                 isPresented = true
             } label: {
                 label()
@@ -1083,10 +1117,10 @@ struct StablePopoverMenu<Label: View>: View {
             }
             .buttonStyle(.plain)
             .contentShape(Rectangle())
-            .background(PopoverAnchorProbe(box: anchorBox).allowsHitTesting(false))
+            .overlay(PopoverAnchorProbe(box: anchorBox).accessibilityHidden(true))
             .disabled(disabled)
             .opacity(disabled ? 0.45 : 1)
-            .popover(isPresented: $isPresented, attachmentAnchor: .rect(.bounds), arrowEdge: resolvedArrowEdge) {
+            .popover(isPresented: $isPresented, attachmentAnchor: .point(resolvedAnchor), arrowEdge: resolvedArrowEdge) {
                 popoverContent
                     .presentationCompactAdaptation(.popover)
             }

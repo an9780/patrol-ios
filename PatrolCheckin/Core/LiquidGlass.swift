@@ -1161,7 +1161,7 @@ private struct BottomSubmitBarHeightKey: PreferenceKey {
     }
 }
 
-@available(iOS 17.0, *)
+@available(iOS 16.0, *)
 private struct KeyboardFixedBottomSubmitBarModifier<Bar: View>: ViewModifier {
     let bar: Bar
     @State private var barHeight: CGFloat = 0
@@ -1169,7 +1169,14 @@ private struct KeyboardFixedBottomSubmitBarModifier<Bar: View>: ViewModifier {
     func body(content: Content) -> some View {
         ZStack(alignment: .bottom) {
             content
-                .contentMargins(.bottom, barHeight, for: .automatic)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if barHeight > 0 {
+                        Color.clear
+                            .frame(height: barHeight + 4)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
 
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
@@ -1198,19 +1205,14 @@ private struct KeyboardFixedBottomSubmitBarModifier<Bar: View>: ViewModifier {
 }
 
 extension View {
-    /// Tri-generation bottom submit bar docking:
-    /// - iOS 17–27: keyboard-fixed overlay + `.contentMargins(.bottom, barHeight)` so the form avoids the keyboard
-    ///   natively in a single 120fps pass with zero mid-animation resize, flicker, or "完成" button collision.
-    /// - iOS 16: native `.safeAreaInset(edge: .bottom, spacing: 0)`.
+    /// Dual-generation bottom submit bar docking:
+    /// - iOS 16–27: invisible fixed-height `.safeAreaInset(edge: .bottom)` reserves exact scroll clearance for
+    ///   `Form`/`List`/`ScrollView`, while the real submit bar stays pinned behind the keyboard (zero collision/stutter).
     /// - iOS 15: direct `VStack(spacing: 0)` sibling below `Form`/`List` so `UITableView` keyboard insets stay stable.
     @ViewBuilder
     func adaptiveBottomSubmitBar<Bar: View>(@ViewBuilder _ bar: () -> Bar) -> some View {
-        if #available(iOS 17.0, *) {
+        if #available(iOS 16.0, *) {
             modifier(KeyboardFixedBottomSubmitBarModifier(bar: bar()))
-        } else if #available(iOS 16.0, *) {
-            self.safeAreaInset(edge: .bottom, spacing: 0) {
-                bar()
-            }
         } else {
             VStack(spacing: 0) {
                 self

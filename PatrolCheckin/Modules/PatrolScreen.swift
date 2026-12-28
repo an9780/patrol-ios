@@ -921,7 +921,7 @@ struct PatrolScreen: View {
         let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         let surfaceColors: [Color] = isDark
             ? [Color(hex: 0x2B2F3A), Color(hex: 0x1D2028), Color(hex: 0x15171E)]
-            : [Color(hex: 0xF7F9FC), Color(hex: 0xF4F6FA), Color(hex: 0xEBF0F6)]
+            : [Color(hex: 0xFFFFFF), Color(hex: 0xFAFBFD), Color(hex: 0xEEF2F7)]
         let bevelColors: [Color] = isDark
             ? [Color.white.opacity(0.34), Color.white.opacity(0.10), Color.black.opacity(0.65)]
             : [Color.white, Color(hex: 0xE6E9F0), Color(hex: 0xCFD5E0)]
@@ -950,13 +950,71 @@ struct PatrolScreen: View {
             }
 
             ZStack(alignment: .top) {
-                // 状态色带向下投射的柔和环境反光
-                HStack(spacing: 0) {
-                    LinearGradient(colors: [bandLeading.opacity(isDark ? 0.14 : 0.10), .clear], startPoint: .top, endPoint: .bottom)
-                    LinearGradient(colors: [bandTrailing.opacity(isDark ? 0.14 : 0.10), .clear], startPoint: .top, endPoint: .bottom)
+                // 状态色带向下投射的柔和环境漫反射（iOS 15–27 原生渲染一致）
+                if isDark {
+                    HStack(spacing: 0) {
+                        LinearGradient(colors: [bandLeading.opacity(0.14), .clear], startPoint: .top, endPoint: .bottom)
+                        LinearGradient(colors: [bandTrailing.opacity(0.14), .clear], startPoint: .top, endPoint: .bottom)
+                    }
+                    .frame(height: 28)
+                    .allowsHitTesting(false)
+                } else {
+                    ZStack(alignment: .top) {
+                        // 宽幅柔和漫反射渐变（64pt 四段平滑衰减）
+                        HStack(spacing: 0) {
+                            LinearGradient(
+                                stops: [
+                                    .init(color: bandLeading.opacity(0.28), location: 0.0),
+                                    .init(color: bandLeading.opacity(0.14), location: 0.35),
+                                    .init(color: bandLeading.opacity(0.04), location: 0.72),
+                                    .init(color: .clear, location: 1.0)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            LinearGradient(
+                                stops: [
+                                    .init(color: bandTrailing.opacity(0.28), location: 0.0),
+                                    .init(color: bandTrailing.opacity(0.14), location: 0.35),
+                                    .init(color: bandTrailing.opacity(0.04), location: 0.72),
+                                    .init(color: .clear, location: 1.0)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        }
+                        .frame(height: 64)
+
+                        // 居中径向漫散射光晕（模拟色带照向瓷面的自然漫反射；非部分巡检采用整宽无缝光晕）
+                        Group {
+                            if phase == .partial {
+                                HStack(spacing: 0) {
+                                    RadialGradient(
+                                        colors: [bandLeading.opacity(0.15), bandLeading.opacity(0.04), .clear],
+                                        center: .top,
+                                        startRadius: 2,
+                                        endRadius: 110
+                                    )
+                                    RadialGradient(
+                                        colors: [bandTrailing.opacity(0.15), bandTrailing.opacity(0.04), .clear],
+                                        center: .top,
+                                        startRadius: 2,
+                                        endRadius: 110
+                                    )
+                                }
+                            } else {
+                                RadialGradient(
+                                    colors: [bandLeading.opacity(0.16), bandLeading.opacity(0.05), .clear],
+                                    center: .top,
+                                    startRadius: 4,
+                                    endRadius: 185
+                                )
+                            }
+                        }
+                        .frame(height: 76)
+                    }
+                    .allowsHitTesting(false)
                 }
-                .frame(height: 28)
-                .allowsHitTesting(false)
 
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(alignment: .top, spacing: 8) {
