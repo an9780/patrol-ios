@@ -8565,6 +8565,7 @@ private struct DataAnomalyYearlyScanCard: View {
 private struct DataAnomalyScanControlCard: View {
     @ObservedObject var store: DataAnomalyStore
     @ObservedObject private var scanState = DataAnomalyStore.shared.scanState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var rangePillNS
