@@ -247,7 +247,7 @@ final class PatrolUITests: XCTestCase {
         app.swipeUp()
         app.swipeUp()
         screenshot("15-anomaly-settings-clear-modern")
-        app.buttons["完成"].tap()
+        app.buttons["返回"].tap()
     }
 
     func testLegacyIOS15To18VisualAudit() {
