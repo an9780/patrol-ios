@@ -959,60 +959,28 @@ struct PatrolScreen: View {
                     .frame(height: 28)
                     .allowsHitTesting(false)
                 } else {
-                    ZStack(alignment: .top) {
-                        // 宽幅柔和漫反射渐变（64pt 四段平滑衰减）
-                        HStack(spacing: 0) {
-                            LinearGradient(
-                                stops: [
-                                    .init(color: bandLeading.opacity(0.28), location: 0.0),
-                                    .init(color: bandLeading.opacity(0.14), location: 0.35),
-                                    .init(color: bandLeading.opacity(0.04), location: 0.72),
-                                    .init(color: .clear, location: 1.0)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                            LinearGradient(
-                                stops: [
-                                    .init(color: bandTrailing.opacity(0.28), location: 0.0),
-                                    .init(color: bandTrailing.opacity(0.14), location: 0.35),
-                                    .init(color: bandTrailing.opacity(0.04), location: 0.72),
-                                    .init(color: .clear, location: 1.0)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        }
-                        .frame(height: 64)
-
-                        // 居中径向漫散射光晕（模拟色带照向瓷面的自然漫反射；非部分巡检采用整宽无缝光晕）
-                        Group {
-                            if phase == .partial {
-                                HStack(spacing: 0) {
-                                    RadialGradient(
-                                        colors: [bandLeading.opacity(0.15), bandLeading.opacity(0.04), .clear],
-                                        center: .top,
-                                        startRadius: 2,
-                                        endRadius: 110
-                                    )
-                                    RadialGradient(
-                                        colors: [bandTrailing.opacity(0.15), bandTrailing.opacity(0.04), .clear],
-                                        center: .top,
-                                        startRadius: 2,
-                                        endRadius: 110
-                                    )
-                                }
-                            } else {
-                                RadialGradient(
-                                    colors: [bandLeading.opacity(0.16), bandLeading.opacity(0.05), .clear],
-                                    center: .top,
-                                    startRadius: 4,
-                                    endRadius: 185
-                                )
-                            }
-                        }
-                        .frame(height: 76)
+                    // 轻量克制的 24pt 柔和漫反射，仅在色带正下方轻扫一层，不染脏卡片下半部
+                    HStack(spacing: 0) {
+                        LinearGradient(
+                            stops: [
+                                .init(color: bandLeading.opacity(0.20), location: 0.0),
+                                .init(color: bandLeading.opacity(0.08), location: 0.48),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        LinearGradient(
+                            stops: [
+                                .init(color: bandTrailing.opacity(0.20), location: 0.0),
+                                .init(color: bandTrailing.opacity(0.08), location: 0.48),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
                     }
+                    .frame(height: 24)
                     .allowsHitTesting(false)
                 }
 
@@ -1103,15 +1071,18 @@ struct PatrolScreen: View {
     }
 
     private func statusBand(_ phase: Shift.Phase, trailing: Bool) -> Color {
+        let isDark = colorScheme == .dark
+        let softBlue = isDark ? Color(hex: 0x4E86F2) : Color(hex: 0x6296F5)
+        let softRed = isDark ? Color(hex: 0xEE6E76) : Color(hex: 0xEE7F86)
         switch phase {
         case .done:
             return C.doneBand
         case .partial:
-            return trailing ? C.expiredBand : C.bar
+            return trailing ? softRed : softBlue
         case .active:
-            return C.bar
+            return softBlue
         case .expired:
-            return C.expiredBand
+            return softRed
         default:
             return Color(uiColor: .systemGray3)
         }

@@ -3604,6 +3604,7 @@ private struct PipelineMap: UIViewRepresentable {
     func makeUIView(context: Context) -> MKMapView {
         let view = MKMapView()
         view.backgroundColor = C.bgUIColor
+        view.alpha = 0
         view.delegate = context.coordinator
         applyMapConfiguration(to: view, style: mapStyle)
         context.coordinator.appliedMapStyle = mapStyle
@@ -3611,6 +3612,12 @@ private struct PipelineMap: UIViewRepresentable {
         view.showsScale = false
         view.showsCompass = false
         view.layoutMargins = UIEdgeInsets(top: 12, left: 12, bottom: bottomMargin, right: 12)
+        if let center = data.displayCenter, PipelineGeometry.isValidNonZeroCoordinate(center) {
+            view.setRegion(
+                MKCoordinateRegion(center: center, latitudinalMeters: 1200, longitudinalMeters: 1200),
+                animated: false
+            )
+        }
 
         let scale = MKScaleView(mapView: view)
         scale.scaleVisibility = .adaptive
@@ -3641,10 +3648,12 @@ private struct PipelineMap: UIViewRepresentable {
         view.addGestureRecognizer(tap)
         context.coordinator.tapRecognizer = tap
         context.coordinator.mapView = view
+        context.coordinator.scheduleRevealFallback(for: view)
         return view
     }
 
     static func dismantleUIView(_ uiView: MKMapView, coordinator: Coordinator) {
+        coordinator.cancelRevealFallback()
         uiView.showsUserLocation = false
         if let tap = coordinator.tapRecognizer {
             uiView.removeGestureRecognizer(tap)
@@ -3899,6 +3908,41 @@ private struct PipelineMap: UIViewRepresentable {
         var pipePointAnnotations: [MKPointAnnotation] = []
         var appliedShowPipePoints = false
         private var lastDidSelectTime: CFTimeInterval = 0
+        private var hasRevealedMap = false
+        private var revealFallbackTask: Task<Void, Never>?
+
+        func scheduleRevealFallback(for map: MKMapView) {
+            guard !hasRevealedMap else { return }
+            revealFallbackTask?.cancel()
+            revealFallbackTask = Task { @MainActor [weak self, weak map] in
+                try? await Task.sleep(nanoseconds: 380_000_000)
+                guard !Task.isCancelled, let self, let map else { return }
+                self.revealMapIfNeeded(map, animated: true)
+            }
+        }
+
+        func cancelRevealFallback() {
+            revealFallbackTask?.cancel()
+            revealFallbackTask = nil
+        }
+
+        func revealMapIfNeeded(_ map: MKMapView, animated: Bool) {
+            guard !hasRevealedMap else { return }
+            hasRevealedMap = true
+            revealFallbackTask?.cancel()
+            revealFallbackTask = nil
+            if animated {
+                UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                    map.alpha = 1
+                }
+            } else {
+                map.alpha = 1
+            }
+        }
+
+        func mapViewDidFinishRenderingMap(_ mapView: MKMapView, fullyRendered: Bool) {
+            revealMapIfNeeded(mapView, animated: true)
+        }
 
         init(
             onSelectFeature: @escaping (PipelineMapData.Feature?) -> Void,
