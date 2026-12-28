@@ -904,7 +904,24 @@ struct SCADALimitManagerSheet: View {
     }()
 
     var body: some View {
-        StackNavigation(lightStatusBar: false) {
+        VStack(spacing: 0) {
+            BlueHeader(
+                title: "全部警戒线管理",
+                trailing: entries.isEmpty ? nil : AnyView(
+                    Button {
+                        showClearConfirm = true
+                    } label: {
+                        HeaderGlassPill {
+                            Text("全部清除")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                ),
+                back: { dismiss() }
+            )
             Group {
                 if entries.isEmpty && limitStore.alarmLogs.isEmpty {
                     EmptyHint(
@@ -1019,21 +1036,6 @@ struct SCADALimitManagerSheet: View {
                 }
             }
             .background(C.bg)
-            .navigationTitle("全部警戒线管理")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("完成") { dismiss() }
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    if !entries.isEmpty {
-                        Button("全部清除", role: .destructive) {
-                            showClearConfirm = true
-                        }
-                        .foregroundColor(C.dangerRed)
-                    }
-                }
-            }
             .confirmationDialog("确定清除当前账号全部 \(entries.count) 条警戒线吗？", isPresented: $showClearConfirm, titleVisibility: .visible) {
                 Button("清除全部警戒线", role: .destructive) {
                     Haptics.selection()
@@ -1041,10 +1043,12 @@ struct SCADALimitManagerSheet: View {
                 }
                 Button("取消", role: .cancel) {}
             }
-            .sheet(item: $editingEntry) { entry in
+            .push(item: $editingEntry) { entry in
                 editSheet(for: entry)
             }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .hideSystemNavBar()
     }
 
     private func editSheet(for entry: SCADALimitStore.ManagedLimitEntry) -> some View {
@@ -1060,7 +1064,31 @@ struct SCADALimitManagerSheet: View {
         }()
         let canSave = validationError == nil && (lowerParsed.value != nil || upperParsed.value != nil)
 
-        return StackNavigation(lightStatusBar: false) {
+        return VStack(spacing: 0) {
+            BlueHeader(
+                title: "编辑警戒线",
+                trailing: AnyView(
+                    Button {
+                        guard canSave else { return }
+                        limitStore.updateLimit(
+                            SCADALimitRange(lower: lowerParsed.value, upper: upperParsed.value, label: "自定义"),
+                            forStorageKey: entry.key
+                        )
+                        Haptics.selection()
+                        editingEntry = nil
+                    } label: {
+                        HeaderGlassPill {
+                            Text("保存")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSave)
+                ),
+                back: { editingEntry = nil }
+            )
             Form {
                 Section(header: Text("修改「\(entry.displayName)」警戒阈值")) {
                     HStack {
@@ -1096,31 +1124,10 @@ struct SCADALimitManagerSheet: View {
             .background(C.bg)
             .compactFormTopPadding(8)
             .dismissKeyboardOnDrag()
-            .navigationTitle("编辑警戒线")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { editingEntry = nil }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        guard canSave else { return }
-                        limitStore.updateLimit(
-                            SCADALimitRange(lower: lowerParsed.value, upper: upperParsed.value, label: "自定义"),
-                            forStorageKey: entry.key
-                        )
-                        Haptics.selection()
-                        editingEntry = nil
-                    }
-                    .font(.body.weight(.semibold))
-                    .disabled(!canSave)
-                }
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("完成") { UIApplication.shared.endEditing() }
-                }
-            }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .hideSystemNavBar()
+        .keyboardDoneToolbar()
     }
 }
 
@@ -1555,7 +1562,7 @@ struct PointHistoryScreen: View {
                 updateDate($0, start: boundary == .start)
             }
         }
-        .sheet(item: $activeSheet) { sheet in
+        .push(item: $activeSheet) { sheet in
             switch sheet {
             case .compare:
                 let resolvedID = resolvedCurvePlant.id
@@ -1845,7 +1852,28 @@ struct PointHistoryScreen: View {
         }()
         let canSave = validationError == nil && (lowerParsed.value != nil || upperParsed.value != nil)
 
-        return StackNavigation(lightStatusBar: false) {
+        return VStack(spacing: 0) {
+            BlueHeader(
+                title: "自定义警戒线",
+                trailing: AnyView(
+                    Button {
+                        guard canSave else { return }
+                        applyLimit(SCADALimitRange(lower: lowerParsed.value, upper: upperParsed.value, label: "自定义"))
+                        Haptics.selection()
+                        activeSheet = nil
+                    } label: {
+                        HeaderGlassPill {
+                            Text("保存")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSave)
+                ),
+                back: { activeSheet = nil }
+            )
             Form {
                 Section(header: Text("为「\(pointName)」设置警戒阈值"),
                         footer: Text("警戒线将自动永久保存，重启应用不丢失；首页及生产监视页测点超限时会自动标红报警提醒。")) {
@@ -1886,28 +1914,10 @@ struct PointHistoryScreen: View {
             .background(C.bg)
             .compactFormTopPadding(8)
             .dismissKeyboardOnDrag()
-            .navigationTitle("自定义警戒线")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { activeSheet = nil }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存并启用") {
-                        guard canSave else { return }
-                        applyLimit(SCADALimitRange(lower: lowerParsed.value, upper: upperParsed.value, label: "自定义"))
-                        Haptics.selection()
-                        activeSheet = nil
-                    }
-                    .font(.body.weight(.semibold))
-                    .disabled(!canSave)
-                }
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("完成") { UIApplication.shared.endEditing() }
-                }
-            }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .hideSystemNavBar()
+        .keyboardDoneToolbar()
     }
 
     // MARK: - 多测点对比图例条
@@ -3020,7 +3030,26 @@ private struct ComparePointPickerSheet: View {
     }
 
     var body: some View {
-        StackNavigation(lightStatusBar: false) {
+        VStack(spacing: 0) {
+            BlueHeader(
+                title: "叠加对比测点",
+                trailing: AnyView(
+                    Button {
+                        selected = draft
+                        dismiss()
+                        onApply()
+                    } label: {
+                        HeaderGlassPill {
+                            Text("确定")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                ),
+                back: { dismiss() }
+            )
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -3123,28 +3152,12 @@ private struct ComparePointPickerSheet: View {
                 }
             }
             .background(C.bg)
-            .navigationTitle("叠加对比测点")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("确定") {
-                        selected = draft
-                        dismiss()
-                        onApply()
-                    }
-                    .font(.body.weight(.semibold))
-                }
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("完成") { UIApplication.shared.endEditing() }
-                }
-            }
             .onAppear { draft = selected }
             .task { await loadOptions() }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .hideSystemNavBar()
+        .keyboardDoneToolbar()
     }
 
     private func toggle(_ item: ComparePointOption) {

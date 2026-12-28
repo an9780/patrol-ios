@@ -627,50 +627,6 @@ extension View {
         }
     }
 
-    /// Marks a button or card as the morph origin for an iOS 18+/26 Liquid Glass zoom sheet transition;
-    /// applies explicit clip geometry and clear backdrop so UIKit never flashes rectangular shadow artifacts.
-    @ViewBuilder
-    func adaptiveZoomTransitionSource<ID: Hashable>(
-        id: ID,
-        in namespace: Namespace.ID,
-        isCircle: Bool = false,
-        cornerRadius: CGFloat = 14
-    ) -> some View {
-        if #available(iOS 18.0, *) {
-            if isCircle {
-                matchedTransitionSource(id: id, in: namespace) { config in
-                    config
-                        .clipShape(Circle())
-                        .background(.clear)
-                }
-            } else {
-                matchedTransitionSource(id: id, in: namespace) { config in
-                    config
-                        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                        .background(.clear)
-                }
-            }
-        } else {
-            self
-        }
-    }
-
-    /// Presents a sheet using iOS 18+/26 Liquid Glass zoom morphing with opaque `C.bg` background
-    /// (avoiding per-frame translucent recomposition and mid-zoom drag indicator pop-in);
-    /// gracefully falls back to smooth native slide presentation on iOS 15–17.
-    @ViewBuilder
-    func adaptiveZoomSheetTransition<ID: Hashable>(sourceID: ID, in namespace: Namespace.ID) -> some View {
-        if #available(iOS 18.0, *) {
-            navigationTransition(.zoom(sourceID: sourceID, in: namespace))
-                .presentationBackground(C.bg)
-                .presentationDragIndicator(.hidden)
-        } else if #available(iOS 16.0, *) {
-            presentationDragIndicator(.visible)
-        } else {
-            self
-        }
-    }
-
     /// Smooth rolling numeric counter transition on iOS 16+; safe no-op on iOS 15.
     @ViewBuilder
     func adaptiveNumericTransition() -> some View {

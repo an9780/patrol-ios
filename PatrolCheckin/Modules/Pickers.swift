@@ -34,7 +34,11 @@ struct UserPickerScreen: View {
     }
 
     var body: some View {
-        StackNavigation(lightStatusBar: false) {
+        VStack(spacing: 0) {
+            BlueHeader(
+                title: "选择人员",
+                back: { dismiss() }
+            )
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
@@ -178,19 +182,11 @@ struct UserPickerScreen: View {
                 }
             }
             .background(C.bg)
-            .navigationTitle("选择人员")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("完成") { UIApplication.shared.endEditing() }
-                }
-            }
             .task { await load() }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .hideSystemNavBar()
+        .keyboardDoneToolbar()
     }
 
     private var filtered: [FormOption] {

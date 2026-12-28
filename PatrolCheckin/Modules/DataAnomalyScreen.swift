@@ -5208,7 +5208,6 @@ struct DataAnomalyScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var store = DataAnomalyStore.shared
 
-    @Namespace private var sheetTransitionNS
     @Namespace private var periodTabNS
     @Namespace private var rankingModeNS
     @State private var reportPeriod: ReportPeriod = .month
@@ -5589,13 +5588,11 @@ struct DataAnomalyScreen: View {
                             Haptics.selection()
                             activeSheet = .addManual
                         }
-                        .adaptiveZoomTransitionSource(id: "anomaly-add", in: sheetTransitionNS, isCircle: true)
 
                         HeaderGlassCircleButton(systemName: "slider.horizontal.3", accessibilityLabel: "检测规则设置", fontSize: 14, hitWidth: 40) {
                             Haptics.selection()
                             activeSheet = .settings
                         }
-                        .adaptiveZoomTransitionSource(id: "anomaly-settings", in: sheetTransitionNS, isCircle: true)
                     }
                 ),
                 back: {
@@ -5691,7 +5688,6 @@ struct DataAnomalyScreen: View {
                                 LazyVStack(spacing: 10) {
                                     ForEach(displayed) { record in
                                         recordCard(record)
-                                            .adaptiveZoomTransitionSource(id: "anomaly-edit-\(record.id)", in: sheetTransitionNS)
                                     }
                                 }
                             }
@@ -5750,12 +5746,7 @@ struct DataAnomalyScreen: View {
             )
             .environmentObject(app)
         }
-        .sheet(item: $activeSheet, onDismiss: {
-            if let deferred = pendingEditAction {
-                pendingEditAction = nil
-                deferred()
-            }
-        }) { sheet in
+        .push(item: $activeSheet) { sheet in
             switch sheet {
             case .addManual:
                 let defaultPID = singleSelectedPlantID ?? activeSectorSelected?.plants.first?.id ?? singleAuthorizedPlantID ?? (app.isAggregateUnit ? (app.plants.first?.id ?? "") : app.unit)
@@ -5766,7 +5757,6 @@ struct DataAnomalyScreen: View {
                     operatorName: app.currentUserName
                 )
                 .environmentObject(app)
-                .adaptiveZoomSheetTransition(sourceID: "anomaly-add", in: sheetTransitionNS)
             case .settings:
                 let activeRankingSec = (activePeriod == .ranking)
                     ? rankingSectorID.flatMap { id in sectors.first(where: { $0.id == id }) }
@@ -5795,7 +5785,6 @@ struct DataAnomalyScreen: View {
                     canViewMultiplePlants: canViewMultiplePlants
                 )
                 .environmentObject(app)
-                .adaptiveZoomSheetTransition(sourceID: "anomaly-settings", in: sheetTransitionNS)
             case .edit(let record):
                 EditDataAnomalySheet(record: record) { status, reason, recoveredAt, recoveredValue in
                     pendingEditAction = {
@@ -5816,7 +5805,12 @@ struct DataAnomalyScreen: View {
                         app.show("已删除该份异常报告")
                     }
                 }
-                .adaptiveZoomSheetTransition(sourceID: "anomaly-edit-\(record.id)", in: sheetTransitionNS)
+            }
+        }
+        .onChange(of: activeSheet == nil) { isNil in
+            if isNil, let deferred = pendingEditAction {
+                pendingEditAction = nil
+                deferred()
             }
         }
         .alert(item: $pendingDelete) { target in
@@ -7775,7 +7769,6 @@ struct DataAnomalyScreen: View {
                 LazyVStack(spacing: 10) {
                     ForEach(records) { rec in
                         recordCard(rec)
-                            .adaptiveZoomTransitionSource(id: "anomaly-edit-\(rec.id)", in: sheetTransitionNS)
                     }
                 }
             }
@@ -8816,7 +8809,25 @@ private struct EditDataAnomalySheet: View {
     }
 
     var body: some View {
-        StackNavigation(lightStatusBar: false) {
+        VStack(spacing: 0) {
+            BlueHeader(
+                title: "核实与恢复记录",
+                trailing: AnyView(
+                    Button {
+                        onSave(status, reason, hasRecovered ? max(record.startedAt, recoveredAt) : nil, hasRecovered ? recoveredValue : "")
+                        dismiss()
+                    } label: {
+                        HeaderGlassPill {
+                            Text("保存")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                ),
+                back: { dismiss() }
+            )
             Form {
                 Section("异常摘要") {
                     workOrderValue("所属厂区", record.plantName.isEmpty ? "当前厂区" : record.plantName)
@@ -8943,19 +8954,9 @@ private struct EditDataAnomalySheet: View {
             .environment(\.timeZone, DateRangeBar.zone)
             .keyboardDoneToolbar()
             .dismissKeyboardOnDrag()
-            .navigationTitle("核实与恢复记录")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        onSave(status, reason, hasRecovered ? max(record.startedAt, recoveredAt) : nil, hasRecovered ? recoveredValue : "")
-                        dismiss()
-                    }
-                    .font(.body.weight(.semibold))
-                }
-            }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .hideSystemNavBar()
     }
 }
 
@@ -9197,7 +9198,25 @@ struct CurveAnomalyImportSheet: View {
     }
 
     var body: some View {
-        StackNavigation(lightStatusBar: false) {
+        VStack(spacing: 0) {
+            BlueHeader(
+                title: "导入曲线异常与恢复",
+                trailing: AnyView(
+                    Button {
+                        performImport()
+                    } label: {
+                        HeaderGlassPill {
+                            Text(confirmTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canConfirm)
+                ),
+                back: { dismiss() }
+            )
             Form {
                 Section {
                     workOrderValue("测点", pointName)
@@ -9390,19 +9409,9 @@ struct CurveAnomalyImportSheet: View {
             .background(C.bg)
             .keyboardDoneToolbar()
             .dismissKeyboardOnDrag()
-            .navigationTitle("导入曲线异常与恢复")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(confirmTitle) {
-                        performImport()
-                    }
-                    .font(.body.weight(.semibold))
-                    .disabled(!canConfirm)
-                }
-            }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .hideSystemNavBar()
     }
 
     private var confirmTitle: String {
@@ -9683,7 +9692,25 @@ struct AddManualAnomalySheet: View {
     }
 
     var body: some View {
-        StackNavigation(lightStatusBar: false) {
+        VStack(spacing: 0) {
+            BlueHeader(
+                title: "登记数据异常报告",
+                trailing: AnyView(
+                    Button {
+                        saveManual()
+                    } label: {
+                        HeaderGlassPill {
+                            Text("保存")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSave)
+                ),
+                back: { dismiss() }
+            )
             Form {
                 Section("异常基本信息") {
                     if plantOptions.count > 1 {
@@ -9801,19 +9828,9 @@ struct AddManualAnomalySheet: View {
             .environment(\.timeZone, DateRangeBar.zone)
             .keyboardDoneToolbar()
             .dismissKeyboardOnDrag()
-            .navigationTitle("登记数据异常报告")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        saveManual()
-                    }
-                    .font(.body.weight(.semibold))
-                    .disabled(!canSave)
-                }
-            }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .hideSystemNavBar()
     }
 
     private func saveManual() {
@@ -10015,7 +10032,17 @@ private struct DataAnomalySettingsSheet: View {
     }
 
     var body: some View {
-        StackNavigation(lightStatusBar: false) {
+        VStack(spacing: 0) {
+            BlueHeader(
+                title: "异常检测规则",
+                back: {
+                    guard commitFlowLimitIfValid() else {
+                        Haptics.warning()
+                        return
+                    }
+                    dismiss()
+                }
+            )
             Form {
                 Section(
                     header: Text("全自动记录与报警"),
@@ -10282,21 +10309,7 @@ private struct DataAnomalySettingsSheet: View {
             .background(C.bg)
             .keyboardDoneToolbar()
             .dismissKeyboardOnDrag()
-            .navigationTitle("异常检测规则")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") {
-                        guard commitFlowLimitIfValid() else {
-                            Haptics.warning()
-                            return
-                        }
-                        dismiss()
-                    }
-                    .font(.body.weight(.semibold))
-                }
-            }
-            .interactiveDismissDisabled(flowValidationError != nil)
+            .navigationPopGuard(disableEdgePop: flowValidationError != nil)
             .onDisappear {
                 _ = commitFlowLimitIfValid()
             }
@@ -10355,6 +10368,8 @@ private struct DataAnomalySettingsSheet: View {
                 }
             }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .hideSystemNavBar()
     }
 }
 

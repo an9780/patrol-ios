@@ -184,7 +184,7 @@ struct FaultDetailScreen: View {
             userDirectory.learn(from: [report.raw])
             await userDirectory.ensureLoaded()
         }
-        .sheet(item: $activeSheet) { sheet in
+        .push(item: $activeSheet) { sheet in
             switch sheet {
             case .solver:
                 UserPickerScreen(multiple: false, preselected: solver.map { [$0] } ?? [], unitOverride: reportUnitID) { chosenSolver = $0.first }
@@ -520,7 +520,8 @@ struct FaultAuditScreen: View {
     @State private var actualCost = ""
     @State private var fieldValues: [Int: String] = [:]
     @State private var selectedHandler: FormOption?
-    @State private var activeSheet: ActiveSheet?
+    @State private var activeUserPicker: UserPickerTarget?
+    @State private var showPhotoLibrary = false
     @State private var showCamera = false
     @State private var photoSheetDismissed = true
     @State private var importingAttachments = false
@@ -554,8 +555,8 @@ struct FaultAuditScreen: View {
         let initialIndex: Int
     }
 
-    private enum ActiveSheet: String, Identifiable {
-        case transfer, handler, library
+    private enum UserPickerTarget: String, Identifiable {
+        case transfer, handler
         var id: Self { self }
     }
 
@@ -748,35 +749,40 @@ struct FaultAuditScreen: View {
             if !audit && loading { return }
             await loadFlow()
         }
+        .push(item: $activeUserPicker) { target in
+            switch target {
+            case .transfer:
+                UserPickerScreen(multiple: false, unitOverride: orderUnitID) { pendingTransfer = $0.first }
+            case .handler:
+                UserPickerScreen(multiple: false, preselected: handler.map { [$0] } ?? [], unitOverride: orderUnitID) {
+                    selectedHandler = $0.first
+                }
+            }
+        }
+        .onChange(of: activeUserPicker == nil) { isNil in
+            if isNil, let chosen = pendingTransfer {
+                pendingTransfer = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                    transfer = chosen
+                }
+            }
+        }
         .background {
-            Color.clear.sheet(item: $activeSheet, onDismiss: {
+            Color.clear.sheet(isPresented: $showPhotoLibrary, onDismiss: {
                 photoSheetDismissed = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
-                    if let chosen = pendingTransfer {
-                        pendingTransfer = nil
-                        transfer = chosen
-                    }
                     presentPendingReviewIfReady()
                 }
-            }) { sheet in
-                switch sheet {
-                case .transfer:
-                    UserPickerScreen(multiple: false, unitOverride: orderUnitID) { pendingTransfer = $0.first }
-                case .handler:
-                    UserPickerScreen(multiple: false, preselected: handler.map { [$0] } ?? [], unitOverride: orderUnitID) {
-                        selectedHandler = $0.first
+            }) {
+                OrderedPhotoLibraryPicker(
+                    selectionLimit: 18,
+                    quality: 0.75,
+                    onStartImport: { count in importingPhotoCount = count },
+                    onComplete: { imported in
+                        importingPhotoCount = 0
+                        handleImportedBatch(imported)
                     }
-                case .library:
-                    OrderedPhotoLibraryPicker(
-                        selectionLimit: 18,
-                        quality: 0.75,
-                        onStartImport: { count in importingPhotoCount = count },
-                        onComplete: { imported in
-                            importingPhotoCount = 0
-                            handleImportedBatch(imported)
-                        }
-                    )
-                }
+                )
             }
         }
         .background {
@@ -925,7 +931,7 @@ struct FaultAuditScreen: View {
             if canTransfer || (!showingEditableForm && (canClaim || !isMine || workflow.isEmpty || actionError != nil)) {
                 Section("工单操作") {
                     if canTransfer {
-                        Button { activeSheet = .transfer } label: { Label("转派工单", systemImage: "person.2") }
+                        Button { activeUserPicker = .transfer } label: { Label("转派工单", systemImage: "person.2") }
                     } else if !showingEditableForm && canClaim {
                         Button { Task { await act(receiver: nil) } } label: {
                             Label("领取工单", systemImage: "tray.and.arrow.down")
@@ -1096,7 +1102,7 @@ struct FaultAuditScreen: View {
                 selectedRoute = nextID
             }
             if requiresHandler {
-                Button { activeSheet = .handler } label: {
+                Button { activeUserPicker = .handler } label: {
                     HStack(spacing: 6) {
                         Text("接收人")
                             .foregroundStyle(.primary)
@@ -1181,7 +1187,7 @@ struct FaultAuditScreen: View {
                 switch selected {
                 case "library":
                     photoSheetDismissed = false
-                    activeSheet = .library
+                    showPhotoLibrary = true
                 case "camera":
                     photoSheetDismissed = false
                     showCamera = true
@@ -1592,13 +1598,13 @@ struct FaultAuditScreen: View {
         }
         guard !deduped.accepted.isEmpty else { return }
         pendingBatchReview = deduped.accepted
-        if activeSheet == nil && !showCamera && photoSheetDismissed {
+        if !showPhotoLibrary && !showCamera && photoSheetDismissed {
             presentPendingReviewIfReady()
         }
     }
 
     private func presentPendingReviewIfReady() {
-        guard activeSheet == nil, !showCamera, photoSheetDismissed, reviewPresentation == nil,
+        guard !showPhotoLibrary, !showCamera, photoSheetDismissed, reviewPresentation == nil,
               let batch = pendingBatchReview, !batch.isEmpty else { return }
         pendingBatchReview = nil
         reviewPresentation = PhotoReviewPresentation(mode: .confirmBatch, drafts: batch, initialIndex: 0)
@@ -3158,7 +3164,7 @@ struct MaintainFillScreen: View {
                 if !id.isEmpty { equipment = FormOption(id: id, name: Net.str(row, "equipmentname")) }
             })
         }
-        .sheet(isPresented: $chooseStaff) {
+        .push(isPresented: $chooseStaff) {
             UserPickerScreen(multiple: true, preselected: staff) { selectedStaff = $0 }
         }
     }

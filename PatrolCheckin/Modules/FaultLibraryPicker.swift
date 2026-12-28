@@ -109,7 +109,11 @@ struct FaultLibraryPicker: View {
     private let pageSize = 40
 
     var body: some View {
-        StackNavigation(lightStatusBar: false) {
+        VStack(spacing: 0) {
+            BlueHeader(
+                title: "故障库",
+                back: { dismiss() }
+            )
             VStack(spacing: 0) {
                 if !categories.isEmpty {
                     HStack(spacing: 8) {
@@ -285,15 +289,6 @@ struct FaultLibraryPicker: View {
                 .dismissKeyboardOnDrag()
             }
             .background(C.bg)
-            .navigationTitle("故障库")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("完成") { UIApplication.shared.endEditing() }
-                }
-            }
             .onAppear {
                 if categories.isEmpty, let memCats = FaultLibraryCache.shared.peekCategories(), !memCats.value.isEmpty {
                     categories = memCats.value
@@ -342,6 +337,9 @@ struct FaultLibraryPicker: View {
                 loadMoreTask = nil
             }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .hideSystemNavBar()
+        .keyboardDoneToolbar()
     }
 
     private func triggerSearch() {

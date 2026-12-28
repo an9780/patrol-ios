@@ -213,7 +213,7 @@ struct ScheduleCreateScreen: View {
             }
         }
         .onAppear { applyCachedOptionsIfAvailable() }
-        .sheet(item: $activeSheet) { sheet in
+        .push(item: $activeSheet) { sheet in
             switch sheet {
             case .reviewer:
                 reviewerPickerSheet
@@ -322,7 +322,11 @@ struct ScheduleCreateScreen: View {
         let filtered = trimmed.isEmpty
             ? reviewerOptions
             : reviewerOptions.filter { $0.name.localizedCaseInsensitiveContains(trimmed) }
-        return StackNavigation(lightStatusBar: false) {
+        return VStack(spacing: 0) {
+            BlueHeader(
+                title: "选择审核人",
+                back: { activeSheet = nil }
+            )
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -373,14 +377,10 @@ struct ScheduleCreateScreen: View {
                 .dismissKeyboardOnDrag()
             }
             .background(C.bg)
-            .navigationTitle("选择审核人")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { activeSheet = nil }
-                }
-            }
         }
+        .background(C.bg.ignoresSafeArea(edges: .bottom))
+        .hideSystemNavBar()
+        .keyboardDoneToolbar()
     }
 
     private func applyOptions(_ cached: ScheduleOptionsCache.Entry, for targetUnit: String, markLoaded: Bool = true) {
