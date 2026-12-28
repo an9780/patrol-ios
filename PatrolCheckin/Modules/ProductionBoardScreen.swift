@@ -474,10 +474,10 @@ struct ProductionBoardScreen: View {
                                             .lineLimit(1)
                                             .fixedSize(horizontal: true, vertical: false)
                                     }
-                                    .foregroundStyle(selected ? .white : C.bodyText)
+                                    .foregroundStyle(selected ? C.barAccent : C.bodyText)
                                     .padding(.horizontal, 11)
                                     .frame(minHeight: 30)
-                                    .liquidGlassChip(selected: selected, tint: C.bar, unselectedFill: C.surface)
+                                    .liquidGlassChip(selected: selected, tint: C.barAccent, unselectedFill: C.surface)
                                     .frame(minHeight: 38)
                                     .contentShape(Rectangle())
                                 }

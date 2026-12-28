@@ -1652,7 +1652,7 @@ struct VideoCatalogScreen: View {
                                     .font(.caption.weight(isSelected ? .semibold : .regular))
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(isSelected ? .white : .primary)
+                            .foregroundStyle(isSelected ? C.barAccent : .primary)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
                             .liquidGlassChip(selected: isSelected)
@@ -5845,7 +5845,7 @@ struct CameraDetail: View {
         } label: {
             Text(title)
                 .font(.caption.weight(isSelected ? .semibold : .medium))
-                .foregroundStyle(isFuture ? C.sub.opacity(0.45) : (isSelected ? .white : C.barAccent))
+                .foregroundStyle(isFuture ? C.sub.opacity(0.45) : (isSelected ? C.barAccent : C.bodyText))
                 .padding(.horizontal, 11)
                 .padding(.vertical, 7)
                 .liquidGlassChip(selected: isSelected)
@@ -5917,7 +5917,7 @@ struct CameraDetail: View {
         Button(action: action) {
             Text(title)
                 .font(.caption.weight(selected ? .semibold : .medium))
-                .foregroundStyle(selected ? .white : C.barAccent)
+                .foregroundStyle(selected ? C.barAccent : C.bodyText)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 7)
                 .liquidGlassChip(selected: selected)
@@ -6144,7 +6144,7 @@ struct CameraDetail: View {
                             .font(.caption.weight(.semibold).monospacedDigit())
                     }
                 }
-                .foregroundStyle(tourIntervalSeconds != nil ? .white : C.barAccent)
+                .foregroundStyle(tourIntervalSeconds != nil ? C.barAccent : C.bodyText)
                 .padding(.horizontal, 10)
                 .frame(minHeight: 40)
                 .liquidGlassChip(selected: tourIntervalSeconds != nil)

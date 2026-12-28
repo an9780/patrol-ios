@@ -147,10 +147,10 @@ final class PatrolUITests: XCTestCase {
             .press(forDuration: 0.05, thenDragTo: tasks.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.78)))
         XCTAssertTrue(app.staticTexts["patrol-last-refresh"].waitForExistence(timeout: 10))
         screenshot("02-daily")
-        app.buttons["temporaryTab"].tap()
+        (app.buttons["temporaryTab"].exists ? app.buttons["temporaryTab"] : app.buttons["临时"]).firstMatch.tap()
         XCTAssertTrue(app.buttons["shift-temp"].exists)
         XCTAssertFalse(daily.exists)
-        app.buttons["dailyTab"].tap()
+        (app.buttons["dailyTab"].exists ? app.buttons["dailyTab"] : app.buttons["日常"]).firstMatch.tap()
         let secondShift = app.buttons["shift-daily-next"]
         XCTAssertTrue(secondShift.waitForExistence(timeout: 10))
         secondShift.tap()

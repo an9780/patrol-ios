@@ -245,26 +245,26 @@ struct MyScreen: View {
     @ViewBuilder
     private var heroOnlineDaysPill: some View {
         if let parts = loginDurationParts {
-            VStack(alignment: .trailing, spacing: 2) {
+            VStack(alignment: .center, spacing: 5) {
                 HStack(alignment: .firstTextBaseline, spacing: 2) {
                     Text(parts.number)
-                        .font(.system(size: 23, weight: .bold, design: .rounded).monospacedDigit())
+                        .font(.system(size: 21, weight: .bold, design: .rounded).monospacedDigit())
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
                     if !parts.unit.isEmpty {
                         Text(parts.unit)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.white.opacity(0.82))
+                            .foregroundStyle(Color.white.opacity(0.84))
                             .lineLimit(1)
                     }
                 }
                 Text("累计在线")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.68))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.76))
                     .lineLimit(1)
             }
-            .padding(.leading, 8)
+            .padding(.horizontal, 8)
             .fixedSize(horizontal: true, vertical: false)
             .accessibilityElement(children: .combine)
             .accessibilityLabel("累计在线 \(parts.number)\(parts.unit)")

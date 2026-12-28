@@ -1276,20 +1276,20 @@ struct HomePlantEquipmentSection: View {
                 .font(.system(size: 9.5, weight: .semibold))
                 .opacity(0.75)
         }
-        .foregroundStyle(isActive ? .white : C.bodyText)
+        .foregroundStyle(isActive ? C.barAccent : C.bodyText)
         .padding(.horizontal, 11)
         .frame(minHeight: 32)
-        .liquidGlassChip(selected: isActive, tint: C.bar, unselectedFill: C.cardBg)
+        .liquidGlassChip(selected: isActive, tint: C.barAccent, unselectedFill: C.cardBg)
         .frame(minHeight: 40)
         .contentShape(Rectangle())
     }
 
     private var statusChipLabel: some View {
         let isFiltered = statusFilter != .all
-        let statusTint: Color = statusFilter == .fault ? C.dangerRedSolid : (statusFilter == .running ? C.okGreenSolid : C.bar)
+        let statusTint: Color = statusFilter == .fault ? C.dangerRed : (statusFilter == .running ? C.okGreen : C.barAccent)
         return HStack(spacing: 5) {
             Circle()
-                .fill(isFiltered ? Color.white : statusMenuDotColor)
+                .fill(isFiltered ? statusTint : statusMenuDotColor)
                 .frame(width: 6.5, height: 6.5)
             Text(statusMenuTitle)
                 .font(.caption.weight(.semibold).monospacedDigit())
@@ -1298,7 +1298,7 @@ struct HomePlantEquipmentSection: View {
                 .font(.system(size: 9.5, weight: .semibold))
                 .opacity(0.75)
         }
-        .foregroundStyle(isFiltered ? .white : C.bodyText)
+        .foregroundStyle(isFiltered ? statusTint : C.bodyText)
         .padding(.horizontal, 11)
         .frame(minHeight: 32)
         .liquidGlassChip(selected: isFiltered, tint: statusTint, unselectedFill: C.cardBg)
@@ -2190,10 +2190,10 @@ struct PlantEquipmentDetailScreen: View {
                                 .font(.caption.weight(selected ? .semibold : .medium))
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
-                                .foregroundStyle(selected ? .white : C.bodyText)
+                                .foregroundStyle(selected ? C.barAccent : C.bodyText)
                                 .padding(.horizontal, 11)
                                 .frame(minHeight: 30)
-                                .liquidGlassChip(selected: selected, tint: C.bar, unselectedFill: C.surface)
+                                .liquidGlassChip(selected: selected, tint: C.barAccent, unselectedFill: C.surface)
                                 .frame(minHeight: 44)
                                 .contentShape(Rectangle())
                         }

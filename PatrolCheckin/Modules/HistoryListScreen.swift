@@ -283,11 +283,11 @@ struct HistoryListScreen: View {
                                         .font(.caption2.weight(.bold).monospacedDigit())
                                         .lineLimit(1)
                                         .fixedSize(horizontal: true, vertical: false)
-                                        .foregroundStyle(selected ? .white.opacity(0.92) : C.barAccent)
+                                        .foregroundStyle(C.barAccent)
                                 }
                             }
                             .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(selected ? .white : .primary)
+                            .foregroundStyle(selected ? C.barAccent : .primary)
                             .padding(.horizontal, 12)
                             .frame(minHeight: 32)
                             .liquidGlassChip(selected: selected)

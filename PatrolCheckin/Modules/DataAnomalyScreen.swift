@@ -5589,13 +5589,13 @@ struct DataAnomalyScreen: View {
                             Haptics.selection()
                             activeSheet = .addManual
                         }
-                        .adaptiveZoomTransitionSource(id: "anomaly-add", in: sheetTransitionNS)
+                        .adaptiveZoomTransitionSource(id: "anomaly-add", in: sheetTransitionNS, isCircle: true)
 
                         HeaderGlassCircleButton(systemName: "slider.horizontal.3", accessibilityLabel: "检测规则设置", fontSize: 14, hitWidth: 40) {
                             Haptics.selection()
                             activeSheet = .settings
                         }
-                        .adaptiveZoomTransitionSource(id: "anomaly-settings", in: sheetTransitionNS)
+                        .adaptiveZoomTransitionSource(id: "anomaly-settings", in: sheetTransitionNS, isCircle: true)
                     }
                 ),
                 back: {
@@ -5934,6 +5934,7 @@ struct DataAnomalyScreen: View {
 
     // MARK: - 0. 本月报告 / 今年报告 / 排名统计 分段切换（iOS 26/27 原生液态玻璃 + iOS 15–18 经典胶囊轨道）
 
+    @ViewBuilder
     private func reportPeriodSwitcher(yearTotal: Int) -> some View {
         let periods = availablePeriods
         let yearTabTitle: String = {
@@ -5942,49 +5943,57 @@ struct DataAnomalyScreen: View {
             }
             return "\(String(selectedYear))年(\(yearTotal))"
         }()
-        return AdaptiveGlassContainer(spacing: 4) {
-            HStack(spacing: 4) {
+        if !AppDesignSystem.usesLegacyIOS15Fallbacks {
+            let selectionBinding = Binding<ReportPeriod>(
+                get: { activePeriod },
+                set: { next in
+                    guard activePeriod != next else { return }
+                    Haptics.selection()
+                    reportPeriod = next
+                }
+            )
+            Picker("报告周期", selection: selectionBinding) {
                 ForEach(periods) { period in
-                    let selected = activePeriod == period
-                    let labelText: String = {
-                        switch period {
-                        case .month: return "本月报告"
-                        case .year: return yearTabTitle
-                        case .ranking: return "排名统计"
-                        }
-                    }()
-                    Button {
-                        guard activePeriod != period else { return }
-                        Haptics.selection()
-                        if reduceMotion {
-                            reportPeriod = period
-                        } else {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
-                                reportPeriod = period
+                    Text(period == .month ? "本月报告" : (period == .year ? yearTabTitle : "排名统计"))
+                        .tag(period)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(minHeight: 32)
+            .fixedSize(horizontal: false, vertical: true)
+        } else {
+            AdaptiveGlassContainer(spacing: 4) {
+                HStack(spacing: 4) {
+                    ForEach(periods) { period in
+                        let selected = activePeriod == period
+                        let labelText: String = {
+                            switch period {
+                            case .month: return "本月报告"
+                            case .year: return yearTabTitle
+                            case .ranking: return "排名统计"
                             }
-                        }
-                    } label: {
-                        Text(labelText)
-                            .font(.footnote.weight(selected ? .semibold : .medium).monospacedDigit())
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.80)
-                            .foregroundStyle(selected ? C.text : C.sub)
-                            .padding(.horizontal, 6)
-                            .frame(maxWidth: .infinity, minHeight: 36)
-                            .background {
-                                if selected {
-                                    if #available(iOS 16.0, *) {
-                                        Capsule()
-                                            .fill(colorScheme == .dark ? Color(hex: 0x33353D) : Color.white)
-                                            .overlay(
-                                                Capsule().strokeBorder(
-                                                    Color.white.opacity(colorScheme == .dark ? 0.12 : 0.85),
-                                                    lineWidth: 0.6
-                                                )
-                                            )
-                                            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 4, x: 0, y: 1.5)
-                                            .matchedGeometryEffect(id: "anomalyPeriodThumb", in: periodTabNS)
-                                    } else {
+                        }()
+                        Button {
+                            guard activePeriod != period else { return }
+                            Haptics.selection()
+                            if reduceMotion {
+                                reportPeriod = period
+                            } else {
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                                    reportPeriod = period
+                                }
+                            }
+                        } label: {
+                            Text(labelText)
+                                .font(.footnote.weight(selected ? .semibold : .medium).monospacedDigit())
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.80)
+                                .foregroundStyle(selected ? C.text : C.sub)
+                                .padding(.horizontal, 6)
+                                .frame(maxWidth: .infinity, minHeight: 36)
+                                .background {
+                                    if selected {
                                         Capsule()
                                             .fill(colorScheme == .dark ? Color(hex: 0x33353D) : Color.white)
                                             .overlay(
@@ -5996,15 +6005,15 @@ struct DataAnomalyScreen: View {
                                             .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 4, x: 0, y: 1.5)
                                     }
                                 }
-                            }
-                            .contentShape(Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+                        .accessibilityAddTraits(selected ? [.isSelected] : [])
                     }
-                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
-                    .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
+                .padding(4)
+                .modifier(AnomalySegmentedTrackModifier())
             }
-            .padding(4)
-            .modifier(AnomalySegmentedTrackModifier())
         }
     }
 
@@ -7055,14 +7064,14 @@ struct DataAnomalyScreen: View {
                                 .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1.5)
-                                .background(allSelected ? Color.white.opacity(0.24) : C.barAccent.opacity(0.12), in: Capsule())
+                                .background(C.barAccent.opacity(allSelected ? 0.18 : 0.12), in: Capsule())
                         }
                         .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(allSelected ? .white : C.text)
+                        .foregroundStyle(allSelected ? C.barAccent : C.text)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 6)
                         .frame(minHeight: 36)
-                        .liquidGlassChip(selected: allSelected, tint: C.bar)
+                        .liquidGlassChip(selected: allSelected, tint: C.barAccent)
                         .frame(minHeight: 42)
                         .contentShape(Rectangle())
                     }
@@ -7086,14 +7095,14 @@ struct DataAnomalyScreen: View {
                                     .fixedSize(horizontal: true, vertical: false)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1.5)
-                                    .background(sel ? Color.white.opacity(0.24) : C.barAccent.opacity(0.12), in: Capsule())
+                                    .background(C.barAccent.opacity(sel ? 0.18 : 0.12), in: Capsule())
                             }
                             .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(sel ? .white : C.text)
+                            .foregroundStyle(sel ? C.barAccent : C.text)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 6)
                             .frame(minHeight: 36)
-                            .liquidGlassChip(selected: sel, tint: C.bar)
+                            .liquidGlassChip(selected: sel, tint: C.barAccent)
                             .frame(minHeight: 42)
                             .contentShape(Rectangle())
                         }
@@ -7941,9 +7950,9 @@ struct DataAnomalyScreen: View {
                         let selected = filterTag == tag
                         let count = counts[tag] ?? 0
                         let chipTint: Color = {
-                            if tag == .exceedance || tag == .ongoing { return C.dangerRedSolid }
-                            if tag == .phExempt { return C.okGreenSolid }
-                            return C.bar
+                            if tag == .exceedance || tag == .ongoing { return C.dangerRed }
+                            if tag == .phExempt { return C.okGreen }
+                            return C.barAccent
                         }()
                         Button {
                             Haptics.selection()
@@ -7967,12 +7976,12 @@ struct DataAnomalyScreen: View {
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1.5)
                                     .background(
-                                        selected ? Color.white.opacity(0.24) : chipTint.opacity(0.12),
+                                        chipTint.opacity(selected ? 0.18 : 0.12),
                                         in: Capsule()
                                     )
                             }
                             .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(selected ? .white : C.text)
+                            .foregroundStyle(selected ? chipTint : C.text)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 6)
                             .frame(minHeight: 36)
@@ -9877,6 +9886,10 @@ private struct DataAnomalySettingsSheet: View {
     @State private var flowLimitText: String
     @State private var flowValidationError: String?
     @State private var pendingClearAction: ClearAction?
+    @State private var shortFlatCount: Int
+    @State private var monthCount: Int
+    @State private var scopeCount: Int
+    @State private var allAuthCount: Int
     private let hourChoices = [2, 3, 4, 6]
 
     private enum ClearAction: Identifiable {
@@ -9915,6 +9928,17 @@ private struct DataAnomalySettingsSheet: View {
             ? store.config.outflowFlowUpperLimit
             : store.config.outflowFlowUpperLimitByPlant[plantID]
         _flowLimitText = State(initialValue: initial.map { SCADALimitRange.fmt($0) } ?? "")
+        _shortFlatCount = State(initialValue: store.countFlatlineShorterThan(hours: store.config.flatlineHours, plantIDs: scopePlantIDs))
+        _monthCount = State(initialValue: store.countRecords(forMonth: selectedMonthKey, plantIDs: scopePlantIDs))
+        _scopeCount = State(initialValue: store.countRecords(plantIDs: scopePlantIDs))
+        _allAuthCount = State(initialValue: store.countRecords(plantIDs: nil))
+    }
+
+    private func refreshCounts() {
+        shortFlatCount = store.countFlatlineShorterThan(hours: store.config.flatlineHours, plantIDs: scopePlantIDs)
+        monthCount = store.countRecords(forMonth: selectedMonthKey, plantIDs: scopePlantIDs)
+        scopeCount = store.countRecords(plantIDs: scopePlantIDs)
+        allAuthCount = store.countRecords(plantIDs: nil)
     }
 
     private var flowPlaceholder: String {
@@ -9963,11 +9987,6 @@ private struct DataAnomalySettingsSheet: View {
     }
 
     var body: some View {
-        let shortFlatCount = store.countFlatlineShorterThan(hours: store.config.flatlineHours, plantIDs: scopePlantIDs)
-        let monthCount = store.countRecords(forMonth: selectedMonthKey, plantIDs: scopePlantIDs)
-        let scopeCount = store.countRecords(plantIDs: scopePlantIDs)
-        let allAuthCount = store.countRecords(plantIDs: nil)
-
         StackNavigation(lightStatusBar: false) {
             Form {
                 Section(
@@ -10241,6 +10260,12 @@ private struct DataAnomalySettingsSheet: View {
             .interactiveDismissDisabled(flowValidationError != nil)
             .onDisappear {
                 _ = commitFlowLimitIfValid()
+            }
+            .onChange(of: store.config.flatlineHours) { _ in
+                refreshCounts()
+            }
+            .onChange(of: store.records.count) { _ in
+                refreshCounts()
             }
             .alert(item: $pendingClearAction) { action in
                 switch action {

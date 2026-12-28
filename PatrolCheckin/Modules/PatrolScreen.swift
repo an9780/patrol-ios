@@ -236,7 +236,6 @@ final class PatrolStore: ObservableObject {
     @Published private(set) var updatedAt: Date?
     @Published private(set) var checkingInRecords = Set<String>()
     @Published private(set) var submittingShiftID: String?
-    @Published private(set) var locatingForSubmission = false
     nonisolated(unsafe) private var pointRefreshes: [String: Task<Void, Never>] = [:]
 
     let demonstration: Bool
@@ -597,8 +596,7 @@ final class PatrolStore: ObservableObject {
         }
     }
 
-    func submit(shiftID: String, remarks: String, location: PatrolSubmissionLocation,
-                automatic: Bool = false) async throws {
+    func submit(shiftID: String, remarks: String, automatic: Bool = false) async throws {
         guard !demonstration, !Net.shared.token.isEmpty, !Net.shared.userid.isEmpty else {
             throw APIError.authenticationRequired
         }
@@ -612,31 +610,14 @@ final class PatrolStore: ObservableObject {
         try checkAutomaticSubmission(shiftID, enabled: automatic)
 
         submittingShiftID = shiftID
-        locatingForSubmission = true
         defer {
-            locatingForSubmission = false
             submittingShiftID = nil
         }
         let workerID = Net.shared.userid
-        let fix = try await location.read(timeoutSeconds: automatic ? 6 : 15)
-        locatingForSubmission = false
-        guard Net.shared.userid == workerID else { throw APIError.authenticationRequired }
         guard let liveShift = shifts.first(where: { $0.id == shiftID }) else {
             throw APIError.message("任务列表已刷新，请返回重新进入后再提交")
         }
         if let restriction = liveShift.submissionRestriction(at: Date()) { throw APIError.message(restriction) }
-        try checkAutomaticSubmission(shiftID, enabled: automatic)
-        let result = try await Net.shared.postJSONArray(
-            "SIPAIIS_Patrol/timeEfficiency/workerPosition/saveBatch.do",
-            [fix.payload(for: shiftID, workerID: workerID)])
-        guard Net.str(Net.dict(result), "code") == "1" else {
-            throw APIError.message(Net.message(result, fallback: "现场位置上传失败"))
-        }
-        guard Net.shared.userid == workerID else { throw APIError.authenticationRequired }
-        if let latestShift = shifts.first(where: { $0.id == shiftID }),
-           let restriction = latestShift.submissionRestriction(at: Date()) {
-            throw APIError.message(restriction)
-        }
         try checkAutomaticSubmission(shiftID, enabled: automatic)
         let response: Any
         do {
@@ -715,7 +696,6 @@ struct PatrolScreen: View {
         store.shifts.filter { $0.isTemporary == (tabIndex == 1) }
     }
     @State private var tabIndex = 0        // 0=日常 1=临时
-    @GestureState private var tabDragOffset: CGFloat = 0
     @State private var listVisible = false
     @State private var didPullToRefresh = false
     @State private var selectedShiftID: String?
@@ -834,12 +814,14 @@ struct PatrolScreen: View {
                        ),
                        back: store.demonstration ? nil : { dismiss() })
 
-            // 日常 / 临时 分段切换（轻薄精巧比例，与下方立体卡片协调对齐）
-            patrolSegmentedBar
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
-                .background(C.bg)
+            // 日常 / 临时 分段切换（原生 UISegmentedControl，iOS 26/27 丝滑液态玻璃拖动滑块 + iOS 15 经典回退）
+            MonitoringTabs(
+                titles: ["日常", "临时"],
+                selection: $tabIndex,
+                horizontalPadding: 12,
+                verticalPadding: 6,
+                accessibilityTitle: "任务类型"
+            )
 
             // 列表（采用 PullRefreshScrollView + LazyVStack，消除 iOS 15 List + TimelineView 刷新跳动）
             PullRefreshScrollView(
@@ -926,97 +908,6 @@ struct PatrolScreen: View {
         }
     }
 
-    @ViewBuilder
-    private var patrolSegmentedBar: some View {
-        let isDark = colorScheme == .dark
-        GeometryReader { geo in
-            let inset: CGFloat = 3
-            let halfWidth = max(1, (geo.size.width - inset * 2) / 2)
-            let baseOffset: CGFloat = tabIndex == 0 ? 0 : halfWidth
-            let clampedOffset = min(max(baseOffset + tabDragOffset, 0), halfWidth)
-            let visualActiveIndex = clampedOffset >= halfWidth * 0.5 ? 1 : 0
-            let dragSwitch = DragGesture(minimumDistance: 12)
-                .updating($tabDragOffset) { value, state, _ in
-                    guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                    state = value.translation.width
-                }
-                .onEnded { value in
-                    guard abs(value.translation.width) >= 12,
-                          abs(value.translation.width) > abs(value.translation.height) else { return }
-                    let projected = baseOffset + value.predictedEndTranslation.width * 0.45
-                    let next = projected >= halfWidth * 0.5 ? 1 : 0
-                    if reduceMotion {
-                        if tabIndex != next {
-                            Haptics.selection()
-                            tabIndex = next
-                        }
-                    } else {
-                        withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
-                            if tabIndex != next {
-                                Haptics.selection()
-                                tabIndex = next
-                            }
-                        }
-                    }
-                }
-
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(isDark ? Color(hex: 0x1A1B20) : Color(hex: 0xE6E9F0))
-                    .overlay(
-                        Capsule().strokeBorder(
-                            isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.055),
-                            lineWidth: 0.75
-                        )
-                    )
-
-                // 轻盈中性悬浮滑块（告别刺眼深蓝背景，深浅色均清爽利落）
-                Capsule()
-                    .fill(isDark ? Color(hex: 0x33353D) : Color.white)
-                    .overlay(
-                        Capsule().strokeBorder(
-                            Color.white.opacity(isDark ? 0.14 : 0.90),
-                            lineWidth: 0.75
-                        )
-                    )
-                    .shadow(color: Color.black.opacity(isDark ? 0.34 : 0.10), radius: 4, x: 0, y: 1.5)
-                    .frame(width: halfWidth, height: 32)
-                    .padding(.leading, inset)
-                    .offset(x: clampedOffset)
-                    .allowsHitTesting(false)
-
-                HStack(spacing: 0) {
-                    patrolTabButton(title: "日常", index: 0, visualActive: visualActiveIndex == 0, id: "dailyTab")
-                    patrolTabButton(title: "临时", index: 1, visualActive: visualActiveIndex == 1, id: "temporaryTab")
-                }
-                .padding(inset)
-            }
-            .highPriorityGesture(dragSwitch)
-            .animation(reduceMotion ? nil : .interactiveSpring(response: 0.24, dampingFraction: 0.86), value: tabIndex)
-            .animation(reduceMotion ? nil : .interactiveSpring(response: 0.24, dampingFraction: 0.86), value: tabDragOffset == 0)
-        }
-        .frame(height: 38)
-    }
-
-    private func patrolTabButton(title: String, index: Int, visualActive: Bool, id: String) -> some View {
-        let selected = tabIndex == index
-        return Button {
-            guard tabIndex != index else { return }
-            Haptics.selection()
-            tabIndex = index
-        } label: {
-            Text(title)
-                .tracking(1.5)
-                .font(.system(size: 14, weight: visualActive ? .semibold : .medium))
-                .foregroundColor(visualActive ? C.text : C.sub)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(id)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
     private func refreshTasks() async {
         let previous = store.updatedAt
         await loadForCurrentKey("\(app.unit)|\(app.date)", forceRefresh: true)
@@ -1030,13 +921,13 @@ struct PatrolScreen: View {
         let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         let surfaceColors: [Color] = isDark
             ? [Color(hex: 0x2B2F3A), Color(hex: 0x1D2028), Color(hex: 0x15171E)]
-            : [Color(hex: 0xFFFFFF), Color(hex: 0xF5F8FD), Color(hex: 0xE2EAF6)]
+            : [Color(hex: 0xFFFFFF), Color(hex: 0xFAFBFD), Color(hex: 0xEEF1F6)]
         let bevelColors: [Color] = isDark
             ? [Color.white.opacity(0.34), Color.white.opacity(0.10), Color.black.opacity(0.65)]
-            : [Color.white, Color(hex: 0xD3DCEB), Color(hex: 0xAEBDD4)]
+            : [Color.white, Color(hex: 0xE6E9F0), Color(hex: 0xCFD5E0)]
         let slabColors: [Color] = isDark
             ? [Color(hex: 0x0C0E13), Color(hex: 0x08090C)]
-            : [Color(hex: 0xB6C3D8), Color(hex: 0x96A7C2)]
+            : [Color(hex: 0xDCE0E8), Color(hex: 0xC6CCD7)]
         let bandLeading = statusBand(phase, trailing: false)
         let bandTrailing = statusBand(phase, trailing: true)
 
@@ -1059,12 +950,12 @@ struct PatrolScreen: View {
             }
 
             ZStack(alignment: .top) {
-                // 状态色带向下投射的环境反光
+                // 状态色带向下投射的柔和环境反光
                 HStack(spacing: 0) {
-                    LinearGradient(colors: [bandLeading.opacity(isDark ? 0.14 : 0.16), .clear], startPoint: .top, endPoint: .bottom)
-                    LinearGradient(colors: [bandTrailing.opacity(isDark ? 0.14 : 0.16), .clear], startPoint: .top, endPoint: .bottom)
+                    LinearGradient(colors: [bandLeading.opacity(isDark ? 0.14 : 0.10), .clear], startPoint: .top, endPoint: .bottom)
+                    LinearGradient(colors: [bandTrailing.opacity(isDark ? 0.14 : 0.10), .clear], startPoint: .top, endPoint: .bottom)
                 }
-                .frame(height: 24)
+                .frame(height: 28)
                 .allowsHitTesting(false)
 
                 VStack(alignment: .leading, spacing: 7) {
@@ -1095,12 +986,20 @@ struct PatrolScreen: View {
             }
         }
         .background(LinearGradient(colors: surfaceColors, startPoint: .top, endPoint: .bottom))
+        .overlay(
+            LinearGradient(
+                colors: [Color.white.opacity(isDark ? 0.06 : 0.65), Color.white.opacity(0.0)],
+                startPoint: .topLeading,
+                endPoint: .center
+            )
+            .allowsHitTesting(false)
+        )
         .clipShape(cardShape)
         // 顶部受光内高光 + 四周斜切 3D 倒角边
         .overlay(
             cardShape.strokeBorder(
                 LinearGradient(colors: bevelColors, startPoint: .top, endPoint: .bottom),
-                lineWidth: isDark ? 1.15 : 1.25
+                lineWidth: isDark ? 1.15 : 1.05
             )
         )
         .overlay(
@@ -1126,21 +1025,21 @@ struct PatrolScreen: View {
                         lineWidth: 0.6
                     )
                 )
-                .offset(y: isDark ? 3.5 : 4)
+                .offset(y: 3.5)
                 .shadow(
-                    color: (isDark ? Color.black : Color(hex: 0x0F1E3C)).opacity(isDark ? 0.62 : 0.22),
-                    radius: isDark ? 8 : 10,
+                    color: Color.black.opacity(isDark ? 0.62 : 0.12),
+                    radius: isDark ? 8 : 9,
                     x: 0,
-                    y: isDark ? 6 : 7
+                    y: 6
                 )
                 .shadow(
-                    color: Color.black.opacity(isDark ? 0.45 : 0.13),
+                    color: Color.black.opacity(isDark ? 0.45 : 0.06),
                     radius: 2,
                     x: 0,
                     y: 2
                 )
         }
-        .padding(.bottom, isDark ? 3.5 : 4)
+        .padding(.bottom, 3.5)
     }
 
     private func statusBand(_ phase: Shift.Phase, trailing: Bool) -> Color {
@@ -1227,7 +1126,6 @@ struct PatrolDetailScreen: View {
     @State private var confirmSubmission = false
     @State private var pendingRemarks = ""
     @State private var submissionMessage: String?
-    @State private var pointErrors: [String: String] = [:]
     @State private var isVisible = false
     @State private var draftRemarksPreview = ""
     @State private var showUncheckedOnly = false
@@ -1386,9 +1284,6 @@ struct PatrolDetailScreen: View {
             .onAppear {
                 isVisible = true
                 draftRemarksPreview = currentRemarks
-                if !store.demonstration && shift?.isSubmitted != true {
-                    PatrolSubmissionLocation.warmUpIfAuthorized()
-                }
             }
             .onDisappear { isVisible = false }
             .onChange(of: app.foregroundRefresh) { _ in
@@ -1507,7 +1402,7 @@ struct PatrolDetailScreen: View {
                                         .font(.caption.weight(.semibold))
                                         .lineLimit(1)
                                         .fixedSize(horizontal: true, vertical: false)
-                                        .foregroundStyle(showUncheckedOnly ? .white : C.barAccent)
+                                        .foregroundStyle(showUncheckedOnly ? C.barAccent : C.bodyText)
                                         .padding(.horizontal, 10)
                                         .frame(minHeight: 32)
                                         .liquidGlassChip(selected: showUncheckedOnly)
@@ -1521,7 +1416,7 @@ struct PatrolDetailScreen: View {
                             ZStack(alignment: .leading) {
                                 Capsule().fill(C.trackBg)
                                 Capsule()
-                                    .fill(remaining == 0 ? C.okGreen : C.barAccent)
+                                    .fill(remaining == 0 ? C.doneBand : C.barAccent)
                                     .frame(width: max(ratio > 0 ? 6 : 0, barGeo.size.width * CGFloat(max(0, min(1, ratio)))))
                             }
                         }
@@ -1663,7 +1558,6 @@ struct PatrolDetailScreen: View {
             loadingDetails = true
         }
         detailsError = nil
-        pointErrors = [:]
         defer { loadingDetails = false }
         do { try await store.loadDetail(shiftId, preserveLocalDone: preserveLocalDone) }
         catch {
@@ -1704,7 +1598,6 @@ struct PatrolDetailScreen: View {
             return
         }
         pendingRemarks = currentRemarks
-        PatrolSubmissionLocation.warmUpIfAuthorized()
         confirmSubmission = true
     }
 
@@ -1712,15 +1605,15 @@ struct PatrolDetailScreen: View {
         let isExpired = shift?.phase(at: Date()) == .expired
         let remaining = max(0, (shift?.points.count ?? 0) - (shift?.doneCount ?? 0))
         if shift?.allPointsDone == true {
-            return "提交时将上传本次现场定位。"
+            return "全部点位已完成，确认提交本次巡检任务吗？"
         }
         if isExpired {
-            return "当前任务已过期，确认直接提交吗？提交后将记为「部分巡检」，同时上传本次现场定位。"
+            return "当前任务已过期，确认直接提交吗？提交后将记为「部分巡检」。"
         }
         if remaining > 0 {
-            return "还有 \(remaining) 个点位未巡检，确认直接提交吗？提交后将记为「部分巡检」，同时上传备注和本次现场定位。"
+            return "还有 \(remaining) 个点位未巡检，确认直接提交吗？提交后将记为「部分巡检」。"
         }
-        return "提交时将上传备注和本次现场定位。"
+        return "确认提交本次巡检任务吗？"
     }
 
     private var currentRemarks: String {
@@ -1731,7 +1624,6 @@ struct PatrolDetailScreen: View {
     private func submitWhenComplete() async {
         guard scenePhase == .active, !store.demonstration, !loadingDetails, !uploadingPhotos, importingPhotoCount == 0,
               failedUploadPhotos.isEmpty,
-              PatrolSubmissionLocation.isAuthorizedForAutomaticSubmit,
               store.checkingInRecords.isEmpty, store.submittingShiftID == nil, !confirmSubmission,
               shift?.points.isEmpty == false,
               shift?.canAutomaticallySubmit(at: Date()) == true else { return }
@@ -1741,8 +1633,7 @@ struct PatrolDetailScreen: View {
     private func submit(remarks: String, automatic: Bool = false) async {
         submissionMessage = nil
         do {
-            try await store.submit(shiftID: shiftId, remarks: remarks, location: PatrolSubmissionLocation(),
-                                   automatic: automatic)
+            try await store.submit(shiftID: shiftId, remarks: remarks, automatic: automatic)
             TaskRemarksScreen.clearDraft(userID: Net.shared.userid, unit: app.unit, recordID: shiftId)
             draftRemarksPreview = ""
             Haptics.success()
@@ -1765,12 +1656,14 @@ struct PatrolDetailScreen: View {
                 store.markSample(p, shiftID: shiftId)
             } else if p.isEquipmentPoint {
                 if let s = shift {
-                    if let restriction = s.checkInRestriction(at: Date()) { pointErrors[p.id] = restriction }
-                    else { pointErrors[p.id] = nil; activeRoute = .equipment(EquipmentSelection(point: p, shift: s)) }
+                    if let restriction = s.checkInRestriction(at: Date()) {
+                        Haptics.warning()
+                        submissionMessage = "\(p.name)：\(restriction)"
+                    } else {
+                        activeRoute = .equipment(EquipmentSelection(point: p, shift: s))
+                    }
                 }
             } else {
-                pointErrors[p.id] = nil
-                PatrolSubmissionLocation.warmUpIfAuthorized()
                 Task {
                     do {
                         try await store.checkIn(p, shiftID: shiftId)
@@ -1780,7 +1673,7 @@ struct PatrolDetailScreen: View {
                         if isVisible { await submitWhenComplete() }
                     } catch {
                         Haptics.error()
-                        pointErrors[p.id] = error.localizedDescription
+                        submissionMessage = "\(p.name)：\(error.localizedDescription)"
                     }
                 }
             }
@@ -1826,18 +1719,9 @@ struct PatrolDetailScreen: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 22)
                 .padding(.bottom, 4)
-
-                if let reason = pointErrors[p.id] {
-                    Text(reason)
-                        .font(.system(size: 12))
-                        .foregroundColor(C.errorText)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 4)
-                        .padding(.bottom, 4)
-                }
             }
             .padding(6)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 84, maxHeight: .infinity)
             .elevatedCard(
                 fill: p.isDone ? C.pointCom : submitting ? C.doingBg : C.surface,
                 cornerRadius: 14,
@@ -1847,6 +1731,7 @@ struct PatrolDetailScreen: View {
                 shadowRadius: 5
             )
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .transaction { $0.animation = nil }
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
         .disabled(loadingDetails || p.isDone || submitting || submittingShift || shift?.isSubmitted == true)
@@ -2067,7 +1952,7 @@ struct PatrolDetailScreen: View {
                             AdaptiveSubmitButton(
                                 title: s?.isSubmitted == true ? "已提交" : "完成",
                                 busy: submittingShift,
-                                busyTitle: store.locatingForSubmission ? "定位中…" : "提交中…",
+                                busyTitle: "提交中…",
                                 disabled: submitDisabled,
                                 height: 46,
                                 font: .system(size: 14.5, weight: .semibold),
@@ -2108,7 +1993,7 @@ struct PatrolDetailScreen: View {
                         AdaptiveSubmitButton(
                             title: s?.isSubmitted == true ? "已提交" : "完成",
                             busy: submittingShift,
-                            busyTitle: store.locatingForSubmission ? "定位中…" : "提交中…",
+                            busyTitle: "提交中…",
                             disabled: submitDisabled,
                             height: 44,
                             legacyHeight: 42,

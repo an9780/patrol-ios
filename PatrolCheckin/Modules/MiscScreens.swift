@@ -354,11 +354,14 @@ struct AboutScreen: View {
                             }
                             .padding(.top, 4)
                         }
-                        .padding(.top, verticalSizeClass == .compact ? 14 : 44)
-                        .padding(.bottom, verticalSizeClass == .compact ? 22 : 44)
+                        .padding(.top, verticalSizeClass == .compact ? 14 : 58)
+                        .padding(.bottom, verticalSizeClass == .compact ? 22 : 52)
 
                         // 微信风极简细线列表项（标准右推二级页，告别底部弹窗动画）
                         VStack(spacing: 0) {
+                            Rectangle()
+                                .fill(rowSeparatorColor)
+                                .frame(height: 0.5)
                             aboutRow(title: "功能介绍") {
                                 activePage = .features
                             }
@@ -378,8 +381,8 @@ struct AboutScreen: View {
                                 .fill(rowSeparatorColor)
                                 .frame(height: 0.5)
                         }
-                        .padding(.horizontal, 26)
-                        .frame(maxWidth: 520)
+                        .padding(.horizontal, 42)
+                        .frame(maxWidth: 460)
 
                         Spacer(minLength: verticalSizeClass == .compact ? 24 : 48)
                     }
@@ -423,7 +426,7 @@ struct AboutScreen: View {
                     .foregroundStyle(C.sub.opacity(0.55))
                     .accessibilityHidden(true)
             }
-            .frame(minHeight: 54)
+            .frame(minHeight: 56)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1325,10 +1328,10 @@ struct KnowledgeDocScreen: View {
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(!favoritesOnly ? .white : C.text)
+                        .foregroundStyle(!favoritesOnly ? C.barAccent : C.text)
                         .padding(.horizontal, 12)
                         .frame(minHeight: 34)
-                        .liquidGlassChip(selected: !favoritesOnly, tint: C.bar)
+                        .liquidGlassChip(selected: !favoritesOnly, tint: C.barAccent)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                 }
@@ -1348,10 +1351,10 @@ struct KnowledgeDocScreen: View {
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    .foregroundStyle(favoritesOnly ? .white : C.partialText)
+                    .foregroundStyle(favoritesOnly ? C.partialText : C.text)
                     .padding(.horizontal, 12)
                     .frame(minHeight: 34)
-                    .liquidGlassChip(selected: favoritesOnly, tint: C.warnOrangeSolid)
+                    .liquidGlassChip(selected: favoritesOnly, tint: C.warnOrange)
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }

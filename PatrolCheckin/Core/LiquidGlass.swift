@@ -399,6 +399,7 @@ private struct AdaptiveVividInputFieldModifier<S: InsettableShape>: ViewModifier
 /// Uses crisp lightweight capsule fills (never live backdrop `.glassEffect` inside scroll rows)
 /// so horizontal chip bars stay locked at 120fps on iOS 26/27 and iOS 15–25 alike.
 private struct LiquidGlassChipModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     let selected: Bool
     let tint: Color
@@ -406,13 +407,16 @@ private struct LiquidGlassChipModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .background(selected ? tint : unselectedFill, in: Capsule())
+            .background(
+                selected ? tint.opacity(colorScheme == .dark ? 0.24 : 0.12) : unselectedFill,
+                in: Capsule()
+            )
             .overlay {
                 Capsule().strokeBorder(
                     selected
-                        ? (differentiateWithoutColor ? Color.primary.opacity(0.55) : Color.clear)
+                        ? tint.opacity(colorScheme == .dark ? 0.56 : 0.42)
                         : C.controlBorder,
-                    lineWidth: (selected && differentiateWithoutColor) ? 1.5 : 0.7
+                    lineWidth: (selected && differentiateWithoutColor) ? 1.5 : (selected ? 0.9 : 0.7)
                 )
             }
     }
@@ -544,7 +548,7 @@ extension View {
     }
 
     /// Crisp lightweight capsule filter chip (zero live backdrop refraction inside scroll views for locked 120fps).
-    func liquidGlassChip(selected: Bool, tint: Color = C.bar, unselectedFill: Color = C.surface) -> some View {
+    func liquidGlassChip(selected: Bool, tint: Color = C.barAccent, unselectedFill: Color = C.surface) -> some View {
         modifier(LiquidGlassChipModifier(selected: selected, tint: tint, unselectedFill: unselectedFill))
     }
 
@@ -623,18 +627,44 @@ extension View {
         }
     }
 
-    /// Kept as a compatibility no-op: zoom-morph sheet transitions were disabled in favor of smooth
-    /// slide presentation, avoiding unnecessary iOS 18+/26 portal registration on scrolled cards.
+    /// Marks a button or card as the morph origin for an iOS 18+/26 Liquid Glass zoom sheet transition;
+    /// applies explicit clip geometry and clear backdrop so UIKit never flashes rectangular shadow artifacts.
     @ViewBuilder
-    func adaptiveZoomTransitionSource<ID: Hashable>(id: ID, in namespace: Namespace.ID) -> some View {
-        self
+    func adaptiveZoomTransitionSource<ID: Hashable>(
+        id: ID,
+        in namespace: Namespace.ID,
+        isCircle: Bool = false,
+        cornerRadius: CGFloat = 14
+    ) -> some View {
+        if #available(iOS 18.0, *) {
+            if isCircle {
+                matchedTransitionSource(id: id, in: namespace) { config in
+                    config
+                        .clipShape(Circle())
+                        .background(.clear)
+                }
+            } else {
+                matchedTransitionSource(id: id, in: namespace) { config in
+                    config
+                        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                        .background(.clear)
+                }
+            }
+        } else {
+            self
+        }
     }
 
-    /// Presents a sheet with smooth native iOS slide presentation and refined drag indicator
-    /// (avoids iOS 18+/26 zoom-morph stretching tiny toolbar icons into heavy Form sheets).
+    /// Presents a sheet using iOS 18+/26 Liquid Glass zoom morphing with opaque `C.bg` background
+    /// (avoiding per-frame translucent recomposition and mid-zoom drag indicator pop-in);
+    /// gracefully falls back to smooth native slide presentation on iOS 15–17.
     @ViewBuilder
     func adaptiveZoomSheetTransition<ID: Hashable>(sourceID: ID, in namespace: Namespace.ID) -> some View {
-        if #available(iOS 16.0, *) {
+        if #available(iOS 18.0, *) {
+            navigationTransition(.zoom(sourceID: sourceID, in: namespace))
+                .presentationBackground(C.bg)
+                .presentationDragIndicator(.hidden)
+        } else if #available(iOS 16.0, *) {
             presentationDragIndicator(.visible)
         } else {
             self
