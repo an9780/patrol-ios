@@ -5968,20 +5968,32 @@ struct DataAnomalyScreen: View {
                             .font(.footnote.weight(selected ? .semibold : .medium).monospacedDigit())
                             .lineLimit(1)
                             .minimumScaleFactor(0.80)
-                            .foregroundStyle(selected ? .white : C.bodyText)
+                            .foregroundStyle(selected ? C.text : C.sub)
                             .padding(.horizontal, 6)
                             .frame(maxWidth: .infinity, minHeight: 36)
                             .background {
                                 if selected {
                                     if #available(iOS 16.0, *) {
                                         Capsule()
-                                            .fill(C.bar)
-                                            .shadow(color: C.bar.opacity(colorScheme == .dark ? 0.25 : 0.22), radius: 4, x: 0, y: 1.5)
+                                            .fill(colorScheme == .dark ? Color(hex: 0x33353D) : Color.white)
+                                            .overlay(
+                                                Capsule().strokeBorder(
+                                                    Color.white.opacity(colorScheme == .dark ? 0.12 : 0.85),
+                                                    lineWidth: 0.6
+                                                )
+                                            )
+                                            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 4, x: 0, y: 1.5)
                                             .matchedGeometryEffect(id: "anomalyPeriodThumb", in: periodTabNS)
                                     } else {
                                         Capsule()
-                                            .fill(C.bar)
-                                            .shadow(color: C.bar.opacity(colorScheme == .dark ? 0.25 : 0.22), radius: 4, x: 0, y: 1.5)
+                                            .fill(colorScheme == .dark ? Color(hex: 0x33353D) : Color.white)
+                                            .overlay(
+                                                Capsule().strokeBorder(
+                                                    Color.white.opacity(colorScheme == .dark ? 0.12 : 0.85),
+                                                    lineWidth: 0.6
+                                                )
+                                            )
+                                            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 4, x: 0, y: 1.5)
                                     }
                                 }
                             }
@@ -6182,22 +6194,20 @@ struct DataAnomalyScreen: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("上一个月")
 
-                Menu {
-                    ForEach(store.availableMonthKeys, id: \.self) { mk in
-                        Button {
-                            Haptics.selection()
-                            if reduceMotion {
-                                selectedMonthKey = mk
-                            } else {
-                                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                                    selectedMonthKey = mk
-                                }
-                            }
-                        } label: {
-                            let c = store.effectiveCount(forMonth: mk, plantIDs: countPlantIDs)
-                            let text = "\(DataAnomalyRecord.monthTitle(for: mk))（\(c) 份）"
-                            if mk == selectedMonthKey { Label(text, systemImage: "checkmark") }
-                            else { Text(text) }
+                let monthItems = store.availableMonthKeys.map { mk in
+                    let c = store.effectiveCount(forMonth: mk, plantIDs: countPlantIDs)
+                    return StablePopoverMenuItem(
+                        id: mk,
+                        title: "\(DataAnomalyRecord.monthTitle(for: mk))（\(c) 份）",
+                        isSelected: mk == selectedMonthKey
+                    )
+                }
+                StablePopoverMenu(items: monthItems, minWidth: 210, maxWidth: 280) { mk in
+                    if reduceMotion {
+                        selectedMonthKey = mk
+                    } else {
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                            selectedMonthKey = mk
                         }
                     }
                 } label: {
@@ -6249,17 +6259,17 @@ struct DataAnomalyScreen: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("上一年")
 
-                Menu {
-                    ForEach(store.availableYears, id: \.self) { yr in
-                        Button {
-                            Haptics.selection()
-                            selectYear(yr)
-                        } label: {
-                            let c = store.effectiveCount(forYear: yr, plantIDs: countPlantIDs)
-                            let text = "\(String(yr))年（\(c) 份）"
-                            if yr == selectedYear { Label(text, systemImage: "checkmark") }
-                            else { Text(text) }
-                        }
+                let yearItems = store.availableYears.map { yr in
+                    let c = store.effectiveCount(forYear: yr, plantIDs: countPlantIDs)
+                    return StablePopoverMenuItem(
+                        id: String(yr),
+                        title: "\(String(yr))年（\(c) 份）",
+                        isSelected: yr == selectedYear
+                    )
+                }
+                StablePopoverMenu(items: yearItems, minWidth: 210, maxWidth: 280) { raw in
+                    if let yr = Int(raw) {
+                        selectYear(yr)
                     }
                 } label: {
                     HStack(spacing: compact ? 2 : 3) {
@@ -6519,8 +6529,12 @@ struct DataAnomalyScreen: View {
                 }
                 Spacer(minLength: 4)
                 HStack(spacing: 6) {
-                    Menu {
-                        Button {
+                    let copyMonthItems = [
+                        StablePopoverMenuItem(id: "brief", title: "复制发领导简报", isSelected: false, systemImage: "doc.on.doc"),
+                        StablePopoverMenuItem(id: "full", title: "复制完整月度统计", isSelected: false, systemImage: "list.bullet.rectangle")
+                    ]
+                    StablePopoverMenu(items: copyMonthItems, minWidth: 210, maxWidth: 280) { action in
+                        if action == "brief" {
                             let text = store.formatLeaderBriefListText(
                                 monthKey: selectedMonthKey,
                                 plantIDs: effectiveScopePlantIDs,
@@ -6529,10 +6543,7 @@ struct DataAnomalyScreen: View {
                             UIPasteboard.general.string = text
                             Haptics.success()
                             app.show("已复制领导简报，可直接发微信")
-                        } label: {
-                            Label("复制发领导简报", systemImage: "doc.on.doc")
-                        }
-                        Button {
+                        } else if action == "full" {
                             let text = store.formatMonthlyReportText(
                                 monthKey: selectedMonthKey,
                                 plantIDs: effectiveScopePlantIDs,
@@ -6541,8 +6552,6 @@ struct DataAnomalyScreen: View {
                             UIPasteboard.general.string = text
                             Haptics.success()
                             app.show("已复制完整月度统计报告")
-                        } label: {
-                            Label("复制完整月度统计", systemImage: "list.bullet.rectangle")
                         }
                     } label: {
                         Label("复制报告", systemImage: "doc.on.doc")
@@ -6557,28 +6566,25 @@ struct DataAnomalyScreen: View {
                             .contentShape(Rectangle())
                     }
 
-                    Menu {
-                        Button {
+                    let shareMonthItems = [
+                        StablePopoverMenuItem(id: "brief", title: "分享发领导简报", isSelected: false, systemImage: "paperplane"),
+                        StablePopoverMenuItem(id: "full", title: "分享完整月度统计", isSelected: false, systemImage: "doc.text")
+                    ]
+                    StablePopoverMenu(items: shareMonthItems, minWidth: 210, maxWidth: 280) { action in
+                        if action == "brief" {
                             let text = store.formatLeaderBriefListText(
                                 monthKey: selectedMonthKey,
                                 plantIDs: effectiveScopePlantIDs,
                                 plantLabel: activeScopeLabel
                             )
-                            Haptics.selection()
                             AnomalySharePresenter.present(items: [text])
-                        } label: {
-                            Label("分享发领导简报", systemImage: "paperplane")
-                        }
-                        Button {
+                        } else if action == "full" {
                             let text = store.formatMonthlyReportText(
                                 monthKey: selectedMonthKey,
                                 plantIDs: effectiveScopePlantIDs,
                                 plantLabel: activeScopeLabel
                             )
-                            Haptics.selection()
                             AnomalySharePresenter.present(items: [text])
-                        } label: {
-                            Label("分享完整月度统计", systemImage: "doc.text")
                         }
                     } label: {
                         Image(systemName: "square.and.arrow.up")
@@ -6660,8 +6666,12 @@ struct DataAnomalyScreen: View {
                 }
                 Spacer(minLength: 4)
                 HStack(spacing: 6) {
-                    Menu {
-                        Button {
+                    let copyYearItems = [
+                        StablePopoverMenuItem(id: "brief", title: "复制全年汇报清单", isSelected: false, systemImage: "doc.on.doc"),
+                        StablePopoverMenuItem(id: "full", title: "复制完整年度统计", isSelected: false, systemImage: "list.bullet.rectangle")
+                    ]
+                    StablePopoverMenu(items: copyYearItems, minWidth: 210, maxWidth: 280) { action in
+                        if action == "brief" {
                             let text = store.formatYearlyLeaderBriefText(
                                 year: summary.year,
                                 plantIDs: effectiveScopePlantIDs,
@@ -6670,10 +6680,7 @@ struct DataAnomalyScreen: View {
                             UIPasteboard.general.string = text
                             Haptics.success()
                             app.show("已复制全年简报，可直接发微信")
-                        } label: {
-                            Label("复制全年汇报清单", systemImage: "doc.on.doc")
-                        }
-                        Button {
+                        } else if action == "full" {
                             let text = store.formatYearlyReportText(
                                 year: summary.year,
                                 plantIDs: effectiveScopePlantIDs,
@@ -6683,8 +6690,6 @@ struct DataAnomalyScreen: View {
                             UIPasteboard.general.string = text
                             Haptics.success()
                             app.show("已复制完整年度统计报告")
-                        } label: {
-                            Label("复制完整年度统计", systemImage: "list.bullet.rectangle")
                         }
                     } label: {
                         Label("复制年报", systemImage: "doc.on.doc")
@@ -6699,29 +6704,26 @@ struct DataAnomalyScreen: View {
                             .contentShape(Rectangle())
                     }
 
-                    Menu {
-                        Button {
+                    let shareYearItems = [
+                        StablePopoverMenuItem(id: "brief", title: "分享全年汇报清单", isSelected: false, systemImage: "paperplane"),
+                        StablePopoverMenuItem(id: "full", title: "分享完整年度统计", isSelected: false, systemImage: "doc.text")
+                    ]
+                    StablePopoverMenu(items: shareYearItems, minWidth: 210, maxWidth: 280) { action in
+                        if action == "brief" {
                             let text = store.formatYearlyLeaderBriefText(
                                 year: summary.year,
                                 plantIDs: effectiveScopePlantIDs,
                                 plantLabel: activeScopeLabel
                             )
-                            Haptics.selection()
                             AnomalySharePresenter.present(items: [text])
-                        } label: {
-                            Label("分享全年汇报清单", systemImage: "paperplane")
-                        }
-                        Button {
+                        } else if action == "full" {
                             let text = store.formatYearlyReportText(
                                 year: summary.year,
                                 plantIDs: effectiveScopePlantIDs,
                                 plantLabel: activeScopeLabel,
                                 includePlantRanking: canViewMultiplePlants
                             )
-                            Haptics.selection()
                             AnomalySharePresenter.present(items: [text])
-                        } label: {
-                            Label("分享完整年度统计", systemImage: "doc.text")
                         }
                     } label: {
                         Image(systemName: "square.and.arrow.up")
@@ -6951,18 +6953,20 @@ struct DataAnomalyScreen: View {
                         .font(.caption.weight(sel ? .semibold : .medium))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(sel ? .white : C.bodyText)
+                        .foregroundStyle(sel ? C.text : C.bodyText)
                         .padding(.horizontal, 9)
                         .frame(minHeight: 32)
                         .background {
                             if sel {
                                 if #available(iOS 16.0, *) {
                                     Capsule()
-                                        .fill(C.bar)
+                                        .fill(colorScheme == .dark ? Color(hex: 0x33353D) : Color.white)
+                                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.10), radius: 3, x: 0, y: 1)
                                         .matchedGeometryEffect(id: "rankingModeThumb", in: rankingModeNS)
                                 } else {
                                     Capsule()
-                                        .fill(C.bar)
+                                        .fill(colorScheme == .dark ? Color(hex: 0x33353D) : Color.white)
+                                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.10), radius: 3, x: 0, y: 1)
                                 }
                             }
                         }
@@ -6972,23 +6976,20 @@ struct DataAnomalyScreen: View {
             }
         }
         .padding(3)
-        .background(C.cardBg, in: Capsule())
+        .background(colorScheme == .dark ? Color(hex: 0x1A1B20) : Color(hex: 0xE6E9F0), in: Capsule())
 
-        let exportMenu = Menu {
-            Button {
-                let text = store.formatRankingReportText(periodTitle: periodTitle, scopeLabel: scopeLabel, analytics: analytics)
+        let exportItems = [
+            StablePopoverMenuItem(id: "copy", title: "复制排名统计", isSelected: false, systemImage: "doc.on.doc"),
+            StablePopoverMenuItem(id: "share", title: "分享排名统计", isSelected: false, systemImage: "square.and.arrow.up")
+        ]
+        let exportMenu = StablePopoverMenu(items: exportItems, minWidth: 210, maxWidth: 280) { action in
+            let text = store.formatRankingReportText(periodTitle: periodTitle, scopeLabel: scopeLabel, analytics: analytics)
+            if action == "copy" {
                 UIPasteboard.general.string = text
                 Haptics.success()
                 app.show("已复制排名统计报告，可直接发微信")
-            } label: {
-                Label("复制排名统计", systemImage: "doc.on.doc")
-            }
-            Button {
-                let text = store.formatRankingReportText(periodTitle: periodTitle, scopeLabel: scopeLabel, analytics: analytics)
-                Haptics.selection()
+            } else if action == "share" {
                 AnomalySharePresenter.present(items: [text])
-            } label: {
-                Label("分享排名统计", systemImage: "square.and.arrow.up")
             }
         } label: {
             Image(systemName: "square.and.arrow.up")
@@ -8732,7 +8733,7 @@ private struct DataAnomalyScanControlCard: View {
         } label: {
             Text(title)
                 .font(.caption.weight(isSelected ? .semibold : .medium))
-                .foregroundStyle(isSelected ? Color.white : C.bodyText)
+                .foregroundStyle(isSelected ? C.barAccent : C.bodyText)
                 .lineLimit(1)
                 .minimumScaleFactor(0.82)
                 .padding(.horizontal, fillWidth ? 6 : 11)
@@ -8741,11 +8742,19 @@ private struct DataAnomalyScanControlCard: View {
                     if isSelected {
                         if #available(iOS 16.0, *) {
                             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(C.bar)
+                                .fill(C.barAccent.opacity(colorScheme == .dark ? 0.22 : 0.12))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(C.barAccent.opacity(colorScheme == .dark ? 0.50 : 0.35), lineWidth: 0.9)
+                                )
                                 .matchedGeometryEffect(id: "scanRangePill", in: rangePillNS)
                         } else {
                             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(C.bar)
+                                .fill(C.barAccent.opacity(colorScheme == .dark ? 0.22 : 0.12))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(C.barAccent.opacity(colorScheme == .dark ? 0.50 : 0.35), lineWidth: 0.9)
+                                )
                         }
                     } else {
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -9824,15 +9833,14 @@ private struct AnomalySegmentedTrackModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *), AppDesignSystem.usesLiquidGlass {
-            content
-                .glassEffect(.regular, in: Capsule())
-        } else {
-            content
-                .background(C.surface, in: Capsule())
-                .overlay(Capsule().strokeBorder(C.cardHairline, lineWidth: 0.75))
-                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.0 : 0.04), radius: 4, x: 0, y: 1.5)
-        }
+        content
+            .background(colorScheme == .dark ? Color(hex: 0x1A1B20) : Color(hex: 0xE6E9F0), in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(
+                    colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.055),
+                    lineWidth: 0.75
+                )
+            )
     }
 }
 

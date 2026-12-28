@@ -601,30 +601,47 @@ struct FormView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("重新加载\(f.label)选项")
+                } else if opts.isEmpty {
+                    HStack {
+                        Text(emptyHint)
+                            .font(.system(size: 15))
+                            .foregroundColor(C.sub)
+                            .multilineTextAlignment(.leading)
+                        Spacer()
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(C.sub.opacity(0.55))
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 44)
+                    .background(
+                        inputFieldBackground,
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(C.controlBorder, lineWidth: 0.65)
+                    )
+                    .accessibilityLabel(f.label)
+                    .accessibilityValue("暂无可选项")
                 } else {
-                    Menu {
-                        if opts.isEmpty {
-                            Text(emptyHint)
-                        } else {
-                            ForEach(opts) { o in
-                                Button {
-                                    Haptics.selection()
-                                    store.set(f.key, o.id)
-                                    store.set(f.key + "_name", o.name)
-                                } label: {
-                                    if store.value(f.key) == o.id {
-                                        Label(o.name, systemImage: "checkmark")
-                                    } else {
-                                        Text(o.name)
-                                    }
-                                }
-                            }
+                    let menuItems = opts.map { o in
+                        StablePopoverMenuItem(
+                            id: o.id,
+                            title: o.name,
+                            isSelected: store.value(f.key) == o.id
+                        )
+                    }
+                    StablePopoverMenu(items: menuItems, minWidth: 200, maxWidth: 280) { selectedID in
+                        if let o = opts.first(where: { $0.id == selectedID }) {
+                            store.set(f.key, o.id)
+                            store.set(f.key + "_name", o.name)
                         }
                     } label: {
                         HStack {
-                            Text(selectedName.isEmpty
-                                 ? (opts.isEmpty ? emptyHint : "请选择")
-                                 : selectedName)
+                            Text(selectedName.isEmpty ? "请选择" : selectedName)
                                 .font(.system(size: 15))
                                 .foregroundColor(selectedName.isEmpty ? C.sub : C.text)
                                 .multilineTextAlignment(.leading)
@@ -778,17 +795,21 @@ struct FormView: View {
                             .padding(.top, 8)
                             .padding(.trailing, 6)
                         }
-                        Menu {
+                        let photoItems: [StablePopoverMenuItem] = {
+                            var list: [StablePopoverMenuItem] = []
                             if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                                Button {
-                                    photoPickerDismissed = false
-                                    showCamera = true
-                                } label: { Label("拍照", systemImage: "camera") }
+                                list.append(StablePopoverMenuItem(id: "camera", title: "拍照", isSelected: false, systemImage: "camera"))
                             }
-                            Button {
-                                photoPickerDismissed = false
+                            list.append(StablePopoverMenuItem(id: "library", title: "从相册选择", isSelected: false, systemImage: "photo.on.rectangle"))
+                            return list
+                        }()
+                        StablePopoverMenu(items: photoItems, disabled: importingPhotoCount > 0, minWidth: 168, maxWidth: 220) { selected in
+                            photoPickerDismissed = false
+                            if selected == "camera" {
+                                showCamera = true
+                            } else if selected == "library" {
                                 showLibrary = true
-                            } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
+                            }
                         } label: {
                             Group {
                                 if importingPhotoCount > 0 {
@@ -806,7 +827,6 @@ struct FormView: View {
                             )
                         }
                         .padding(.top, 8)
-                        .disabled(importingPhotoCount > 0)
                         .accessibilityLabel("添加照片")
                     }
                 }

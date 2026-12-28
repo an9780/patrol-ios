@@ -496,24 +496,11 @@ struct MaintainScreen: View {
                     Spacer(minLength: 0)
                 }
             }
-            if !meta.planWindow.isEmpty || !meta.orderNo.isEmpty {
-                HStack(spacing: 8) {
-                    if !meta.planWindow.isEmpty {
-                        Text(meta.planWindow)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(C.sub)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                    if !meta.orderNo.isEmpty {
-                        Text(meta.orderNo)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(C.sub)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .layoutPriority(1)
-                    }
-                }
+            if !meta.planWindow.isEmpty {
+                Text(meta.planWindow)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(C.sub)
+                    .lineLimit(1)
             }
             if !issuerInfo.isEmpty {
                 Divider()
@@ -530,7 +517,7 @@ struct MaintainScreen: View {
         switch s {
         case "1": return C.barAccent
         case "2": return C.warnOrange
-        case "3": return C.okGreen
+        case "3": return C.doneText
         default:  return .secondary
         }
     }

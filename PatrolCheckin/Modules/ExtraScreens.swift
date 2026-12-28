@@ -260,19 +260,16 @@ struct ScheduleCreateScreen: View {
                     .foregroundStyle(C.text)
                     .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 8)
-                Menu {
-                    ForEach(reviewerOptions) { option in
-                        Button {
-                            Haptics.selection()
-                            selectedReviewer = option.id
-                        } label: {
-                            if reviewer == option.id {
-                                Label(option.name, systemImage: "checkmark")
-                            } else {
-                                Text(option.name)
-                            }
-                        }
-                    }
+                let items = reviewerOptions.map {
+                    StablePopoverMenuItem(id: $0.id, title: $0.name, isSelected: reviewer == $0.id)
+                }
+                StablePopoverMenu(
+                    items: items,
+                    disabled: reviewerOptions.isEmpty,
+                    minWidth: 184,
+                    maxWidth: 256
+                ) { pickedID in
+                    selectedReviewer = pickedID
                 } label: {
                     HStack(spacing: 4) {
                         Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
@@ -286,7 +283,6 @@ struct ScheduleCreateScreen: View {
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
-                .disabled(reviewerOptions.isEmpty)
                 .accessibilityLabel("审核人")
                 .accessibilityValue(selectedName ?? "未选择")
             }
@@ -416,19 +412,16 @@ struct ScheduleCreateScreen: View {
 
     private func optionsRow(_ title: String, options: [FormOption], selection: Binding<String>) -> some View {
         let selectedName = options.first { $0.id == selection.wrappedValue }?.name
-        let menuControl = Menu {
-            ForEach(options) { option in
-                Button {
-                    Haptics.selection()
-                    selection.wrappedValue = option.id
-                } label: {
-                    if selection.wrappedValue == option.id {
-                        Label(option.name, systemImage: "checkmark")
-                    } else {
-                        Text(option.name)
-                    }
-                }
-            }
+        let items = options.map {
+            StablePopoverMenuItem(id: $0.id, title: $0.name, isSelected: selection.wrappedValue == $0.id)
+        }
+        let menuControl = StablePopoverMenu(
+            items: items,
+            disabled: options.isEmpty,
+            minWidth: 184,
+            maxWidth: 256
+        ) { pickedID in
+            selection.wrappedValue = pickedID
         } label: {
             HStack(spacing: 4) {
                 Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
@@ -443,7 +436,6 @@ struct ScheduleCreateScreen: View {
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
-        .disabled(options.isEmpty)
 
         return Group {
             if dynamicTypeSize.isAccessibilitySize {

@@ -1440,7 +1440,7 @@ struct DispatchDetailScreen: View {
             fallback: previewStatus
         )
         let statusPillColor: Color = resolvedStatus == "已完成"
-            ? C.okGreen
+            ? C.doneText
             : (resolvedStatus == "已驳回" ? C.dangerRed : (resolvedStatus == "草稿" ? C.sub : C.barAccent))
         return VStack(alignment: .leading, spacing: 12) {
             if dynamicTypeSize.isAccessibilitySize {

@@ -20,14 +20,16 @@ final class FaultReportSectionCache {
         guard !unit.isEmpty else { return nil }
         if let local = sectionsByKey[cacheKey(for: unit)], !local.sections.isEmpty {
             let fresh = Date().timeIntervalSince(local.savedAt) <= 300
-            return (local.sections, fresh)
+            return (ProductionMonitoringScreen.sortProcessSections(local.sections), fresh)
         }
         if let shared = ProcessSectionStore.shared.peekCached(unitId: unit) {
             let mapped = shared.value.compactMap { item -> FormOption? in
                 guard !item.id.isEmpty, !item.name.isEmpty, FormOption.showsProcessItem(item.name) else { return nil }
                 return item.optionByID
             }
-            if !mapped.isEmpty { return (mapped, shared.isFresh) }
+            if !mapped.isEmpty {
+                return (ProductionMonitoringScreen.sortProcessSections(mapped), shared.isFresh)
+            }
         }
         return nil
     }
@@ -38,7 +40,10 @@ final class FaultReportSectionCache {
 
     func store(_ sections: [FormOption], for unit: String) {
         guard !unit.isEmpty, !sections.isEmpty else { return }
-        sectionsByKey[cacheKey(for: unit)] = Entry(sections: sections, savedAt: Date())
+        sectionsByKey[cacheKey(for: unit)] = Entry(
+            sections: ProductionMonitoringScreen.sortProcessSections(sections),
+            savedAt: Date()
+        )
     }
 
     func clear() {
@@ -355,10 +360,11 @@ struct FaultReportScreen: View {
                     return item.optionByID
                 }
                 if !mapped.isEmpty {
-                    sections = mapped
+                    let sorted = ProductionMonitoringScreen.sortProcessSections(mapped)
+                    sections = sorted
                     loadedSectionsUnit = targetUnit
                     loadingSections = false
-                    FaultReportSectionCache.shared.store(mapped, for: targetUnit)
+                    FaultReportSectionCache.shared.store(sorted, for: targetUnit)
                     reconcileSelectedSection()
                     if disk.isFresh { return }
                     await loadSections(quiet: true)
@@ -387,21 +393,18 @@ struct FaultReportScreen: View {
                             .scaleEffect(0.75)
                             .accessibilityLabel("正在读取工艺段")
                     } else {
-                        Menu {
-                            ForEach(sections) { option in
-                                Button {
-                                    Haptics.selection()
-                                    guard sectionId != option.id else { return }
-                                    sectionId = option.id
-                                    clearEquipment()
-                                } label: {
-                                    if sectionId == option.id {
-                                        Label(option.name, systemImage: "checkmark")
-                                    } else {
-                                        Text(option.name)
-                                    }
-                                }
-                            }
+                        let sectionItems = sections.map {
+                            StablePopoverMenuItem(id: $0.id, title: $0.name, isSelected: sectionId == $0.id)
+                        }
+                        StablePopoverMenu(
+                            items: sectionItems,
+                            disabled: loadingSections || sections.isEmpty,
+                            minWidth: 184,
+                            maxWidth: 256
+                        ) { pickedID in
+                            guard sectionId != pickedID else { return }
+                            sectionId = pickedID
+                            clearEquipment()
                         } label: {
                             HStack(spacing: 4) {
                                 Text(chosenName ?? fallbackName ?? "请选择")
@@ -416,7 +419,6 @@ struct FaultReportScreen: View {
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
-                        .disabled(loadingSections || sections.isEmpty)
                         .accessibilityLabel("选择工艺段")
                         .accessibilityValue(chosenName ?? fallbackName ?? "未选择")
                     }
@@ -547,24 +549,30 @@ struct FaultReportScreen: View {
                     }
                     .frame(height: 82)
                 }
-                Menu {
-                    Button {
-                        photoPickerDismissed = false
-                        showLibrary = true
-                    } label: {
-                        Label("从相册选择", systemImage: "photo.on.rectangle")
-                    }
+                let attachmentItems: [StablePopoverMenuItem] = {
+                    var list = [StablePopoverMenuItem(id: "library", title: "从相册选择", isSelected: false, systemImage: "photo.on.rectangle")]
                     if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                        Button {
-                            photoPickerDismissed = false
-                            showCamera = true
-                        } label: { Label("拍照", systemImage: "camera") }
+                        list.append(StablePopoverMenuItem(id: "camera", title: "拍照", isSelected: false, systemImage: "camera"))
+                    }
+                    return list
+                }()
+                StablePopoverMenu(
+                    items: attachmentItems,
+                    disabled: busy || importingPhotoCount > 0 || photos.count >= 18,
+                    minWidth: 168,
+                    maxWidth: 220
+                ) { selected in
+                    photoPickerDismissed = false
+                    if selected == "library" {
+                        showLibrary = true
+                    } else if selected == "camera" {
+                        showCamera = true
                     }
                 } label: {
                     Label(photos.count >= 18 ? "已达附件上限（18 张）" : "添加附件", systemImage: "plus.circle")
+                        .foregroundStyle(C.barAccent)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 }
-                .disabled(busy || importingPhotoCount > 0 || photos.count >= 18)
             }
             .listRowBackground(C.surface)
         }
@@ -644,7 +652,7 @@ struct FaultReportScreen: View {
                 guard !item.id.isEmpty, !item.name.isEmpty, FormOption.showsProcessItem(item.name) else { return nil }
                 return item.optionByID
             }
-            sections = mapped
+            sections = ProductionMonitoringScreen.sortProcessSections(mapped)
             if !sections.isEmpty {
                 FaultReportSectionCache.shared.store(sections, for: requestedUnit)
             }

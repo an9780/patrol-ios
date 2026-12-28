@@ -1459,23 +1459,31 @@ struct PipelineMapScreen: View {
                         )
                     }
                     .buttonStyle(.plain)
-                    Menu {
-                        ForEach(PlantCoordinateDatum.allCases) { datum in
-                            Button {
-                                applyPlantDatum(datum)
-                            } label: {
-                                if !hasCustomPlantPin && plantDatum == datum {
-                                    Label(datum.title, systemImage: "checkmark")
-                                } else {
-                                    Text(datum.title)
-                                }
-                            }
+                    let datumItems: [StablePopoverMenuItem] = {
+                        var list = PlantCoordinateDatum.allCases.enumerated().map { idx, datum in
+                            StablePopoverMenuItem(
+                                id: "datum:\(datum.rawValue)",
+                                title: datum.title,
+                                isSelected: !hasCustomPlantPin && plantDatum == datum,
+                                dividerAfter: idx == PlantCoordinateDatum.allCases.count - 1 && hasCustomPlantPin && map?.rawCenter != nil
+                            )
                         }
                         if hasCustomPlantPin && map?.rawCenter != nil {
-                            Divider()
-                            Button("恢复后台默认坐标") {
-                                resetPlantPinToBackend()
-                            }
+                            list.append(StablePopoverMenuItem(
+                                id: "reset",
+                                title: "恢复后台默认坐标",
+                                isSelected: false,
+                                systemImage: "arrow.uturn.backward"
+                            ))
+                        }
+                        return list
+                    }()
+                    StablePopoverMenu(items: datumItems, minWidth: 196, maxWidth: 260) { action in
+                        if action == "reset" {
+                            resetPlantPinToBackend()
+                        } else if action.hasPrefix("datum:"),
+                                  let datum = PlantCoordinateDatum(rawValue: String(action.dropFirst(6))) {
+                            applyPlantDatum(datum)
                         }
                     } label: {
                         HStack(spacing: 3) {
@@ -1918,19 +1926,22 @@ struct PipelineMapScreen: View {
                     .padding(.vertical, 1)
                 } else {
                     HStack(spacing: 8) {
-                        Menu {
-                            ForEach(plans) { plan in
-                                Button {
-                                    guard plan.id != planID else { return }
-                                    runOrConfirmDiscardPhotos {
-                                        Haptics.selection()
-                                        planID = plan.id
-                                    }
-                                } label: {
-                                    let title = "\(plan.name)  \(plan.rangeText)"
-                                    if plan.id == planID { Label(title, systemImage: "checkmark") }
-                                    else { Text(title) }
-                                }
+                        let planItems = plans.map { plan in
+                            StablePopoverMenuItem(
+                                id: plan.id,
+                                title: "\(plan.name)  \(plan.rangeText)",
+                                isSelected: plan.id == planID
+                            )
+                        }
+                        StablePopoverMenu(
+                            items: planItems,
+                            disabled: isBusyWithSubmission || plans.count <= 1,
+                            minWidth: 220,
+                            maxWidth: 300
+                        ) { selectedID in
+                            guard selectedID != planID else { return }
+                            runOrConfirmDiscardPhotos {
+                                planID = selectedID
                             }
                         } label: {
                             HStack(spacing: 4) {
@@ -1954,7 +1965,7 @@ struct PipelineMapScreen: View {
                             let phase = plan.phase(at: Date())
                             StatusPill(
                                 text: phase.rawValue,
-                                color: phase == .done ? panelGreenText : (phase == .active ? panelAccentText : panelSubText)
+                                color: phase == .done ? (isImageryMap ? C.infoTeal : C.doneText) : (phase == .active ? panelAccentText : panelSubText)
                             )
                             .fixedSize(horizontal: true, vertical: false)
                         }
@@ -1980,10 +1991,19 @@ struct PipelineMapScreen: View {
                                         .monospacedDigit()
                                         .lineLimit(1)
                                         .minimumScaleFactor(0.82)
-                                        .foregroundColor(active ? .white : panelBodyText)
+                                        .foregroundColor(active ? (isImageryMap ? .white : C.text) : panelBodyText)
                                         .frame(maxWidth: .infinity, minHeight: 28)
                                         .padding(.horizontal, 6)
-                                        .background(active ? C.bar : Color.clear, in: Capsule())
+                                        .background(
+                                            active
+                                                ? (isImageryMap ? Color.white.opacity(0.28) : (colorScheme == .dark ? Color(hex: 0x33353D) : Color.white))
+                                                : Color.clear,
+                                            in: Capsule()
+                                        )
+                                        .shadow(
+                                            color: (active && !isImageryMap) ? Color.black.opacity(colorScheme == .dark ? 0.28 : 0.10) : .clear,
+                                            radius: 2.5, x: 0, y: 1
+                                        )
                                         .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
@@ -2074,29 +2094,41 @@ struct PipelineMapScreen: View {
         }
         .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
 
-        Menu {
+        let mapPhotoItems: [StablePopoverMenuItem] = {
+            var list: [StablePopoverMenuItem] = []
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                Button {
-                    photoSheetDismissed = false
-                    showCamera = true
-                } label: {
-                    Label("拍照并预览编辑", systemImage: "camera")
-                }
+                list.append(StablePopoverMenuItem(id: "camera", title: "拍照并预览编辑", isSelected: false, systemImage: "camera"))
             }
-            Button {
+            list.append(StablePopoverMenuItem(
+                id: "library",
+                title: "从相册选择并编辑",
+                isSelected: false,
+                dividerAfter: !failedUploadPhotos.isEmpty,
+                systemImage: "photo.on.rectangle.angled"
+            ))
+            if !failedUploadPhotos.isEmpty {
+                list.append(StablePopoverMenuItem(
+                    id: "retry",
+                    title: "续传剩余 \(failedUploadPhotos.count) 张照片",
+                    isSelected: false,
+                    systemImage: "arrow.clockwise"
+                ))
+            }
+            return list
+        }()
+        StablePopoverMenu(items: mapPhotoItems, minWidth: 200, maxWidth: 268) { action in
+            switch action {
+            case "camera":
+                photoSheetDismissed = false
+                showCamera = true
+            case "library":
                 photoSheetDismissed = false
                 showLibrary = true
-            } label: {
-                Label("从相册选择并编辑", systemImage: "photo.on.rectangle.angled")
-            }
-            if !failedUploadPhotos.isEmpty {
-                Divider()
-                Button {
-                    let retryBatch = failedUploadPhotos
-                    Task { await uploadSupplementPhotos(retryBatch) }
-                } label: {
-                    Label("续传剩余 \(failedUploadPhotos.count) 张照片", systemImage: "arrow.clockwise")
-                }
+            case "retry":
+                let retryBatch = failedUploadPhotos
+                Task { await uploadSupplementPhotos(retryBatch) }
+            default:
+                break
             }
         } label: {
             if importingPhotoCount > 0 || uploadingPhotos {

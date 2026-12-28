@@ -839,7 +839,7 @@ struct EquipmentCardScreen: View {
         let statusCode = value(record, "status")
         let statusMap = ["0": "处理中", "1": "已完成", "2": "待处理", "3": "已关闭", "4": "已退回"]
         let statusText = statusMap[statusCode] ?? ""
-        let statusColor: Color = statusCode == "1" || statusCode == "3" ? C.okGreen : (statusCode == "0" ? C.barAccent : C.warnOrange)
+        let statusColor: Color = statusCode == "1" || statusCode == "3" ? C.doneText : (statusCode == "0" ? C.barAccent : C.warnOrange)
         let money = value(record, "actualMoney")
         let hasMoney = !money.isEmpty && (Double(money).map { $0.isFinite && $0 > 0 } ?? false)
         let issuer = WorkOrderIssuerInfo.resolve(dicts: [record], userDirectory: userDirectory.namesByID)

@@ -649,7 +649,7 @@ struct ScheduleListScreen: View {
                     // 1. 顶部一行对称排布：大字体或长状态时自动拆行防标题被挤扁
                     let stackPills = dynamicTypeSize >= .xxLarge || rowStatus.count > 5
                     let statusColor: Color = rowStatus == "已完成"
-                        ? C.okGreen
+                        ? C.doneText
                         : (rowStatus == "已驳回" ? C.dangerRed : (rowStatus == "草稿" ? C.sub : C.barAccent))
                     let pillsCluster = HStack(spacing: 5) {
                         if !rowStatus.isEmpty {

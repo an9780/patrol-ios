@@ -1751,54 +1751,56 @@ struct PointHistoryScreen: View {
 
     private var limitMenuButton: some View {
         let managedCount = limitStore.currentNamespaceEntries.count
-        return Menu {
-            Button {
-                Haptics.selection()
-                applyLimit(nil)
-            } label: {
-                if activeLimit == nil {
-                    Label("关闭警戒线", systemImage: "checkmark")
-                } else {
-                    Text("关闭警戒线")
-                }
-            }
-            if !availablePresets.isEmpty {
-                Divider()
-                ForEach(availablePresets, id: \.label) { preset in
-                    let menuTitle = preset.label == "一级A" ? "默认限值 \(preset.compactRangeText)" : preset.badgeText
-                    Button {
-                        Haptics.selection()
-                        applyLimit(preset)
-                    } label: {
-                        if activeLimit == preset {
-                            Label(menuTitle, systemImage: "checkmark")
-                        } else {
-                            Text(menuTitle)
-                        }
-                    }
-                }
-            }
-            Divider()
-            Button {
-                openCustomLimitEditor()
-            } label: {
-                Label("自定义上下限…", systemImage: "slider.horizontal.3")
-            }
-            Button {
-                Haptics.selection()
-                activeSheet = .limitManager
-            } label: {
-                Label(
-                    managedCount > 0 ? "管理全部警戒线（\(managedCount)）" : "管理全部警戒线",
-                    systemImage: "list.bullet.rectangle"
+        let items: [StablePopoverMenuItem] = {
+            var list: [StablePopoverMenuItem] = [
+                StablePopoverMenuItem(
+                    id: "off",
+                    title: "关闭警戒线",
+                    isSelected: activeLimit == nil,
+                    dividerAfter: true
                 )
+            ]
+            for (idx, preset) in availablePresets.enumerated() {
+                let menuTitle = preset.label == "一级A" ? "默认限值 \(preset.compactRangeText)" : preset.badgeText
+                list.append(StablePopoverMenuItem(
+                    id: "preset:\(idx)",
+                    title: menuTitle,
+                    isSelected: activeLimit == preset,
+                    dividerAfter: idx == availablePresets.count - 1
+                ))
             }
-            Divider()
-            Button {
-                Haptics.selection()
+            list.append(StablePopoverMenuItem(
+                id: "custom",
+                title: "自定义上下限…",
+                isSelected: false,
+                systemImage: "slider.horizontal.3"
+            ))
+            list.append(StablePopoverMenuItem(
+                id: "manager",
+                title: managedCount > 0 ? "管理全部警戒线（\(managedCount)）" : "管理全部警戒线",
+                isSelected: false,
+                dividerAfter: true,
+                systemImage: "list.bullet.rectangle"
+            ))
+            list.append(StablePopoverMenuItem(
+                id: "recordAnomaly",
+                title: "导入曲线异常/恢复数据…",
+                isSelected: false,
+                systemImage: "doc.badge.plus"
+            ))
+            return list
+        }()
+        return StablePopoverMenu(items: items, minWidth: 220, maxWidth: 290) { action in
+            if action == "off" {
+                applyLimit(nil)
+            } else if action.hasPrefix("preset:"), let idx = Int(action.dropFirst(7)), availablePresets.indices.contains(idx) {
+                applyLimit(availablePresets[idx])
+            } else if action == "custom" {
+                openCustomLimitEditor()
+            } else if action == "manager" {
+                activeSheet = .limitManager
+            } else if action == "recordAnomaly" {
                 activeSheet = .recordAnomaly
-            } label: {
-                Label("导入曲线异常/恢复数据…", systemImage: "doc.badge.plus")
             }
         } label: {
             HStack(spacing: 4) {

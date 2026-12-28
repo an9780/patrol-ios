@@ -291,6 +291,7 @@ struct AboutScreen: View {
     private enum SubPage: String, Identifiable, Hashable {
         case features
         case changelog
+        case disclaimer
         var id: String { rawValue }
     }
 
@@ -347,7 +348,7 @@ struct AboutScreen: View {
                                     .font(.system(size: 22, weight: .semibold))
                                     .foregroundStyle(C.text)
                                     .accessibilityAddTraits(.isHeader)
-                                Text("Version \(version)")
+                                Text(version == "—" ? "—" : "v\(version)")
                                     .font(.system(size: 15, weight: .regular).monospacedDigit())
                                     .foregroundStyle(C.sub)
                             }
@@ -370,6 +371,12 @@ struct AboutScreen: View {
                             Rectangle()
                                 .fill(rowSeparatorColor)
                                 .frame(height: 0.5)
+                            aboutRow(title: "免责声明") {
+                                activePage = .disclaimer
+                            }
+                            Rectangle()
+                                .fill(rowSeparatorColor)
+                                .frame(height: 0.5)
                         }
                         .padding(.horizontal, 26)
                         .frame(maxWidth: 520)
@@ -382,6 +389,7 @@ struct AboutScreen: View {
             }
         }
         .background(canvasBackground.ignoresSafeArea())
+        .adaptiveCanvasStatusBar()
         .hideSystemNavBar()
         .push(item: $activePage) { page in
             switch page {
@@ -389,6 +397,8 @@ struct AboutScreen: View {
                 AboutFeaturesScreen()
             case .changelog:
                 AboutChangelogScreen(currentVersion: version)
+            case .disclaimer:
+                AboutDisclaimerScreen()
             }
         }
     }
@@ -466,22 +476,25 @@ private struct AboutFeaturesScreen: View {
 
     private struct FeatureItem: Identifiable {
         var id: String { title }
-        let icon: String
         let title: String
         let detail: String
     }
 
     private let features: [FeatureItem] = [
-        FeatureItem(icon: "checkmark.seal.fill", title: "巡检打卡", detail: "现场定位核验、日常/临时任务与设备点检"),
-        FeatureItem(icon: "waveform.path.ecg", title: "生产监视", detail: "水质水量实时监测、历史趋势曲线与警戒线提醒"),
-        FeatureItem(icon: "video.fill", title: "视频监控", detail: "厂区摄像头实时预览、云台控制与录像回放"),
-        FeatureItem(icon: "wrench.and.screwdriver.fill", title: "异常工单", detail: "设备故障上报、维保工单处理与备件登记"),
-        FeatureItem(icon: "arrow.triangle.branch", title: "调度管理", detail: "调度申请发起、附件审批与流程追踪"),
-        FeatureItem(icon: "bell.badge.fill", title: "报警与知识库", detail: "历史报警追踪、数据异常报告与工艺规程查询")
+        FeatureItem(title: "巡检打卡", detail: "现场定位核验、日常与临时任务管理及设备点检"),
+        FeatureItem(title: "生产监视", detail: "水质水量实时监测、历史趋势曲线与警戒线提醒"),
+        FeatureItem(title: "视频监控", detail: "厂区摄像头实时预览、云台控制与录像回放"),
+        FeatureItem(title: "异常工单", detail: "设备故障上报、维保工单处理与备件登记"),
+        FeatureItem(title: "调度管理", detail: "调度申请发起、附件审批与流程追踪"),
+        FeatureItem(title: "报警与知识库", detail: "历史报警追踪、数据异常报告与工艺规程查询")
     ]
 
+    private var canvasBackground: Color {
+        colorScheme == .dark ? Color(hex: 0x111111) : Color(hex: 0xFFFFFF)
+    }
+
     private var separatorColor: Color {
-        colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
+        colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.08)
     }
 
     var body: some View {
@@ -489,43 +502,33 @@ private struct AboutFeaturesScreen: View {
             AboutSubPageHeader(title: "功能介绍") { dismiss() }
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 0) {
-                    ForEach(Array(features.enumerated()), id: \.element.id) { idx, item in
-                        HStack(spacing: 13) {
-                            AdaptiveIconBadge(content: .symbol(item.icon), accent: C.barAccent, size: 36, cornerRatio: 0.28)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(C.text)
-                                Text(item.detail)
-                                    .font(.caption)
-                                    .foregroundStyle(C.sub)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 0)
+                    ForEach(features) { item in
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(item.title)
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(C.text)
+                            Text(item.detail)
+                                .font(.system(size: 14))
+                                .foregroundStyle(C.sub)
+                                .lineSpacing(3.5)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 16)
 
-                        if idx < features.count - 1 {
-                            Rectangle()
-                                .fill(separatorColor)
-                                .frame(height: 0.5)
-                                .padding(.leading, 65)
-                        }
+                        Rectangle()
+                            .fill(separatorColor)
+                            .frame(height: 0.5)
                     }
                 }
-                .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(C.cardHairline, lineWidth: 0.5)
-                )
-                .padding(.horizontal, 16)
-                .padding(.top, 16)
-                .padding(.bottom, 28)
+                .padding(.horizontal, 22)
+                .padding(.top, 4)
+                .padding(.bottom, 32)
             }
             .softScrollEdges(.bottom)
         }
-        .background(C.bg.ignoresSafeArea())
+        .background(canvasBackground.ignoresSafeArea())
+        .adaptiveCanvasStatusBar()
         .hideSystemNavBar()
     }
 }
@@ -567,8 +570,12 @@ private struct AboutChangelogScreen: View {
         ]
     }
 
+    private var canvasBackground: Color {
+        colorScheme == .dark ? Color(hex: 0x111111) : Color(hex: 0xFFFFFF)
+    }
+
     private var separatorColor: Color {
-        colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
+        colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.08)
     }
 
     var body: some View {
@@ -592,35 +599,118 @@ private struct AboutChangelogScreen: View {
                             VStack(alignment: .leading, spacing: 5) {
                                 ForEach(release.items, id: \.self) { line in
                                     Text("· \(line)")
-                                        .font(.subheadline)
+                                        .font(.system(size: 14))
                                         .foregroundStyle(C.sub)
+                                        .lineSpacing(3.5)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 15)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 16)
 
-                        if idx < releases.count - 1 {
-                            Rectangle()
-                                .fill(separatorColor)
-                                .frame(height: 0.5)
-                                .padding(.leading, 16)
-                        }
+                        Rectangle()
+                            .fill(separatorColor)
+                            .frame(height: 0.5)
                     }
                 }
-                .background(C.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(C.cardHairline, lineWidth: 0.5)
-                )
-                .padding(.horizontal, 16)
-                .padding(.top, 16)
-                .padding(.bottom, 28)
+                .padding(.horizontal, 22)
+                .padding(.top, 4)
+                .padding(.bottom, 32)
             }
             .softScrollEdges(.bottom)
         }
-        .background(C.bg.ignoresSafeArea())
+        .background(canvasBackground.ignoresSafeArea())
+        .adaptiveCanvasStatusBar()
+        .hideSystemNavBar()
+    }
+}
+
+private struct AboutDisclaimerScreen: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    private struct Clause: Identifiable {
+        var id: String { title }
+        let title: String
+        let body: String
+    }
+
+    private let clauses: [Clause] = [
+        Clause(
+            title: "1. 个人使用与禁止传播",
+            body: "本应用为个人开发与测试使用的移动辅助工具，仅限开发者本人用于学习研究、界面适配测试及合法权限范围内的日常辅助。未经许可，严禁任何形式的公开传播、转发分享、二次分发、重新打包、上架发布或用于任何商业及盈利用途；如通过非授权途径获取，请勿使用并于 24 小时内自行删除。"
+        ),
+        Clause(
+            title: "2. 非官方独立性质",
+            body: "本应用为独立开发的第三方客户端，与任何官方机构、企事业单位或原业务平台均无隶属、授权、代理或合作关系。应用中涉及的系统名称、图标标识、接口数据及文档资料均归原权利人所有，本应用仅作展示与交互适配，不主张任何相关知识产权；如涉及权益争议，请联系立即下线或移除。"
+        ),
+        Clause(
+            title: "3. 合法授权与合规边界",
+            body: "本应用仅通过标准网络协议访问用户本人已获合法授权的业务接口，不内置任何绕过鉴权、破解权限、篡改数据或自动化批量抓取功能。使用者须确保所使用的账号及访问行为符合所在单位信息安全与管理制度，严禁将本应用用于任何未授权访问、违规操作或处理、传输涉密信息。"
+        ),
+        Clause(
+            title: "4. 数据准确性与现场核实",
+            body: "应用内展示的实时监测数据、历史曲线、巡检定位及地图厂区坐标均来源于服务端返回或设备定位，受网络延迟、信号波动、仪表维护及坐标系差异影响，可能存在滞后、缺失或偏差。所有生产调度、工艺调整、设备操作及业务决策均须以现场仪表、中控室系统及官方正式平台为准。"
+        ),
+        Clause(
+            title: "5. 提醒与告警局限性",
+            body: "警戒线提醒、异常标记及本地报警记录仅作辅助参考，受系统后台调度策略、网络中断、设备权限或静音设置影响，不保证实时、持续或不遗漏送达，不得替代正常值守监盘、中控报警及既定安全生产监测机制。"
+        ),
+        Clause(
+            title: "6. 本地存储与隐私说明",
+            body: "本应用无自建第三方业务服务器，不会向任何无关第三方收集、上传、共享或出售用户的账号凭据、定位轨迹、图片附件及业务数据。必要的登录凭证与离线缓存仅保存在当前设备本地，用户可随时通过「清理缓存」或「退出登录」清除，请勿在非本人设备上启用「记住密码」或「自动登录」。"
+        ),
+        Clause(
+            title: "7. 责任豁免",
+            body: "本应用按「现状（AS IS）」提供，不对其适用性、连续性、准确性或无故障运行作出任何明示或暗示的担保。因使用或无法使用本应用，以及因误操作、网络故障、服务端接口变更、设备异常、违规传播或不可抗力引起的任何数据偏差、业务延误、账号风险及直接或间接损失，均由使用者自行承担，开发者在法律允许的最大范围内不承担任何赔偿、违约或连带责任。"
+        ),
+        Clause(
+            title: "8. 声明更新与确认",
+            body: "本声明条款具有独立性，如部分内容依适用法律被认定无效，不影响其余条款效力。本声明可能随版本更新适时修订，继续使用本应用即视为您已充分阅读、理解并自愿遵守上述全部内容。"
+        )
+    ]
+
+    private var canvasBackground: Color {
+        colorScheme == .dark ? Color(hex: 0x111111) : Color(hex: 0xFFFFFF)
+    }
+
+    private var separatorColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.08)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            AboutSubPageHeader(title: "免责声明") { dismiss() }
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 0) {
+                    ForEach(clauses) { clause in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(clause.title)
+                                .font(.system(size: 15.5, weight: .semibold))
+                                .foregroundStyle(C.text)
+                            Text(clause.body)
+                                .font(.system(size: 14))
+                                .foregroundStyle(C.sub)
+                                .lineSpacing(4)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 16)
+
+                        Rectangle()
+                            .fill(separatorColor)
+                            .frame(height: 0.5)
+                    }
+                }
+                .padding(.horizontal, 22)
+                .padding(.top, 4)
+                .padding(.bottom, 32)
+            }
+            .softScrollEdges(.bottom)
+        }
+        .background(canvasBackground.ignoresSafeArea())
+        .adaptiveCanvasStatusBar()
         .hideSystemNavBar()
     }
 }

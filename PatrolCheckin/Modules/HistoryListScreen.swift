@@ -464,7 +464,7 @@ struct HistoryListScreen: View {
         let rawStatus = PlantReadingValue.clean(Net.str(row, "status"))
         let statusMap = ["0": "处理中", "1": "已完成", "2": "待处理", "3": "已关闭", "4": "已退回"]
         let statusLabel = statusMap[rawStatus] ?? (rawStatus.isEmpty ? "已完成" : rawStatus)
-        let statusColor: Color = (rawStatus == "1" || rawStatus == "3" || rawStatus.isEmpty) ? C.okGreen
+        let statusColor: Color = (rawStatus == "1" || rawStatus == "3" || rawStatus.isEmpty) ? C.doneText
             : (rawStatus == "4" ? C.dangerRed : (rawStatus == "2" ? C.warnOrange : C.barAccent))
 
         let content = PlantReadingValue.clean(Net.str(row, "problemcontent")).isEmpty
@@ -524,25 +524,11 @@ struct HistoryListScreen: View {
                         .accessibilityHidden(true)
                 }
             }
-            if !contextMeta.isEmpty || !number.isEmpty {
-                HStack(spacing: 6) {
-                    if !contextMeta.isEmpty {
-                        Text(contextMeta)
-                            .font(.caption)
-                            .foregroundStyle(C.sub)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                    if !number.isEmpty {
-                        Text(number)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(C.sub)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: 130, alignment: .trailing)
-                            .layoutPriority(1)
-                    }
-                }
+            if !contextMeta.isEmpty {
+                Text(contextMeta)
+                    .font(.caption)
+                    .foregroundStyle(C.sub)
+                    .lineLimit(1)
             }
             if scheduleTag != nil || !wayName.isEmpty || !duration.isEmpty || !moneyText.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
@@ -607,7 +593,7 @@ struct HistoryListScreen: View {
         let rawStatus = PlantReadingValue.clean(Net.str(row, "status"))
         let statusMap = ["0": "工单处理中", "1": "已完成", "2": "待处理", "3": "已关闭", "4": "已退回"]
         let statusLabel = statusMap[rawStatus] ?? rawStatus
-        let statusColor: Color = (rawStatus == "1" || rawStatus == "3") ? C.okGreen
+        let statusColor: Color = (rawStatus == "1" || rawStatus == "3") ? C.doneText
             : (rawStatus == "4" ? C.dangerRed : (rawStatus == "2" ? C.warnOrange : C.barAccent))
         let contextMeta = [unit.isEmpty ? app.unitName : unit, location, equipment]
             .filter { !$0.isEmpty }

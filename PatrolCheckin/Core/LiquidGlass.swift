@@ -623,15 +623,11 @@ extension View {
         }
     }
 
-    /// Marks a button or card as the morph origin for an iOS 18+/26 Liquid Glass zoom sheet transition;
-    /// gracefully no-ops on iOS 15–17.
+    /// Kept as a compatibility no-op: zoom-morph sheet transitions were disabled in favor of smooth
+    /// slide presentation, avoiding unnecessary iOS 18+/26 portal registration on scrolled cards.
     @ViewBuilder
     func adaptiveZoomTransitionSource<ID: Hashable>(id: ID, in namespace: Namespace.ID) -> some View {
-        if #available(iOS 18.0, *) {
-            matchedTransitionSource(id: id, in: namespace)
-        } else {
-            self
-        }
+        self
     }
 
     /// Presents a sheet with smooth native iOS slide presentation and refined drag indicator

@@ -1225,11 +1225,9 @@ struct PatrolCheckinApp: App {
                 : UIColor(red: 0x64/255, green: 0x6A/255, blue: 0x74/255, alpha: 1)
         }
         let normalAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 10.5, weight: .medium),
             .foregroundColor: normalColor
         ]
         let selectedAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 10.5, weight: .semibold),
             .foregroundColor: selectedColor
         ]
         for layout in [tabAppearance.stackedLayoutAppearance, tabAppearance.inlineLayoutAppearance, tabAppearance.compactInlineLayoutAppearance] {
@@ -1238,8 +1236,6 @@ struct PatrolCheckinApp: App {
             layout.selected.iconColor = selectedColor
             layout.selected.titleTextAttributes = selectedAttrs
         }
-        tabAppearance.stackedLayoutAppearance.normal.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -0.5)
-        tabAppearance.stackedLayoutAppearance.selected.titlePositionAdjustment = UIOffset(horizontal: 0, vertical: -0.5)
         return (tabAppearance, selectedColor, normalColor)
     }
 
@@ -1254,14 +1250,20 @@ struct PatrolCheckinApp: App {
 
     @MainActor
     static func refreshLiveLegacyTabBars(in view: UIView) {
-        let (tabAppearance, selectedColor, normalColor) = makeLegacyTabBarAppearance()
+        let (_, selectedColor, normalColor) = makeLegacyTabBarAppearance()
+        func resizeLabels(in root: UIView) {
+            if let label = root as? UILabel {
+                label.sizeToFit()
+            }
+            for sub in root.subviews { resizeLabels(in: sub) }
+        }
         func walk(_ v: UIView) {
             if let bar = v as? UITabBar {
-                bar.standardAppearance = tabAppearance
-                bar.scrollEdgeAppearance = tabAppearance
                 bar.tintColor = selectedColor
                 bar.unselectedItemTintColor = normalColor
                 bar.setNeedsLayout()
+                bar.layoutIfNeeded()
+                resizeLabels(in: bar)
             }
             for sub in v.subviews { walk(sub) }
         }
@@ -2492,6 +2494,7 @@ struct MainTabView: View {
 
 private var pcLightStatusBarAssocKey: UInt8 = 0
 private var pcEdgePopDelegateAssocKey: UInt8 = 0
+private var pcAdaptiveStatusBarDepth: Int = 0
 
 /// Forces `.lightContent` status bar style on hidden-navbar dark-blue header hierarchies across iOS 15–27
 /// while preserving `.default` status bar appearance on Light/Dark modal sheets (`lightStatusBar: false`).
@@ -2521,6 +2524,41 @@ private enum StatusBarAppearanceBridge {
         patchChildForStatusBarStyle(on: cls)
     }
 
+    static func pushAdaptiveDefault() {
+        pcAdaptiveStatusBarDepth += 1
+        refreshActiveWindows()
+    }
+
+    static func popAdaptiveDefault() {
+        pcAdaptiveStatusBarDepth = max(0, pcAdaptiveStatusBarDepth - 1)
+        refreshActiveWindows()
+    }
+
+    private static func refreshActiveWindows() {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+        for window in windows {
+            if let root = window.rootViewController {
+                refreshStatusBar(on: root)
+            }
+        }
+    }
+
+    private static func refreshStatusBar(on vc: UIViewController) {
+        if let nav = vc as? UINavigationController {
+            let wantsLight = (objc_getAssociatedObject(nav, &pcLightStatusBarAssocKey) as? Bool) == true
+            nav.navigationBar.barStyle = (pcAdaptiveStatusBarDepth > 0) ? .default : (wantsLight ? .black : .default)
+        }
+        vc.setNeedsStatusBarAppearanceUpdate()
+        for child in vc.children {
+            refreshStatusBar(on: child)
+        }
+        if let presented = vc.presentedViewController {
+            refreshStatusBar(on: presented)
+        }
+    }
+
     private static func patchPreferredStatusBarStyle(on cls: AnyClass) {
         let sel = #selector(getter: UIViewController.preferredStatusBarStyle)
         guard let method = class_getInstanceMethod(cls, sel) else { return }
@@ -2528,6 +2566,9 @@ private enum StatusBarAppearanceBridge {
         typealias OrigFn = @convention(c) (AnyObject, Selector) -> Int
         let origFn = unsafeBitCast(origIMP, to: OrigFn.self)
         let block: @convention(block) (AnyObject) -> Int = { obj in
+            if pcAdaptiveStatusBarDepth > 0 {
+                return UIStatusBarStyle.default.rawValue
+            }
             if (objc_getAssociatedObject(obj, &pcLightStatusBarAssocKey) as? Bool) == true {
                 return UIStatusBarStyle.lightContent.rawValue
             }
@@ -2546,6 +2587,9 @@ private enum StatusBarAppearanceBridge {
         typealias OrigFn = @convention(c) (AnyObject, Selector) -> Unmanaged<UIViewController>?
         let origFn = unsafeBitCast(origIMP, to: OrigFn.self)
         let block: @convention(block) (AnyObject) -> UIViewController? = { obj in
+            if pcAdaptiveStatusBarDepth > 0 {
+                return nil
+            }
             if (objc_getAssociatedObject(obj, &pcLightStatusBarAssocKey) as? Bool) == true {
                 return nil
             }
@@ -2555,6 +2599,29 @@ private enum StatusBarAppearanceBridge {
         if !class_addMethod(cls, sel, newIMP, method_getTypeEncoding(method)) {
             method_setImplementation(method, newIMP)
         }
+    }
+}
+
+private struct AdaptiveCanvasStatusBarModifier: ViewModifier {
+    @State private var active = false
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                guard !active else { return }
+                active = true
+                StatusBarAppearanceBridge.pushAdaptiveDefault()
+            }
+            .onDisappear {
+                guard active else { return }
+                active = false
+                StatusBarAppearanceBridge.popAdaptiveDefault()
+            }
+    }
+}
+
+extension View {
+    func adaptiveCanvasStatusBar() -> some View {
+        modifier(AdaptiveCanvasStatusBarModifier())
     }
 }
 

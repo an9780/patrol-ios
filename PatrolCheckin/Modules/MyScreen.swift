@@ -37,17 +37,6 @@ struct MyScreen: View {
         return ZStack(alignment: .top) {
             if colorScheme == .dark {
                 C.bg.ignoresSafeArea()
-                VStack(spacing: 0) {
-                    LinearGradient(
-                        colors: [Color(hex: 0x172542), Color(hex: 0x121A2C), C.bg],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: isCompactH ? 200 : 260)
-                    Spacer(minLength: 0)
-                }
-                .ignoresSafeArea(edges: .top)
-                .allowsHitTesting(false)
             } else {
                 C.bg.ignoresSafeArea(.container, edges: .bottom)
                 VStack(spacing: 0) {
@@ -126,9 +115,9 @@ struct MyScreen: View {
                         .frame(height: 1)
                         .background(C.headerTop.ignoresSafeArea(edges: .top))
                 } else if !AppDesignSystem.usesLiquidGlass {
-                    Color(hex: 0x1A1E2B).opacity(0.92)
+                    C.bg
                         .frame(height: 1)
-                        .background(Color(hex: 0x1A1E2B).opacity(0.92).ignoresSafeArea(edges: .top))
+                        .background(C.bg.ignoresSafeArea(edges: .top))
                 }
             }
             .softScrollEdges(colorScheme == .dark ? .vertical : .bottom)
@@ -186,7 +175,7 @@ struct MyScreen: View {
                             if let badge = heroRoleBadge {
                                 Text(badge)
                                     .font(.caption.weight(.medium))
-                                    .foregroundStyle(isDark ? Color(hex: 0x9CC2FF) : Color.white.opacity(0.86))
+                                    .foregroundStyle(isDark ? Color.white.opacity(0.68) : Color.white.opacity(0.86))
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
                             }
@@ -201,7 +190,7 @@ struct MyScreen: View {
                             if let badge = heroRoleBadge {
                                 Text(badge)
                                     .font(.caption.weight(.medium))
-                                    .foregroundStyle(isDark ? Color(hex: 0x9CC2FF) : Color.white.opacity(0.84))
+                                    .foregroundStyle(isDark ? Color.white.opacity(0.68) : Color.white.opacity(0.84))
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
                             }
@@ -211,7 +200,7 @@ struct MyScreen: View {
                         HStack(spacing: 5) {
                             Image(systemName: app.isAggregateUnit ? "building.2.fill" : "building.fill")
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(isDark ? Color(hex: 0x9CC2FF).opacity(0.90) : Color.white.opacity(0.86))
+                                .foregroundStyle(isDark ? Color.white.opacity(0.74) : Color.white.opacity(0.86))
                             Text(app.unitName)
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(Color.white.opacity(isDark ? 0.84 : 0.92))
@@ -299,26 +288,26 @@ struct MyScreen: View {
                 .fill(
                     LinearGradient(
                         colors: isDark
-                            ? [Color(hex: 0x3A7BFF), Color(hex: 0x1E46A8)]
+                            ? [Color(hex: 0x2C2C2E), Color(hex: 0x1F1F21)]
                             : [Color.white.opacity(0.32), Color.white.opacity(0.16)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
             Circle()
-                .strokeBorder(Color.white.opacity(isDark ? 0.34 : 0.55), lineWidth: 1.2)
+                .strokeBorder(Color.white.opacity(isDark ? 0.14 : 0.55), lineWidth: isDark ? 0.9 : 1.2)
             if avatarInitial.isEmpty {
                 Image(systemName: "person.fill")
                     .font(.system(size: 23, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Color.white.opacity(isDark ? 0.94 : 1.0))
             } else {
                 Text(avatarInitial)
                     .font(.system(size: 25, weight: .bold, design: .rounded))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Color.white.opacity(isDark ? 0.94 : 1.0))
             }
         }
         .frame(width: 60, height: 60)
-        .shadow(color: (isDark ? C.barAccent : Color.black).opacity(isDark ? 0.34 : 0.14), radius: 8, y: 3)
+        .shadow(color: Color.black.opacity(isDark ? 0.38 : 0.14), radius: isDark ? 7 : 8, y: 3)
         .accessibilityHidden(true)
     }
 

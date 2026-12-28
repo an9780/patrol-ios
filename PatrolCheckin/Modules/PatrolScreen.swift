@@ -962,45 +962,24 @@ struct PatrolScreen: View {
 
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(isDark ? Color(hex: 0x16181F) : C.surface)
-                    .shadow(color: Color.black.opacity(isDark ? 0.32 : 0.045), radius: 3, x: 0, y: 1.5)
+                    .fill(isDark ? Color(hex: 0x1A1B20) : Color(hex: 0xE6E9F0))
                     .overlay(
                         Capsule().strokeBorder(
-                            LinearGradient(
-                                colors: isDark
-                                    ? [Color.black.opacity(0.45), Color.white.opacity(0.10)]
-                                    : [Color.black.opacity(0.08), Color.white.opacity(0.85)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.85
+                            isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.055),
+                            lineWidth: 0.75
                         )
                     )
 
-                // 实心品牌蓝立体滑块（轻薄 32pt，与下方 3D 卡片同源光影）
+                // 轻盈中性悬浮滑块（告别刺眼深蓝背景，深浅色均清爽利落）
                 Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                isDark ? Color(hex: 0x4876FF) : Color(hex: 0x426CFF),
-                                C.bar,
-                                isDark ? Color(hex: 0x1E3CE0) : Color(hex: 0x1E3BE0)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
+                    .fill(isDark ? Color(hex: 0x33353D) : Color.white)
                     .overlay(
                         Capsule().strokeBorder(
-                            LinearGradient(
-                                colors: [Color.white.opacity(isDark ? 0.34 : 0.44), Color.clear, Color.black.opacity(0.18)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.85
+                            Color.white.opacity(isDark ? 0.14 : 0.90),
+                            lineWidth: 0.75
                         )
                     )
-                    .shadow(color: C.bar.opacity(isDark ? 0.42 : 0.30), radius: 5, x: 0, y: 2)
+                    .shadow(color: Color.black.opacity(isDark ? 0.34 : 0.10), radius: 4, x: 0, y: 1.5)
                     .frame(width: halfWidth, height: 32)
                     .padding(.leading, inset)
                     .offset(x: clampedOffset)
@@ -1029,7 +1008,7 @@ struct PatrolScreen: View {
             Text(title)
                 .tracking(1.5)
                 .font(.system(size: 14, weight: visualActive ? .semibold : .medium))
-                .foregroundColor(visualActive ? .white : C.bodyText)
+                .foregroundColor(visualActive ? C.text : C.sub)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
         }
@@ -1051,11 +1030,13 @@ struct PatrolScreen: View {
         let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         let surfaceColors: [Color] = isDark
             ? [Color(hex: 0x2B2F3A), Color(hex: 0x1D2028), Color(hex: 0x15171E)]
-            : [Color(hex: 0xFFFFFF), Color(hex: 0xF9FBFE), Color(hex: 0xECF1F8)]
+            : [Color(hex: 0xFFFFFF), Color(hex: 0xF5F8FD), Color(hex: 0xE2EAF6)]
         let bevelColors: [Color] = isDark
-            ? [Color.white.opacity(0.32), Color.white.opacity(0.10), Color.black.opacity(0.65)]
-            : [Color.white, Color.black.opacity(0.05), Color.black.opacity(0.16)]
-        let baseSlabColor: Color = isDark ? Color(hex: 0x090A0E) : Color(hex: 0xC9D3E4)
+            ? [Color.white.opacity(0.34), Color.white.opacity(0.10), Color.black.opacity(0.65)]
+            : [Color.white, Color(hex: 0xD3DCEB), Color(hex: 0xAEBDD4)]
+        let slabColors: [Color] = isDark
+            ? [Color(hex: 0x0C0E13), Color(hex: 0x08090C)]
+            : [Color(hex: 0xB6C3D8), Color(hex: 0x96A7C2)]
         let bandLeading = statusBand(phase, trailing: false)
         let bandTrailing = statusBand(phase, trailing: true)
 
@@ -1078,12 +1059,12 @@ struct PatrolScreen: View {
             }
 
             ZStack(alignment: .top) {
-                // 状态色带向下投射的微弱环境反光
+                // 状态色带向下投射的环境反光
                 HStack(spacing: 0) {
-                    LinearGradient(colors: [bandLeading.opacity(isDark ? 0.14 : 0.07), .clear], startPoint: .top, endPoint: .bottom)
-                    LinearGradient(colors: [bandTrailing.opacity(isDark ? 0.14 : 0.07), .clear], startPoint: .top, endPoint: .bottom)
+                    LinearGradient(colors: [bandLeading.opacity(isDark ? 0.14 : 0.16), .clear], startPoint: .top, endPoint: .bottom)
+                    LinearGradient(colors: [bandTrailing.opacity(isDark ? 0.14 : 0.16), .clear], startPoint: .top, endPoint: .bottom)
                 }
-                .frame(height: 22)
+                .frame(height: 24)
                 .allowsHitTesting(false)
 
                 VStack(alignment: .leading, spacing: 7) {
@@ -1119,14 +1100,14 @@ struct PatrolScreen: View {
         .overlay(
             cardShape.strokeBorder(
                 LinearGradient(colors: bevelColors, startPoint: .top, endPoint: .bottom),
-                lineWidth: 1.15
+                lineWidth: isDark ? 1.15 : 1.25
             )
         )
         .overlay(
             cardShape
                 .strokeBorder(
                     LinearGradient(
-                        colors: [Color.white.opacity(isDark ? 0.18 : 0.70), .clear, .clear],
+                        colors: [Color.white.opacity(isDark ? 0.18 : 0.85), .clear, .clear],
                         startPoint: .top,
                         endPoint: .bottom
                     ),
@@ -1135,21 +1116,31 @@ struct PatrolScreen: View {
                 .padding(1)
                 .allowsHitTesting(false)
         )
-        // 底部 3D 物理厚度底座 + 深层悬空投影（贴合卡片真实尺寸，零撑高风险）
+        // 底部 3D 物理厚度底座 + 双层着地悬空投影（贴合卡片真实尺寸，零撑高风险）
         .background {
             cardShape
-                .fill(baseSlabColor)
+                .fill(LinearGradient(colors: slabColors, startPoint: .top, endPoint: .bottom))
                 .overlay(
                     cardShape.strokeBorder(
-                        Color.white.opacity(isDark ? 0.06 : 0.35),
+                        Color.white.opacity(isDark ? 0.06 : 0.30),
                         lineWidth: 0.6
                     )
                 )
-                .offset(y: 3)
-                .shadow(color: Color.black.opacity(isDark ? 0.62 : 0.14), radius: isDark ? 8 : 10, x: 0, y: 6)
-                .shadow(color: Color.black.opacity(isDark ? 0.45 : 0.07), radius: 2, x: 0, y: 2)
+                .offset(y: isDark ? 3.5 : 4)
+                .shadow(
+                    color: (isDark ? Color.black : Color(hex: 0x0F1E3C)).opacity(isDark ? 0.62 : 0.22),
+                    radius: isDark ? 8 : 10,
+                    x: 0,
+                    y: isDark ? 6 : 7
+                )
+                .shadow(
+                    color: Color.black.opacity(isDark ? 0.45 : 0.13),
+                    radius: 2,
+                    x: 0,
+                    y: 2
+                )
         }
-        .padding(.bottom, 3)
+        .padding(.bottom, isDark ? 3.5 : 4)
     }
 
     private func statusBand(_ phase: Shift.Phase, trailing: Bool) -> Color {

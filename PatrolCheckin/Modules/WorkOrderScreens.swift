@@ -1157,22 +1157,37 @@ struct FaultAuditScreen: View {
                 }
             }
             if uploadedCount > 0 { Text("已上传 \(uploadedCount) 个附件").foregroundStyle(.secondary) }
-            Menu {
-                Button {
+            let attachmentItems: [StablePopoverMenuItem] = {
+                var list = [StablePopoverMenuItem(id: "library", title: "从相册选择", isSelected: false, systemImage: "photo.on.rectangle")]
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    list.append(StablePopoverMenuItem(id: "camera", title: "拍照", isSelected: false, systemImage: "camera"))
+                }
+                list.append(StablePopoverMenuItem(id: "file", title: "从文件选择", isSelected: false, systemImage: "folder"))
+                return list
+            }()
+            StablePopoverMenu(
+                items: attachmentItems,
+                disabled: importingPhotoCount > 0,
+                minWidth: 168,
+                maxWidth: 220
+            ) { selected in
+                switch selected {
+                case "library":
                     photoSheetDismissed = false
                     activeSheet = .library
-                } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
-                Button {
+                case "camera":
                     photoSheetDismissed = false
                     showCamera = true
-                } label: { Label("拍照", systemImage: "camera") }
-                    .disabled(!UIImagePickerController.isSourceTypeAvailable(.camera))
-                Button { importingAttachments = true } label: { Label("从文件选择", systemImage: "folder") }
+                case "file":
+                    importingAttachments = true
+                default:
+                    break
+                }
             } label: {
                 Label("添加附件", systemImage: "plus.circle")
+                    .foregroundStyle(C.barAccent)
                     .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
             }
-            .disabled(importingPhotoCount > 0)
         }
         .listRowBackground(C.surface)
     }
@@ -2359,7 +2374,7 @@ struct MaintainDetailScreen: View {
         switch code {
         case "1": return C.barAccent
         case "2": return C.warnOrange
-        case "3": return C.okGreen
+        case "3": return C.doneText
         default:  return C.sub
         }
     }
@@ -2373,7 +2388,7 @@ struct MaintainDetailScreen: View {
                     // ── 工单总览卡片 ──
                     let effectiveStatus: (text: String, color: Color) = {
                         if !entries.isEmpty && pendingCount == 0 {
-                            return ("已完成", C.okGreen)
+                            return ("已完成", C.doneText)
                         }
                         if !entries.isEmpty && doneCount > 0 && pendingCount > 0 {
                             return ("处理中", C.warnOrange)
@@ -2644,7 +2659,7 @@ struct MaintainDetailScreen: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 StatusPill(
                     text: isPending ? "待保养" : "已完成",
-                    color: isPending ? C.warnOrange : C.okGreen
+                    color: isPending ? C.warnOrange : C.doneText
                 )
             }
 

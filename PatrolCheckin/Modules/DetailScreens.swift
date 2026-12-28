@@ -1104,7 +1104,7 @@ struct HistoryDetailScreen: View {
                             }
                             StatusPill(
                                 text: statusName,
-                                color: (status == "1" || status == "3") ? C.okGreen
+                                color: (status == "1" || status == "3") ? C.doneText
                                     : (status == "4" ? C.dangerRed : (status == "2" ? C.warnOrange : C.barAccent))
                             )
                         }

@@ -466,20 +466,20 @@ struct PhotoGrid: View {
                         .accessibilityLabel("删除第 \(idx + 1) 张照片")
                     }
                 }
-                Menu {
+                let photoMenuItems: [StablePopoverMenuItem] = {
+                    var list: [StablePopoverMenuItem] = []
                     if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                        Button {
-                            photoPickerDismissed = false
-                            showCameraPicker = true
-                        } label: {
-                            Label("拍照", systemImage: "camera")
-                        }
+                        list.append(StablePopoverMenuItem(id: "camera", title: "拍照", isSelected: false, systemImage: "camera"))
                     }
-                    Button {
-                        photoPickerDismissed = false
+                    list.append(StablePopoverMenuItem(id: "library", title: "从相册选择", isSelected: false, systemImage: "photo.on.rectangle"))
+                    return list
+                }()
+                StablePopoverMenu(items: photoMenuItems, minWidth: 168, maxWidth: 220) { selected in
+                    photoPickerDismissed = false
+                    if selected == "camera" {
+                        showCameraPicker = true
+                    } else if selected == "library" {
                         showLibraryPicker = true
-                    } label: {
-                        Label("从相册选择", systemImage: "photo.on.rectangle")
                     }
                 } label: {
                     VStack(spacing: 6) {
@@ -1011,5 +1011,134 @@ struct CompactOptionPickerSheet: View {
         }
     }
 }
+
+// MARK: - 稳定锚点下拉菜单（规避 iOS 26/27 ScrollView/Form 内 SwiftUI.Menu 脱离锚点跳舞与跳顶问题）
+
+struct StablePopoverMenuItem: Identifiable {
+    let id: String
+    let title: String
+    let isSelected: Bool
+    var isDestructive: Bool = false
+    var dividerAfter: Bool = false
+    var systemImage: String? = nil
+}
+
+struct StablePopoverMenu<Label: View>: View {
+    let items: [StablePopoverMenuItem]
+    var disabled: Bool = false
+    var minWidth: CGFloat = 196
+    var maxWidth: CGFloat = 260
+    let onSelect: (String) -> Void
+    @ViewBuilder let label: () -> Label
+
+    @State private var isPresented = false
+
+    var body: some View {
+        if #available(iOS 16.4, *) {
+            Button {
+                guard !disabled, !items.isEmpty else { return }
+                UIApplication.shared.endEditing()
+                Haptics.selection()
+                isPresented = true
+            } label: {
+                label()
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled)
+            .opacity(disabled ? 0.45 : 1)
+            .popover(isPresented: $isPresented, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
+                popoverContent
+                    .presentationCompactAdaptation(.popover)
+            }
+        } else {
+            Menu {
+                ForEach(items) { item in
+                    Button(role: item.isDestructive ? .destructive : nil) {
+                        Haptics.selection()
+                        onSelect(item.id)
+                    } label: {
+                        if item.isSelected {
+                            SwiftUI.Label(item.title, systemImage: "checkmark")
+                        } else if let icon = item.systemImage {
+                            SwiftUI.Label(item.title, systemImage: icon)
+                        } else {
+                            Text(item.title)
+                        }
+                    }
+                    if item.dividerAfter {
+                        Divider()
+                    }
+                }
+            } label: {
+                label()
+            }
+            .disabled(disabled)
+        }
+    }
+
+    @available(iOS 16.4, *)
+    private var popoverContent: some View {
+        let estimatedHeight = min(CGFloat(max(items.count, 1)) * 44 + 8, 340)
+        return ScrollView(.vertical, showsIndicators: items.count > 7) {
+            VStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                    Button {
+                        Haptics.selection()
+                        isPresented = false
+                        onSelect(item.id)
+                    } label: {
+                        HStack(spacing: 10) {
+                            if let icon = item.systemImage {
+                                Image(systemName: icon)
+                                    .font(.subheadline)
+                                    .foregroundStyle(
+                                        item.isDestructive
+                                            ? C.dangerRed
+                                            : (item.isSelected ? C.barAccent : C.sub)
+                                    )
+                                    .frame(width: 20, alignment: .center)
+                            }
+                            Text(item.title)
+                                .font(.subheadline.weight(item.isSelected ? .semibold : .regular))
+                                .foregroundStyle(
+                                    item.isDestructive
+                                        ? C.dangerRed
+                                        : (item.isSelected ? C.barAccent : C.text)
+                                )
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            if item.isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(C.barAccent)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 42)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if idx < items.count - 1 {
+                        if item.dividerAfter {
+                            Divider()
+                                .frame(height: 1)
+                        } else {
+                            Divider()
+                                .padding(.leading, 14)
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        .frame(minWidth: minWidth, idealWidth: min(maxWidth, 236), maxWidth: maxWidth)
+        .frame(height: estimatedHeight)
+        .background(C.surface)
+    }
+}
+
 
 

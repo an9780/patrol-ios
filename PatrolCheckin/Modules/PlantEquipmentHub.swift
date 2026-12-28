@@ -1307,28 +1307,43 @@ struct HomePlantEquipmentSection: View {
     }
 
     private var compactFilterBar: some View {
-        HStack(spacing: 8) {
+        let sectionMenuItems: [StablePopoverMenuItem] = {
+            var list: [StablePopoverMenuItem] = [
+                StablePopoverMenuItem(
+                    id: "__all__",
+                    title: "全部工艺段（\(totalCount) 台）",
+                    isSelected: selectedSectionID == "__all__",
+                    dividerAfter: !sections.isEmpty
+                )
+            ]
+            for sec in sections {
+                list.append(
+                    StablePopoverMenuItem(
+                        id: sec.id,
+                        title: "\(sec.name)（\(sec.devices.count) 台）",
+                        isSelected: selectedSectionID == sec.id
+                    )
+                )
+            }
+            return list
+        }()
+
+        let statusMenuItems: [StablePopoverMenuItem] = {
+            var list: [StablePopoverMenuItem] = [
+                StablePopoverMenuItem(id: "all", title: "全部设备（\(totalCount) 台）", isSelected: statusFilter == .all),
+                StablePopoverMenuItem(id: "running", title: "运行中（\(runningCount) 台）", isSelected: statusFilter == .running),
+                StablePopoverMenuItem(id: "stopped", title: "已停止（\(stoppedCount) 台）", isSelected: statusFilter == .stopped)
+            ]
+            if faultCount > 0 || statusFilter == .fault {
+                list.append(StablePopoverMenuItem(id: "fault", title: "故障报警（\(faultCount) 台）", isSelected: statusFilter == .fault))
+            }
+            return list
+        }()
+
+        return HStack(spacing: 8) {
             if sections.count > 1 {
-                Menu {
-                    Button {
-                        Haptics.selection()
-                        selectedSectionID = "__all__"
-                    } label: {
-                        let label = "全部工艺段（\(totalCount) 台）"
-                        if selectedSectionID == "__all__" { Label(label, systemImage: "checkmark") }
-                        else { Text(label) }
-                    }
-                    Divider()
-                    ForEach(sections) { sec in
-                        Button {
-                            Haptics.selection()
-                            selectedSectionID = sec.id
-                        } label: {
-                            let label = "\(sec.name)（\(sec.devices.count) 台）"
-                            if selectedSectionID == sec.id { Label(label, systemImage: "checkmark") }
-                            else { Text(label) }
-                        }
-                    }
+                StablePopoverMenu(items: sectionMenuItems, minWidth: 204, maxWidth: 268) { pickedID in
+                    selectedSectionID = pickedID
                 } label: {
                     sectionChipLabel
                 }
@@ -1336,40 +1351,12 @@ struct HomePlantEquipmentSection: View {
                 .accessibilityValue(selectedSectionTitle)
             }
 
-            Menu {
-                Button {
-                    Haptics.selection()
-                    statusFilter = .all
-                } label: {
-                    let label = "全部设备（\(totalCount) 台）"
-                    if statusFilter == .all { Label(label, systemImage: "checkmark") }
-                    else { Text(label) }
-                }
-                Button {
-                    Haptics.selection()
-                    statusFilter = .running
-                } label: {
-                    let label = "运行中（\(runningCount) 台）"
-                    if statusFilter == .running { Label(label, systemImage: "checkmark") }
-                    else { Text(label) }
-                }
-                Button {
-                    Haptics.selection()
-                    statusFilter = .stopped
-                } label: {
-                    let label = "已停止（\(stoppedCount) 台）"
-                    if statusFilter == .stopped { Label(label, systemImage: "checkmark") }
-                    else { Text(label) }
-                }
-                if faultCount > 0 || statusFilter == .fault {
-                    Button {
-                        Haptics.selection()
-                        statusFilter = .fault
-                    } label: {
-                        let label = "故障报警（\(faultCount) 台）"
-                        if statusFilter == .fault { Label(label, systemImage: "checkmark") }
-                        else { Text(label) }
-                    }
+            StablePopoverMenu(items: statusMenuItems, minWidth: 186, maxWidth: 240) { pickedID in
+                switch pickedID {
+                case "running": statusFilter = .running
+                case "stopped": statusFilter = .stopped
+                case "fault": statusFilter = .fault
+                default: statusFilter = .all
                 }
             } label: {
                 statusChipLabel

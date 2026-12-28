@@ -959,7 +959,6 @@ struct FaultScreen: View {
                 Net.str(entity, "unitName"), Net.str(r.raw, "unitName")
             )
         }()
-        let orderNo = firstNonEmpty(Net.str(entity, "detailNumber"), Net.str(r.raw, "detailNumber"))
         let contextMeta = [plantName, sectionName, equipmentName].filter { !$0.isEmpty }.joined(separator: " · ")
 
         let assigneeID = rowAssigneeID(r)
@@ -1007,7 +1006,7 @@ struct FaultScreen: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if !r.status.isEmpty {
                     let resolvedStatus = statusText(r.status)
-                    StatusPill(text: resolvedStatus, color: resolvedStatus == "待认领" ? C.warnOrange : C.barAccent)
+                    StatusPill(text: resolvedStatus, color: resolvedStatus == "待认领" ? C.warnOrange : (resolvedStatus == "已完成" ? C.doneText : C.barAccent))
                 }
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
@@ -1016,25 +1015,11 @@ struct FaultScreen: View {
                     .accessibilityHidden(true)
             }
 
-            if !contextMeta.isEmpty || !orderNo.isEmpty {
-                HStack(spacing: 6) {
-                    if !contextMeta.isEmpty {
-                        Text(contextMeta)
-                            .font(.caption)
-                            .foregroundStyle(C.sub)
-                            .lineLimit(1)
-                            .layoutPriority(1)
-                    }
-                    Spacer(minLength: 4)
-                    if !orderNo.isEmpty {
-                        Text(orderNo)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(C.sub)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: 132, alignment: .trailing)
-                    }
-                }
+            if !contextMeta.isEmpty {
+                Text(contextMeta)
+                    .font(.caption)
+                    .foregroundStyle(C.sub)
+                    .lineLimit(1)
             }
 
             let showUnclaimedPill = isUnclaimed && statusText(r.status) != "待认领"

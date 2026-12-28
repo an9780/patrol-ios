@@ -764,22 +764,30 @@ struct ScheduleAuditScreen: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            Menu {
-                Button {
-                    photoPickerDismissed = false
-                    showLibrary = true
-                } label: { Label("从相册选择", systemImage: "photo.on.rectangle") }
+            let attachmentItems: [StablePopoverMenuItem] = {
+                var list = [StablePopoverMenuItem(id: "library", title: "从相册选择", isSelected: false, systemImage: "photo.on.rectangle")]
                 if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                    Button {
-                        photoPickerDismissed = false
-                        showCamera = true
-                    } label: { Label("拍照", systemImage: "camera") }
+                    list.append(StablePopoverMenuItem(id: "camera", title: "拍照", isSelected: false, systemImage: "camera"))
+                }
+                return list
+            }()
+            StablePopoverMenu(
+                items: attachmentItems,
+                disabled: busy || deleting || importingPhotoCount > 0 || photos.count >= 18,
+                minWidth: 168,
+                maxWidth: 220
+            ) { selected in
+                photoPickerDismissed = false
+                if selected == "library" {
+                    showLibrary = true
+                } else if selected == "camera" {
+                    showCamera = true
                 }
             } label: {
                 Label(photos.count >= 18 ? "已达附件上限（18 张）" : (allPhotosUploaded ? "继续添加附件" : "添加附件"), systemImage: "plus.circle")
+                    .foregroundStyle(C.barAccent)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             }
-            .disabled(busy || deleting || importingPhotoCount > 0 || photos.count >= 18)
         }
         .listRowSeparatorTint(Color(uiColor: .separator))
         .listRowBackground(C.surface)

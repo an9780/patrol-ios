@@ -997,18 +997,30 @@ struct AlarmScreen: View {
                                     .lineLimit(1)
                             }
                             .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(selected ? Color.white : C.bodyText)
+                            .foregroundStyle(selected ? C.barAccent : C.bodyText)
                             .padding(.horizontal, 11)
                             .frame(minHeight: 30)
                             .background {
                                 if selected {
                                     if #available(iOS 16.0, *) {
                                         Capsule()
-                                            .fill(C.bar)
+                                            .fill(C.barAccent.opacity(colorScheme == .dark ? 0.24 : 0.12))
+                                            .overlay(
+                                                Capsule().strokeBorder(
+                                                    C.barAccent.opacity(colorScheme == .dark ? 0.52 : 0.38),
+                                                    lineWidth: 0.9
+                                                )
+                                            )
                                             .matchedGeometryEffect(id: "alarmDatePresetPill", in: datePresetPillNS)
                                     } else {
                                         Capsule()
-                                            .fill(C.bar)
+                                            .fill(C.barAccent.opacity(colorScheme == .dark ? 0.24 : 0.12))
+                                            .overlay(
+                                                Capsule().strokeBorder(
+                                                    C.barAccent.opacity(colorScheme == .dark ? 0.52 : 0.38),
+                                                    lineWidth: 0.9
+                                                )
+                                            )
                                     }
                                 } else {
                                     Capsule()

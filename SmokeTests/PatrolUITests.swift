@@ -111,7 +111,8 @@ final class PatrolUITests: XCTestCase {
         app.buttons["关于软件"].tap()
         XCTAssertTrue(app.buttons["功能介绍"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["更新日志"].exists)
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Version ")).firstMatch.exists)
+        XCTAssertTrue(app.buttons["免责声明"].exists)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "v")).firstMatch.exists)
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = "04-about"
         shot.lifetime = .keepAlways
