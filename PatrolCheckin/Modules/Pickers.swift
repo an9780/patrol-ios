@@ -164,11 +164,11 @@ struct UserPickerScreen: View {
                     .listStyle(.plain)
                     .hideScrollBackground()
                     .background(C.bg)
-                    .softScrollEdges(.vertical)
+                    .softScrollEdges(.top)
                     .dismissKeyboardOnDrag()
                 }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+            .adaptiveBottomSubmitBar {
                 if multiple {
                     WorkOrderSubmitBar(
                         title: "确定（\(selected.count)）",
@@ -1079,8 +1079,10 @@ struct StablePopoverMenu<Label: View>: View {
                 isPresented = true
             } label: {
                 label()
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .contentShape(Rectangle())
             .background(PopoverAnchorProbe(box: anchorBox).allowsHitTesting(false))
             .disabled(disabled)
             .opacity(disabled ? 0.45 : 1)
@@ -1109,6 +1111,7 @@ struct StablePopoverMenu<Label: View>: View {
                 }
             } label: {
                 label()
+                    .contentShape(Rectangle())
             }
             .disabled(disabled)
         }
@@ -1189,16 +1192,19 @@ struct StableFormPickerRow: View {
     let onSelect: (String) -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: true, vertical: false)
-            Spacer(minLength: 8)
+        Group {
             if disabled || items.count <= 1 {
-                Text(valueText)
-                    .foregroundStyle(C.sub)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                HStack(spacing: 8) {
+                    Text(title)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 8)
+                    Text(valueText)
+                        .foregroundStyle(C.sub)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .frame(maxWidth: .infinity, minHeight: 36)
             } else {
                 StablePopoverMenu(
                     items: items,
@@ -1207,16 +1213,22 @@ struct StableFormPickerRow: View {
                     maxWidth: maxWidth,
                     onSelect: onSelect
                 ) {
-                    HStack(spacing: 4) {
-                        Text(valueText)
-                            .foregroundStyle(C.barAccent)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(C.barAccent)
+                    HStack(spacing: 8) {
+                        Text(title)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 8)
+                        HStack(spacing: 4) {
+                            Text(valueText)
+                                .foregroundStyle(C.barAccent)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(C.barAccent)
+                        }
                     }
-                    .frame(minHeight: 36, alignment: .trailing)
+                    .frame(maxWidth: .infinity, minHeight: 36)
                     .contentShape(Rectangle())
                 }
             }

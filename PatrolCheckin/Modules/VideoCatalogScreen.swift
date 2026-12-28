@@ -1460,6 +1460,7 @@ struct VideoCatalogScreen: View {
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(C.barAccent)
                                     .frame(maxWidth: .infinity, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .padding(.top, 6)

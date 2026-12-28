@@ -383,29 +383,35 @@ struct FaultReportScreen: View {
                 workOrderValue("上报人", app.currentUserName)
                 let chosenName = sections.first { $0.id == sectionId }?.name
                 let fallbackName = !sectionId.isEmpty && !initialSectionName.isEmpty ? initialSectionName : nil
-                HStack(spacing: 8) {
-                    Text("工艺段")
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 8)
-                    if loadingSections && sections.isEmpty {
+                if loadingSections && sections.isEmpty {
+                    HStack(spacing: 8) {
+                        Text("工艺段")
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 8)
                         ProgressView()
                             .scaleEffect(0.75)
                             .accessibilityLabel("正在读取工艺段")
-                    } else {
-                        let sectionItems = sections.map {
-                            StablePopoverMenuItem(id: $0.id, title: $0.name, isSelected: sectionId == $0.id)
-                        }
-                        StablePopoverMenu(
-                            items: sectionItems,
-                            disabled: loadingSections || sections.isEmpty,
-                            minWidth: 184,
-                            maxWidth: 256
-                        ) { pickedID in
-                            guard sectionId != pickedID else { return }
-                            sectionId = pickedID
-                            clearEquipment()
-                        } label: {
+                    }
+                } else {
+                    let sectionItems = sections.map {
+                        StablePopoverMenuItem(id: $0.id, title: $0.name, isSelected: sectionId == $0.id)
+                    }
+                    StablePopoverMenu(
+                        items: sectionItems,
+                        disabled: loadingSections || sections.isEmpty,
+                        minWidth: 184,
+                        maxWidth: 256
+                    ) { pickedID in
+                        guard sectionId != pickedID else { return }
+                        sectionId = pickedID
+                        clearEquipment()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text("工艺段")
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: true, vertical: false)
+                            Spacer(minLength: 8)
                             HStack(spacing: 4) {
                                 Text(chosenName ?? fallbackName ?? "请选择")
                                     .foregroundColor((chosenName != nil || fallbackName != nil) ? C.barAccent : C.sub)
@@ -416,12 +422,12 @@ struct FaultReportScreen: View {
                                     .foregroundColor(C.sub)
                                     .accessibilityHidden(true)
                             }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
                         }
-                        .accessibilityLabel("选择工艺段")
-                        .accessibilityValue(chosenName ?? fallbackName ?? "未选择")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
                     }
+                    .accessibilityLabel("选择工艺段")
+                    .accessibilityValue(chosenName ?? fallbackName ?? "未选择")
                 }
                 if let sectionsError {
                     Text(sectionsError).font(.footnote).foregroundColor(C.dangerRed)
@@ -433,7 +439,7 @@ struct FaultReportScreen: View {
             Section("异常描述") {
                 ZStack(alignment: .topLeading) {
                     TextEditor(text: $description)
-                        .frame(minHeight: 100)
+                        .frame(height: 104)
                         .hideScrollBackground()
                         .accessibilityLabel("异常描述")
                     if description.isEmpty {
@@ -572,6 +578,7 @@ struct FaultReportScreen: View {
                     Label(photos.count >= 18 ? "已达附件上限（18 张）" : "添加附件", systemImage: "plus.circle")
                         .foregroundStyle(C.barAccent)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
             }
             .listRowBackground(C.surface)
@@ -579,7 +586,6 @@ struct FaultReportScreen: View {
         .hideScrollBackground()
         .background(C.bg)
         .compactFormTopPadding(8)
-        .softScrollEdges(.bottom)
         .disabled(busy)
         .adaptiveBottomSubmitBar {
             let trimmedDesc = description.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -219,7 +219,6 @@ struct ScheduleAuditScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .compactFormTopPadding(8)
-            .softScrollEdges(.bottom)
             .formRefreshable {
                 if !previewOnly && !busy && !deleting { await load(forceRefresh: true) }
             }
@@ -625,7 +624,7 @@ struct ScheduleAuditScreen: View {
                     .foregroundStyle(.secondary)
                 ZStack(alignment: .topLeading) {
                     TextEditor(text: $opinion)
-                        .frame(minHeight: 72)
+                        .frame(height: 88)
                         .hideScrollBackground()
                         .padding(4)
                         .background(C.cardBg,
@@ -789,6 +788,7 @@ struct ScheduleAuditScreen: View {
                 Label(photos.count >= 18 ? "已达附件上限（18 张）" : (allPhotosUploaded ? "继续添加附件" : "添加附件"), systemImage: "plus.circle")
                     .foregroundStyle(C.barAccent)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
             }
         }
         .listRowSeparatorTint(Color(uiColor: .separator))
@@ -1030,7 +1030,6 @@ struct ScheduleAuditScreen: View {
                 .padding(.bottom, 20)
             }
             .background(C.bg)
-            .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
             .adaptiveBottomSubmitBar {
                 let count = selected.wrappedValue.count

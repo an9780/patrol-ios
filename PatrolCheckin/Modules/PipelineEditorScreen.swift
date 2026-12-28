@@ -510,10 +510,9 @@ struct PipelineAssetForm: View {
                 .hideScrollBackground()
                 .background(C.bg)
                 .compactFormTopPadding(8)
-                .softScrollEdges(.bottom)
                 .dismissKeyboardOnDrag()
                 .disabled(saving)
-                .safeAreaInset(edge: .bottom, spacing: 0) {
+                .adaptiveBottomSubmitBar {
                     WorkOrderSubmitBar(
                         title: currentEdits.isEmpty ? "暂无修改" : "保存修改（\(currentEdits.count) 项）",
                         busy: saving,

@@ -987,7 +987,6 @@ struct WorkOrderSubmitBar: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @ObservedObject private var keyboard = KeyboardVisibilityObserver.shared
 
     let title: String
     var busy: Bool = false
@@ -1006,15 +1005,12 @@ struct WorkOrderSubmitBar: View {
     }
 
     private var isCompactBar: Bool {
-        keyboard.isVisible || verticalSizeClass == .compact
+        verticalSizeClass == .compact
     }
 
     private var shouldShowNoticeBanner: Bool {
         if noticeActionTitle != nil && noticeAction != nil { return true }
-        guard trimmedNotice != nil else { return false }
-        // 键盘弹出时隐藏非错误的常规填表提示，避免在小屏 iPhone SE 上把表单压缩到 <170pt
-        if keyboard.isVisible && !noticeIsError { return false }
-        return true
+        return trimmedNotice != nil
     }
 
     var body: some View {
@@ -1158,13 +1154,60 @@ struct WorkOrderSubmitBar: View {
     }
 }
 
+private struct BottomSubmitBarHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+@available(iOS 17.0, *)
+private struct KeyboardFixedBottomSubmitBarModifier<Bar: View>: ViewModifier {
+    @ViewBuilder let bar: () -> Bar
+    @State private var barHeight: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        ZStack(alignment: .bottom) {
+            content
+                .contentMargins(.bottom, barHeight, for: .automatic)
+
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                VStack(spacing: 0) {
+                    bar()
+                }
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(key: BottomSubmitBarHeightKey.self, value: geo.size.height)
+                    }
+                )
+            }
+            .ignoresSafeArea(.keyboard, edges: .bottom)
+        }
+        .onPreferenceChange(BottomSubmitBarHeightKey.self) { next in
+            let rounded = ceil(max(0, next))
+            if abs(rounded - barHeight) > 0.5 {
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) {
+                    barHeight = rounded
+                }
+            }
+        }
+    }
+}
+
 extension View {
-    /// Dual-generation bottom submit bar docking:
-    /// - iOS 16–27: native `.safeAreaInset(edge: .bottom, spacing: 0)` for smooth scroll-under & iOS 26 Liquid Glass floating scrim.
-    /// - iOS 15: direct `VStack(spacing: 0)` sibling below `Form`/`List` so `UITableView` keyboard insets & conditional mount NEVER hide bottom fields or buttons.
+    /// Tri-generation bottom submit bar docking:
+    /// - iOS 17–27: keyboard-fixed overlay + `.contentMargins(.bottom, barHeight)` so the form avoids the keyboard
+    ///   natively in a single 120fps pass with zero mid-animation resize, flicker, or "完成" button collision.
+    /// - iOS 16: native `.safeAreaInset(edge: .bottom, spacing: 0)`.
+    /// - iOS 15: direct `VStack(spacing: 0)` sibling below `Form`/`List` so `UITableView` keyboard insets stay stable.
     @ViewBuilder
     func adaptiveBottomSubmitBar<Bar: View>(@ViewBuilder _ bar: () -> Bar) -> some View {
-        if #available(iOS 16.0, *) {
+        if #available(iOS 17.0, *) {
+            modifier(KeyboardFixedBottomSubmitBarModifier(bar: bar))
+        } else if #available(iOS 16.0, *) {
             self.safeAreaInset(edge: .bottom, spacing: 0) {
                 bar()
             }

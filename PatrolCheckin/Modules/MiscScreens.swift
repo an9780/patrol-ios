@@ -119,7 +119,6 @@ struct ChangePasswordScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .compactFormTopPadding(8)
-            .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
             .onChange(of: oldPwd) { _ in if message != nil && !ok { message = nil } }
             .onChange(of: newPwd) { _ in if message != nil && !ok { message = nil } }

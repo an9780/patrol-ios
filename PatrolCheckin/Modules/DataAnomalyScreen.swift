@@ -8925,7 +8925,7 @@ private struct EditDataAnomalySheet: View {
                     }
                     ZStack(alignment: .topLeading) {
                         TextEditor(text: $reason)
-                            .frame(minHeight: 88)
+                            .frame(height: 92)
                             .hideScrollBackground()
                         if reason.isEmpty {
                             Text("可填写排查原因、仪表维护记录或上报情况…")
@@ -9807,7 +9807,7 @@ struct AddManualAnomalySheet: View {
                 Section("原因与处理备注") {
                     ZStack(alignment: .topLeading) {
                         TextEditor(text: $reason)
-                            .frame(minHeight: 80)
+                            .frame(height: 88)
                             .hideScrollBackground()
                         if reason.isEmpty {
                             Text("选填：仪表故障、校准、管路堵塞、工艺异常等说明…")

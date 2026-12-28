@@ -212,7 +212,6 @@ struct WorkOrderPartsScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .compactFormTopPadding(8)
-            .softScrollEdges(.bottom)
             .formRefreshable { if let equipment { await load(equipment.id, quiet: true, forceRefresh: true) } }
             .dismissKeyboardOnDrag()
             .adaptiveBottomSubmitBar {

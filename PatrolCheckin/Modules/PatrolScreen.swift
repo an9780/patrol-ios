@@ -921,7 +921,7 @@ struct PatrolScreen: View {
         let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         let surfaceColors: [Color] = isDark
             ? [Color(hex: 0x2B2F3A), Color(hex: 0x1D2028), Color(hex: 0x15171E)]
-            : [Color(hex: 0xFFFFFF), Color(hex: 0xFAFBFD), Color(hex: 0xEEF1F6)]
+            : [Color(hex: 0xF7F9FC), Color(hex: 0xF4F6FA), Color(hex: 0xEBF0F6)]
         let bevelColors: [Color] = isDark
             ? [Color.white.opacity(0.34), Color.white.opacity(0.10), Color.black.opacity(0.65)]
             : [Color.white, Color(hex: 0xE6E9F0), Color(hex: 0xCFD5E0)]
@@ -985,15 +985,17 @@ struct PatrolScreen: View {
                 .padding(.bottom, 15)
             }
         }
-        .background(LinearGradient(colors: surfaceColors, startPoint: .top, endPoint: .bottom))
-        .overlay(
-            LinearGradient(
-                colors: [Color.white.opacity(isDark ? 0.06 : 0.65), Color.white.opacity(0.0)],
-                startPoint: .topLeading,
-                endPoint: .center
-            )
+        .background {
+            ZStack {
+                LinearGradient(colors: surfaceColors, startPoint: .top, endPoint: .bottom)
+                LinearGradient(
+                    colors: [Color.white.opacity(isDark ? 0.06 : 0.85), Color.white.opacity(0.0)],
+                    startPoint: .topLeading,
+                    endPoint: .center
+                )
+            }
             .allowsHitTesting(false)
-        )
+        }
         .clipShape(cardShape)
         // 顶部受光内高光 + 四周斜切 3D 倒角边
         .overlay(

@@ -371,7 +371,7 @@ struct FormView: View {
             .padding(12)
             .disabled(store.submitting)
         }
-        .softScrollEdges(.vertical)
+        .softScrollEdges(.top)
         .dismissKeyboardOnDrag()
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .navigationPopGuard(disableEdgePop: store.submitting || importingPhotoCount > 0 || hasDraftInput)

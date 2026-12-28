@@ -225,7 +225,6 @@ struct WorkOrderRepairItemsScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .compactFormTopPadding(8)
-            .softScrollEdges(.bottom)
             .disabled(saving)
             .dismissKeyboardOnDrag()
             .adaptiveBottomSubmitBar {

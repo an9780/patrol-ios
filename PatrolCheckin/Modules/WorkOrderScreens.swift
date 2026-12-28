@@ -159,7 +159,6 @@ struct FaultDetailScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .compactFormTopPadding(8)
-            .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
             .adaptiveBottomSubmitBar {
                 WorkOrderSubmitBar(
@@ -718,7 +717,6 @@ struct FaultAuditScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .compactFormTopPadding(8)
-            .softScrollEdges(.bottom)
             .adaptiveBottomSubmitBar {
                 if showsForm && mayEdit { workflowSubmitBar }
             }
@@ -984,7 +982,7 @@ struct FaultAuditScreen: View {
                         ZStack(alignment: .topLeading) {
                             TextEditor(text: $evaluationOpinion)
                                 .font(.body)
-                                .frame(minHeight: 84)
+                                .frame(height: 88)
                                 .hideScrollBackground()
                                 .accessibilityLabel("评价意见")
                             if evaluationOpinion.isEmpty {
@@ -1017,7 +1015,7 @@ struct FaultAuditScreen: View {
                         ZStack(alignment: .topLeading) {
                             TextEditor(text: $opinion)
                                 .font(.body)
-                                .frame(minHeight: 84)
+                                .frame(height: 88)
                                 .hideScrollBackground()
                                 .accessibilityLabel("驳回意见")
                             if opinion.isEmpty {
@@ -1040,7 +1038,7 @@ struct FaultAuditScreen: View {
                     ZStack(alignment: .topLeading) {
                         TextEditor(text: $outcome)
                             .font(.body)
-                            .frame(minHeight: 88)
+                            .frame(height: 92)
                             .hideScrollBackground()
                             .accessibilityLabel("维修内容")
                         if outcome.isEmpty {
@@ -1199,7 +1197,8 @@ struct FaultAuditScreen: View {
             } label: {
                 Label("添加附件", systemImage: "plus.circle")
                     .foregroundStyle(C.barAccent)
-                    .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
             }
         }
         .listRowBackground(C.surface)
@@ -2558,7 +2557,6 @@ struct MaintainDetailScreen: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 12)
             }
-            .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
             .adaptiveBottomSubmitBar {
                 workOrderSubmit("新增保养明细", busy: false) {
@@ -2946,7 +2944,7 @@ private struct MaintainResultScreen: View {
                     ZStack(alignment: .topLeading) {
                         TextEditor(text: $result)
                             .font(.body)
-                            .frame(minHeight: 100)
+                            .frame(height: 104)
                             .hideScrollBackground()
                             .accessibilityLabel("保养结果")
                         if result.isEmpty {
@@ -2964,7 +2962,6 @@ private struct MaintainResultScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .compactFormTopPadding(8)
-            .softScrollEdges(.bottom)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)
             .adaptiveBottomSubmitBar {
@@ -3112,7 +3109,7 @@ struct MaintainFillScreen: View {
                     ZStack(alignment: .topLeading) {
                         TextEditor(text: $instructions)
                             .font(.body)
-                            .frame(minHeight: 96)
+                            .frame(height: 100)
                             .hideScrollBackground()
                             .accessibilityLabel("工作要求")
                         if instructions.isEmpty {
@@ -3130,7 +3127,6 @@ struct MaintainFillScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .compactFormTopPadding(8)
-            .softScrollEdges(.bottom)
             .environment(\.locale, Locale(identifier: "zh_CN"))
             .disabled(busy)
             .adaptiveBottomSubmitBar {

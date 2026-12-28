@@ -144,7 +144,7 @@ struct ScheduleCreateScreen: View {
                     ZStack(alignment: .topLeading) {
                         TextEditor(text: $content)
                             .font(.body)
-                            .frame(minHeight: 100)
+                            .frame(height: 104)
                             .hideScrollBackground()
                             .accessibilityLabel("调度内容")
                         if content.isEmpty {
@@ -168,7 +168,6 @@ struct ScheduleCreateScreen: View {
             .hideScrollBackground()
             .background(C.bg)
             .compactFormTopPadding(8)
-            .softScrollEdges(.bottom)
             .dismissKeyboardOnDrag()
             .disabled(busy)
             .adaptiveBottomSubmitBar {
@@ -255,22 +254,22 @@ struct ScheduleCreateScreen: View {
     private var reviewerPickerRow: some View {
         let selectedName = reviewerOptions.first { $0.id == reviewer }?.name
         if reviewerOptions.count <= 25 {
-            HStack(spacing: 8) {
-                Text("审核人")
-                    .foregroundStyle(C.text)
-                    .fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 8)
-                let items = reviewerOptions.map {
-                    StablePopoverMenuItem(id: $0.id, title: $0.name, isSelected: reviewer == $0.id)
-                }
-                StablePopoverMenu(
-                    items: items,
-                    disabled: reviewerOptions.isEmpty,
-                    minWidth: 184,
-                    maxWidth: 256
-                ) { pickedID in
-                    selectedReviewer = pickedID
-                } label: {
+            let items = reviewerOptions.map {
+                StablePopoverMenuItem(id: $0.id, title: $0.name, isSelected: reviewer == $0.id)
+            }
+            StablePopoverMenu(
+                items: items,
+                disabled: reviewerOptions.isEmpty,
+                minWidth: 184,
+                maxWidth: 256
+            ) { pickedID in
+                selectedReviewer = pickedID
+            } label: {
+                HStack(spacing: 8) {
+                    Text("审核人")
+                        .foregroundStyle(C.text)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 8)
                     HStack(spacing: 4) {
                         Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
                             .foregroundStyle(selectedName == nil ? C.sub : C.barAccent)
@@ -280,12 +279,12 @@ struct ScheduleCreateScreen: View {
                             .foregroundStyle(C.sub)
                             .accessibilityHidden(true)
                     }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
                 }
-                .accessibilityLabel("审核人")
-                .accessibilityValue(selectedName ?? "未选择")
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
             }
+            .accessibilityLabel("审核人")
+            .accessibilityValue(selectedName ?? "未选择")
         } else {
             Button {
                 UIApplication.shared.endEditing()
@@ -415,7 +414,7 @@ struct ScheduleCreateScreen: View {
         let items = options.map {
             StablePopoverMenuItem(id: $0.id, title: $0.name, isSelected: selection.wrappedValue == $0.id)
         }
-        let menuControl = StablePopoverMenu(
+        return StablePopoverMenu(
             items: items,
             disabled: options.isEmpty,
             minWidth: 184,
@@ -423,35 +422,42 @@ struct ScheduleCreateScreen: View {
         ) { pickedID in
             selection.wrappedValue = pickedID
         } label: {
-            HStack(spacing: 4) {
-                Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
-                    .foregroundColor(selectedName == nil ? C.sub : C.barAccent)
-                    .lineLimit(1)
-                    .multilineTextAlignment(.trailing)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundColor(C.sub)
-                    .accessibilityHidden(true)
+            Group {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(title).foregroundStyle(C.text)
+                        HStack(spacing: 4) {
+                            Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
+                                .foregroundColor(selectedName == nil ? C.sub : C.barAccent)
+                                .lineLimit(1)
+                                .multilineTextAlignment(.trailing)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(C.sub)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Text(title)
+                            .foregroundStyle(C.text)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 8)
+                        HStack(spacing: 4) {
+                            Text(selectedName ?? (loadingOptions ? "加载中…" : "请选择"))
+                                .foregroundColor(selectedName == nil ? C.sub : C.barAccent)
+                                .lineLimit(1)
+                                .multilineTextAlignment(.trailing)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(C.sub)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
             }
-            .frame(minHeight: 44)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
-        }
-
-        return Group {
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title).foregroundStyle(C.text)
-                    menuControl
-                }
-            } else {
-                HStack(spacing: 8) {
-                    Text(title)
-                        .foregroundStyle(C.text)
-                        .fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 8)
-                    menuControl
-                }
-            }
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(title)
