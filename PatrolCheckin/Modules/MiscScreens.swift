@@ -547,10 +547,17 @@ private struct AboutChangelogScreen: View {
     private var releases: [ReleaseNote] {
         [
             ReleaseNote(
-                version: currentVersion == "—" ? "1.55" : currentVersion,
+                version: currentVersion == "—" ? "1.56" : currentVersion,
                 items: [
                     "优化了部分页面排版与交互体验",
                     "修复了一些已知问题"
+                ]
+            ),
+            ReleaseNote(
+                version: "1.55",
+                items: [
+                    "优化了部分界面显示与操作流畅度",
+                    "修复了若干已知问题"
                 ]
             ),
             ReleaseNote(
