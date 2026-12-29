@@ -538,7 +538,7 @@ struct ProductionMonitoringScreen: View {
 
             // 并行读取集控分组、工艺段、记忆集控测点与记忆工艺段测点磁盘缓存，消除串行等待
             let needGroupDisk = (groupCache[unitKey] ?? []).isEmpty
-                && DiskSWRCache.shared.peekMemory([FormOption].self, namespace: ns, key: "scada_groups|\(unitKey)", freshTTL: 30 * 60) == nil
+                && DiskSWRCache.shared.peekMemory([FormOption].self, namespace: ns, key: "scada_groups_v2|\(unitKey)", freshTTL: 30 * 60) == nil
             let needSectionDisk = (unitChanged || !sectionsLoaded)
                 && ProcessSectionStore.shared.peekCached(unitId: unitKey) == nil
             let rememberedCentralCacheKey = "\(unitKey)|\(rememberedGroup)"
@@ -550,7 +550,7 @@ struct ProductionMonitoringScreen: View {
                 && DiskSWRCache.shared.peekMemory(AllPointsPageCache.self, namespace: ns, key: rememberedAllDiskKey, freshTTL: 30) == nil
 
             async let diskGroupHit: DiskSWRCache.EntryResult<[FormOption]>? = needGroupDisk
-                ? DiskSWRCache.shared.load([FormOption].self, namespace: ns, key: "scada_groups|\(unitKey)", freshTTL: 30 * 60)
+                ? DiskSWRCache.shared.load([FormOption].self, namespace: ns, key: "scada_groups_v2|\(unitKey)", freshTTL: 30 * 60)
                 : nil
             async let diskSectionHit: DiskSWRCache.EntryResult<[ProcessSectionItem]>? = needSectionDisk
                 ? ProcessSectionStore.shared.loadCached(unitId: unitKey)
@@ -565,7 +565,7 @@ struct ProductionMonitoringScreen: View {
             var hydratedGroups = groupCache[unitKey] ?? []
             var groupsAreFresh = false
             if hydratedGroups.isEmpty {
-                if let memHit = DiskSWRCache.shared.peekMemory([FormOption].self, namespace: ns, key: "scada_groups|\(unitKey)", freshTTL: 30 * 60) {
+                if let memHit = DiskSWRCache.shared.peekMemory([FormOption].self, namespace: ns, key: "scada_groups_v2|\(unitKey)", freshTTL: 30 * 60) {
                     hydratedGroups = memHit.value
                     groupsAreFresh = memHit.isFresh
                 } else if let diskHit = await diskGroupHit {
@@ -677,7 +677,7 @@ struct ProductionMonitoringScreen: View {
                     async let centralOptions: Void = loadGroups()
                     async let rememberedPoints: Void = loadGroupPoints(quiet: false)
                     _ = await (centralOptions, rememberedPoints)
-                } else if tab == 0 || groups.isEmpty {
+                } else if tab == 0 || tab == 2 || groups.isEmpty {
                     await loadGroups()
                 }
             }
@@ -1123,19 +1123,20 @@ struct ProductionMonitoringScreen: View {
                 .padding(.bottom, 8)
             }
 
+            let centralHasContent = !centralPoints.isEmpty || (Self.isFuzzyControlGroupName(selectedGroupTitle) && !centralFuzzyBundle.isEmpty)
             PullRefreshScrollView(
-                centerShortContent: centralPoints.isEmpty && !centralLoading,
+                centerShortContent: !centralHasContent && !centralLoading,
                 softEdges: .bottom,
                 refresh: {
                     if groups.isEmpty {
                         await loadGroups()
                     } else {
-                        await loadGroupPoints(quiet: !centralPoints.isEmpty)
+                        await loadGroupPoints(quiet: centralHasContent)
                     }
                 }
             ) {
                 LazyVStack(spacing: 10) {
-                    if centralLoading && centralPoints.isEmpty {
+                    if centralLoading && !centralHasContent {
                         HStack {
                             Spacer()
                             ProgressView("正在读取集控测点…")
@@ -1143,7 +1144,7 @@ struct ProductionMonitoringScreen: View {
                             Spacer()
                         }
                         .padding(.vertical, 24)
-                    } else if let error = centralError, centralPoints.isEmpty {
+                    } else if let error = centralError, !centralHasContent {
                         EmptyHint(
                             text: error,
                             isError: true,
@@ -1155,13 +1156,13 @@ struct ProductionMonitoringScreen: View {
                                 }
                             }
                         )
-                    } else if !centralLoading && centralPoints.isEmpty {
+                    } else if !centralLoading && !centralHasContent {
                         EmptyHint(
                             text: "暂无测点",
                             systemImage: "waveform.path.ecg"
                         )
                     } else {
-                        if let error = centralError, !centralPoints.isEmpty {
+                        if let error = centralError, centralHasContent {
                             HStack(spacing: 8) {
                                 Text(error)
                                     .font(.footnote)
@@ -1832,14 +1833,9 @@ struct ProductionMonitoringScreen: View {
             }
         }
         do {
-            let response = try await Net.shared.query(
-                "SIPAIIS_DataCenter/work/scadaPic/getlist4Combo.do",
-                ["companyId": requestedUnit, "type": "1"])
-            try Task.checkCancellation()
-            guard groupReqID == reqID, requestedUnit == app.unit else { return }
-            let decodedGroups = try await Task.detached(priority: .userInitiated) { () throws -> [FormOption] in
-                guard let rows = Net.objectRows(response) else {
-                    throw APIError.message(Net.message(response, fallback: "监视范围加载失败"))
+            let parseGroupRows: @Sendable (Any) throws -> [FormOption] = { raw in
+                guard let rows = Net.objectRows(raw) else {
+                    throw APIError.message(Net.message(raw, fallback: "监视范围加载失败"))
                 }
                 var seenIDs = Set<String>()
                 return rows.compactMap { item in
@@ -1848,13 +1844,34 @@ struct ProductionMonitoringScreen: View {
                     guard !id.isEmpty, !name.isEmpty, FormOption.showsProcessItem(name), seenIDs.insert(id).inserted else { return nil }
                     return FormOption(id: id, name: name)
                 }
+            }
+            // 不传 type（与网页版组团集控一致），同时拉取全厂总览(type=1)与泵站/模糊化控制等子画面(type=2)
+            let response = try await Net.shared.query(
+                "SIPAIIS_DataCenter/work/scadaPic/getlist4Combo.do",
+                ["companyId": requestedUnit])
+            try Task.checkCancellation()
+            guard groupReqID == reqID, requestedUnit == app.unit else { return }
+            var decodedGroups = try await Task.detached(priority: .userInitiated) { () throws -> [FormOption] in
+                try parseGroupRows(response)
             }.value
+            // 兜底：若个别站点不传 type 返回空，则并行补查 type=1 与 type=2 合并去重
+            if decodedGroups.isEmpty {
+                async let r1 = Net.shared.query("SIPAIIS_DataCenter/work/scadaPic/getlist4Combo.do", ["companyId": requestedUnit, "type": "1"])
+                async let r2 = Net.shared.query("SIPAIIS_DataCenter/work/scadaPic/getlist4Combo.do", ["companyId": requestedUnit, "type": "2"])
+                let (raw1, raw2) = (try? await r1, try? await r2)
+                try Task.checkCancellation()
+                guard groupReqID == reqID, requestedUnit == app.unit else { return }
+                let g1 = (raw1.flatMap { try? parseGroupRows($0) }) ?? []
+                let g2 = (raw2.flatMap { try? parseGroupRows($0) }) ?? []
+                var seen = Set<String>()
+                decodedGroups = (g1 + g2).filter { seen.insert($0.id).inserted }
+            }
             try Task.checkCancellation()
             guard groupReqID == reqID, requestedUnit == app.unit else { return }
             groups = decodedGroups
             groupCache[requestedUnit] = decodedGroups
             if !decodedGroups.isEmpty {
-                DiskSWRCache.shared.save(decodedGroups, namespace: DiskSWRCache.currentNamespace(), key: "scada_groups|\(requestedUnit)")
+                DiskSWRCache.shared.save(decodedGroups, namespace: DiskSWRCache.currentNamespace(), key: "scada_groups_v2|\(requestedUnit)")
             }
             let rememberedGroup = MonitoringSelectionStore.savedGroup(for: requestedUnit, userID: Net.shared.userid)
             let newGroup: String
@@ -3224,6 +3241,7 @@ struct FuzzyControlDashboardView: View {
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                Spacer(minLength: 0)
                 HStack(alignment: .firstTextBaseline, spacing: 2) {
                     Text(numberText)
                         .font(.system(size: 15, weight: .bold).monospacedDigit())
@@ -3246,7 +3264,7 @@ struct FuzzyControlDashboardView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 58, maxHeight: .infinity, alignment: .topLeading)
             .background(C.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -3300,7 +3318,7 @@ struct FuzzyControlDashboardView: View {
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 48, maxHeight: .infinity, alignment: .leading)
             .background(C.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
