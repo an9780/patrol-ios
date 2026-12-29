@@ -1315,4 +1315,92 @@ final class CrashRegressionTests: XCTestCase {
         XCTAssertLessThan(sorted.firstIndex(of: "生化池")!, sorted.firstIndex(of: "脱水机房")!)
         XCTAssertLessThan(sorted.firstIndex(of: "应急池")!, sorted.firstIndex(of: "配电房")!)
     }
+
+    func testScadaEquipmentStatusParsingAndLiveBlowerMatching() {
+        let rawPayload: [[String: Any]] = [
+            [
+                "id": "em-b3",
+                "equipid": "eq-b3",
+                "txt": "罗茨鼓风机3#",
+                "posx": 300, "posy": 200,
+                "equMpointSort": [
+                    "DI": [
+                        "runDiJson": #"{"parmvalue":0,"id":"b3_run","parmname":"罗茨鼓风机3#运行"}"#,
+                        "autoDiJson": #"{"parmvalue":0,"id":"b3_auto","parmname":"手动"}"#
+                    ],
+                    "DO": [:]
+                ]
+            ],
+            [
+                "id": "em-b1",
+                "equipid": "eq-b1",
+                "txt": "罗茨鼓风机1#",
+                "posx": 100, "posy": 200,
+                "equMpointSort": [
+                    "DI": [
+                        "runDiJson": #"{"parmvalue":1,"id":"b1_run","parmname":"罗茨鼓风机1#运行"}"#,
+                        "faultDiJson": #"{"parmvalue":0,"id":"b1_fault","parmname":"故障"}"#,
+                        "autoDiJson": #"{"parmvalue":1,"id":"b1_auto","parmname":"自动"}"#
+                    ],
+                    "DO": [:]
+                ]
+            ],
+            [
+                "id": "em-b2",
+                "equipid": "eq-b2",
+                "txt": "罗茨鼓风机2#",
+                "posx": 200, "posy": 200,
+                "equMpointSort": [
+                    "DI": [
+                        "runDiJson": #"{"parmvalue":1,"id":"b2_run","parmname":"罗茨鼓风机2#运行"}"#,
+                        "rmtDiJson": #"{"parmvalue":1,"id":"b2_rmt","parmname":"远程"}"#
+                    ],
+                    "DO": [:]
+                ]
+            ],
+            [
+                "id": "em-fault",
+                "equipid": "eq-fault",
+                "txt": "叠螺机1#",
+                "posx": 50, "posy": 100,
+                "equMpointSort": [
+                    "DI": [
+                        "runDiJson": #"{"parmvalue":1,"id":"d1_run","parmname":"叠螺机运行"}"#,
+                        "faultDiJson": #"{"parmvalue":1,"id":"d1_fault","parmname":"叠螺机故障"}"#
+                    ],
+                    "DO": [:]
+                ]
+            ],
+            [
+                "id": "em-transformer",
+                "equipid": "eq-t",
+                "txt": "1#变压器",
+                "equMpointSort": ["DI": [:], "DO": [:]]
+            ]
+        ]
+
+        let parsed = ScadaEquipmentStatusItem.parseRows(rawPayload)
+        XCTAssertEqual(parsed.count, 4, "变压器应被过滤")
+        XCTAssertEqual(parsed.map(\.name), ["叠螺机1#", "罗茨鼓风机1#", "罗茨鼓风机2#", "罗茨鼓风机3#"])
+        XCTAssertTrue(parsed[0].isFault)
+        XCTAssertEqual(parsed[0].statusText, "故障")
+        XCTAssertEqual(parsed[1].statusText, "运行中")
+        XCTAssertEqual(parsed[1].autoModeLabel, "自动")
+        XCTAssertEqual(parsed[2].remoteModeLabel, "远程")
+        XCTAssertEqual(parsed[3].statusText, "已停止")
+        XCTAssertEqual(parsed[3].autoModeLabel, "手动")
+
+        let points: [ProductionMonitoringScreen.Reading] = [
+            .init(id: "p-set", name: "风机最高运行频率", value: "50 Hz", unit: "Hz", digital: false),
+            .init(id: "p-out", name: "风机输出频率", value: "47 Hz", unit: "Hz", digital: false),
+            .init(id: "p-f1", name: "鼓风机1（频率反馈）", value: "39.22 Hz", unit: "Hz", digital: false),
+            .init(id: "p-f2", name: "鼓风机2（频率反馈）", value: "38.79 Hz", unit: "Hz", digital: false)
+        ]
+
+        let blowers = LiveBlowerStatus.match(equipment: parsed, points: points)
+        XCTAssertEqual(blowers.map(\.equipment.name), ["罗茨鼓风机1#", "罗茨鼓风机2#", "罗茨鼓风机3#"])
+        XCTAssertEqual(blowers[0].frequencyText, "39.22 Hz")
+        XCTAssertEqual(blowers[1].frequencyText, "38.79 Hz")
+        XCTAssertNil(blowers[2].frequencyText)
+    }
 }

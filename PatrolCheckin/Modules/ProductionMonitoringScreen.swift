@@ -274,6 +274,14 @@ struct ProductionMonitoringScreen: View {
     @State private var centralFuzzyBundle: FuzzyBundle = .empty
     @State private var fuzzyAuthState: FuzzyControlAuthState = .checking
     @State private var fuzzyAuthUnit = ""
+    @State private var centralEquipment: [ScadaEquipmentStatusItem] = []
+    @State private var centralEquipmentCache: [String: [ScadaEquipmentStatusItem]] = [:]
+    @State private var livePlantEquipment: [ScadaEquipmentStatusItem] = []
+    @State private var livePlantPoints: [Reading] = []
+
+    private var primaryScadaGroup: FormOption? {
+        groups.first(where: { !Self.isFuzzyControlGroupName($0.name) })
+    }
 
     nonisolated static func isFuzzyControlGroupName(_ name: String) -> Bool {
         let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -389,6 +397,9 @@ struct ProductionMonitoringScreen: View {
                 centralFuzzyBundle = .empty
                 fuzzyAuthState = .checking
                 fuzzyAuthUnit = ""
+                centralEquipment = []
+                livePlantEquipment = []
+                livePlantPoints = []
                 fuzzyError = nil
                 lastLoadedFuzzyKey = ""
                 loadedFuzzyGroupKey = ""
@@ -530,6 +541,9 @@ struct ProductionMonitoringScreen: View {
                 centralFuzzyBundle = .empty
                 fuzzyAuthState = .checking
                 fuzzyAuthUnit = ""
+                centralEquipment = []
+                livePlantEquipment = []
+                livePlantPoints = []
                 fuzzyError = nil
                 lastLoadedFuzzyKey = ""
                 loadedFuzzyGroupKey = ""
@@ -630,6 +644,22 @@ struct ProductionMonitoringScreen: View {
                     }
                     centralPoints = cachedCentral
                     loadedCentralGroupKey = cachedCentral.isEmpty ? "" : cacheKey
+                    var cachedEm = centralEquipmentCache[cacheKey] ?? []
+                    if cachedEm.isEmpty, !nextGroup.isEmpty {
+                        if let memEm = DiskSWRCache.shared.peekMemory([ScadaEquipmentStatusItem].self, namespace: ns, key: "scada_central_em|\(cacheKey)", freshTTL: 30) {
+                            cachedEm = memEm.value
+                            centralEquipmentCache[cacheKey] = cachedEm
+                        } else if let hitEm = await DiskSWRCache.shared.load([ScadaEquipmentStatusItem].self, namespace: ns, key: "scada_central_em|\(cacheKey)", freshTTL: 30) {
+                            guard app.unit == unitKey else { return }
+                            cachedEm = hitEm.value
+                            centralEquipmentCache[cacheKey] = cachedEm
+                        }
+                    }
+                    centralEquipment = cachedEm
+                    if nextGroup == primaryScadaGroup?.id {
+                        livePlantEquipment = cachedEm
+                        livePlantPoints = cachedCentral
+                    }
                 }
                 loadedGroupsUnit = unitKey
             } else {
@@ -1123,7 +1153,7 @@ struct ProductionMonitoringScreen: View {
                 .padding(.bottom, 8)
             }
 
-            let centralHasContent = !centralPoints.isEmpty || (Self.isFuzzyControlGroupName(selectedGroupTitle) && !centralFuzzyBundle.isEmpty)
+            let centralHasContent = !centralPoints.isEmpty || !centralEquipment.isEmpty || (Self.isFuzzyControlGroupName(selectedGroupTitle) && !centralFuzzyBundle.isEmpty)
             PullRefreshScrollView(
                 centerShortContent: !centralHasContent && !centralLoading,
                 softEdges: .bottom,
@@ -1186,6 +1216,8 @@ struct ProductionMonitoringScreen: View {
                                 bundle: centralFuzzyBundle,
                                 authState: fuzzyAuthState,
                                 unitId: app.unit,
+                                liveEquipment: livePlantEquipment,
+                                livePoints: livePlantPoints,
                                 onTapHistory: { id, name, unit, isControlOrDigital in
                                     app.pushRoot(.pointHistory(id: id, name: name, unit: unit, isControlOrDigital: isControlOrDigital))
                                 },
@@ -1194,7 +1226,12 @@ struct ProductionMonitoringScreen: View {
                                 }
                             )
                         } else {
-                            groupedReadingsCards(centralPoints, triggerLoadMore: false)
+                            if !centralEquipment.isEmpty {
+                                centralEquipmentStatusCard(centralEquipment)
+                            }
+                            if !centralPoints.isEmpty {
+                                groupedReadingsCards(centralPoints, triggerLoadMore: false)
+                            }
                         }
                     }
                 }
@@ -1284,13 +1321,18 @@ struct ProductionMonitoringScreen: View {
                 centerShortContent: fuzzyBundle.isEmpty && !isWaitingInitialFuzzy && fuzzyError != nil,
                 softEdges: .bottom,
                 refresh: {
+                    let targetUnit = app.unit
                     if fuzzyGroups.isEmpty {
                         await loadGroups()
-                        if !resolvedFuzzyGroupID.isEmpty {
-                            await loadFuzzyPoints(quiet: !fuzzyPoints.isEmpty)
-                        }
-                    } else {
+                    }
+                    async let authRefresh: FuzzyControlAuthState = FuzzyControlService.checkControlAuth(unitId: targetUnit)
+                    if !resolvedFuzzyGroupID.isEmpty {
                         await loadFuzzyPoints(quiet: !fuzzyPoints.isEmpty)
+                    }
+                    let resolvedAuth = await authRefresh
+                    if app.unit == targetUnit {
+                        fuzzyAuthState = resolvedAuth
+                        fuzzyAuthUnit = targetUnit
                     }
                 }
             ) {
@@ -1357,6 +1399,8 @@ struct ProductionMonitoringScreen: View {
                             bundle: fuzzyBundle,
                             authState: fuzzyAuthState,
                             unitId: app.unit,
+                            liveEquipment: livePlantEquipment,
+                            livePoints: livePlantPoints,
                             onTapHistory: { id, name, unit, isControlOrDigital in
                                 app.pushRoot(.pointHistory(id: id, name: name, unit: unit, isControlOrDigital: isControlOrDigital))
                             },
@@ -1434,15 +1478,95 @@ struct ProductionMonitoringScreen: View {
         let suppressError = silentError && !fuzzyBundle.isEmpty
         if showSpinner { fuzzyLoading = true }
         if !silentError { fuzzyError = nil }
+        let primaryGroup = primaryScadaGroup
+        if let primary = primaryGroup {
+            let pKey = "\(requestedUnit)|\(primary.id)"
+            if livePlantEquipment.isEmpty {
+                if let cached = centralEquipmentCache[pKey], !cached.isEmpty {
+                    livePlantEquipment = cached
+                } else if let memEm = DiskSWRCache.shared.peekMemory([ScadaEquipmentStatusItem].self, namespace: ns, key: "scada_central_em|\(pKey)", freshTTL: 30) {
+                    livePlantEquipment = memEm.value
+                    centralEquipmentCache[pKey] = memEm.value
+                } else if let diskEm = await DiskSWRCache.shared.load([ScadaEquipmentStatusItem].self, namespace: ns, key: "scada_central_em|\(pKey)", freshTTL: 30) {
+                    if fuzzyReqID == reqID && requestedUnit == app.unit {
+                        livePlantEquipment = diskEm.value
+                        centralEquipmentCache[pKey] = diskEm.value
+                    }
+                }
+            }
+            if livePlantPoints.isEmpty {
+                if let cachedPts = centralCache[pKey], !cachedPts.isEmpty {
+                    livePlantPoints = cachedPts
+                } else if let memPts = DiskSWRCache.shared.peekMemory([Reading].self, namespace: ns, key: "scada_central|\(pKey)", freshTTL: 30) {
+                    livePlantPoints = memPts.value
+                    centralCache[pKey] = memPts.value
+                } else if let diskPts = await DiskSWRCache.shared.load([Reading].self, namespace: ns, key: "scada_central|\(pKey)", freshTTL: 30) {
+                    if fuzzyReqID == reqID && requestedUnit == app.unit {
+                        livePlantPoints = diskPts.value
+                        centralCache[pKey] = diskPts.value
+                    }
+                }
+            }
+        }
         do {
             let groupName = fuzzyGroups.first { $0.id == requestedGroup }?.name ?? ""
-            let freshBundle = try await FuzzyControlService.fetchBundle(
+            async let bundleTask = FuzzyControlService.fetchBundle(
                 unitId: requestedUnit,
                 pid: requestedGroup,
                 groupName: groupName
             )
+            async let primaryEmTask: Any? = {
+                guard let pid = primaryGroup?.id else { return nil }
+                return try? await Net.shared.query(
+                    "SIPAIIS_DataCenter/work/scadaPic/getEMList.do",
+                    ["pid": pid]
+                )
+            }()
+            async let primaryMpTask: Any? = {
+                guard let pid = primaryGroup?.id else { return nil }
+                return try? await Net.shared.query(
+                    "SIPAIIS_DataCenter/work/scadaPic/getMPointList.do",
+                    ["companyId": requestedUnit, "pid": pid]
+                )
+            }()
+            let freshBundle = try await bundleTask
+            let (primaryEmRaw, primaryMpRaw) = await (primaryEmTask, primaryMpTask)
             try Task.checkCancellation()
             guard fuzzyReqID == reqID, resolvedFuzzyGroupID == requestedGroup, requestedUnit == app.unit else { return }
+            if let primary = primaryGroup {
+                let pKey = "\(requestedUnit)|\(primary.id)"
+                let pName = primary.name
+                if let primaryEmRaw {
+                    let parsedEm = await Task.detached(priority: .userInitiated) {
+                        ScadaEquipmentStatusItem.parseRows(primaryEmRaw)
+                    }.value
+                    if !Task.isCancelled && fuzzyReqID == reqID && requestedUnit == app.unit {
+                        if !parsedEm.isEmpty {
+                            livePlantEquipment = parsedEm
+                            centralEquipmentCache[pKey] = parsedEm
+                            DiskSWRCache.shared.save(parsedEm, namespace: ns, key: "scada_central_em|\(pKey)")
+                        }
+                    }
+                }
+                if let primaryMpRaw {
+                    let parsedMp = await Task.detached(priority: .userInitiated) { () -> [Reading] in
+                        guard let rows = Net.objectRows(primaryMpRaw) else { return [] }
+                        var seen = Set<String>()
+                        return rows.compactMap { item -> Reading? in
+                            guard let reading = Self.makeReading(Net.dict(item["mPoint"]), sectionName: pName),
+                                  seen.insert(reading.id).inserted else { return nil }
+                            return reading
+                        }
+                    }.value
+                    if !Task.isCancelled && fuzzyReqID == reqID && requestedUnit == app.unit {
+                        if !parsedMp.isEmpty {
+                            livePlantPoints = parsedMp
+                            centralCache[pKey] = parsedMp
+                            DiskSWRCache.shared.save(parsedMp, namespace: ns, key: "scada_central|\(pKey)")
+                        }
+                    }
+                }
+            }
             let changed = fuzzyBundle != freshBundle
             if changed {
                 fuzzyBundle = freshBundle
@@ -1606,6 +1730,128 @@ struct ProductionMonitoringScreen: View {
             if lr != rr { return lr < rr }
             return lhs.offset < rhs.offset
         }.map(\.element)
+    }
+
+    @ViewBuilder
+    private func centralEquipmentStatusCard(_ items: [ScadaEquipmentStatusItem]) -> some View {
+        let columns: [GridItem] = (dynamicTypeSize.isAccessibilitySize || dynamicTypeSize >= .xxLarge)
+            ? [GridItem(.flexible(), spacing: 8)]
+            : [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+        let runCount = items.filter { $0.isRunning == true && !$0.isFault }.count
+        let faultCount = items.filter(\.isFault).count
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "gearshape.2.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(C.barAccent)
+                    .frame(width: 24, height: 24)
+                    .background(C.barAccent.opacity(colorScheme == .dark ? 0.22 : 0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Text("现场设备实时状态")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(C.text)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if faultCount > 0 {
+                    Text("故障 \(faultCount)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundColor(C.warnOrange)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(C.warnOrange.opacity(colorScheme == .dark ? 0.22 : 0.12), in: Capsule())
+                }
+                Text("运行 \(runCount)/\(items.count)")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundColor(runCount > 0 ? C.okGreen : C.sub)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background((runCount > 0 ? C.okGreen : C.sub).opacity(colorScheme == .dark ? 0.22 : 0.11), in: Capsule())
+            }
+
+            LazyVGrid(columns: columns, spacing: 8) {
+                ForEach(items) { item in
+                    centralEquipmentTile(item)
+                }
+            }
+        }
+        .padding(12)
+        .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
+    }
+
+    private func centralEquipmentTile(_ item: ScadaEquipmentStatusItem) -> some View {
+        let statusColor: Color = item.isFault
+            ? C.warnOrange
+            : (item.isRunning == true ? C.okGreen : (item.isRunning == false ? C.dangerRed : C.sub))
+        let fill: Color = item.isFault
+            ? C.warnOrange.opacity(colorScheme == .dark ? 0.10 : 0.06)
+            : (item.isRunning == true ? C.okGreen.opacity(colorScheme == .dark ? 0.08 : 0.045) : C.cardBg)
+        let border: Color = item.isFault
+            ? C.warnOrange.opacity(0.45)
+            : (item.isRunning == true ? C.okGreen.opacity(0.45) : (colorScheme == .dark ? C.cardHairline : C.controlBorder.opacity(0.65)))
+        let canOpenHistory = !item.historyPointID.isEmpty
+
+        return Button {
+            guard canOpenHistory else { return }
+            Haptics.selection()
+            app.pushRoot(.pointHistory(id: item.historyPointID, name: item.historyPointName, unit: "", isControlOrDigital: true))
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .center, spacing: 6) {
+                    ScadaStatusLedDot(isOn: item.isRunning, isFault: item.isFault, size: 11)
+                    Text(item.name)
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(C.text)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Spacer(minLength: 0)
+                HStack(spacing: 4) {
+                    Text(item.statusText)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(statusColor)
+                        .lineLimit(1)
+                    if let mode = item.autoModeLabel {
+                        Text(mode)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(C.barAccent)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1.5)
+                            .background(C.barAccent.opacity(colorScheme == .dark ? 0.22 : 0.10), in: Capsule())
+                            .lineLimit(1)
+                    } else if let rmt = item.remoteModeLabel {
+                        Text(rmt)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(C.sub)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1.5)
+                            .background(C.trackBg, in: Capsule())
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    if canOpenHistory {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: 54, maxHeight: .infinity, alignment: .topLeading)
+            .background(fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(border, lineWidth: (item.isRunning == true || item.isFault) ? 1.0 : 0.65)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.98))
+        .disabled(!canOpenHistory)
     }
 
     @ViewBuilder
@@ -1932,6 +2178,7 @@ struct ProductionMonitoringScreen: View {
                     centralPoints = []
                     loadedCentralGroupKey = ""
                 }
+                centralEquipment = []
                 guard !Task.isCancelled, centralReqID == reqID, requestedGroup == group, requestedUnit == app.unit else { return }
                 centralError = nil
             } else {
@@ -1946,25 +2193,59 @@ struct ProductionMonitoringScreen: View {
                     cached = diskHit.value
                     centralCache[cacheKey] = cached
                 }
+                var cachedEm = centralEquipmentCache[cacheKey] ?? []
+                if cachedEm.isEmpty,
+                   let memEm = DiskSWRCache.shared.peekMemory([ScadaEquipmentStatusItem].self, namespace: ns, key: "scada_central_em|\(cacheKey)", freshTTL: 30) {
+                    cachedEm = memEm.value
+                    centralEquipmentCache[cacheKey] = cachedEm
+                } else if cachedEm.isEmpty,
+                   let diskEm = await DiskSWRCache.shared.load([ScadaEquipmentStatusItem].self, namespace: ns, key: "scada_central_em|\(cacheKey)", freshTTL: 30) {
+                    guard centralReqID == reqID, requestedGroup == group, requestedUnit == app.unit else { return }
+                    cachedEm = diskEm.value
+                    centralEquipmentCache[cacheKey] = cachedEm
+                }
                 guard !Task.isCancelled, centralReqID == reqID, requestedGroup == group, requestedUnit == app.unit else { return }
                 centralPoints = cached
-                loadedCentralGroupKey = cached.isEmpty ? "" : cacheKey
+                centralEquipment = cachedEm
+                if requestedGroup == primaryScadaGroup?.id {
+                    livePlantEquipment = cachedEm
+                    livePlantPoints = cached
+                }
+                loadedCentralGroupKey = (cached.isEmpty && cachedEm.isEmpty) ? "" : cacheKey
                 centralError = nil
             }
         }
-        let showSpinner = !quiet && centralPoints.isEmpty
-        let suppressError = silentError && !centralPoints.isEmpty
+        let showSpinner = !quiet && centralPoints.isEmpty && centralEquipment.isEmpty
+        let suppressError = silentError && (!centralPoints.isEmpty || !centralEquipment.isEmpty)
         if showSpinner { centralLoading = true }
         if !silentError { centralError = nil }
         do {
             let groupName = groups.first { $0.id == requestedGroup }?.name ?? ""
+            let primaryGroup = primaryScadaGroup
             let decoded: [Reading]
+            var decodedEquipment: [ScadaEquipmentStatusItem] = []
             if Self.isFuzzyControlGroupName(groupName) {
-                let freshBundle = try await FuzzyControlService.fetchBundle(
+                async let bundleTask = FuzzyControlService.fetchBundle(
                     unitId: requestedUnit,
                     pid: requestedGroup,
                     groupName: groupName
                 )
+                async let primaryEmTask: Any? = {
+                    guard let pid = primaryGroup?.id else { return nil }
+                    return try? await Net.shared.query(
+                        "SIPAIIS_DataCenter/work/scadaPic/getEMList.do",
+                        ["pid": pid]
+                    )
+                }()
+                async let primaryMpTask: Any? = {
+                    guard let pid = primaryGroup?.id else { return nil }
+                    return try? await Net.shared.query(
+                        "SIPAIIS_DataCenter/work/scadaPic/getMPointList.do",
+                        ["companyId": requestedUnit, "pid": pid]
+                    )
+                }()
+                let freshBundle = try await bundleTask
+                let (primaryEmRaw, primaryMpRaw) = await (primaryEmTask, primaryMpTask)
                 try Task.checkCancellation()
                 guard centralReqID == reqID, requestedGroup == group, requestedUnit == app.unit else { return }
                 if centralFuzzyBundle != freshBundle {
@@ -1973,29 +2254,84 @@ struct ProductionMonitoringScreen: View {
                 if !freshBundle.isEmpty {
                     DiskSWRCache.shared.save(freshBundle, namespace: ns, key: "scada_fuzzy_v2|\(cacheKey)")
                 }
+                if let primary = primaryGroup {
+                    let pKey = "\(requestedUnit)|\(primary.id)"
+                    let pName = primary.name
+                    if let primaryEmRaw {
+                        let parsedEm = await Task.detached(priority: .userInitiated) {
+                            ScadaEquipmentStatusItem.parseRows(primaryEmRaw)
+                        }.value
+                        if !Task.isCancelled && centralReqID == reqID && requestedUnit == app.unit && !parsedEm.isEmpty {
+                            livePlantEquipment = parsedEm
+                            centralEquipmentCache[pKey] = parsedEm
+                            DiskSWRCache.shared.save(parsedEm, namespace: ns, key: "scada_central_em|\(pKey)")
+                        }
+                    }
+                    if let primaryMpRaw {
+                        let parsedMp = await Task.detached(priority: .userInitiated) { () -> [Reading] in
+                            guard let rows = Net.objectRows(primaryMpRaw) else { return [] }
+                            var seen = Set<String>()
+                            return rows.compactMap { item -> Reading? in
+                                guard let reading = Self.makeReading(Net.dict(item["mPoint"]), sectionName: pName),
+                                      seen.insert(reading.id).inserted else { return nil }
+                                return reading
+                            }
+                        }.value
+                        if !Task.isCancelled && centralReqID == reqID && requestedUnit == app.unit && !parsedMp.isEmpty {
+                            livePlantPoints = parsedMp
+                            centralCache[pKey] = parsedMp
+                            DiskSWRCache.shared.save(parsedMp, namespace: ns, key: "scada_central|\(pKey)")
+                        }
+                    }
+                }
                 decoded = freshBundle.points.map(\.reading)
             } else {
-                let response = try await Net.shared.query(
+                async let mpReq = Net.shared.query(
                     "SIPAIIS_DataCenter/work/scadaPic/getMPointList.do",
                     ["companyId": requestedUnit, "pid": requestedGroup])
+                async let emReq: Any? = try? await Net.shared.query(
+                    "SIPAIIS_DataCenter/work/scadaPic/getEMList.do",
+                    ["pid": requestedGroup])
+                let response = try await mpReq
+                let emResp = await emReq
                 try Task.checkCancellation()
                 guard centralReqID == reqID, requestedGroup == group, requestedUnit == app.unit else { return }
-                decoded = try await Task.detached(priority: .userInitiated) { () throws -> [Reading] in
+                let (parsedPoints, parsedEm) = try await Task.detached(priority: .userInitiated) { () throws -> ([Reading], [ScadaEquipmentStatusItem]) in
                     guard let rows = Net.objectRows(response) else {
                         throw APIError.message(Net.message(response, fallback: "测点加载失败"))
                     }
                     var seen = Set<String>()
-                    return rows.compactMap { item -> Reading? in
+                    let pts = rows.compactMap { item -> Reading? in
                         guard let reading = Self.makeReading(Net.dict(item["mPoint"]), sectionName: groupName), seen.insert(reading.id).inserted else { return nil }
                         return reading
                     }
+                    let ems = emResp.map { ScadaEquipmentStatusItem.parseRows($0) } ?? []
+                    return (pts, ems)
                 }.value
+                decoded = parsedPoints
+                decodedEquipment = parsedEm
             }
             try Task.checkCancellation()
             guard centralReqID == reqID, requestedGroup == group, requestedUnit == app.unit else { return }
             let changed = centralPoints != decoded
             if changed {
                 centralPoints = decoded
+            }
+            if !Self.isFuzzyControlGroupName(groupName) {
+                let emChanged = centralEquipment != decodedEquipment
+                if emChanged {
+                    centralEquipment = decodedEquipment
+                }
+                if emChanged || centralEquipmentCache[cacheKey] == nil {
+                    centralEquipmentCache[cacheKey] = decodedEquipment
+                    if !decodedEquipment.isEmpty {
+                        DiskSWRCache.shared.save(decodedEquipment, namespace: ns, key: "scada_central_em|\(cacheKey)")
+                    }
+                }
+                if requestedGroup == primaryGroup?.id {
+                    livePlantEquipment = decodedEquipment
+                    livePlantPoints = decoded
+                }
             }
             loadedCentralGroupKey = cacheKey
             lastLoadedCentralKey = "\(requestedUnit)|\(requestedGroup)|\(app.foregroundRefresh)"
@@ -2390,7 +2726,7 @@ enum FuzzyControlService {
         }
     }
 
-    private nonisolated static func decodeNestedDict(_ raw: Any?) -> [String: Any] {
+    nonisolated static func decodeNestedDict(_ raw: Any?) -> [String: Any] {
         guard let raw, !(raw is NSNull) else { return [:] }
         if let dict = raw as? [String: Any] { return dict }
         if let str = raw as? String {
@@ -2405,7 +2741,7 @@ enum FuzzyControlService {
         return [:]
     }
 
-    private nonisolated static func numericText(_ dict: [String: Any], _ key: String) -> String {
+    nonisolated static func numericText(_ dict: [String: Any], _ key: String) -> String {
         guard let raw = dict[key], !(raw is NSNull) else { return "" }
         if let s = raw as? String {
             return PlantReadingValue.clean(s)
@@ -2419,7 +2755,7 @@ enum FuzzyControlService {
         return PlantReadingValue.clean(String(describing: raw))
     }
 
-    private nonisolated static func doubleValue(_ dict: [String: Any], _ key: String) -> Double {
+    nonisolated static func doubleValue(_ dict: [String: Any], _ key: String) -> Double {
         guard let raw = dict[key], !(raw is NSNull) else { return 0 }
         if let num = raw as? NSNumber { return num.doubleValue }
         return Double(String(describing: raw)) ?? 0
@@ -2791,6 +3127,206 @@ private struct FuzzyControlLayoutModel {
     }
 }
 
+struct ScadaEquipmentStatusItem: Identifiable, Codable, Equatable, Sendable {
+    let id: String
+    let equipID: String
+    let name: String
+    let posX: Double
+    let posY: Double
+    let runDiID: String
+    let runDiName: String
+    let runValue: String
+    let faultValue: String
+    let openValue: String
+    let closeValue: String
+    let autoValue: String
+    let autoDoValue: String
+    let manDoValue: String
+    let rmtValue: String
+
+    var isFault: Bool {
+        FuzzyControlLayoutModel.lampState(from: faultValue) == true
+    }
+
+    var isRunning: Bool? {
+        if let run = FuzzyControlLayoutModel.lampState(from: runValue) {
+            return run
+        }
+        if FuzzyControlLayoutModel.lampState(from: openValue) == true {
+            return true
+        }
+        if FuzzyControlLayoutModel.lampState(from: closeValue) == true {
+            return false
+        }
+        return nil
+    }
+
+    var isValveMode: Bool {
+        FuzzyControlLayoutModel.lampState(from: runValue) == nil
+            && (FuzzyControlLayoutModel.lampState(from: openValue) != nil
+                || FuzzyControlLayoutModel.lampState(from: closeValue) != nil)
+    }
+
+    var statusText: String {
+        if isFault { return "故障" }
+        if let on = isRunning {
+            return isValveMode ? (on ? "已开" : "已关") : (on ? "运行中" : "已停止")
+        }
+        return "无状态"
+    }
+
+    var autoModeLabel: String? {
+        if let a = FuzzyControlLayoutModel.lampState(from: autoValue) {
+            return a ? "自动" : "手动"
+        }
+        if FuzzyControlLayoutModel.lampState(from: autoDoValue) == true {
+            return "自动"
+        }
+        if FuzzyControlLayoutModel.lampState(from: manDoValue) == true {
+            return "手动"
+        }
+        return nil
+    }
+
+    var remoteModeLabel: String? {
+        FuzzyControlLayoutModel.lampState(from: rmtValue).map { $0 ? "远程" : "就地" }
+    }
+
+    var historyPointID: String { runDiID }
+    var historyPointName: String { runDiName.isEmpty ? name : runDiName }
+
+    nonisolated static func parseRows(_ raw: Any) -> [ScadaEquipmentStatusItem] {
+        guard let rows = Net.objectRows(raw) else { return [] }
+        var seenIDs = Set<String>()
+        let items: [ScadaEquipmentStatusItem] = rows.compactMap { row in
+            let id = Net.str(row, "id").trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = Net.str(row, "txt").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, !name.isEmpty, FormOption.showsProcessItem(name),
+                  seenIDs.insert(id).inserted else { return nil }
+            let sort = Net.dict(row["equMpointSort"])
+            let di = Net.dict(sort["DI"])
+            let doo = Net.dict(sort["DO"])
+            let runDi = FuzzyControlService.decodeNestedDict(di["runDiJson"])
+            let faultDi = FuzzyControlService.decodeNestedDict(di["faultDiJson"])
+            let openDi = FuzzyControlService.decodeNestedDict(di["openpDiJson"])
+            let closeDi = FuzzyControlService.decodeNestedDict(di["closepDiJson"])
+            let autoDi = FuzzyControlService.decodeNestedDict(di["autoDiJson"])
+            let rmtDi = FuzzyControlService.decodeNestedDict(di["rmtDiJson"])
+            let autoDo = FuzzyControlService.decodeNestedDict(doo["autoDoJson"])
+            let manDo = FuzzyControlService.decodeNestedDict(doo["manDoJson"])
+            return ScadaEquipmentStatusItem(
+                id: id,
+                equipID: Net.str(row, "equipid"),
+                name: name,
+                posX: FuzzyControlService.doubleValue(row, "posx"),
+                posY: FuzzyControlService.doubleValue(row, "posy"),
+                runDiID: Net.str(runDi, "id"),
+                runDiName: Net.str(runDi, "parmname").isEmpty ? name : Net.str(runDi, "parmname"),
+                runValue: FuzzyControlService.numericText(runDi, "parmvalue"),
+                faultValue: FuzzyControlService.numericText(faultDi, "parmvalue"),
+                openValue: FuzzyControlService.numericText(openDi, "parmvalue"),
+                closeValue: FuzzyControlService.numericText(closeDi, "parmvalue"),
+                autoValue: FuzzyControlService.numericText(autoDi, "parmvalue"),
+                autoDoValue: FuzzyControlService.numericText(autoDo, "parmvalue"),
+                manDoValue: FuzzyControlService.numericText(manDo, "parmvalue"),
+                rmtValue: FuzzyControlService.numericText(rmtDi, "parmvalue")
+            )
+        }
+        func sortRank(_ item: ScadaEquipmentStatusItem) -> Int {
+            if item.isFault { return 0 }
+            if item.isRunning == true { return 1 }
+            if item.isRunning == false { return 2 }
+            return 3
+        }
+        return items.sorted { lhs, rhs in
+            let lr = sortRank(lhs)
+            let rr = sortRank(rhs)
+            if lr != rr { return lr < rr }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+}
+
+struct LiveBlowerStatus: Identifiable, Equatable, Sendable {
+    let id: String
+    let equipment: ScadaEquipmentStatusItem
+    let frequencyText: String?
+
+    nonisolated static func extractUnitNumber(_ name: String) -> String? {
+        var digits = ""
+        for ch in name {
+            if ch.isASCII && ch.isNumber {
+                digits.append(ch)
+            } else if !digits.isEmpty {
+                break
+            }
+        }
+        return digits.isEmpty ? nil : digits
+    }
+
+    nonisolated static func match(
+        equipment: [ScadaEquipmentStatusItem],
+        points: [ProductionMonitoringScreen.Reading]
+    ) -> [LiveBlowerStatus] {
+        let excludedFreqTokens = ["最高", "最低", "初始", "调整", "间隔", "输出", "设置", "限值"]
+        let blowers = equipment.filter { item in
+            let n = item.name.replacingOccurrences(of: " ", with: "")
+            return n.contains("风机")
+                && !n.contains("模糊")
+                && !n.contains("方式")
+                && !n.contains("时间模式")
+                && !n.contains("定时模式")
+        }.sorted { lhs, rhs in
+            lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+        return blowers.map { blower in
+            let unitNo = extractUnitNumber(blower.name)
+            let freqPoint = points.first { pt in
+                let pn = pt.name.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "评率", with: "频率")
+                guard pn.contains("风机"), pn.contains("频率") else { return false }
+                guard !excludedFreqTokens.contains(where: { pn.contains($0) }) else { return false }
+                if let unitNo {
+                    guard extractUnitNumber(pn) == unitNo else { return false }
+                }
+                let val = PlantReadingValue.clean(pt.value)
+                return !val.isEmpty && val != "—"
+            }
+            let freqText: String? = freqPoint.map { PlantReadingValue.clean($0.value) }
+            return LiveBlowerStatus(
+                id: blower.id,
+                equipment: blower,
+                frequencyText: freqText
+            )
+        }
+    }
+}
+
+private struct ScadaStatusLedDot: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let isOn: Bool?
+    let isFault: Bool
+    let size: CGFloat
+
+    var body: some View {
+        let fill: Color = {
+            if isFault { return C.warnOrange }
+            if isOn == true { return C.okGreen }
+            if isOn == false { return C.dangerRed }
+            return Color(uiColor: .systemGray3)
+        }()
+        let border = colorScheme == .dark ? Color.white.opacity(0.65) : Color.black.opacity(0.14)
+        ZStack {
+            Circle()
+                .fill(fill)
+                .frame(width: size, height: size)
+                .shadow(color: (isOn == nil && !isFault) ? .clear : fill.opacity(0.35), radius: 2.5, x: 0, y: 0)
+            Circle()
+                .strokeBorder(border, lineWidth: max(0.8, size * 0.08))
+                .frame(width: size, height: size)
+        }
+    }
+}
+
 struct FuzzyControlDashboardView: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.colorScheme) private var colorScheme
@@ -2799,6 +3335,8 @@ struct FuzzyControlDashboardView: View {
     let bundle: FuzzyBundle
     let authState: FuzzyControlAuthState
     let unitId: String
+    var liveEquipment: [ScadaEquipmentStatusItem] = []
+    var livePoints: [ProductionMonitoringScreen.Reading] = []
     let onTapHistory: (String, String, String, Bool) -> Void
     let onRefreshAfterWrite: () async -> Void
 
@@ -2839,6 +3377,7 @@ struct FuzzyControlDashboardView: View {
             }
 
             if data.blowerMaster != nil || !data.blowerModes.isEmpty {
+                let liveBlowers = LiveBlowerStatus.match(equipment: liveEquipment, points: livePoints)
                 let activeModeTitle = data.blowerModes.first(where: { $0.switchItem?.isOn == true })?.title
                 sectionCard(
                     title: "好氧池鼓风机模糊化自动控制参数",
@@ -2847,6 +3386,9 @@ struct FuzzyControlDashboardView: View {
                     trailingBadge: activeModeTitle
                 ) {
                     VStack(spacing: 10) {
+                        if !liveBlowers.isEmpty {
+                            liveBlowersSubCard(liveBlowers)
+                        }
                         if let master = data.blowerMaster {
                             switchHeaderButton(
                                 title: master.title,
@@ -3089,6 +3631,104 @@ struct FuzzyControlDashboardView: View {
         .elevatedCard(cornerRadius: 14, shadowOpacity: 0.04, shadowRadius: 5, shadowY: 2)
     }
 
+    private func liveBlowersSubCard(_ blowers: [LiveBlowerStatus]) -> some View {
+        let onCount = blowers.filter { $0.equipment.isRunning == true && !$0.equipment.isFault }.count
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "fanblades.fill")
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(C.infoTeal)
+                Text("现场鼓风机实时运行状态")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(C.text)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("运行 \(onCount)/\(blowers.count)")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundColor(onCount > 0 ? C.okGreen : C.sub)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background((onCount > 0 ? C.okGreen : C.sub).opacity(colorScheme == .dark ? 0.22 : 0.11), in: Capsule())
+            }
+            LazyVGrid(columns: gridColumns, spacing: 7) {
+                ForEach(blowers) { item in
+                    let eq = item.equipment
+                    let statusColor: Color = eq.isFault
+                        ? C.warnOrange
+                        : (eq.isRunning == true ? C.okGreen : (eq.isRunning == false ? C.dangerRed : C.sub))
+                    let fill: Color = eq.isFault
+                        ? C.warnOrange.opacity(colorScheme == .dark ? 0.10 : 0.06)
+                        : (eq.isRunning == true ? C.okGreen.opacity(colorScheme == .dark ? 0.09 : 0.05) : C.surface)
+                    let border: Color = eq.isFault
+                        ? C.warnOrange.opacity(0.45)
+                        : (eq.isRunning == true ? C.okGreen.opacity(0.45) : (colorScheme == .dark ? C.cardHairline : C.controlBorder.opacity(0.75)))
+                    let canOpenHistory = !eq.historyPointID.isEmpty
+
+                    Button {
+                        guard canOpenHistory else { return }
+                        Haptics.selection()
+                        onTapHistory(eq.historyPointID, eq.historyPointName, "", true)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                ScadaStatusLedDot(isOn: eq.isRunning, isFault: eq.isFault, size: 11)
+                                Text(eq.name)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundColor(C.text)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                Spacer(minLength: 0)
+                            }
+                            Spacer(minLength: 0)
+                            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                Text(eq.statusText)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(statusColor)
+                                    .lineLimit(1)
+                                if let freq = item.frequencyText {
+                                    Text(freq)
+                                        .font(.system(size: 12, weight: .bold).monospacedDigit())
+                                        .foregroundColor(C.barAccent)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
+                                }
+                                Spacer(minLength: 0)
+                                if let mode = eq.autoModeLabel {
+                                    Text(mode)
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundColor(C.barAccent)
+                                        .padding(.horizontal, 4.5)
+                                        .padding(.vertical, 1)
+                                        .background(C.barAccent.opacity(colorScheme == .dark ? 0.22 : 0.10), in: Capsule())
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, minHeight: 52, maxHeight: .infinity, alignment: .topLeading)
+                        .background(fill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(border, lineWidth: (eq.isRunning == true || eq.isFault) ? 1.0 : 0.7)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.98))
+                    .disabled(!canOpenHistory)
+                }
+            }
+        }
+        .padding(10)
+        .background(C.cardBg.opacity(colorScheme == .dark ? 0.65 : 0.72), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(C.cardHairline, lineWidth: 0.6)
+        )
+    }
+
     private func controlGroupSubCard(_ group: FuzzyControlParamGroup, highlightWhenOn: Bool = true) -> some View {
         let isOn = group.switchItem?.isOn
         let borderColor: Color = (highlightWhenOn && isOn == true)
@@ -3310,7 +3950,7 @@ struct FuzzyControlDashboardView: View {
                         .foregroundColor(C.text)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
-                    Text(sw.isFault ? "故障" : (isOn == true ? "已投入" : (isOn == false ? "未投入" : "无状态")))
+                    Text(sw.isFault ? "故障" : (isOn == true ? "定时已投入" : (isOn == false ? "定时未投入" : "无状态")))
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundColor(statusColor)
                 }
