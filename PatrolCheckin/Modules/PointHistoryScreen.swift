@@ -1296,6 +1296,13 @@ struct PointHistoryScreen: View {
     let unit: String
     let explicitPlantId: String?
     let explicitPlantName: String?
+    let isControlOrDigital: Bool
+
+    private var suppressesFlatlineAndLimits: Bool {
+        if isControlOrDigital { return true }
+        let upper = pointId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return upper.hasSuffix("_XS") || upper.hasSuffix("_RUN") || upper.hasSuffix("_AM")
+    }
 
     @State private var interval: DateInterval
     @State private var query: DateInterval
@@ -1400,18 +1407,22 @@ struct PointHistoryScreen: View {
         unit: String = "",
         initialInterval: DateInterval? = nil,
         plantId: String? = nil,
-        plantName: String? = nil
+        plantName: String? = nil,
+        isControlOrDigital: Bool = false
     ) {
         self.pointId = pointId
         self.pointName = pointName
         self.unit = PlantReadingValue.normalizeUnit(PlantReadingValue.clean(unit))
         self.explicitPlantId = plantId?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.explicitPlantName = plantName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.isControlOrDigital = isControlOrDigital
         let now = Date()
         let window = initialInterval ?? DateInterval(start: now.addingTimeInterval(-86_400), end: now)
         _interval = State(initialValue: window)
         _query = State(initialValue: window)
-        _activeLimit = State(initialValue: SCADALimitStore.shared.limit(forPointID: pointId, name: pointName))
+        let upperID = pointId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let suppress = isControlOrDigital || upperID.hasSuffix("_XS") || upperID.hasSuffix("_RUN") || upperID.hasSuffix("_AM")
+        _activeLimit = State(initialValue: suppress ? nil : SCADALimitStore.shared.limit(forPointID: pointId, name: pointName))
     }
 
     private var isNearRealTime: Bool {
@@ -1616,7 +1627,7 @@ struct PointHistoryScreen: View {
                     }
                     .layoutPriority(2)
                     Spacer(minLength: 4)
-                    if dynamicTypeSize < .xxLarge {
+                    if !suppressesFlatlineAndLimits && dynamicTypeSize < .xxLarge {
                         limitMenuButton
                     }
                     Button {
@@ -1642,7 +1653,7 @@ struct PointHistoryScreen: View {
                     .accessibilityLabel(filtersExpanded ? "收起时间筛选" : "展开时间筛选")
                 }
 
-                if dynamicTypeSize >= .xxLarge {
+                if !suppressesFlatlineAndLimits && dynamicTypeSize >= .xxLarge {
                     HStack {
                         limitMenuButton
                         Spacer(minLength: 0)
@@ -1714,14 +1725,16 @@ struct PointHistoryScreen: View {
                     samples: samples,
                     pointName: pointName,
                     unit: unit,
-                    activeLimit: activeLimit,
+                    activeLimit: suppressesFlatlineAndLimits ? nil : activeLimit,
                     metrics: complianceMetrics,
-                    onConfigureLimit: { openCustomLimitEditor() }
+                    onConfigureLimit: suppressesFlatlineAndLimits ? nil : { openCustomLimitEditor() }
                 )
                 .padding(.horizontal, 12)
 
-                curveAnomalyImportStrip
-                    .padding(.horizontal, 12)
+                if !suppressesFlatlineAndLimits {
+                    curveAnomalyImportStrip
+                        .padding(.horizontal, 12)
+                }
             }
 
             Group {
@@ -2310,7 +2323,8 @@ struct PointHistoryScreen: View {
                 HistorySeriesMemoryCache.shared.set(result.samples, forKey: cacheKey)
             }
             samples = result.samples
-            if let latest = result.samples.last,
+            if !suppressesFlatlineAndLimits,
+               let latest = result.samples.last,
                abs(latest.time.timeIntervalSinceNow) <= 3600,
                abs(window.end.timeIntervalSinceNow) <= 3600 {
                 limitStore.notifyIfNewlyExceeded([(pointID: pointId, name: pointName, valueText: String(latest.value), digital: false)])
@@ -2429,6 +2443,10 @@ struct PointHistoryScreen: View {
     }
 
     private func recomputeCurveAnomaliesAsync() async {
+        guard !suppressesFlatlineAndLimits else {
+            if !detectedCurveAnomalies.isEmpty { detectedCurveAnomalies = [] }
+            return
+        }
         let currentSamples = samples
         guard !currentSamples.isEmpty else {
             if !detectedCurveAnomalies.isEmpty { detectedCurveAnomalies = [] }

@@ -518,58 +518,77 @@ struct PipelineMapScreen: View {
             ZStack(alignment: .bottom) {
                 Group {
                     if let map {
-                        PipelineMap(
-                            unitID: activeUnit,
-                            plantName: activePlant,
-                            showPlantPin: !locationOnly,
-                            showPipePoints: locationOnly ? true : showPipePoints,
-                            data: map,
-                            completed: completedFeatureIDs,
-                            selectedFeatureID: selectedFeature?.id,
-                            mapStyle: mapStyle,
-                            colorScheme: colorScheme,
-                            scaleTopInset: locationOnly ? 10 : (legendHeight + 18),
-                            bottomMargin: estimatedBottomInset,
-                            showsUserLocation: scenePhase == .active && isScreenVisible,
-                            focusCommand: focusCommand,
-                            isPickingPlantPin: isPickingPlantPin,
-                            onSelectPlantPin: {
-                                guard !locationOnly else { return }
-                                Haptics.selection()
-                                let apply = {
-                                    selectedFeature = nil
-                                    panelExpanded = false
-                                    showPlantPinCallout = true
-                                }
-                                if reduceMotion { apply() }
-                                else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86), apply) }
-                            },
-                            onPickPlantPin: { coord in
-                                applyCustomPlantPin(coord)
-                            },
-                            onSelectFeature: { feature in
-                                if let feature {
+                        ZStack {
+                            if let snapshot = PipelineMapSnapshotCache.shared.image(
+                                unitID: activeUnit,
+                                locationOnly: locationOnly,
+                                style: mapStyle,
+                                colorScheme: colorScheme
+                            ) {
+                                Image(uiImage: snapshot)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .clipped()
+                                    .ignoresSafeArea(edges: .bottom)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
+                            PipelineMap(
+                                unitID: activeUnit,
+                                locationOnly: locationOnly,
+                                plantName: activePlant,
+                                showPlantPin: !locationOnly,
+                                showPipePoints: locationOnly ? true : showPipePoints,
+                                data: map,
+                                completed: completedFeatureIDs,
+                                selectedFeatureID: selectedFeature?.id,
+                                mapStyle: mapStyle,
+                                colorScheme: colorScheme,
+                                scaleTopInset: locationOnly ? 10 : (legendHeight + 18),
+                                bottomMargin: estimatedBottomInset,
+                                showsUserLocation: scenePhase == .active && isScreenVisible,
+                                focusCommand: focusCommand,
+                                isPickingPlantPin: isPickingPlantPin,
+                                onSelectPlantPin: {
+                                    guard !locationOnly else { return }
                                     Haptics.selection()
                                     let apply = {
-                                        showPlantPinCallout = false
-                                        selectedFeature = feature
-                                        if !locationOnly && panelExpanded {
-                                            panelExpanded = false
-                                        }
+                                        selectedFeature = nil
+                                        panelExpanded = false
+                                        showPlantPinCallout = true
                                     }
                                     if reduceMotion { apply() }
                                     else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86), apply) }
-                                } else if selectedFeature != nil || showPlantPinCallout {
-                                    let clear = {
-                                        selectedFeature = nil
-                                        showPlantPinCallout = false
+                                },
+                                onPickPlantPin: { coord in
+                                    applyCustomPlantPin(coord)
+                                },
+                                onSelectFeature: { feature in
+                                    guard !locationOnly else { return }
+                                    if let feature {
+                                        Haptics.selection()
+                                        let apply = {
+                                            showPlantPinCallout = false
+                                            selectedFeature = feature
+                                            if !locationOnly && panelExpanded {
+                                                panelExpanded = false
+                                            }
+                                        }
+                                        if reduceMotion { apply() }
+                                        else { withAnimation(.spring(response: 0.28, dampingFraction: 0.86), apply) }
+                                    } else if selectedFeature != nil || showPlantPinCallout {
+                                        let clear = {
+                                            selectedFeature = nil
+                                            showPlantPinCallout = false
+                                        }
+                                        if reduceMotion { clear() }
+                                        else { withAnimation(.easeInOut(duration: 0.16), clear) }
                                     }
-                                    if reduceMotion { clear() }
-                                    else { withAnimation(.easeInOut(duration: 0.16), clear) }
                                 }
-                            }
-                        )
-                        .ignoresSafeArea(edges: .bottom)
+                            )
+                            .ignoresSafeArea(edges: .bottom)
+                        }
                     } else if loading {
                         ProgressView("正在加载管网图层…")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1610,6 +1629,7 @@ struct PipelineMapScreen: View {
         let display = datum.toMapDisplay(raw)
         let wgs = datum.toWGS84(raw)
         if locationOnly {
+            Self.mapDataCache.removeValue(forKey: Self.mapCacheKey(for: activeUnit))
             let marker = MKPointAnnotation()
             marker.coordinate = display
             marker.title = activePlant
@@ -1628,6 +1648,9 @@ struct PipelineMapScreen: View {
             let updated = currentMap.withPlantCenter(displayCenter: display, wgsCenter: wgs)
             map = updated
             Self.mapDataCache[Self.mapCacheKey(for: activeUnit)] = (updated, Date())
+            if let sel = selectedFeature, sel.id == activeUnit {
+                selectedFeature = updated.points.first { $0.id == activeUnit } ?? sel
+            }
             focusCommand = PipelineFocusCommand(coordinate: display, spanMeters: 800, fitAll: false)
         }
     }
@@ -1642,6 +1665,7 @@ struct PipelineMapScreen: View {
         let wgs = PatrolLocationFix.gcj02ToWgs84(gcj02)
         guard let currentMap = map else { return }
         if locationOnly {
+            Self.mapDataCache.removeValue(forKey: Self.mapCacheKey(for: activeUnit))
             let marker = MKPointAnnotation()
             marker.coordinate = gcj02
             marker.title = activePlant
@@ -1659,6 +1683,9 @@ struct PipelineMapScreen: View {
             let updated = currentMap.withPlantCenter(displayCenter: gcj02, wgsCenter: wgs)
             map = updated
             Self.mapDataCache[Self.mapCacheKey(for: activeUnit)] = (updated, Date())
+            if let sel = selectedFeature, sel.id == activeUnit {
+                selectedFeature = updated.points.first { $0.id == activeUnit } ?? sel
+            }
         }
         app.show("已保存\(activePlant)厂区位置")
     }
@@ -2431,6 +2458,8 @@ struct PipelineMapScreen: View {
     @MainActor
     static func clearCache() {
         mapDataCache.removeAll()
+        PipelineMapSnapshotCache.shared.clearAll()
+        PipelineMapHostPool.shared.clear()
     }
 
     private func patchMapAsset(assetID: String, merged: [String: Any], geometryChanged: Bool) {
@@ -3547,10 +3576,196 @@ private final class CasedMultiPolylineRenderer: MKMultiPolylineRenderer {
     }
 }
 
+@MainActor
+private final class PipelineMapSnapshotCache {
+    static let shared = PipelineMapSnapshotCache()
+
+    private var memoryCache: [String: UIImage] = [:]
+    private var lruOrder: [String] = []
+    private let maxMemoryItems = 6
+    private let diskDirectory: URL?
+
+    private init() {
+        if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let dir = caches.appendingPathComponent("patrol_map_snapshots", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            diskDirectory = dir
+        } else {
+            diskDirectory = nil
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.clearMemory()
+            }
+        }
+    }
+
+    private func cacheKey(unitID: String, locationOnly: Bool, style: PipelineMapLayerStyle, colorScheme: ColorScheme) -> String {
+        let mode = locationOnly ? "loc" : "net"
+        let scheme = colorScheme == .dark ? "dark" : "light"
+        let ns = DiskSWRCache.currentNamespace()
+        let raw = "\(ns)_\(unitID)_\(mode)_\(style.rawValue)_\(scheme)"
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-"))
+        return raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }.map(String.init).joined()
+    }
+
+    private func fileURL(for key: String) -> URL? {
+        diskDirectory?.appendingPathComponent("\(key).jpg")
+    }
+
+    func image(unitID: String, locationOnly: Bool, style: PipelineMapLayerStyle, colorScheme: ColorScheme) -> UIImage? {
+        guard !unitID.isEmpty else { return nil }
+        let key = cacheKey(unitID: unitID, locationOnly: locationOnly, style: style, colorScheme: colorScheme)
+        if let cached = memoryCache[key] {
+            if let idx = lruOrder.firstIndex(of: key) {
+                lruOrder.remove(at: idx)
+            }
+            lruOrder.append(key)
+            return cached
+        }
+        if let url = fileURL(for: key),
+           let data = try? Data(contentsOf: url),
+           let img = UIImage(data: data) {
+            storeInMemory(img, for: key)
+            return img
+        }
+        return nil
+    }
+
+    func capture(from mapView: MKMapView, unitID: String, locationOnly: Bool, style: PipelineMapLayerStyle, colorScheme: ColorScheme) {
+        guard !unitID.isEmpty,
+              mapView.bounds.width > 40,
+              mapView.bounds.height > 40,
+              mapView.window != nil else { return }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = min(UIScreen.main.scale, 2.0)
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(bounds: mapView.bounds, format: format)
+        let snapshot = renderer.image { _ in
+            mapView.drawHierarchy(in: mapView.bounds, afterScreenUpdates: false)
+        }
+        let key = cacheKey(unitID: unitID, locationOnly: locationOnly, style: style, colorScheme: colorScheme)
+        storeInMemory(snapshot, for: key)
+        if let url = fileURL(for: key) {
+            Task.detached(priority: .utility) {
+                guard let jpeg = snapshot.jpegData(compressionQuality: 0.72) else { return }
+                try? jpeg.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    private func storeInMemory(_ image: UIImage, for key: String) {
+        memoryCache[key] = image
+        if let idx = lruOrder.firstIndex(of: key) {
+            lruOrder.remove(at: idx)
+        }
+        lruOrder.append(key)
+        while lruOrder.count > maxMemoryItems {
+            let evicted = lruOrder.removeFirst()
+            memoryCache.removeValue(forKey: evicted)
+        }
+    }
+
+    func clearMemory() {
+        memoryCache.removeAll(keepingCapacity: false)
+        lruOrder.removeAll(keepingCapacity: false)
+    }
+
+    func clearAll() {
+        clearMemory()
+        guard let dir = diskDirectory else { return }
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+    }
+}
+
+@MainActor
+private final class PipelineMapHostPool {
+    static let shared = PipelineMapHostPool()
+
+    final class Host {
+        let mapView: MKMapView
+        let scaleTopConstraint: NSLayoutConstraint
+        var lastServer: String = ""
+        var lastUnitID: String = ""
+        var lastLocationOnly: Bool = false
+        var lastMapStyle: PipelineMapLayerStyle?
+        var hasRenderedTiles: Bool = false
+
+        init(mapView: MKMapView, scaleTopConstraint: NSLayoutConstraint) {
+            self.mapView = mapView
+            self.scaleTopConstraint = scaleTopConstraint
+        }
+    }
+
+    private var cachedHost: Host?
+
+    private init() {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.clear()
+                PipelineMap.Coordinator.clearRenderCaches()
+            }
+        }
+    }
+
+    func clear() {
+        cachedHost = nil
+    }
+
+    func checkout(scaleTopInset: CGFloat) -> Host {
+        if let host = cachedHost {
+            cachedHost = nil
+            if abs(host.scaleTopConstraint.constant - scaleTopInset) > 0.5 {
+                host.scaleTopConstraint.constant = scaleTopInset
+            }
+            return host
+        }
+        let view = MKMapView()
+        view.backgroundColor = C.bgUIColor
+        view.showsScale = false
+        view.showsCompass = false
+
+        let scale = MKScaleView(mapView: view)
+        scale.scaleVisibility = .adaptive
+        scale.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scale)
+
+        let compass = MKCompassButton(mapView: view)
+        compass.compassVisibility = .adaptive
+        compass.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(compass)
+
+        let scaleTop = scale.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: scaleTopInset)
+        NSLayoutConstraint.activate([
+            scale.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            scaleTop,
+            compass.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            compass.topAnchor.constraint(equalTo: scale.bottomAnchor, constant: 8)
+        ])
+        return Host(mapView: view, scaleTopConstraint: scaleTop)
+    }
+
+    func checkin(_ host: Host) {
+        cachedHost = host
+    }
+}
+
 private final class PlantCenterAnnotation: MKPointAnnotation {}
 
 private struct PipelineMap: UIViewRepresentable {
     let unitID: String
+    let locationOnly: Bool
     let plantName: String
     let showPlantPin: Bool
     let showPipePoints: Bool
@@ -3602,58 +3817,66 @@ private struct PipelineMap: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> MKMapView {
-        let view = MKMapView()
+        let host = PipelineMapHostPool.shared.checkout(scaleTopInset: scaleTopInset)
+        let view = host.mapView
+        let isWarmHit = host.hasRenderedTiles
+            && host.lastServer == Net.server
+            && host.lastUnitID == unitID
+            && host.lastLocationOnly == locationOnly
+            && host.lastMapStyle == mapStyle
+
         view.backgroundColor = C.bgUIColor
-        view.alpha = 0
         view.delegate = context.coordinator
-        applyMapConfiguration(to: view, style: mapStyle)
-        context.coordinator.appliedMapStyle = mapStyle
-        view.showsUserLocation = showsUserLocation
-        view.showsScale = false
-        view.showsCompass = false
-        view.layoutMargins = UIEdgeInsets(top: 12, left: 12, bottom: bottomMargin, right: 12)
-        if let center = data.displayCenter, PipelineGeometry.isValidNonZeroCoordinate(center) {
-            view.setRegion(
-                MKCoordinateRegion(center: center, latitudinalMeters: 1200, longitudinalMeters: 1200),
-                animated: false
-            )
+        if host.lastMapStyle != mapStyle {
+            applyMapConfiguration(to: view, style: mapStyle)
+            host.lastMapStyle = mapStyle
         }
-
-        let scale = MKScaleView(mapView: view)
-        scale.scaleVisibility = .adaptive
-        scale.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(scale)
-
-        let compass = MKCompassButton(mapView: view)
-        compass.compassVisibility = .adaptive
-        compass.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(compass)
-
-        let scaleTop = scale.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: scaleTopInset)
-        NSLayoutConstraint.activate([
-            scale.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-            scaleTop,
-            compass.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-            compass.topAnchor.constraint(equalTo: scale.bottomAnchor, constant: 8)
-        ])
-        context.coordinator.scaleTopConstraint = scaleTop
+        context.coordinator.appliedMapStyle = mapStyle
+        context.coordinator.activeColorScheme = colorScheme
+        view.showsUserLocation = showsUserLocation
+        view.layoutMargins = UIEdgeInsets(top: 12, left: 12, bottom: bottomMargin, right: 12)
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleMapTap(_:)))
         tap.cancelsTouchesInView = false
-        for candidate in ([view] + view.subviews).flatMap({ $0.gestureRecognizers ?? [] }) {
-            if let doubleTap = candidate as? UITapGestureRecognizer, doubleTap.numberOfTapsRequired == 2 {
-                tap.require(toFail: doubleTap)
-            }
-        }
+        Self.requireDoubleTapFailureRecursively(in: view, for: tap)
         view.addGestureRecognizer(tap)
+
+        context.coordinator.host = host
+        context.coordinator.scaleTopConstraint = host.scaleTopConstraint
         context.coordinator.tapRecognizer = tap
         context.coordinator.mapView = view
-        context.coordinator.scheduleRevealFallback(for: view)
+        context.coordinator.activeUnitID = unitID
+        context.coordinator.activeLocationOnly = locationOnly
+
+        if isWarmHit {
+            view.alpha = 1
+            context.coordinator.hasRevealedMap = true
+        } else {
+            if let center = data.displayCenter, PipelineGeometry.isValidNonZeroCoordinate(center) {
+                view.setRegion(
+                    MKCoordinateRegion(center: center, latitudinalMeters: 1200, longitudinalMeters: 1200),
+                    animated: false
+                )
+            }
+            view.alpha = 0
+            context.coordinator.hasRevealedMap = false
+            context.coordinator.scheduleRevealFallback(for: view)
+        }
         return view
     }
 
     static func dismantleUIView(_ uiView: MKMapView, coordinator: Coordinator) {
         coordinator.cancelRevealFallback()
+        let style = coordinator.appliedMapStyle ?? .hybrid
+        if coordinator.hasRevealedMap && uiView.alpha > 0.9 && !coordinator.activeUnitID.isEmpty {
+            PipelineMapSnapshotCache.shared.capture(
+                from: uiView,
+                unitID: coordinator.activeUnitID,
+                locationOnly: coordinator.activeLocationOnly,
+                style: style,
+                colorScheme: coordinator.activeColorScheme
+            )
+        }
         uiView.showsUserLocation = false
         if let tap = coordinator.tapRecognizer {
             uiView.removeGestureRecognizer(tap)
@@ -3661,12 +3884,43 @@ private struct PipelineMap: UIViewRepresentable {
         }
         uiView.removeOverlays(uiView.overlays)
         uiView.removeAnnotations(uiView.annotations.filter { !($0 is MKUserLocation) && !($0 is MKClusterAnnotation) })
+        if PipelineGeometry.isValidNonZeroCoordinate(uiView.centerCoordinate) {
+            uiView.camera = MKMapCamera(
+                lookingAtCenter: uiView.centerCoordinate,
+                fromDistance: max(300, uiView.camera.centerCoordinateDistance),
+                pitch: 0,
+                heading: 0
+            )
+        }
         uiView.delegate = nil
+        if let host = coordinator.host {
+            host.lastServer = Net.server
+            host.lastUnitID = coordinator.activeUnitID
+            host.lastLocationOnly = coordinator.activeLocationOnly
+            host.lastMapStyle = coordinator.appliedMapStyle
+            host.hasRenderedTiles = coordinator.hasRevealedMap
+            PipelineMapHostPool.shared.checkin(host)
+            coordinator.host = nil
+        }
         coordinator.mapView = nil
+    }
+
+    private static func requireDoubleTapFailureRecursively(in root: UIView, for tap: UITapGestureRecognizer) {
+        for candidate in root.gestureRecognizers ?? [] {
+            if let doubleTap = candidate as? UITapGestureRecognizer, doubleTap.numberOfTapsRequired == 2 {
+                tap.require(toFail: doubleTap)
+            }
+        }
+        for sub in root.subviews {
+            requireDoubleTapFailureRecursively(in: sub, for: tap)
+        }
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
         let coordinator = context.coordinator
+        coordinator.activeUnitID = unitID
+        coordinator.activeLocationOnly = locationOnly
+        coordinator.activeColorScheme = colorScheme
         coordinator.onSelectFeature = onSelectFeature
         coordinator.onSelectPlantPin = onSelectPlantPin
         coordinator.onPickPlantPin = onPickPlantPin
@@ -3750,8 +4004,10 @@ private struct PipelineMap: UIViewRepresentable {
                 initialAnnotations.append(pin)
             }
             if !initialAnnotations.isEmpty { map.addAnnotations(initialAnnotations) }
-            if shouldFitCamera {
+            if shouldFitCamera && !coordinator.userInteracted {
+                coordinator.isProgrammaticRegionChange = true
                 coordinator.fitAll(in: map, data: data, animated: false)
+                coordinator.isProgrammaticRegionChange = false
             }
         } else {
             if coordinator.appliedShowPipePoints != showPipePoints {
@@ -3843,10 +4099,27 @@ private struct PipelineMap: UIViewRepresentable {
             if imageryModeChanged && !didRebuildOverlays {
                 coordinator.rebuildBatchedOverlays(in: map)
             }
+            if schemeChanged {
+                Coordinator.clearRenderCaches()
+                for marker in coordinator.pipePointAnnotations {
+                    guard let view = map.view(for: marker),
+                          let feature = coordinator.annotationToFeature[ObjectIdentifier(marker)] else { continue }
+                    let isSelected = feature.id == selectedFeatureID
+                    let isDone = completed.contains(feature.id)
+                    let color: UIColor = isSelected ? .systemOrange : (isDone ? .systemGreen : .systemBlue)
+                    if let markerView = view as? MKMarkerAnnotationView {
+                        markerView.markerTintColor = color
+                    } else {
+                        coordinator.styleNodeView(view, color: color, selected: isSelected, done: isDone, traits: map.traitCollection)
+                    }
+                }
+            }
         }
 
         if let focusCommand, coordinator.lastFocusID != focusCommand.id {
             coordinator.lastFocusID = focusCommand.id
+            coordinator.isProgrammaticRegionChange = true
+            defer { coordinator.isProgrammaticRegionChange = false }
             if focusCommand.fitAll {
                 coordinator.fitAll(in: map, data: data, animated: true)
             } else if focusCommand.focusUser {
@@ -3880,8 +4153,14 @@ private struct PipelineMap: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, MKMapViewDelegate {
         weak var mapView: MKMapView?
+        var host: PipelineMapHostPool.Host?
         weak var tapRecognizer: UITapGestureRecognizer?
         var scaleTopConstraint: NSLayoutConstraint?
+        var activeUnitID: String = ""
+        var activeLocationOnly: Bool = false
+        var activeColorScheme: ColorScheme = .light
+        var userInteracted = false
+        var isProgrammaticRegionChange = false
         var onSelectFeature: (PipelineMapData.Feature?) -> Void
         var lastID: UUID?
         var appliedMapStyle: PipelineMapLayerStyle?
@@ -3908,7 +4187,7 @@ private struct PipelineMap: UIViewRepresentable {
         var pipePointAnnotations: [MKPointAnnotation] = []
         var appliedShowPipePoints = false
         private var lastDidSelectTime: CFTimeInterval = 0
-        private var hasRevealedMap = false
+        var hasRevealedMap = false
         private var revealFallbackTask: Task<Void, Never>?
 
         func scheduleRevealFallback(for map: MKMapView) {
@@ -3940,7 +4219,14 @@ private struct PipelineMap: UIViewRepresentable {
             }
         }
 
+        func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
+            if hasRevealedMap && !isProgrammaticRegionChange {
+                userInteracted = true
+            }
+        }
+
         func mapViewDidFinishRenderingMap(_ mapView: MKMapView, fullyRendered: Bool) {
+            host?.hasRenderedTiles = true
             revealMapIfNeeded(mapView, animated: true)
         }
 
@@ -4235,6 +4521,11 @@ private struct PipelineMap: UIViewRepresentable {
         private static var dotCache: [String: UIImage] = [:]
         private static var clusterCache: [String: UIImage] = [:]
 
+        static func clearRenderCaches() {
+            dotCache.removeAll(keepingCapacity: false)
+            clusterCache.removeAll(keepingCapacity: false)
+        }
+
         private static func clusterBadgeImage(count: Int, allDone: Bool, traits: UITraitCollection) -> UIImage {
             let label = count > 99 ? "99+" : "\(count)"
             let key = "\(label)|\(allDone)|\(traits.userInterfaceStyle.rawValue)"
@@ -4311,11 +4602,18 @@ private struct PipelineMap: UIViewRepresentable {
                     cg.fillEllipse(in: inner)
                 }
             }
+            if dotCache.count > 64 { dotCache.removeAll(keepingCapacity: true) }
             dotCache[key] = img
             return img
         }
 
         func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
+            guard !isPickingPlantPin else {
+                if let ann = view.annotation {
+                    mapView.deselectAnnotation(ann, animated: false)
+                }
+                return
+            }
             if let cluster = view.annotation as? MKClusterAnnotation {
                 lastDidSelectTime = CACurrentMediaTime()
                 mapView.deselectAnnotation(cluster, animated: false)
@@ -4380,16 +4678,28 @@ private struct PipelineMap: UIViewRepresentable {
             // Select nearest visible annotation directly within generous 18pt radius (eliminates 8pt tap dead-zone moat).
             var bestNodeFeature: PipelineMapData.Feature?
             var bestNodeDist: CGFloat = 18
+            var hitPlantPin = false
             for item in mapView.annotations(in: mapView.visibleMapRect) {
                 guard let marker = item as? MKPointAnnotation,
                       let annView = mapView.view(for: marker),
                       !annView.isHidden, annView.alpha > 0.05 else { continue }
                 let center = annView.convert(CGPoint(x: annView.bounds.midX, y: annView.bounds.midY), to: mapView)
                 let dist = hypot(tapPoint.x - center.x, tapPoint.y - center.y)
-                if dist < bestNodeDist, let feature = annotationToFeature[ObjectIdentifier(marker)] {
-                    bestNodeDist = dist
-                    bestNodeFeature = feature
+                if dist < bestNodeDist {
+                    if marker is PlantCenterAnnotation {
+                        bestNodeDist = dist
+                        bestNodeFeature = nil
+                        hitPlantPin = true
+                    } else if let feature = annotationToFeature[ObjectIdentifier(marker)] {
+                        bestNodeDist = dist
+                        bestNodeFeature = feature
+                        hitPlantPin = false
+                    }
                 }
+            }
+            if hitPlantPin {
+                onSelectPlantPin()
+                return
             }
             if let bestNodeFeature {
                 onSelectFeature(bestNodeFeature)

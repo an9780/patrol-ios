@@ -102,7 +102,7 @@ enum RootDestination: Identifiable {
     case video
     case productionBoard
     case dataAnomaly
-    case pointHistory(id: String, name: String, interval: DateInterval? = nil, unit: String = "")
+    case pointHistory(id: String, name: String, interval: DateInterval? = nil, unit: String = "", isControlOrDigital: Bool = false)
     case about
     case knowledge
     case changePwd
@@ -122,7 +122,7 @@ enum RootDestination: Identifiable {
         case .video: return "video"
         case .productionBoard: return "productionBoard"
         case .dataAnomaly: return "dataAnomaly"
-        case let .pointHistory(id, name, interval, _):
+        case let .pointHistory(id, name, interval, _, _):
             let span: String = {
                 guard let interval else { return "" }
                 return ":\(Int(interval.start.timeIntervalSince1970))-\(Int(interval.end.timeIntervalSince1970))"
@@ -2478,8 +2478,8 @@ struct MainTabView: View {
             ProductionBoardScreen().environmentObject(app)
         case .dataAnomaly:
             DataAnomalyScreen().environmentObject(app)
-        case let .pointHistory(id, name, interval, unit):
-            PointHistoryScreen(pointId: id, pointName: name, unit: unit, initialInterval: interval).environmentObject(app)
+        case let .pointHistory(id, name, interval, unit, isControlOrDigital):
+            PointHistoryScreen(pointId: id, pointName: name, unit: unit, initialInterval: interval, isControlOrDigital: isControlOrDigital).environmentObject(app)
         case .about:
             AboutScreen()
         case .knowledge:

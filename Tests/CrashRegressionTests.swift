@@ -1306,9 +1306,12 @@ final class CrashRegressionTests: XCTestCase {
             .init(id: "13", name: "提升泵房")
         ]
         let sorted = ProductionMonitoringScreen.sortProcessSections(raw).map(\.name)
-        XCTAssertEqual(sorted.first, "出水在线仪表房")
+        XCTAssertEqual(sorted.first, "提升泵房")
         XCTAssertEqual(sorted.last, "配电房")
         XCTAssertLessThan(sorted.firstIndex(of: "提升泵房")!, sorted.firstIndex(of: "风机房")!)
+        XCTAssertLessThan(sorted.firstIndex(of: "尾水泵房")!, sorted.firstIndex(of: "出水在线仪表房")!)
+        XCTAssertLessThan(sorted.firstIndex(of: "出水在线仪表房")!, sorted.firstIndex(of: "进水在线仪表房")!)
+        XCTAssertLessThan(sorted.firstIndex(of: "进水在线仪表房")!, sorted.firstIndex(of: "脱水机房")!)
         XCTAssertLessThan(sorted.firstIndex(of: "生化池")!, sorted.firstIndex(of: "脱水机房")!)
         XCTAssertLessThan(sorted.firstIndex(of: "应急池")!, sorted.firstIndex(of: "配电房")!)
     }
