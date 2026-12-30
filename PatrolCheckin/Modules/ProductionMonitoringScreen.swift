@@ -3382,7 +3382,14 @@ struct LiveBlowerStatus: Identifiable, Equatable, Sendable {
                 let val = PlantReadingValue.clean(pt.value)
                 return !val.isEmpty && val != "—"
             }
-            let freqText: String? = freqPoint.map { PlantReadingValue.clean($0.value) }
+            let freqText: String? = freqPoint.flatMap { pt -> String? in
+                let cleaned = PlantReadingValue.clean(pt.value)
+                guard !cleaned.isEmpty else { return nil }
+                if let num = SCADALimitStore.parseNumericValue(cleaned), abs(num) <= 1e-6 {
+                    return nil
+                }
+                return cleaned
+            }
             return LiveBlowerStatus(
                 id: blower.id,
                 equipment: blower,
@@ -3565,7 +3572,7 @@ struct FuzzyControlDashboardView: View {
                                         .fill(C.dangerRed.opacity(0.75))
                                         .frame(width: 6, height: 6)
                                     Text(activeTimeSwitches.isEmpty
-                                         ? "全部 \(inactiveTimeSwitches.count) 项定时未投入，点击展开"
+                                         ? (showAllTimeModes ? "全部 \(inactiveTimeSwitches.count) 项定时未投入" : "全部 \(inactiveTimeSwitches.count) 项定时未投入，点击展开")
                                          : "其余 \(inactiveTimeSwitches.count) 项定时未投入")
                                         .font(.caption.weight(.medium))
                                         .foregroundColor(C.sub)
@@ -3752,10 +3759,17 @@ struct FuzzyControlDashboardView: View {
             Button("关闭", role: .cancel) {}
         } message: {
             let statusDesc = authState.isAuthorized ? "已授权控制" : "只读监视（未在后台登记）"
+            let plantLabel: String = {
+                let name = app.unitName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty && name != "正在加载…" && name != unitId {
+                    return "\(name)（\(unitId)）"
+                }
+                return unitId
+            }()
             Text("""
             当前状态：\(statusDesc)
             本机设备码：\(FuzzyControlService.stableDeviceID())
-            当前厂区：\(unitId)
+            当前厂区：\(plantLabel)
 
             如需在手机端远程控制，请复制本机设备码发给平台管理员，在后台「移动终端控制管理」中绑定对应厂区，完成后点击「重新校验授权」或下拉刷新即可生效。
             """)
@@ -4107,7 +4121,16 @@ struct FuzzyControlDashboardView: View {
         let cleanedRaw = PlantReadingValue.clean(pt.rawValue)
         let cleanedFallback = PlantReadingValue.clean(pt.reading.value)
         let numberText = cleanedRaw.isEmpty ? (cleanedFallback.isEmpty ? "—" : PlantReadingValue.displayValue(cleanedFallback)) : PlantReadingValue.displayValue(cleanedRaw)
-        let unitText = cleanedRaw.isEmpty ? "" : pt.unit.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawUnit = cleanedRaw.isEmpty ? "" : pt.unit.trimmingCharacters(in: .whitespacesAndNewlines)
+        let unitText: String = {
+            if !rawUnit.isEmpty { return rawUnit }
+            guard !cleanedRaw.isEmpty else { return "" }
+            let n = pt.name.uppercased()
+            if n.contains("液位") { return "m" }
+            if n.contains("总磷") || n.contains("总氮") || n.contains("氨氮") || n.contains("COD") || n.contains("DO") { return "mg/L" }
+            if n.contains("频率") { return "Hz" }
+            return ""
+        }()
         let copyText = unitText.isEmpty ? numberText : "\(numberText) \(unitText)"
         let resolvedTitle = historyTitle(for: pt, groupPrefix: groupPrefix)
 

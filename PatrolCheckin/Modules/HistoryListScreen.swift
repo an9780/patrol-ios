@@ -500,10 +500,12 @@ struct HistoryListScreen: View {
         let wayName = ["0": "内部处理", "1": "外包处理", "2": "联合处理"][wayRaw] ?? ""
         let actualMoney = PlantReadingValue.clean(Net.str(row, "actualMoney"))
         let planMoney = PlantReadingValue.clean(Net.str(row, "planMoney"))
+        let hasActualMoney = !actualMoney.isEmpty && (Double(actualMoney) ?? 0) > 0
+        let hasPlanMoney = !planMoney.isEmpty && (Double(planMoney) ?? 0) > 0
         let moneyText: String = {
-            if !actualMoney.isEmpty && !planMoney.isEmpty { return "计划 ¥\(planMoney) / 实际 ¥\(actualMoney)" }
-            if !actualMoney.isEmpty { return "实际费用 ¥\(actualMoney)" }
-            if !planMoney.isEmpty { return "计划费用 ¥\(planMoney)" }
+            if hasActualMoney && hasPlanMoney { return "计划 ¥\(planMoney) / 实际 ¥\(actualMoney)" }
+            if hasActualMoney { return "实际费用 ¥\(actualMoney)" }
+            if hasPlanMoney { return "计划费用 ¥\(planMoney)" }
             return ""
         }()
 

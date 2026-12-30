@@ -732,7 +732,7 @@ struct ScheduleListScreen: View {
                 .buttonStyle(.plain)
                 .disabled(isDeleting)
 
-                if !rowID.isEmpty {
+                if !rowID.isEmpty && rowStatus != "已完成" {
                     let rowCompanyID = Net.str(company, "id")
                     Button {
                         Haptics.selection()

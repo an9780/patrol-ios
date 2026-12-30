@@ -867,6 +867,7 @@ struct WorkOrderFlowSection: View {
                                             Text(entry.record)
                                                 .font(.subheadline)
                                                 .foregroundStyle(C.bodyText)
+                                                .fixedSize(horizontal: false, vertical: true)
                                                 .textSelection(.enabled)
                                         }
                                         let resolvedUser = userDirectory.namesByID[entry.user] ?? (WorkOrderIssuerInfo.isReadableHumanName(entry.user) ? entry.user : "")
@@ -1117,14 +1118,42 @@ struct HistoryDetailScreen: View {
                                                   Net.str(record, "processSectionName"),
                                                   Net.str(detailSection, "sname"), Net.str(detailSection, "name"),
                                                   Net.str(detail, "processSectionName")))
-                    workOrderValue("涉及设备", first(Net.str(record, "equipmentNames"),
-                                                    Net.str(record, "equipmentName"), Net.str(detail, "equipmentNames"),
-                                                    Net.str(detail, "equipmentName")))
+                    let equipmentDisplay = first(Net.str(record, "equipmentNames"),
+                                                 Net.str(record, "equipmentName"), Net.str(detail, "equipmentNames"),
+                                                 Net.str(detail, "equipmentName"))
+                    if !equipmentDisplay.isEmpty {
+                        workOrderValue("涉及设备", equipmentDisplay)
+                    }
                     if !eqCode.isEmpty { workOrderValue("设备编号", eqCode) }
                     workOrderValue(abnormal ? "上报人" : "下发 / 发起人", issuerInfo.person)
                     workOrderValue(abnormal ? "上报时间" : "下发 / 发起时间", issuerInfo.time)
                     let number = first(Net.str(detail, "detailNumber"), Net.str(record, "detailNumber"))
-                    if !number.isEmpty { workOrderValue("工单编号", number) }
+                    if !number.isEmpty {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text("工单编号")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 6)
+                            Text(number)
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(C.bodyText)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                            Button {
+                                UIPasteboard.general.string = number
+                                Haptics.light()
+                                app.show("工单编号已复制")
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.caption)
+                                    .foregroundStyle(C.barAccent)
+                                    .frame(minWidth: 32, minHeight: 32)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("复制工单编号")
+                        }
+                    }
                     if !wayName.isEmpty { workOrderValue("处理方式", wayName) }
                     if !plannedDue.isEmpty { workOrderValue("计划完成", String(plannedDue.prefix(10))) }
                 }
@@ -1149,10 +1178,12 @@ struct HistoryDetailScreen: View {
                     }
                     if !finish.isEmpty { workOrderValue("实际完成", finish) }
                     if !durationText.isEmpty { workOrderValue("处理耗时", durationText) }
-                    if !planMoney.isEmpty || !actualMoney.isEmpty {
-                        if !planMoney.isEmpty && !actualMoney.isEmpty {
+                    let hasValidPlanMoney = !planMoney.isEmpty && (Double(planMoney) ?? 0) > 0
+                    let hasValidActualMoney = !actualMoney.isEmpty && (Double(actualMoney) ?? 0) > 0
+                    if hasValidPlanMoney || hasValidActualMoney {
+                        if hasValidPlanMoney && hasValidActualMoney {
                             workOrderValue("费用对比", "计划 ¥\(planMoney) / 实际 ¥\(actualMoney)")
-                        } else if !actualMoney.isEmpty {
+                        } else if hasValidActualMoney {
                             workOrderValue("实际费用", "¥\(actualMoney)")
                         } else {
                             workOrderValue("计划费用", "¥\(planMoney)")

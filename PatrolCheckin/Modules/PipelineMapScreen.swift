@@ -590,7 +590,7 @@ struct PipelineMapScreen: View {
                             .ignoresSafeArea(edges: .bottom)
                         }
                     } else if loading {
-                        ProgressView("正在加载管网图层…")
+                        ProgressView(locationOnly ? "正在加载厂区位置…" : "正在加载管网图层…")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if let mapError {
                         EmptyHint(

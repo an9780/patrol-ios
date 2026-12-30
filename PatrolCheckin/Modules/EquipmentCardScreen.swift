@@ -764,8 +764,8 @@ struct EquipmentCardScreen: View {
             }
 
             Picker("记录类型", selection: $recordKind) {
-                Text("维修记录 (\(records.count))").tag(0)
-                Text("保养记录 (\(maintainRecords.count))").tag(1)
+                Text(hasLoadedRecords ? "维修记录 (\(records.count))" : "维修记录").tag(0)
+                Text(hasLoadedRecords ? "保养记录 (\(maintainRecords.count))" : "保养记录").tag(1)
             }
             .pickerStyle(.segmented)
             .labelsHidden()

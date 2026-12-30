@@ -1314,7 +1314,7 @@ struct PlantReadingValue: View {
         let isPos = trimmed.hasPrefix("+")
         let body = (isNeg || isPos) ? String(trimmed.dropFirst()) : trimmed
         let comps = body.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
-        guard let intPart = comps.first, intPart.count >= 5, intPart.allSatisfy(\.isNumber) else {
+        guard let intPart = comps.first, intPart.count >= 4, intPart.allSatisfy(\.isNumber) else {
             return rawNumber
         }
         var grouped = ""

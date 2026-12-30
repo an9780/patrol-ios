@@ -549,7 +549,22 @@ private struct AboutChangelogScreen: View {
     private var releases: [ReleaseNote] {
         [
             ReleaseNote(
-                version: currentVersion == "—" ? "1.58" : currentVersion,
+                version: currentVersion == "—" ? "1.60" : currentVersion,
+                items: [
+                    "优化了工单历史跳转、缺陷详情流程完整展示与单号一键复制",
+                    "优化了开关量历史曲线运行占比统计、模糊控制默认单位与授权厂区名称显示",
+                    "隐藏了已完成调度单列表防误触删除按钮、零元费用及设备维保加载中占位数字"
+                ]
+            ),
+            ReleaseNote(
+                version: "1.59",
+                items: [
+                    "新增保养工单明细后台静默预取与顶栏新增入口，详情秒开无底栏遮挡",
+                    "优化了集控厂站自然排序、模糊控制切换回顶、安全报警仪分组与大数千分位显示"
+                ]
+            ),
+            ReleaseNote(
+                version: "1.58",
                 items: [
                     "优化了生产监视与模糊控制首屏排版及滑动流畅度",
                     "修复了设定值历史曲线限值误报与若干细节问题"

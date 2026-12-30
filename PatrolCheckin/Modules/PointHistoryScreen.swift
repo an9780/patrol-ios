@@ -3447,10 +3447,30 @@ private struct HistorySummaryBar: View {
             }
             return HistoryChartMath.formatTimeTick($0, duration: spanSeconds)
         } ?? ""
+        let isBinaryDigital: Bool = !isCumulative
+            && unit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && samples.count >= 2
+            && samples.allSatisfy { abs($0.value) <= 1e-6 || abs($0.value - 1.0) <= 1e-6 }
+        let switchTransitions: Int = {
+            guard isBinaryDigital else { return 0 }
+            var count = 0
+            for idx in 1..<samples.count {
+                let prevOn = samples[idx - 1].value >= 0.5
+                let currOn = samples[idx].value >= 0.5
+                if prevOn != currOn { count += 1 }
+            }
+            return count
+        }()
+        let runRatioText = String(format: "%.1f%%", max(0, min(1, avgVal)) * 100)
         VStack(spacing: 0) {
             if dynamicTypeSize >= .xxLarge {
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                    if isCumulative && samples.count >= 2 {
+                    if isBinaryDigital {
+                        metric("当前状态", last >= 0.5 ? "运行" : "停止", highlight: last >= 0.5)
+                        metric("运行占比", runRatioText, highlight: true)
+                        metric("状态切换", "\(switchTransitions) 次")
+                        metric("采样点", "\(samples.count)")
+                    } else if isCumulative && samples.count >= 2 {
                         let delta = last - first
                         metric("起始", formatted(first))
                         metric("结束", formatted(last))
@@ -3467,7 +3487,13 @@ private struct HistorySummaryBar: View {
                 .padding(.vertical, 8)
             } else {
                 HStack(spacing: 0) {
-                    if isCumulative && samples.count >= 2 {
+                    if isBinaryDigital {
+                        metric("当前状态", last >= 0.5 ? "运行" : "停止", highlight: last >= 0.5)
+                        Divider().frame(height: 26)
+                        metric("运行占比", runRatioText, highlight: true)
+                        Divider().frame(height: 26)
+                        metric("状态切换", "\(switchTransitions) 次")
+                    } else if isCumulative && samples.count >= 2 {
                         let delta = last - first
                         metric("起始", formatted(first))
                         Divider().frame(height: 26)

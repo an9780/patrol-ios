@@ -2330,7 +2330,13 @@ struct MaintainDetailScreen: View {
                 Net.str(entry.raw, "problemcontent"),
                 Net.str(entry.raw, "maintenanceContent"),
                 Net.str(entry.raw, "taskContent"),
-                Net.str(entry.raw, "content")
+                Net.str(entry.raw, "content"),
+                Net.str(entry.raw, "contents"),
+                Net.str(entry.raw, "detailsupplement"),
+                Net.str(entry.raw, "problem"),
+                Net.str(entry.raw, "describe"),
+                Net.str(entry.raw, "description"),
+                Net.str(entry.raw, "remark")
             ])
         )
         let resultItems = MaintainOrderMeta.parseChecklist(Net.str(entry.raw, "problemresult"))

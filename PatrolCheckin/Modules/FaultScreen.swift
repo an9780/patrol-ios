@@ -490,7 +490,11 @@ struct FaultScreen: View {
                         HStack(spacing: 4) {
                             Button {
                                 Haptics.selection()
-                                app.pushRoot(.historyList(abnormal: tab == .abnormity))
+                                if tab == .dispatch {
+                                    app.pushRoot(.schedule)
+                                } else {
+                                    app.pushRoot(.historyList(abnormal: tab == .abnormity))
+                                }
                             } label: {
                                 HeaderGlassPill {
                                     Text("历史")
