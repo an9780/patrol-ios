@@ -418,12 +418,14 @@ struct HomeScreen: View {
 
                             VStack(spacing: 0) {
                                 if let alerts = readingsSnapshot?.alerts, !alerts.isEmpty {
-                                    SCADALimitAlarmBanner(alerts: alerts) { alert in
+                                    SCADALimitAlarmBanner(alerts: alerts, onTap: { alert in
                                         if !alert.pointID.isEmpty {
                                             let unitText = PlantReadingValue.splitNumberAndUnit(PlantReadingValue.displayValue(alert.valueText)).unit
                                             app.pushRoot(.pointHistory(id: alert.pointID, name: alert.name, unit: unitText))
                                         }
-                                    }
+                                    }, onAcknowledge: {
+                                        app.show("已确认知悉，数值恢复后再次超限将重新提醒")
+                                    })
                                     .elevatedCard(cornerRadius: 14, shadowOpacity: 0.06, shadowRadius: 6, shadowY: 2)
                                     .padding(.horizontal, 12)
                                     .padding(.top, -10)
@@ -450,6 +452,9 @@ struct HomeScreen: View {
                                     },
                                     onOpenReport: {
                                         app.pushRoot(.dataAnomaly)
+                                    },
+                                    onAcknowledge: {
+                                        app.show("已确认知悉，本次不再提醒，记录仍保留在异常报告中")
                                     }
                                 )
 
@@ -545,6 +550,9 @@ struct HomeScreen: View {
                     },
                     onOpenReport: {
                         app.pushRoot(.dataAnomaly)
+                    },
+                    onAcknowledge: {
+                        app.show("已确认知悉，本次不再提醒，记录仍保留在异常报告中")
                     }
                 )
 

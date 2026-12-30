@@ -1320,6 +1320,7 @@ struct RootView: View {
     @State private var lastForegroundRefreshUptime: TimeInterval = 0
     @State private var foregroundResumeTask: Task<Void, Never>? = nil
     @State private var pendingAnomalyDeepLink = false
+    @State private var pendingAckAnomalyDeepLink = false
 
     private var preferredAppearance: ColorScheme? {
         AppAppearanceMode(rawValue: appearanceModeRaw)?.colorScheme
@@ -1388,9 +1389,16 @@ struct RootView: View {
                 foregroundResumeTask?.cancel()
                 foregroundResumeTask = nil
                 pendingAnomalyDeepLink = false
-            } else if pendingAnomalyDeepLink {
-                pendingAnomalyDeepLink = false
-                openDataAnomalyFromDeepLink()
+                pendingAckAnomalyDeepLink = false
+            } else {
+                if pendingAckAnomalyDeepLink {
+                    pendingAckAnomalyDeepLink = false
+                    acknowledgeOngoingAlarmsFromDeepLink()
+                }
+                if pendingAnomalyDeepLink {
+                    pendingAnomalyDeepLink = false
+                    openDataAnomalyFromDeepLink()
+                }
             }
             applyWindowAppearance()
         }
@@ -1398,6 +1406,15 @@ struct RootView: View {
             guard url.scheme?.lowercased() == "patrolcheckin" else { return }
             let host = (url.host ?? "").lowercased()
             let path = url.path.lowercased()
+            if host == "ack-anomaly" || path.contains("ack-anomaly") {
+                PatrolAlarmLiveActivityManager.shared.endAllImmediately()
+                if app.loggedIn {
+                    acknowledgeOngoingAlarmsFromDeepLink()
+                } else {
+                    pendingAckAnomalyDeepLink = true
+                }
+                return
+            }
             guard host == "data-anomaly" || path.contains("data-anomaly") else { return }
             if app.loggedIn {
                 openDataAnomalyFromDeepLink()
@@ -1483,6 +1500,12 @@ struct RootView: View {
             }
             app.pushRoot(.dataAnomaly)
         }
+    }
+
+    private func acknowledgeOngoingAlarmsFromDeepLink() {
+        DataAnomalyStore.shared.acknowledgeAllOngoingAlarms()
+        Haptics.success()
+        app.show("已确认知悉，灵动岛已收起，记录仍保留在异常报告中")
     }
 }
 

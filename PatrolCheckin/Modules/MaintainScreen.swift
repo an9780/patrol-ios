@@ -269,9 +269,20 @@ struct MaintainScreen: View {
         .accessibilityValue(app.unitName)
     }
 
+    private func prefetchPendingDetails() {
+        let pendingIDs = store.rows
+            .filter { Net.str($0.raw, "status") != "3" && $0.status != "3" }
+            .map(\.id)
+        let targetIDs = pendingIDs.isEmpty ? store.rows.map(\.id) : pendingIDs
+        MaintainDetailCache.shared.prefetch(orderIDs: targetIDs)
+    }
+
     private func reload(nextPage: Bool = false, force: Bool = false) async {
         await store.load(unit: app.unit, start: start, end: end, status: status, nextPage: nextPage, force: force)
         userDirectory.learn(from: store.rows.map(\.raw))
+        if !nextPage && store.error == nil {
+            prefetchPendingDetails()
+        }
     }
 
     var body: some View {
@@ -434,6 +445,7 @@ struct MaintainScreen: View {
             if !revisionChanged && store.isCacheFresh(unit: app.unit, start: start, end: end, status: status, maxAge: 45) {
                 lastLoadedTaskKey = key
                 lastRevisionKey = revKey
+                prefetchPendingDetails()
                 return
             }
             await reload(force: revisionChanged)

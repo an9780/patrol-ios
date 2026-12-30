@@ -1758,6 +1758,79 @@ final class PatrolAndSessionTests: XCTestCase {
     }
 
     @MainActor
+    func testAcknowledgeOngoingAlarmsSilencesBannerAndPersistsWhilePreservingReport() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PatrolDataAnomalyAck-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let limitSuite = "com.patrol.checkin.tests.ack.limits.\(UUID().uuidString)"
+        let limitDefaults = UserDefaults(suiteName: limitSuite)!
+        defer { limitDefaults.removePersistentDomain(forName: limitSuite) }
+        let isolatedLimitStore = SCADALimitStore(defaults: limitDefaults, storageKey: "limits", namespaceProvider: { "https://ack.test" })
+
+        let store = DataAnomalyStore(directory: tempDir, limitStore: isolatedLimitStore)
+        let now = Date(timeIntervalSince1970: 1_774_969_200)
+
+        store.observeLiveReadings(
+            plantID: "p1",
+            plantName: "霞洞镇",
+            readings: [(pointID: "tn-1", name: "出水总氮", valueText: "18.5 mg/L", digital: false)],
+            operatorName: "值班员",
+            now: now,
+            playFeedback: false
+        )
+        let firstAlarms = store.activeOngoingAlarms(plantID: "p1", now: now.addingTimeInterval(600))
+        XCTAssertEqual(firstAlarms.count, 1)
+        XCTAssertEqual(store.allOngoingRecords().count, 1)
+
+        // 点「知道了」：仅隐藏横幅/灵动岛并静音，异常报告档案仍保留
+        let recID = firstAlarms[0].id
+        store.acknowledgeOngoingAlarms([recID])
+        XCTAssertEqual(store.activeOngoingAlarms(plantID: "p1", now: now.addingTimeInterval(600)).count, 0)
+        XCTAssertEqual(store.allOngoingRecords().count, 1)
+        XCTAssertFalse(store.triggerOngoingAlarmIfNeeded(firstAlarms, now: now.addingTimeInterval(900), playFeedback: false))
+
+        // 刷盘并重建 store 实例：已点「知道了」状态持久化保持生效
+        store.flushPendingWritesForTesting()
+        let reloaded = DataAnomalyStore(directory: tempDir, limitStore: isolatedLimitStore)
+        XCTAssertEqual(reloaded.activeOngoingAlarms(plantID: "p1", now: now.addingTimeInterval(1200)).count, 0)
+        XCTAssertEqual(reloaded.allOngoingRecords().count, 1)
+
+        // 新发生的另一条异常（不同 ID）仍正常弹出提醒
+        reloaded.observeLiveReadings(
+            plantID: "p1",
+            plantName: "霞洞镇",
+            readings: [(pointID: "cod-1", name: "出水COD", valueText: "65.0 mg/L", digital: false)],
+            operatorName: "值班员",
+            now: now.addingTimeInterval(1200),
+            playFeedback: false
+        )
+        XCTAssertEqual(reloaded.activeOngoingAlarms(plantID: "p1", now: now.addingTimeInterval(1200)).count, 1)
+        XCTAssertEqual(reloaded.allOngoingRecords().count, 2)
+
+        // 警戒线横幅「知道了」：当前超限签名静音，恢复正常后自动清除以便下次再超限重新提醒
+        let range = SCADALimitRange(lower: nil, upper: 15, label: "一级A")
+        isolatedLimitStore.setLimit(range, forPointID: "tn-1", name: "出水总氮")
+        let violation = range.violation(for: 18.5)!
+        let alertItem = SCADALimitAlarmBanner.AlertItem(
+            id: "tn-1",
+            pointID: "tn-1",
+            name: "出水总氮",
+            valueText: "18.5 mg/L",
+            violation: violation
+        )
+        XCTAssertFalse(isolatedLimitStore.isAlertAcknowledged(alertItem))
+        isolatedLimitStore.acknowledgeAlerts([alertItem])
+        XCTAssertTrue(isolatedLimitStore.isAlertAcknowledged(alertItem))
+
+        // 模拟测点恢复正常读数后，静音标记自动清空
+        isolatedLimitStore.notifyIfNewlyExceeded(
+            [(pointID: "tn-1", name: "出水总氮", valueText: "12.0 mg/L", digital: false)],
+            playFeedback: false
+        )
+        XCTAssertFalse(isolatedLimitStore.isAlertAcknowledged(alertItem))
+    }
+
+    @MainActor
     func testDataAnomalyLeaderBriefFormattingMatchesBossWeChatStyle() {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(identifier: "Asia/Shanghai")!

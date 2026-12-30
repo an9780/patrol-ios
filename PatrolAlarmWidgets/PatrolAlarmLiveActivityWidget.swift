@@ -11,6 +11,7 @@ struct PatrolAlarmWidgetBundle: WidgetBundle {
 
 struct PatrolAlarmLiveActivityWidget: Widget {
     private static let deepLinkURL = URL(string: "patrolcheckin://data-anomaly")
+    private static let ackDeepLinkURL = URL(string: "patrolcheckin://ack-anomaly")
 
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: PatrolAlarmActivityAttributes.self) { context in
@@ -92,22 +93,42 @@ struct PatrolAlarmLiveActivityWidget: Widget {
 
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 5) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(state.pointName)
-                                .font(.subheadline.weight(.bold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Text("点按查看报告 ›")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
+                        HStack(alignment: .center, spacing: 6) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(state.pointName)
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Text(state.detailText)
+                                    .font(.caption.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(state.isRecovered ? accent : .white.opacity(0.92))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 6)
+                            if !state.isRecovered, let ackURL = Self.ackDeepLinkURL {
+                                Link(destination: ackURL) {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 10, weight: .bold))
+                                        Text("已知悉")
+                                            .font(.caption2.weight(.bold))
+                                    }
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.white.opacity(0.18), in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
+                                }
+                            } else {
+                                Text("点按查看报告 ›")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
                         }
-                        Text(state.detailText)
-                            .font(.caption.weight(.medium).monospacedDigit())
-                            .foregroundStyle(state.isRecovered ? accent : .white.opacity(0.92))
-                            .lineLimit(1)
                     }
                     .padding(.horizontal, 6)
                     .padding(.top, 4)
@@ -204,11 +225,29 @@ struct PatrolAlarmLiveActivityWidget: Widget {
                     }
                 }
                 Spacer(minLength: 4)
-                Text("运营管理 ›")
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.70))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                if !state.isRecovered, let ackURL = Self.ackDeepLinkURL {
+                    Link(destination: ackURL) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10, weight: .bold))
+                            Text("已知悉")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.20), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.32), lineWidth: 0.8))
+                    }
+                } else {
+                    Text("运营管理 ›")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.70))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
             }
         }
         .padding(.horizontal, 14)

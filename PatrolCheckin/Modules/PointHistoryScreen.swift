@@ -141,6 +141,7 @@ final class SCADALimitStore: ObservableObject {
     @Published private(set) var pointMeta: [String: PointMetadata] = [:]
     @Published private(set) var alarmLogs: [AlarmLogEntry] = []
     @Published private(set) var activeOffHomeAlerts: [SCADALimitAlarmBanner.AlertItem] = []
+    @Published private(set) var acknowledgedAlertSignatures: [String: String] = [:]
     @Published private(set) var latestAlertBanner: AlertBannerEvent?
 
     private let defaults: UserDefaults
@@ -148,6 +149,7 @@ final class SCADALimitStore: ObservableObject {
     private let namesStorageKey: String
     private let metaStorageKey: String
     private let alarmLogsStorageKey: String
+    private let ackSignaturesStorageKey: String
     private let namespaceProvider: @MainActor () -> String
     private let cooldownInterval: TimeInterval
     private let nowProvider: () -> Date
@@ -173,6 +175,7 @@ final class SCADALimitStore: ObservableObject {
         self.namesStorageKey = storageKey + ".names"
         self.metaStorageKey = storageKey + ".meta"
         self.alarmLogsStorageKey = storageKey + ".alarmLogs"
+        self.ackSignaturesStorageKey = storageKey + ".ackSignatures"
         self.namespaceProvider = namespaceProvider ?? { Net.server }
         self.cooldownInterval = cooldownInterval
         self.nowProvider = nowProvider
@@ -493,17 +496,27 @@ final class SCADALimitStore: ObservableObject {
             }
             notifiedSignatures.removeValue(forKey: targetKey)
             lastNotifiedAt.removeValue(forKey: targetKey)
+            if acknowledgedAlertSignatures.removeValue(forKey: targetKey) != nil {
+                saveAcknowledgedSignaturesToDisk()
+            }
         } else {
             limits.removeValue(forKey: targetKey)
             pointNames.removeValue(forKey: targetKey)
             pointMeta.removeValue(forKey: targetKey)
+            var ackChanged = acknowledgedAlertSignatures.removeValue(forKey: targetKey) != nil
             if let fallback = keys.fallback {
                 limits.removeValue(forKey: fallback)
                 pointNames.removeValue(forKey: fallback)
                 pointMeta.removeValue(forKey: fallback)
+                if acknowledgedAlertSignatures.removeValue(forKey: fallback) != nil {
+                    ackChanged = true
+                }
             }
             notifiedSignatures.removeValue(forKey: targetKey)
             lastNotifiedAt.removeValue(forKey: targetKey)
+            if ackChanged {
+                saveAcknowledgedSignaturesToDisk()
+            }
         }
         saveToDisk()
     }
@@ -536,6 +549,9 @@ final class SCADALimitStore: ObservableObject {
         limits[key] = range
         notifiedSignatures.removeValue(forKey: key)
         lastNotifiedAt.removeValue(forKey: key)
+        if acknowledgedAlertSignatures.removeValue(forKey: key) != nil {
+            saveAcknowledgedSignaturesToDisk()
+        }
         saveToDisk()
     }
 
@@ -545,6 +561,9 @@ final class SCADALimitStore: ObservableObject {
         pointMeta.removeValue(forKey: key)
         notifiedSignatures.removeValue(forKey: key)
         lastNotifiedAt.removeValue(forKey: key)
+        if acknowledgedAlertSignatures.removeValue(forKey: key) != nil {
+            saveAcknowledgedSignaturesToDisk()
+        }
         saveToDisk()
     }
 
@@ -552,14 +571,42 @@ final class SCADALimitStore: ObservableObject {
         let prefix = "\(normalizedNamespace())|"
         let doomed = limits.keys.filter { $0.hasPrefix(prefix) }
         guard !doomed.isEmpty else { return }
+        var ackChanged = false
         for key in doomed {
             limits.removeValue(forKey: key)
             pointNames.removeValue(forKey: key)
             pointMeta.removeValue(forKey: key)
             notifiedSignatures.removeValue(forKey: key)
             lastNotifiedAt.removeValue(forKey: key)
+            if acknowledgedAlertSignatures.removeValue(forKey: key) != nil {
+                ackChanged = true
+            }
+        }
+        if ackChanged {
+            saveAcknowledgedSignaturesToDisk()
         }
         saveToDisk()
+    }
+
+    func isAlertAcknowledged(_ item: SCADALimitAlarmBanner.AlertItem) -> Bool {
+        let keys = normalizedKeys(pointID: item.pointID, name: item.name)
+        guard let key = keys.primary ?? keys.fallback else { return false }
+        return acknowledgedAlertSignatures[key] == item.violation.signature
+    }
+
+    func acknowledgeAlerts(_ items: [SCADALimitAlarmBanner.AlertItem]) {
+        var changed = false
+        for item in items {
+            let keys = normalizedKeys(pointID: item.pointID, name: item.name)
+            guard let key = keys.primary ?? keys.fallback else { continue }
+            if acknowledgedAlertSignatures[key] != item.violation.signature {
+                acknowledgedAlertSignatures[key] = item.violation.signature
+                changed = true
+            }
+        }
+        if changed {
+            saveAcknowledgedSignaturesToDisk()
+        }
     }
 
     nonisolated static func parseNumericValue(_ raw: String) -> Double? {
@@ -591,6 +638,7 @@ final class SCADALimitStore: ObservableObject {
         guard !limits.isEmpty else { return false }
         let now = nowProvider()
         var pendingCommits: [(key: String, signature: String, item: (pointID: String, name: String, valueText: String, digital: Bool), range: SCADALimitRange, violation: SCADALimitViolation)] = []
+        var ackCleared = false
         for item in readings {
             let keys = normalizedKeys(pointID: item.pointID, name: item.name)
             guard let key = keys.primary ?? keys.fallback else { continue }
@@ -606,7 +654,13 @@ final class SCADALimitStore: ObservableObject {
                 }
             } else {
                 notifiedSignatures.removeValue(forKey: key)
+                if acknowledgedAlertSignatures.removeValue(forKey: key) != nil {
+                    ackCleared = true
+                }
             }
+        }
+        if ackCleared {
+            saveAcknowledgedSignaturesToDisk()
         }
         guard !pendingCommits.isEmpty else { return false }
         guard now.timeIntervalSince(lastAlertSoundDate) >= 3.0 else { return false }
@@ -667,6 +721,12 @@ final class SCADALimitStore: ObservableObject {
             alarmLogs = decodedLogs.sorted { $0.triggeredAt > $1.triggeredAt }
         } else {
             alarmLogs = []
+        }
+        if let ackData = defaults.data(forKey: ackSignaturesStorageKey),
+           let decodedAck = try? JSONDecoder().decode([String: String].self, from: ackData) {
+            acknowledgedAlertSignatures = decodedAck.filter { limits[$0.key] != nil }
+        } else {
+            acknowledgedAlertSignatures = [:]
         }
         // 一次性安全迁移旧版按账号隔离的键（server|userid|id:xxx -> server|id:xxx），切换账号后无需重新设置警戒线
         let migrationFlagKey = storageKey + ".migratedServerWide.v1"
@@ -744,6 +804,14 @@ final class SCADALimitStore: ObservableObject {
             defaults.removeObject(forKey: alarmLogsStorageKey)
         } else if let data = try? JSONEncoder().encode(alarmLogs) {
             defaults.set(data, forKey: alarmLogsStorageKey)
+        }
+    }
+
+    private func saveAcknowledgedSignaturesToDisk() {
+        if acknowledgedAlertSignatures.isEmpty {
+            defaults.removeObject(forKey: ackSignaturesStorageKey)
+        } else if let data = try? JSONEncoder().encode(acknowledgedAlertSignatures) {
+            defaults.set(data, forKey: ackSignaturesStorageKey)
         }
     }
 
@@ -1144,6 +1212,7 @@ struct SCADALimitAlarmBanner: View {
 
     let alerts: [AlertItem]
     let onTap: (AlertItem) -> Void
+    var onAcknowledge: (() -> Void)? = nil
 
     var body: some View {
         if !alerts.isEmpty {
@@ -1156,12 +1225,34 @@ struct SCADALimitAlarmBanner: View {
                     Text("警戒线超限报警（\(alerts.count)项）")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(C.dangerRed)
-                    Spacer(minLength: 4)
-                    Text("点击查看曲线")
-                        .font(.caption2)
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundColor(C.dangerRed.opacity(0.78))
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 4)
+                    Button {
+                        Haptics.selection()
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            SCADALimitStore.shared.acknowledgeAlerts(alerts)
+                            DataAnomalyStore.shared.acknowledgeOngoingExceedances(
+                                pointIDs: Set(alerts.map(\.pointID).filter { !$0.isEmpty }),
+                                pointNames: Set(alerts.map { DataAnomalyDetector.normalizedPointName($0.name) }.filter { !$0.isEmpty })
+                            )
+                        }
+                        onAcknowledge?()
+                    } label: {
+                        Text("已知悉")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(C.dangerRed)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(C.dangerRed.opacity(colorScheme == .dark ? 0.22 : 0.14), in: Capsule())
+                            .overlay(Capsule().strokeBorder(C.dangerRed.opacity(0.35), lineWidth: 0.8))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("已知悉，收起本次警戒线超限提醒")
                 }
 
                 ScrollView(.horizontal, showsIndicators: false) {

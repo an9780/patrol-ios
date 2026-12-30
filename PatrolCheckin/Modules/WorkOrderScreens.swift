@@ -2163,6 +2163,7 @@ final class MaintainDetailCache {
     }
     private struct RowsBox: @unchecked Sendable { let rows: [[String: Any]] }
     private var memory: [String: MemoryEntry] = [:]
+    private var inFlightPrefetch: Set<String> = []
     private let freshTTL: TimeInterval = 60
     private let maxStaleTTL: TimeInterval = 24 * 3600
 
@@ -2229,6 +2230,39 @@ final class MaintainDetailCache {
 
     func clear() {
         memory.removeAll()
+        inFlightPrefetch.removeAll()
+    }
+
+    /// 列表加载后低优先级静默预取待办工单明细，消除进入详情页时的长时间骨架屏等待，
+    /// 同时提前从明细行学习下发人姓名，避免「系统维保计划下发」跳变。
+    func prefetch(orderIDs: [String]) {
+        let targets = orderIDs
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .prefix(3)
+        for orderID in targets {
+            if let mem = peek(orderID: orderID), mem.isFresh { continue }
+            let flightKey = Self.memKey(for: orderID)
+            guard inFlightPrefetch.insert(flightKey).inserted else { continue }
+            Task(priority: .utility) { [weak self] in
+                defer {
+                    self?.inFlightPrefetch.remove(flightKey)
+                }
+                if let cached = await self?.load(orderID: orderID), cached.isFresh {
+                    UserDirectoryCache.shared.learn(from: cached.rows)
+                    return
+                }
+                guard let raw = try? await Net.shared.query(
+                    "SIPAIIS_Equipment/maintenance/getListMaintenanceDetail.do",
+                    ["maintenanceId": orderID, "page": "1", "rows": "200", "sort": "insdt", "order": "desc"]
+                ) else { return }
+                let payload = Net.dict(raw)
+                guard let rows = Net.objectRows(payload["rows"] ?? Net.dict(payload["result"])["rows"]) else { return }
+                guard let self, Self.memKey(for: orderID) == flightKey else { return }
+                self.save(rows: rows, orderID: orderID)
+                UserDirectoryCache.shared.learn(from: rows)
+            }
+        }
     }
 }
 
@@ -2394,7 +2428,34 @@ struct MaintainDetailScreen: View {
     var body: some View {
         let m = meta
         VStack(spacing: 0) {
-            BlueHeader(title: "保养工单详情", back: { dismiss() })
+            BlueHeader(
+                title: "保养工单详情",
+                trailing: AnyView(
+                    Button {
+                        Haptics.selection()
+                        UIApplication.shared.endEditing()
+                        activeRoute = .fill
+                    } label: {
+                        HeaderGlassPill(subtlePillOnLegacy: true) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                Text("新增")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                        }
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+                    .accessibilityLabel("新增保养明细")
+                ),
+                back: { dismiss() }
+            )
             PullRefreshScrollView(refresh: { await load(forceRefresh: true) }) {
                 VStack(alignment: .leading, spacing: 12) {
                     // ── 工单总览卡片 ──
@@ -2444,6 +2505,22 @@ struct MaintainDetailScreen: View {
                                 .frame(height: 5)
                                 .accessibilityLabel("保养进度")
                                 .accessibilityValue("\(Int((ratio * 100).rounded()))%")
+                            }
+                            .padding(.vertical, 2)
+                        } else if loading && !hasLoaded {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 6) {
+                                    Text("保养进度")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundColor(C.sub)
+                                    Spacer(minLength: 4)
+                                    Text("加载中…")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundColor(C.sub)
+                                }
+                                Capsule()
+                                    .fill(C.trackBg)
+                                    .frame(height: 5)
                             }
                             .padding(.vertical, 2)
                         }
@@ -2558,12 +2635,6 @@ struct MaintainDetailScreen: View {
                 .padding(.vertical, 12)
             }
             .dismissKeyboardOnDrag()
-            .adaptiveBottomSubmitBar {
-                workOrderSubmit("新增保养明细", busy: false) {
-                    UIApplication.shared.endEditing()
-                    activeRoute = .fill
-                }
-            }
         }
         .background(C.bg.ignoresSafeArea(edges: .bottom))
         .hideSystemNavBar()
@@ -2618,8 +2689,10 @@ struct MaintainDetailScreen: View {
             Text(value.isEmpty ? "—" : value)
                 .font(.system(size: 14).monospacedDigit())
                 .foregroundColor(C.bodyText)
+                .lineLimit(copyable ? 1 : nil)
+                .minimumScaleFactor(copyable ? 0.74 : 1.0)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
+                .fixedSize(horizontal: false, vertical: !copyable)
             if copyable && !value.isEmpty {
                 Button {
                     UIPasteboard.general.string = value
@@ -2893,7 +2966,7 @@ private struct MaintainResultScreen: View {
             })
             Form {
                 if !equipmentName.isEmpty || !checklist.isEmpty {
-                    Section("保养设备与标准") {
+                    Section(checklist.isEmpty ? "保养设备" : "保养设备与标准") {
                         if !equipmentName.isEmpty {
                             workOrderValue("设备名称", equipmentName)
                         }
@@ -2918,21 +2991,32 @@ private struct MaintainResultScreen: View {
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
+                            let trimmedResult = result.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let isExactTemplate = quickTemplates.contains { $0.text == trimmedResult }
                             ForEach(quickTemplates, id: \.label) { tpl in
+                                let isSelected = (trimmedResult == tpl.text)
                                 Button {
                                     Haptics.selection()
-                                    result = tpl.text
+                                    if trimmedResult.isEmpty || isExactTemplate {
+                                        result = tpl.text
+                                    } else if !trimmedResult.contains(tpl.text) {
+                                        result = trimmedResult + "；" + tpl.text
+                                    }
                                 } label: {
-                                    Text(tpl.label)
-                                        .font(.caption.weight(.medium))
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        .foregroundColor(C.barAccent)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 7)
-                                        .background(C.barAccent.opacity(0.14), in: Capsule())
-                                        .frame(minHeight: 44)
-                                        .contentShape(Rectangle())
+                                    HStack(spacing: 4) {
+                                        Image(systemName: isSelected ? "checkmark" : "plus")
+                                            .font(.system(size: 10, weight: .bold))
+                                        Text(tpl.label)
+                                            .font(.caption.weight(.medium))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                    .foregroundColor(isSelected ? .white : C.barAccent)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(isSelected ? C.barAccent : C.barAccent.opacity(0.14), in: Capsule())
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.borderless)
                             }

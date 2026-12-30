@@ -301,7 +301,30 @@ struct ProductionMonitoringScreen: View {
     }
 
     private var primaryScadaGroup: FormOption? {
-        groups.first(where: { !Self.isFuzzyControlGroupName($0.name) })
+        centralMenuGroups.first ?? groups.first
+    }
+
+    /// 集控监视下拉菜单使用的厂站列表：排除已独立成 Tab 的「模糊化控制」，
+    /// 并按「全厂/总览优先 + 泵站自然序号（1号→2号→3号）」稳定排序。
+    private var centralMenuGroups: [FormOption] {
+        let nonFuzzy = groups.filter { !Self.isFuzzyControlGroupName($0.name) }
+        let base = nonFuzzy.isEmpty ? groups : nonFuzzy
+        return Self.sortStationGroups(base)
+    }
+
+    nonisolated static func sortStationGroups(_ list: [FormOption]) -> [FormOption] {
+        func rank(_ name: String) -> Int {
+            let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if n.contains("全厂") || n.contains("总览") || n.contains("全景") { return 0 }
+            if Self.isFuzzyControlGroupName(n) { return 2 }
+            return 1
+        }
+        return list.sorted { lhs, rhs in
+            let lr = rank(lhs.name)
+            let rr = rank(rhs.name)
+            if lr != rr { return lr < rr }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
     }
 
     nonisolated static func isFuzzyControlGroupName(_ name: String) -> Bool {
@@ -323,21 +346,6 @@ struct ProductionMonitoringScreen: View {
     private var selectedFuzzyGroupTitle: String {
         guard !fuzzyGroups.isEmpty else { return "暂无模糊控制画面" }
         return fuzzyGroups.first(where: { $0.id == resolvedFuzzyGroupID })?.name ?? fuzzyGroups.first?.name ?? "模糊化控制"
-    }
-
-    private func limitAlerts(for list: [Reading]) -> [SCADALimitAlarmBanner.AlertItem] {
-        list.compactMap { point in
-            guard let violation = limitStore.evaluate(valueText: point.value, digital: point.digital, pointID: point.id, name: point.name) else {
-                return nil
-            }
-            return SCADALimitAlarmBanner.AlertItem(
-                id: point.id,
-                pointID: point.id,
-                name: point.name,
-                valueText: point.value,
-                violation: violation
-            )
-        }
     }
 
     private func checkThresholdAlarms(_ list: [Reading]) {
@@ -481,37 +489,15 @@ struct ProductionMonitoringScreen: View {
                 )
             )
             MonitoringTabs(titles: ["集控监视", "所有点", "模糊控制"], selection: $tab)
-            let activeLimitAlerts: [SCADALimitAlarmBanner.AlertItem] = {
-                if tab == 0 { return loadedGroupsUnit == app.unit ? limitAlerts(for: centralPoints) : [] }
-                if tab == 2 { return loadedGroupsUnit == app.unit ? limitAlerts(for: fuzzyPoints) : [] }
-                return loadedSectionsUnit == app.unit ? limitAlerts(for: points) : []
-            }()
-            DataAnomalyOngoingBanner(
-                plantID: app.unit,
-                excludingExceedancePointIDs: Set(activeLimitAlerts.map(\.pointID)),
-                excludingExceedancePointNames: Set(activeLimitAlerts.map { DataAnomalyDetector.normalizedPointName($0.name) }),
-                onTapRecord: { rec in
-                    if !rec.pointID.isEmpty {
-                        let start = rec.startedAt.addingTimeInterval(-2 * 3600)
-                        let end = Date()
-                        app.pushRoot(.pointHistory(id: rec.pointID, name: rec.pointName, interval: DateInterval(start: start, end: max(start.addingTimeInterval(3600), end)), unit: rec.unitText))
-                    } else {
-                        app.pushRoot(.dataAnomaly)
-                    }
-                },
-                onOpenReport: {
-                    app.pushRoot(.dataAnomaly)
-                }
-            )
             ZStack {
-                centralMonitoring(alerts: tab == 0 ? activeLimitAlerts : [])
+                centralMonitoring()
                     .opacity(tab == 0 ? 1 : 0)
                     .allowsHitTesting(tab == 0)
                     .accessibilityHidden(tab != 0)
                     .zIndex(tab == 0 ? 1 : 0)
 
                 if tab == 1 || visitedAllPoints {
-                    allPointsMonitoring(alerts: tab == 1 ? activeLimitAlerts : [])
+                    allPointsMonitoring()
                         .opacity(tab == 1 ? 1 : 0)
                         .allowsHitTesting(tab == 1)
                         .accessibilityHidden(tab != 1)
@@ -519,7 +505,7 @@ struct ProductionMonitoringScreen: View {
                 }
 
                 if tab == 2 || visitedFuzzyControl {
-                    fuzzyControlMonitoring(alerts: tab == 2 ? activeLimitAlerts : [])
+                    fuzzyControlMonitoring()
                         .opacity(tab == 2 ? 1 : 0)
                         .allowsHitTesting(tab == 2)
                         .accessibilityHidden(tab != 2)
@@ -916,7 +902,7 @@ struct ProductionMonitoringScreen: View {
         .accessibilityValue(selectedSignalTitle)
     }
 
-    private func allPointsMonitoring(alerts allAlerts: [SCADALimitAlarmBanner.AlertItem]) -> some View {
+    private func allPointsMonitoring() -> some View {
         let showSectionGrid = sectionsLoaded && sectionError == nil && sectionCode.isEmpty && !sections.isEmpty
         return VStack(spacing: 0) {
             Group {
@@ -938,16 +924,6 @@ struct ProductionMonitoringScreen: View {
             .disabled(!sectionsLoaded)
             Divider()
                 .opacity(0.45)
-
-            if !allAlerts.isEmpty {
-                SCADALimitAlarmBanner(alerts: allAlerts) { alert in
-                    let matchedUnit = points.first(where: { $0.id == alert.pointID })?.unit ?? ""
-                    app.pushRoot(.pointHistory(id: alert.pointID, name: alert.name, unit: matchedUnit))
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .padding(.bottom, 8)
-            }
 
             if showSectionGrid {
                 PullRefreshScrollView(
@@ -1124,7 +1100,7 @@ struct ProductionMonitoringScreen: View {
         }
     }
 
-    private func centralMonitoring(alerts centralAlerts: [SCADALimitAlarmBanner.AlertItem]) -> some View {
+    private func centralMonitoring() -> some View {
         let groupLabel = HStack(spacing: 6) {
             Text(selectedGroupTitle)
                 .font(.subheadline.weight(.medium))
@@ -1143,10 +1119,10 @@ struct ProductionMonitoringScreen: View {
 
         return VStack(spacing: 0) {
             Menu {
-                if groups.isEmpty {
+                if centralMenuGroups.isEmpty {
                     Text("暂无监视范围")
                 } else {
-                    ForEach(groups) { item in
+                    ForEach(centralMenuGroups) { item in
                         Button {
                             if group != item.id {
                                 Haptics.selection()
@@ -1166,23 +1142,13 @@ struct ProductionMonitoringScreen: View {
             .padding(.horizontal, 12)
             .padding(.top, 2)
             .padding(.bottom, 8)
-            .disabled(groups.isEmpty)
+            .disabled(centralMenuGroups.isEmpty)
             Divider()
                 .opacity(0.45)
             .onChange(of: group) { newGroup in
                 showStoppedCentralEquipment = false
                 guard !groups.isEmpty, !newGroup.isEmpty, loadedGroupsUnit == app.unit else { return }
                 MonitoringSelectionStore.saveGroup(newGroup, for: app.unit, userID: Net.shared.userid)
-            }
-
-            if !centralAlerts.isEmpty {
-                SCADALimitAlarmBanner(alerts: centralAlerts) { alert in
-                    let matchedUnit = centralPoints.first(where: { $0.id == alert.pointID })?.unit ?? ""
-                    app.pushRoot(.pointHistory(id: alert.pointID, name: alert.name, unit: matchedUnit))
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .padding(.bottom, 8)
             }
 
             let centralHasContent = !centralPoints.isEmpty || !centralEquipment.isEmpty || (Self.isFuzzyControlGroupName(selectedGroupTitle) && !centralFuzzyBundle.isEmpty)
@@ -1313,7 +1279,7 @@ struct ProductionMonitoringScreen: View {
 
     // MARK: - 方案 A：独立「模糊控制」标签页（与方案 B 共用 FuzzyControlDashboardView 与集控 SWR 缓存）
 
-    private func fuzzyControlMonitoring(alerts fuzzyAlerts: [SCADALimitAlarmBanner.AlertItem]) -> some View {
+    private func fuzzyControlMonitoring() -> some View {
         let groupLabel = HStack(spacing: 6) {
             Text(selectedFuzzyGroupTitle)
                 .font(.subheadline.weight(.medium))
@@ -1359,16 +1325,6 @@ struct ProductionMonitoringScreen: View {
                 }
                 .background(C.bg)
                 .zIndex(10)
-            }
-
-            if !fuzzyAlerts.isEmpty {
-                SCADALimitAlarmBanner(alerts: fuzzyAlerts) { alert in
-                    let matchedUnit = fuzzyPoints.first(where: { $0.id == alert.pointID })?.unit ?? ""
-                    app.pushRoot(.pointHistory(id: alert.pointID, name: alert.name, unit: matchedUnit))
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .padding(.bottom, 8)
             }
 
             let isWaitingInitialFuzzy = fuzzyBundle.isEmpty && fuzzyError == nil && centralError == nil && (
@@ -1489,6 +1445,11 @@ struct ProductionMonitoringScreen: View {
                 }
                 .onChange(of: resolvedFuzzyGroupID) { _ in
                     scrollProxy.scrollTo("fuzzy-scroll-top", anchor: .top)
+                }
+                .onChange(of: tab) { newTab in
+                    if newTab == 2 {
+                        scrollProxy.scrollTo("fuzzy-scroll-top", anchor: .top)
+                    }
                 }
             }
             .clipped()
@@ -1750,7 +1711,16 @@ struct ProductionMonitoringScreen: View {
                 return !isZeroOrEmptyAnalog(r)
             }
             let st = PlantReadingValue.digitalStatus(name: r.name, value: r.value)
-            return st.label == "运行" || st.label == "故障报警" || st.label == "预警"
+            if st.label == "运行" || st.label == "故障报警" || st.label == "预警" {
+                return true
+            }
+            if st.label == "正常" {
+                let n = r.name.replacingOccurrences(of: " ", with: "").lowercased()
+                if n.contains("报警") || n.contains("监测") || n.contains("探测") || n.contains("硫化氢") || n.contains("可燃") || n.contains("气体") {
+                    return true
+                }
+            }
+            return false
         }
 
         let indexed = items.enumerated()
@@ -2265,19 +2235,20 @@ struct ProductionMonitoringScreen: View {
             }
             try Task.checkCancellation()
             guard groupReqID == reqID, requestedUnit == app.unit else { return }
-            groups = decodedGroups
-            groupCache[requestedUnit] = decodedGroups
-            if !decodedGroups.isEmpty {
-                DiskSWRCache.shared.save(decodedGroups, namespace: DiskSWRCache.currentNamespace(), key: "scada_groups_v2|\(requestedUnit)")
+            groups = Self.sortStationGroups(decodedGroups)
+            groupCache[requestedUnit] = groups
+            if !groups.isEmpty {
+                DiskSWRCache.shared.save(groups, namespace: DiskSWRCache.currentNamespace(), key: "scada_groups_v2|\(requestedUnit)")
             }
+            let selectableCentral = centralMenuGroups
             let rememberedGroup = MonitoringSelectionStore.savedGroup(for: requestedUnit, userID: Net.shared.userid)
             let newGroup: String
-            if !rememberedGroup.isEmpty, groups.contains(where: { $0.id == rememberedGroup }) {
+            if !rememberedGroup.isEmpty, selectableCentral.contains(where: { $0.id == rememberedGroup }) {
                 newGroup = rememberedGroup
-            } else if groups.contains(where: { $0.id == group }) {
+            } else if selectableCentral.contains(where: { $0.id == group }) {
                 newGroup = group
             } else {
-                newGroup = groups.first?.id ?? ""
+                newGroup = selectableCentral.first?.id ?? groups.first?.id ?? ""
             }
             group = newGroup
             loadedGroupsUnit = requestedUnit
@@ -3917,7 +3888,7 @@ struct FuzzyControlDashboardView: View {
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundColor(statusColor)
                                     .lineLimit(1)
-                                if let freq = item.frequencyText {
+                                if let freq = item.frequencyText, eq.isRunning != false || eq.isFault {
                                     Text(freq)
                                         .font(.system(size: 12, weight: .bold).monospacedDigit())
                                         .foregroundColor(C.barAccent)
@@ -3961,15 +3932,20 @@ struct FuzzyControlDashboardView: View {
 
     private func controlGroupSubCard(_ group: FuzzyControlParamGroup, highlightWhenOn: Bool = true, collapsibleWhenOff: Bool = false) -> some View {
         let isOn = group.switchItem?.isOn
+        let isFault = group.switchItem?.isFault == true
         let isActiveMode = (isOn == true)
         let canCollapse = collapsibleWhenOff && !isActiveMode && !group.params.isEmpty
         let isExpanded = !canCollapse || expandedBlowerModeIDs.contains(group.id)
-        let borderColor: Color = (highlightWhenOn && isActiveMode)
-            ? C.okGreen.opacity(colorScheme == .dark ? 0.55 : 0.45)
-            : C.cardHairline
-        let fillColor: Color = (highlightWhenOn && isActiveMode)
-            ? C.okGreen.opacity(colorScheme == .dark ? 0.08 : 0.045)
-            : C.cardBg.opacity(colorScheme == .dark ? 0.65 : 0.72)
+        let borderColor: Color = isFault
+            ? C.warnOrange.opacity(colorScheme == .dark ? 0.55 : 0.45)
+            : ((highlightWhenOn && isActiveMode)
+               ? C.okGreen.opacity(colorScheme == .dark ? 0.55 : 0.45)
+               : C.cardHairline)
+        let fillColor: Color = isFault
+            ? C.warnOrange.opacity(colorScheme == .dark ? 0.10 : 0.055)
+            : ((highlightWhenOn && isActiveMode)
+               ? C.okGreen.opacity(colorScheme == .dark ? 0.08 : 0.045)
+               : C.cardBg.opacity(colorScheme == .dark ? 0.65 : 0.72))
 
         return VStack(alignment: .leading, spacing: 8) {
             if let sw = group.switchItem {
@@ -4039,7 +4015,7 @@ struct FuzzyControlDashboardView: View {
         .background(fillColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(borderColor, lineWidth: (highlightWhenOn && isActiveMode) ? 1.1 : 0.6)
+                .strokeBorder(borderColor, lineWidth: (isFault || (highlightWhenOn && isActiveMode)) ? 1.15 : 0.6)
         )
     }
 

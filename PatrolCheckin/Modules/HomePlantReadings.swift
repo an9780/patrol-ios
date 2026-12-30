@@ -135,7 +135,7 @@ struct HomePlantReadings: View {
                 out.append(extra)
             }
         }
-        return out
+        return out.filter { !limitStore.isAlertAcknowledged($0) }
     }
 
     /// 根据首页已拉取的进水/出水实测值自动计算 COD、氨氮、TN、TP 去除率（%）
@@ -409,6 +409,9 @@ struct HomePlantReadings: View {
             publishSnapshot()
         }
         .onChange(of: limitStore.activeOffHomeAlerts) { _ in
+            publishSnapshot()
+        }
+        .onChange(of: limitStore.acknowledgedAlertSignatures) { _ in
             publishSnapshot()
         }
         .task(id: [unit, String(app.foregroundRefresh), String(refreshTrigger), String(isTabActive)]) {
@@ -1301,6 +1304,35 @@ struct PlantReadingValue: View {
         return (num, normalizeUnit(rawUnit))
     }
 
+    /// 为万级及以上的纯数值（如百万立方米级累计流量 `1387724`）添加千分位分隔符，提升手机端可读性。
+    nonisolated static func formatGroupedNumber(_ rawNumber: String) -> String {
+        let trimmed = rawNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(","), !trimmed.localizedCaseInsensitiveContains("e") else {
+            return rawNumber
+        }
+        let isNeg = trimmed.hasPrefix("-")
+        let isPos = trimmed.hasPrefix("+")
+        let body = (isNeg || isPos) ? String(trimmed.dropFirst()) : trimmed
+        let comps = body.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let intPart = comps.first, intPart.count >= 5, intPart.allSatisfy(\.isNumber) else {
+            return rawNumber
+        }
+        var grouped = ""
+        grouped.reserveCapacity(intPart.count + intPart.count / 3)
+        for (idx, ch) in intPart.reversed().enumerated() {
+            if idx > 0 && idx % 3 == 0 {
+                grouped.append(",")
+            }
+            grouped.append(ch)
+        }
+        let prefix = isNeg ? "-" : (isPos ? "+" : "")
+        let formattedInt = prefix + String(grouped.reversed())
+        if comps.count == 2 {
+            return formattedInt + "." + comps[1]
+        }
+        return formattedInt
+    }
+
     private static func digitalSymbol(for label: String) -> String {
         switch label {
         case "运行": return "play.circle.fill"
@@ -1348,8 +1380,9 @@ struct PlantReadingValue: View {
         } else {
             let formatted = Self.displayValue(value)
             let parts = Self.splitNumberAndUnit(formatted)
+            let displayNum = Self.formatGroupedNumber(parts.number)
             if parts.unit.isEmpty {
-                Text(parts.number)
+                Text(displayNum)
                     .font(.system(size: numberSize, weight: numberWeight))
                     .monospacedDigit()
                     .lineLimit(1)
@@ -1357,7 +1390,7 @@ struct PlantReadingValue: View {
                     .foregroundColor(valueColor)
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text(parts.number)
+                    Text(displayNum)
                         .font(.system(size: numberSize, weight: numberWeight))
                         .monospacedDigit()
                         .lineLimit(1)

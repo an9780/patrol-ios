@@ -1764,6 +1764,9 @@ final class DataAnomalyStore: ObservableObject {
     @Published private(set) var isMultiPlantLeader: Bool = false
     /// 当前绑定的账号隔离命名空间（`server|userid`），空字符串表示未登录或单元测试 legacy 单文件模式
     @Published private(set) var activeAccountKey: String = ""
+    /// 用户点过「知道了」的未恢复报警记录 ID（仅静音首页横幅、弹窗与灵动岛，不删除异常报告记录；随账号独立持久化）
+    @Published private(set) var acknowledgedAlarmIDs: Set<String> = []
+    private var pendingAcknowledgeAllOngoingAfterLoad = false
 
     let scanState = DataAnomalyScanState()
     let alertChannel = DataAnomalyAlertChannel()
@@ -1811,6 +1814,13 @@ final class DataAnomalyStore: ObservableObject {
         return dir.appendingPathComponent("scanned_months_v2.json")
     }
 
+    private var activeAcknowledgedAlarmsFileURL: URL {
+        let dir = activeAccountKey.isEmpty
+            ? rootDirectory
+            : Self.accountDirectoryURL(root: rootDirectory, accountKey: activeAccountKey)
+        return dir.appendingPathComponent("acknowledged_alarms_v1.json")
+    }
+
     private func reloadAccountSidecarCaches() {
         let tDecoder = JSONDecoder()
         tDecoder.dateDecodingStrategy = .iso8601
@@ -1825,6 +1835,12 @@ final class DataAnomalyStore: ObservableObject {
             completedPastMonthSignatures = decodedM
         } else {
             completedPastMonthSignatures = [:]
+        }
+        if let aData = try? Data(contentsOf: activeAcknowledgedAlarmsFileURL),
+           let decodedA = try? JSONDecoder().decode([String].self, from: aData) {
+            acknowledgedAlarmIDs = Set(decodedA)
+        } else {
+            acknowledgedAlarmIDs = []
         }
     }
 
@@ -2103,6 +2119,8 @@ final class DataAnomalyStore: ObservableObject {
             scheduledAutoScanPlantID = nil
             liveFlatlineAnchors.removeAll()
             alertedRecordIDs.removeAll()
+            acknowledgedAlarmIDs = []
+            pendingAcknowledgeAllOngoingAfterLoad = false
             alertChannel.latestAlertEvent = nil
             lastAutoScanByPlant.removeAll()
             deletedTombstones.removeAll()
@@ -2284,7 +2302,12 @@ final class DataAnomalyStore: ObservableObject {
         if self.isRecordsLoaded && self.hasDeferredPersist {
             self.persistRecords()
         }
-        self.syncLiveActivity()
+        if self.isRecordsLoaded && self.pendingAcknowledgeAllOngoingAfterLoad {
+            self.pendingAcknowledgeAllOngoingAfterLoad = false
+            self.acknowledgeAllOngoingAlarms()
+        } else {
+            self.syncLiveActivity()
+        }
     }
 
     private func loadAccountPlantFiles(
@@ -3091,6 +3114,24 @@ final class DataAnomalyStore: ObservableObject {
         }
     }
 
+    private func persistAcknowledgedAlarms() {
+        if acknowledgedAlarmIDs.count > 400 {
+            let activeIDs = Set(records.filter { $0.isEffectiveReport && !$0.isRecovered }.map(\.id))
+            acknowledgedAlarmIDs = acknowledgedAlarmIDs.intersection(activeIDs)
+        }
+        guard !activeAccountKey.isEmpty || isIsolatedTestInstance else { return }
+        let snapshot = Array(acknowledgedAlarmIDs).sorted()
+        let url = activeAcknowledgedAlarmsFileURL
+        let dir = url.deletingLastPathComponent()
+        ioQueue.async {
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let data = try JSONEncoder().encode(snapshot)
+                try data.write(to: url, options: .atomic)
+            } catch {}
+        }
+    }
+
     private func upsertReturningRecord(
         _ incoming: DataAnomalyRecord,
         persistImmediately: Bool = true
@@ -3219,6 +3260,9 @@ final class DataAnomalyStore: ObservableObject {
                 }
                 if existing.isPHHourlyExempt {
                     alertedRecordIDs.remove(existing.id)
+                    if acknowledgedAlarmIDs.remove(existing.id) != nil {
+                        persistAcknowledgedAlarms()
+                    }
                 }
             }
 
@@ -3296,10 +3340,14 @@ final class DataAnomalyStore: ObservableObject {
         if let recoveredValue {
             records[idx].recoveredValue = recoveredValue.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        let wasAcknowledged = acknowledgedAlarmIDs.contains(records[idx].id)
         if records[idx].isRecovered || !records[idx].isEffectiveReport {
             alertedRecordIDs.remove(records[idx].id)
+            if acknowledgedAlarmIDs.remove(records[idx].id) != nil {
+                persistAcknowledgedAlarms()
+            }
         }
-        let justRec = (wasUnrecovered && records[idx].recoveredAt != nil) ? records[idx] : nil
+        let justRec = (wasUnrecovered && records[idx].recoveredAt != nil && !wasAcknowledged) ? records[idx] : nil
         persistRecords()
         syncLiveActivity(latestRecovered: justRec)
     }
@@ -3309,6 +3357,9 @@ final class DataAnomalyStore: ObservableObject {
         let before = records.count
         records.removeAll { $0.id == id }
         alertedRecordIDs.remove(id)
+        if acknowledgedAlarmIDs.remove(id) != nil {
+            persistAcknowledgedAlarms()
+        }
         if !deletedItems.isEmpty {
             for item in deletedItems where item.source != .manual {
                 let ptKey = DataAnomalyDetector.normalizedPointName(item.pointName)
@@ -3468,6 +3519,11 @@ final class DataAnomalyStore: ObservableObject {
         }
         records.removeAll { dropIDs.contains($0.id) }
         alertedRecordIDs.subtract(dropIDs)
+        let beforeAckMerge = acknowledgedAlarmIDs.count
+        acknowledgedAlarmIDs.subtract(dropIDs)
+        if acknowledgedAlarmIDs.count != beforeAckMerge {
+            persistAcknowledgedAlarms()
+        }
         persistRecords()
         syncLiveActivity()
         return merged
@@ -3499,6 +3555,11 @@ final class DataAnomalyStore: ObservableObject {
         }
         if !removedIDs.isEmpty {
             alertedRecordIDs.subtract(removedIDs)
+            let beforeAck = acknowledgedAlarmIDs.count
+            acknowledgedAlarmIDs.subtract(removedIDs)
+            if acknowledgedAlarmIDs.count != beforeAck {
+                persistAcknowledgedAlarms()
+            }
             persistRecords()
             syncLiveActivity()
         }
@@ -3522,6 +3583,11 @@ final class DataAnomalyStore: ObservableObject {
         }
         if !removedIDs.isEmpty {
             alertedRecordIDs.subtract(removedIDs)
+            let beforeAck = acknowledgedAlarmIDs.count
+            acknowledgedAlarmIDs.subtract(removedIDs)
+            if acknowledgedAlarmIDs.count != beforeAck {
+                persistAcknowledgedAlarms()
+            }
             persistRecords()
             syncLiveActivity()
         }
@@ -3567,6 +3633,11 @@ final class DataAnomalyStore: ObservableObject {
         }
         if !removedIDs.isEmpty {
             alertedRecordIDs.subtract(removedIDs)
+            let beforeAck = acknowledgedAlarmIDs.count
+            acknowledgedAlarmIDs.subtract(removedIDs)
+            if acknowledgedAlarmIDs.count != beforeAck {
+                persistAcknowledgedAlarms()
+            }
             if let plantIDs {
                 for pid in plantIDs {
                     lastAutoScanByPlant.removeValue(forKey: pid)
@@ -3617,6 +3688,8 @@ final class DataAnomalyStore: ObservableObject {
         scheduledAutoScanPlantID = nil
         liveFlatlineAnchors.removeAll()
         alertedRecordIDs.removeAll()
+        acknowledgedAlarmIDs = []
+        pendingAcknowledgeAllOngoingAfterLoad = false
         alertChannel.latestAlertEvent = nil
         if self === Self.shared || !activeAccountKey.isEmpty {
             sessionEpoch &+= 1
@@ -3668,7 +3741,51 @@ final class DataAnomalyStore: ObservableObject {
         )
     }
 
-    /// 获取当前仍未恢复的实时报警列表（同时覆盖「同值超时未变」与「数据超标」；自动去重避免与警戒线横幅重复显示）
+    /// 标记指定未恢复报警为「知道了」（仅静音横幅、弹窗与灵动岛，完整保留异常报告档案）
+    func acknowledgeOngoingAlarms(_ recordIDs: [String]) {
+        var inserted = false
+        for id in recordIDs where !id.isEmpty {
+            if acknowledgedAlarmIDs.insert(id).inserted {
+                inserted = true
+            }
+        }
+        if inserted {
+            persistAcknowledgedAlarms()
+            syncLiveActivity(activePlantID: nil)
+        }
+    }
+
+    /// 一键收起当前全部未恢复报警提醒与灵动岛（如从灵动岛/锁屏直接点击「知道了」）
+    func acknowledgeAllOngoingAlarms() {
+        if self === Self.shared {
+            PatrolAlarmLiveActivityManager.shared.endAllImmediately()
+        }
+        if !isRecordsLoaded && !isIsolatedTestInstance && !activeAccountKey.isEmpty {
+            pendingAcknowledgeAllOngoingAfterLoad = true
+            return
+        }
+        let ids = activeOngoingAlarms(plantID: nil).map(\.id)
+        if !ids.isEmpty {
+            acknowledgeOngoingAlarms(ids)
+        }
+    }
+
+    /// 当用户在首页警戒线超限横幅点击「知道了」时，同步静音对应的未恢复超标报警与灵动岛
+    func acknowledgeOngoingExceedances(pointIDs: Set<String>, pointNames: Set<String>) {
+        guard !pointIDs.isEmpty || !pointNames.isEmpty else { return }
+        let matchedIDs = activeOngoingAlarms(plantID: nil).compactMap { r -> String? in
+            guard r.kind == .exceedance else { return nil }
+            if !r.pointID.isEmpty && pointIDs.contains(r.pointID) { return r.id }
+            let norm = DataAnomalyDetector.normalizedPointName(r.pointName)
+            if !norm.isEmpty && pointNames.contains(norm) { return r.id }
+            return nil
+        }
+        if !matchedIDs.isEmpty {
+            acknowledgeOngoingAlarms(matchedIDs)
+        }
+    }
+
+    /// 获取当前仍未恢复的实时报警列表（同时覆盖「同值超时未变」与「数据超标」；自动去重避免与警戒线横幅重复显示，并过滤已点「知道了」项）
     func activeOngoingAlarms(
         plantID: String? = nil,
         excludingExceedancePointIDs: Set<String> = [],
@@ -3678,6 +3795,7 @@ final class DataAnomalyStore: ObservableObject {
         guard config.alarmAlertEnabled else { return [] }
         return records.filter { r in
             guard r.isEffectiveReport, !r.isRecovered, r.kind != .manual,
+                  !acknowledgedAlarmIDs.contains(r.id),
                   matchesPlantScope(r, plantID: plantID),
                   !Self.isStaleHistoricalCurveImport(r) else { return false }
             let cutoff: TimeInterval = r.source == .curveImport ? (2 * 3600) : (24 * 3600)
@@ -3707,6 +3825,7 @@ final class DataAnomalyStore: ObservableObject {
         guard config.alarmAlertEnabled else { return false }
         let fresh = candidates.filter { r in
             guard r.isEffectiveReport, !r.isRecovered, r.kind != .manual else { return false }
+            guard !acknowledgedAlarmIDs.contains(r.id) else { return false }
             guard now.timeIntervalSince(r.effectiveEndDate) <= 6 * 3600 else { return false }
             return !alertedRecordIDs.contains(r.id)
         }
@@ -3763,6 +3882,7 @@ final class DataAnomalyStore: ObservableObject {
         var changed = false
         var needsSort = false
         var urgentPersist = false
+        var removedAck = false
         var newlyTriggeredOngoing: [DataAnomalyRecord] = []
         var latestRecoveredRecord: DataAnomalyRecord? = nil
         var seenPointKeys = Set<String>()
@@ -3947,7 +4067,8 @@ final class DataAnomalyStore: ObservableObject {
                         records[idx].recoveredValue = resolveFormatted()
                         records[idx].durationMinutes = max(r.durationMinutes, max(1, Int((recAt.timeIntervalSince(r.startedAt) / 60.0).rounded())))
                         alertedRecordIDs.remove(records[idx].id)
-                        latestRecoveredRecord = records[idx]
+                        let wasAck = acknowledgedAlarmIDs.remove(records[idx].id) != nil
+                        if wasAck { removedAck = true } else { latestRecoveredRecord = records[idx] }
                         changed = true
                         urgentPersist = true
                     }
@@ -3977,7 +4098,8 @@ final class DataAnomalyStore: ObservableObject {
                         records[idx].recoveredValue = resolveFormatted()
                         records[idx].durationMinutes = max(r.durationMinutes, max(1, Int((recAt.timeIntervalSince(r.startedAt) / 60.0).rounded())))
                         alertedRecordIDs.remove(records[idx].id)
-                        latestRecoveredRecord = records[idx]
+                        let wasAck = acknowledgedAlarmIDs.remove(records[idx].id) != nil
+                        if wasAck { removedAck = true } else { latestRecoveredRecord = records[idx] }
                         changed = true
                         urgentPersist = true
                     } else if now.timeIntervalSince(r.endedAt) >= 300 {
@@ -4084,6 +4206,9 @@ final class DataAnomalyStore: ObservableObject {
             liveFlatlineAnchors = liveFlatlineAnchors.filter { now.timeIntervalSince($0.value.lastSeenAt) <= 40 * 60 }
         }
 
+        if removedAck {
+            persistAcknowledgedAlarms()
+        }
         if changed {
             if needsSort {
                 records.sort { $0.startedAt > $1.startedAt }
@@ -10417,6 +10542,7 @@ struct DataAnomalyOngoingBanner: View {
     var excludingExceedancePointNames: Set<String> = []
     let onTapRecord: (DataAnomalyRecord) -> Void
     let onOpenReport: () -> Void
+    var onAcknowledge: (() -> Void)? = nil
 
     var body: some View {
         let alarms = store.activeOngoingAlarms(
@@ -10428,6 +10554,28 @@ struct DataAnomalyOngoingBanner: View {
             let hasExceed = alarms.contains { $0.kind == .exceedance }
             let accent = hasExceed ? C.dangerRed : C.warnOrange
             let chipFill = colorScheme == .dark ? C.cardBg : C.surface
+            let acknowledgeBtn = Button {
+                Haptics.selection()
+                withAnimation(.easeOut(duration: 0.2)) {
+                    store.acknowledgeOngoingAlarms(alarms.map(\.id))
+                }
+                onAcknowledge?()
+            } label: {
+                Text("已知悉")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(accent)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(accent.opacity(colorScheme == .dark ? 0.22 : 0.14), in: Capsule())
+                    .overlay(Capsule().strokeBorder(accent.opacity(0.35), lineWidth: 0.8))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("已知悉，收起本次报警提醒与灵动岛")
+
             let openReportBtn = Button {
                 Haptics.selection()
                 onOpenReport()
@@ -10459,7 +10607,10 @@ struct DataAnomalyOngoingBanner: View {
                                 .foregroundStyle(accent)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        openReportBtn
+                        HStack(spacing: 4) {
+                            openReportBtn
+                            acknowledgeBtn
+                        }
                     }
                 } else {
                     HStack(spacing: 6) {
@@ -10470,8 +10621,12 @@ struct DataAnomalyOngoingBanner: View {
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(accent)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                         Spacer(minLength: 4)
-                        openReportBtn
+                        HStack(spacing: 4) {
+                            openReportBtn
+                            acknowledgeBtn
+                        }
                     }
                 }
 
