@@ -549,7 +549,14 @@ private struct AboutChangelogScreen: View {
     private var releases: [ReleaseNote] {
         [
             ReleaseNote(
-                version: currentVersion == "—" ? "1.57" : currentVersion,
+                version: currentVersion == "—" ? "1.58" : currentVersion,
+                items: [
+                    "优化了生产监视与模糊控制首屏排版及滑动流畅度",
+                    "修复了设定值历史曲线限值误报与若干细节问题"
+                ]
+            ),
+            ReleaseNote(
+                version: "1.57",
                 items: [
                     "优化了生产监视加载速度与模糊控制交互排版",
                     "接入现场设备实时运行状态并修复了若干已知问题"

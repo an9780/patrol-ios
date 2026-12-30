@@ -1447,7 +1447,7 @@ struct PointHistoryScreen: View {
     }
 
     private var latestViolation: SCADALimitViolation? {
-        guard let latest = samples.last, let limit = activeLimit else { return nil }
+        guard !suppressesFlatlineAndLimits, let latest = samples.last, let limit = activeLimit else { return nil }
         return limit.violation(for: latest.value)
     }
 
@@ -1483,7 +1483,7 @@ struct PointHistoryScreen: View {
     private var complianceMetrics: SCADAComplianceMetrics {
         SCADAComplianceMetrics.compute(
             samples: samples.map { ($0.time, $0.value) },
-            limit: activeLimit
+            limit: suppressesFlatlineAndLimits ? nil : activeLimit
         )
     }
 
@@ -1756,7 +1756,7 @@ struct PointHistoryScreen: View {
                         seriesList: chartSeries,
                         primaryUnit: unit,
                         independentAxes: compareTargets.isEmpty ? false : independentAxes,
-                        limit: activeLimit
+                        limit: suppressesFlatlineAndLimits ? nil : activeLimit
                     )
                 }
             }
