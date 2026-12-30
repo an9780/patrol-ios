@@ -1927,33 +1927,49 @@ struct PatrolDetailScreen: View {
 
     @ViewBuilder
     private func submissionMessageContent(_ message: String, shift s: Shift?) -> some View {
-        let needsLocationSettings = (s?.isSubmitted != true) && (message.contains("定位") || message.contains("权限"))
-        HStack(spacing: 8) {
+        let isSubmitted = s?.isSubmitted == true
+        let needsLocationSettings = !isSubmitted && (message.contains("定位") || message.contains("权限"))
+        HStack(spacing: 6) {
+            Image(systemName: isSubmitted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundColor(isSubmitted ? C.okGreen : C.errorText)
+                .accessibilityHidden(true)
             Text(message)
-                .font(.footnote)
-                .foregroundColor(s?.isSubmitted == true ? C.text : C.errorText)
+                .font(.footnote.weight(.medium))
+                .foregroundColor(isSubmitted ? C.text : C.errorText)
+                .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 4)
             if needsLocationSettings, let settingsURL = URL(string: UIApplication.openSettingsURLString) {
                 Button("去设置") {
                     UIApplication.shared.open(settingsURL)
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundColor(C.barAccent)
-                .frame(minHeight: 36)
+                .padding(.leading, 2)
+                .frame(minHeight: 30)
                 .contentShape(Rectangle())
             }
             Button {
-                submissionMessage = nil
+                withAnimation(.easeOut(duration: 0.16)) {
+                    submissionMessage = nil
+                }
             } label: {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.subheadline)
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .frame(minWidth: 36, minHeight: 36)
+                    .frame(minWidth: 28, minHeight: 28)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("关闭提示")
+        }
+        .task(id: message) {
+            guard !needsLocationSettings else { return }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled, submissionMessage == message else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                submissionMessage = nil
+            }
         }
     }
 
@@ -1968,9 +1984,11 @@ struct PatrolDetailScreen: View {
                     VStack(spacing: 6) {
                         if let submissionMessage {
                             submissionMessageContent(submissionMessage, shift: s)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 6)
-                                .liquidGlassChrome(in: RoundedRectangle(cornerRadius: 14, style: .continuous), interactive: false, shadowOpacity: 0.06)
+                                .padding(.leading, 12)
+                                .padding(.trailing, 6)
+                                .padding(.vertical, 4)
+                                .liquidGlassChrome(in: Capsule(), interactive: false, shadowOpacity: 0.08)
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
                         }
                         HStack(spacing: 10) {
                             HStack(spacing: 2) {
@@ -2012,8 +2030,13 @@ struct PatrolDetailScreen: View {
                         .frame(height: 0.5)
                     if let submissionMessage {
                         submissionMessageContent(submissionMessage, shift: s)
+                            .padding(.leading, 12)
+                            .padding(.trailing, 6)
+                            .padding(.vertical, 4)
+                            .background(C.surface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(C.line, lineWidth: 0.6))
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
+                            .padding(.top, 8)
                     }
                     HStack(spacing: 8) {
                         HStack(spacing: 2) {

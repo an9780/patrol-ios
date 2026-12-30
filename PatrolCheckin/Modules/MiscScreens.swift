@@ -551,6 +551,8 @@ private struct AboutChangelogScreen: View {
             ReleaseNote(
                 version: currentVersion == "—" ? "1.60" : currentVersion,
                 items: [
+                    "修复了登录页键盘双 Logo 重影、底部提示乱跳、悬浮完成按钮与退出登录闪屏重影",
+                    "优化了巡检任务详情提示条为紧凑自适应胶囊（3 秒自动消失）",
                     "优化了工单历史跳转、缺陷详情流程完整展示与单号一键复制",
                     "优化了开关量历史曲线运行占比统计、模糊控制默认单位与授权厂区名称显示",
                     "隐藏了已完成调度单列表防误触删除按钮、零元费用及设备维保加载中占位数字"

@@ -1358,14 +1358,15 @@ struct RootView: View {
                     .id(app.sessionNonce)
                     .environmentObject(app)
                     .preferredColorScheme(preferredAppearance)
-                    .transition(.opacity)
+                    .zIndex(0)
             } else {
                 LoginView()
                     .environmentObject(app)
                     .transition(.opacity)
+                    .zIndex(1)
             }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: app.loggedIn)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: app.loggedIn)
         .overlay(alignment: .bottom) {
             if app.loggedIn {
                 ToastOverlay(toastCenter: app.toastCenter, loggedIn: true)
@@ -1605,12 +1606,12 @@ struct LoginView: View {
     @State private var requestedPreview: LoginPreview?
 
     var body: some View {
-        let isCompactHeight = verticalSizeClass == .compact || keyboard.isVisible
+        let isLandscapeCompact = verticalSizeClass == .compact
         GeometryReader { geometry in
             loginScrollContent(
                 viewportWidth: max(1, geometry.size.width),
                 viewportHeight: max(1, geometry.size.height),
-                isCompactHeight: isCompactHeight
+                isLandscapeCompact: isLandscapeCompact
             )
         }
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -1626,11 +1627,22 @@ struct LoginView: View {
                         showSettings = true
                     }
                 }
-                .padding(.top, isCompactHeight ? 2 : 4)
+                .padding(.top, isLandscapeCompact ? 2 : 4)
                 .padding(.trailing, 12)
             }
         }
-        .keyboardDoneToolbar()
+        .overlay(alignment: .bottom) {
+            if !isLandscapeCompact {
+                Text("本平台为互联网非涉密平台，严禁处理、传输国家秘密")
+                    .font(.footnote)
+                    .foregroundColor(Color(hex: 0xFFE5D5))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 16)
+                    .allowsHitTesting(false)
+                    .ignoresSafeArea(.keyboard)
+            }
+        }
         .background {
             ZStack {
                 LinearGradient(colors: [Color(hex: 0x114EA8), Color(hex: 0x1F6FD3), Color(hex: 0x2748F1)],
@@ -1901,46 +1913,57 @@ struct LoginView: View {
     private func loginScrollContent(
         viewportWidth: CGFloat,
         viewportHeight: CGFloat,
-        isCompactHeight: Bool
+        isLandscapeCompact: Bool
     ) -> some View {
         let formWidth = min(360, max(240, viewportWidth - 48))
         let sidePad = max(24, (viewportWidth - formWidth) / 2)
+        let topSpacerHeight: CGFloat = isLandscapeCompact
+            ? 8
+            : (keyboard.isVisible ? 16 : max(28, min(84, viewportHeight * 0.10)))
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: isCompactHeight ? 14 : 22) {
-                if !isCompactHeight {
-                    Color.clear.frame(height: max(28, min(92, viewportHeight * 0.10)))
-                }
-                loginLogoHeader(isCompactHeight: isCompactHeight)
+            VStack(spacing: isLandscapeCompact ? 14 : 22) {
+                Color.clear.frame(height: topSpacerHeight)
+                loginLogoHeader(isLandscapeCompact: isLandscapeCompact)
                 if let expired = app.sessionExpiredMessage, !expired.isEmpty {
                     sessionExpiredBanner(expired)
                 }
                 loginForm
-                if !isCompactHeight { Spacer(minLength: 24) }
-                Text("本平台为互联网非涉密平台，严禁处理、传输国家秘密")
-                    .font(.footnote)
-                    .foregroundColor(Color(hex: 0xFFE5D5))
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity)
+                if isLandscapeCompact {
+                    Text("本平台为互联网非涉密平台，严禁处理、传输国家秘密")
+                        .font(.footnote)
+                        .foregroundColor(Color(hex: 0xFFE5D5))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 4)
+                }
             }
             .padding(.horizontal, sidePad)
-            .padding(.vertical, isCompactHeight ? 10 : 16)
+            .padding(.top, isLandscapeCompact ? 8 : 14)
+            .padding(.bottom, isLandscapeCompact ? 12 : 44)
             .frame(width: viewportWidth)
-            .frame(minHeight: viewportHeight, alignment: isCompactHeight ? .center : .top)
+            .frame(minHeight: viewportHeight, alignment: isLandscapeCompact ? .center : .top)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if focusedField != nil {
+                    focusedField = nil
+                }
+            }
             .background(
                 LoginVerticalScrollLock()
                     .frame(width: 0, height: 0)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             )
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: keyboard.isVisible)
         }
         .frame(width: viewportWidth, height: viewportHeight)
         .dismissKeyboardOnDrag()
     }
 
-    private func loginLogoHeader(isCompactHeight: Bool) -> some View {
-        let logoSide: CGFloat = isCompactHeight ? 36 : 64
+    private func loginLogoHeader(isLandscapeCompact: Bool) -> some View {
+        let logoSide: CGFloat = isLandscapeCompact ? 36 : 64
         return Group {
-            if isCompactHeight {
+            if isLandscapeCompact {
                 HStack(spacing: 10) {
                     Image("moudle_ipatrol_logo")
                         .resizable()
