@@ -549,7 +549,16 @@ private struct AboutChangelogScreen: View {
     private var releases: [ReleaseNote] {
         [
             ReleaseNote(
-                version: currentVersion == "—" ? "1.60" : currentVersion,
+                version: currentVersion == "—" ? "1.61" : currentVersion,
+                items: [
+                    "修复了视频监控切换厂区后未跟随首页所选厂区的问题",
+                    "将水泵/风机等 0/1 开关量测点历史改为清晰「启停记录」列表（含筛选与运行时长）",
+                    "新增设备/水泵「故障报警」开关，开启后设备跳故障或停机将在首页顶部醒目报警",
+                    "修复了登录页底部合规文字随键盘上移的问题"
+                ]
+            ),
+            ReleaseNote(
+                version: "1.60",
                 items: [
                     "修复了登录页键盘双 Logo 重影、底部提示乱跳、悬浮完成按钮与退出登录闪屏重影",
                     "优化了巡检任务详情提示条为紧凑自适应胶囊（3 秒自动消失）",

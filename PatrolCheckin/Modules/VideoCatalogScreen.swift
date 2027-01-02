@@ -1096,10 +1096,9 @@ struct VideoCatalogScreen: View {
     @State private var didInitialAppear = false
 
     private var activeUnitID: String {
-        if let selectedUnitID { return selectedUnitID }
-        if let saved = CameraUserPreferences.lastSelectedUnitID,
-           app.orgUnits.contains(where: { $0.id == saved }) {
-            return saved
+        if let selectedUnitID,
+           app.orgUnits.contains(where: { $0.id == selectedUnitID }) {
+            return selectedUnitID
         }
         return app.unit
     }
@@ -1504,6 +1503,9 @@ struct VideoCatalogScreen: View {
                     if usedFullscreen { lastSessionUsedFullscreen = true }
                 }
             )
+        }
+        .onChange(of: app.unit) { _ in
+            selectedUnitID = nil
         }
         .task(id: Search(unit: activeUnitID, query: query)) {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)

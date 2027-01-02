@@ -56,6 +56,21 @@ struct SCADALimitRange: Equatable, Codable, Sendable {
     static func fmt(_ v: Double) -> String {
         PlantReadingValue.displayValue(String(v))
     }
+
+    static let digitalFaultWatchLabel = "故障报警"
+    static let digitalStopFaultWatchLabel = "停机故障报警"
+
+    static var digitalFaultWatch: SCADALimitRange {
+        SCADALimitRange(lower: nil, upper: 0.5, label: digitalFaultWatchLabel)
+    }
+
+    static var digitalStopFaultWatch: SCADALimitRange {
+        SCADALimitRange(lower: 0.5, upper: nil, label: digitalStopFaultWatchLabel)
+    }
+
+    var isDigitalAlarmWatch: Bool {
+        label == Self.digitalFaultWatchLabel || label == Self.digitalStopFaultWatchLabel
+    }
 }
 
 enum SCADALimitViolation: Equatable {
@@ -70,6 +85,8 @@ enum SCADALimitViolation: Equatable {
     }
 
     var shortTag: String {
+        if range.label == SCADALimitRange.digitalFaultWatchLabel { return "故障报警" }
+        if range.label == SCADALimitRange.digitalStopFaultWatchLabel { return "停机故障" }
         switch self {
         case .aboveUpper: return "超上限"
         case .belowLower: return "低于下限"
@@ -77,6 +94,8 @@ enum SCADALimitViolation: Equatable {
     }
 
     var detailText: String {
+        if range.label == SCADALimitRange.digitalFaultWatchLabel { return "设备触发故障报警" }
+        if range.label == SCADALimitRange.digitalStopFaultWatchLabel { return "设备停机/跳故障" }
         switch self {
         case let .aboveUpper(_, limit, _):
             return "超上限 \(SCADALimitRange.fmt(limit))"
@@ -624,9 +643,19 @@ final class SCADALimitStore: ObservableObject {
     }
 
     func evaluate(valueText: String, digital: Bool = false, pointID: String, name: String) -> SCADALimitViolation? {
-        guard !digital,
-              let range = limit(forPointID: pointID, name: name),
-              let numeric = Self.parseNumericValue(valueText) else {
+        guard let range = limit(forPointID: pointID, name: name) else { return nil }
+        if range.isDigitalAlarmWatch {
+            let numeric: Double? = {
+                if let parsed = Self.parseNumericValue(valueText) { return parsed }
+                let st = PlantReadingValue.digitalStatus(name: name, value: valueText)
+                if st.label == "故障报警" || st.label == "预警" || st.label == "运行" { return 1.0 }
+                if st.label == "停止" || st.label == "正常" { return 0.0 }
+                return nil
+            }()
+            guard let numeric else { return nil }
+            return range.violation(for: numeric)
+        }
+        guard !digital, let numeric = Self.parseNumericValue(valueText) else {
             return nil
         }
         return range.violation(for: numeric)
@@ -681,10 +710,16 @@ final class SCADALimitStore: ObservableObject {
         }
         if let first = pendingCommits.first {
             let extra = pendingCommits.count > 1 ? " 等 \(pendingCommits.count) 项" : ""
-            let valDisp = PlantReadingValue.displayValue(first.item.valueText)
-            latestAlertBanner = AlertBannerEvent(
-                message: "警戒线报警：\(first.item.name) \(valDisp)（\(first.violation.detailText)）\(extra)"
-            )
+            if first.range.isDigitalAlarmWatch {
+                latestAlertBanner = AlertBannerEvent(
+                    message: "设备故障报警：\(first.item.name)（\(first.violation.detailText)）\(extra)"
+                )
+            } else {
+                let valDisp = PlantReadingValue.displayValue(first.item.valueText)
+                latestAlertBanner = AlertBannerEvent(
+                    message: "警戒线报警：\(first.item.name) \(valDisp)（\(first.violation.detailText)）\(extra)"
+                )
+            }
         }
         lastAlertSoundDate = now
         if playFeedback {
@@ -1217,12 +1252,21 @@ struct SCADALimitAlarmBanner: View {
     var body: some View {
         if !alerts.isEmpty {
             let chipFill = colorScheme == .dark ? C.cardBg : C.surface
+            let faultAlertCount = alerts.filter { $0.violation.range.isDigitalAlarmWatch }.count
+            let bannerTitle: String = {
+                if faultAlertCount == alerts.count {
+                    return "设备故障报警（\(alerts.count)项）"
+                } else if faultAlertCount > 0 {
+                    return "设备故障与超限报警（\(alerts.count)项）"
+                }
+                return "警戒线超限报警（\(alerts.count)项）"
+            }()
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
                     Image(systemName: "bell.badge.fill")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(C.dangerRed)
-                    Text("警戒线超限报警（\(alerts.count)项）")
+                    Text(bannerTitle)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(C.dangerRed)
                         .lineLimit(1)
@@ -1267,11 +1311,13 @@ struct SCADALimitAlarmBanner: View {
                                         .font(.caption.weight(.semibold))
                                         .foregroundColor(C.text)
                                         .lineLimit(1)
-                                    Text(PlantReadingValue.displayValue(item.valueText))
-                                        .font(.caption.weight(.bold).monospacedDigit())
-                                        .foregroundColor(C.dangerRed)
-                                        .lineLimit(1)
-                                    Text(item.violation.detailText)
+                                    if !item.violation.range.isDigitalAlarmWatch {
+                                        Text(PlantReadingValue.displayValue(item.valueText))
+                                            .font(.caption.weight(.bold).monospacedDigit())
+                                            .foregroundColor(C.dangerRed)
+                                            .lineLimit(1)
+                                    }
+                                    Text(item.violation.range.isDigitalAlarmWatch ? item.violation.shortTag : item.violation.detailText)
                                         .font(.caption2.weight(.semibold))
                                         .foregroundColor(.white)
                                         .lineLimit(1)
@@ -1593,10 +1639,82 @@ struct PointHistoryScreen: View {
         activeSheet = .customLimit
     }
 
+    private var isBinaryDigitalHistory: Bool {
+        guard compareTargets.isEmpty,
+              !pointName.contains("累计"),
+              unit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !samples.isEmpty else {
+            return false
+        }
+        return samples.allSatisfy { abs($0.value) <= 1e-6 || abs($0.value - 1.0) <= 1e-6 }
+    }
+
+    private var showsFaultAlarmSwitch: Bool {
+        isControlOrDigital || isBinaryDigitalHistory || PlantReadingIcon.isFaultChannel(pointName)
+    }
+
+    private var isFaultAlarmWatchEnabled: Bool {
+        activeLimit?.isDigitalAlarmWatch == true
+    }
+
+    private func toggleFaultAlarmWatch() {
+        Haptics.selection()
+        if isFaultAlarmWatchEnabled {
+            limitStore.setLimit(nil, forPointID: pointId, name: pointName)
+            activeLimit = nil
+            app.show("已关闭「\(pointName)」故障报警")
+        } else {
+            let isFaultCh = PlantReadingIcon.isFaultChannel(pointName)
+            let watchRange = isFaultCh ? SCADALimitRange.digitalFaultWatch : SCADALimitRange.digitalStopFaultWatch
+            let plant = resolvedCurvePlant
+            limitStore.setLimit(
+                watchRange,
+                forPointID: pointId,
+                name: pointName,
+                plantID: plant.id,
+                plantName: plant.name,
+                unit: unit
+            )
+            activeLimit = watchRange
+            app.show(isFaultCh ? "已开启首页故障报警，触发故障时将立即报警" : "已开启首页故障报警，设备停机/跳故障时将在首页报警", style: .success)
+        }
+    }
+
+    private var faultAlarmToggleButton: some View {
+        let on = isFaultAlarmWatchEnabled
+        return Button {
+            toggleFaultAlarmWatch()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: on ? "bell.badge.fill" : "bell")
+                    .font(.system(size: 11, weight: .semibold))
+                Text(on ? "故障报警 开" : "故障报警")
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundColor(on ? .white : C.dangerRed)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                on ? C.dangerRed : C.dangerRed.opacity(0.11),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(C.dangerRed.opacity(on ? 0 : 0.28), lineWidth: 0.7)
+            )
+            .frame(minHeight: 34)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+        .accessibilityLabel(on ? "关闭设备故障报警" : "开启设备故障报警")
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             BlueHeader(
-                title: "历史曲线",
+                title: isBinaryDigitalHistory ? "启停记录" : "历史曲线",
                 back: { dismiss() }
             )
 
@@ -1718,7 +1836,9 @@ struct PointHistoryScreen: View {
                     }
                     .layoutPriority(2)
                     Spacer(minLength: 4)
-                    if !suppressesFlatlineAndLimits && dynamicTypeSize < .xxLarge {
+                    if showsFaultAlarmSwitch && dynamicTypeSize < .xxLarge {
+                        faultAlarmToggleButton
+                    } else if !suppressesFlatlineAndLimits && dynamicTypeSize < .xxLarge {
                         limitMenuButton
                     }
                     Button {
@@ -1744,7 +1864,12 @@ struct PointHistoryScreen: View {
                     .accessibilityLabel(filtersExpanded ? "收起时间筛选" : "展开时间筛选")
                 }
 
-                if !suppressesFlatlineAndLimits && dynamicTypeSize >= .xxLarge {
+                if showsFaultAlarmSwitch && dynamicTypeSize >= .xxLarge {
+                    HStack {
+                        faultAlarmToggleButton
+                        Spacer(minLength: 0)
+                    }
+                } else if !suppressesFlatlineAndLimits && dynamicTypeSize >= .xxLarge {
                     HStack {
                         limitMenuButton
                         Spacer(minLength: 0)
@@ -1842,6 +1967,12 @@ struct PointHistoryScreen: View {
                     )
                 } else if samples.isEmpty {
                     EmptyHint(text: "该时段暂无历史数据", systemImage: Self.chartCurveSymbol)
+                } else if isBinaryDigitalHistory {
+                    DigitalStartStopLogView(
+                        samples: samples,
+                        pointName: pointName,
+                        isFaultChannel: PlantReadingIcon.isFaultChannel(pointName)
+                    )
                 } else {
                     HistoryChart(
                         seriesList: chartSeries,
@@ -3401,6 +3532,221 @@ struct ChartSeries: Identifiable, Equatable {
     let samples: [HistorySample]
     let isPrimary: Bool
     let seriesIndex: Int
+}
+
+private struct DigitalStartStopLogView: View {
+    let samples: [HistorySample]
+    let pointName: String
+    let isFaultChannel: Bool
+
+    @State private var filterMode = 0 // 0 全部, 1 仅运行/故障, 2 仅停止/正常
+    @State private var showAllRuns = false
+
+    private struct RunInterval: Identifiable {
+        let id: String
+        let isActive: Bool
+        let start: Date
+        let end: Date
+        let isLatest: Bool
+
+        var durationSeconds: TimeInterval {
+            max(0, end.timeIntervalSince(start))
+        }
+    }
+
+    private var runs: [RunInterval] {
+        guard !samples.isEmpty else { return [] }
+        var result: [RunInterval] = []
+        var curActive = samples[0].value >= 0.5
+        var curStart = samples[0].time
+        var curEnd = samples[0].time
+
+        for idx in 1..<samples.count {
+            let s = samples[idx]
+            let active = s.value >= 0.5
+            if active == curActive {
+                curEnd = s.time
+            } else {
+                result.append(RunInterval(
+                    id: "\(curStart.timeIntervalSince1970)-\(curActive ? 1 : 0)-\(result.count)",
+                    isActive: curActive,
+                    start: curStart,
+                    end: s.time,
+                    isLatest: false
+                ))
+                curActive = active
+                curStart = s.time
+                curEnd = s.time
+            }
+        }
+        result.append(RunInterval(
+            id: "\(curStart.timeIntervalSince1970)-\(curActive ? 1 : 0)-last",
+            isActive: curActive,
+            start: curStart,
+            end: curEnd,
+            isLatest: true
+        ))
+        return result.reversed()
+    }
+
+    private func formatDuration(_ sec: TimeInterval) -> String {
+        let total = Int(sec.rounded())
+        if total < 60 { return "\(max(1, total)) 秒" }
+        let hours = total / 3600
+        let mins = (total % 3600) / 60
+        let remSec = total % 60
+        if hours > 0 {
+            return mins > 0 ? "\(hours) 小时 \(mins) 分" : "\(hours) 小时"
+        }
+        return remSec > 0 ? "\(mins) 分 \(remSec) 秒" : "\(mins) 分"
+    }
+
+    private static let startFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "MM-dd HH:mm:ss"
+        return f
+    }()
+
+    private static let shortTimeFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    private func rangeText(_ run: RunInterval) -> String {
+        let s = Self.startFmt.string(from: run.start)
+        if run.isLatest {
+            return "\(s) → \(Self.shortTimeFmt.string(from: run.end))"
+        }
+        let sameDay = Calendar(identifier: .gregorian).isDate(run.start, inSameDayAs: run.end)
+        let e = sameDay ? Self.shortTimeFmt.string(from: run.end) : Self.startFmt.string(from: run.end)
+        return "\(s) → \(e)"
+    }
+
+    var body: some View {
+        let allRuns = runs
+        let activeCount = allRuns.filter(\.isActive).count
+        let inactiveCount = allRuns.count - activeCount
+        let activeLabel = isFaultChannel ? "故障报警" : "运行"
+        let inactiveLabel = isFaultChannel ? "正常" : "停止"
+        let filtered: [RunInterval] = {
+            switch filterMode {
+            case 1: return allRuns.filter(\.isActive)
+            case 2: return allRuns.filter { !$0.isActive }
+            default: return allRuns
+            }
+        }()
+        let visibleLimit = 80
+        let displayed = showAllRuns ? filtered : Array(filtered.prefix(visibleLimit))
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(isFaultChannel ? "状态变更记录" : "启停记录")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(C.text)
+                Spacer(minLength: 4)
+                Text("共 \(allRuns.count) 段")
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(C.sub)
+            }
+
+            HStack(spacing: 6) {
+                filterPill("全部 (\(allRuns.count))", tag: 0, tint: C.barAccent)
+                filterPill("\(activeLabel) (\(activeCount))", tag: 1, tint: isFaultChannel ? C.dangerRed : C.okGreen)
+                filterPill("\(inactiveLabel) (\(inactiveCount))", tag: 2, tint: isFaultChannel ? C.okGreen : C.sub)
+                Spacer(minLength: 0)
+            }
+
+            if displayed.isEmpty {
+                Text("当前筛选条件下暂无记录")
+                    .font(.footnote)
+                    .foregroundColor(C.sub)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 24)
+            } else {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(displayed.enumerated()), id: \.element.id) { idx, run in
+                        let badgeColor: Color = {
+                            if isFaultChannel {
+                                return run.isActive ? C.dangerRed : C.okGreen
+                            }
+                            return run.isActive ? C.okGreen : C.dangerRed
+                        }()
+                        HStack(spacing: 10) {
+                            Circle()
+                                .fill(badgeColor)
+                                .frame(width: 8, height: 8)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(run.isActive ? activeLabel : inactiveLabel)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(badgeColor)
+                                    if run.isLatest {
+                                        Text("最新")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundColor(C.barAccent)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(C.barAccent.opacity(0.12), in: Capsule())
+                                    }
+                                }
+                                Text(rangeText(run))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundColor(C.sub)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                            Spacer(minLength: 6)
+                            Text(formatDuration(run.durationSeconds))
+                                .font(.caption.weight(.medium).monospacedDigit())
+                                .foregroundColor(C.bodyText)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .padding(.vertical, 9)
+                        if idx < displayed.count - 1 {
+                            Divider().padding(.leading, 18)
+                        }
+                    }
+                    if !showAllRuns && filtered.count > visibleLimit {
+                        Button {
+                            Haptics.selection()
+                            showAllRuns = true
+                        } label: {
+                            Text("展开其余 \(filtered.count - visibleLimit) 条记录")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(C.barAccent)
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(12)
+    }
+
+    private func filterPill(_ title: String, tag: Int, tint: Color) -> some View {
+        let selected = filterMode == tag
+        return Button {
+            Haptics.selection()
+            filterMode = tag
+            showAllRuns = false
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.semibold).monospacedDigit())
+                .foregroundColor(selected ? .white : C.sub)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(selected ? tint : C.cardBg, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
 }
 
 private struct HistorySummaryBar: View {

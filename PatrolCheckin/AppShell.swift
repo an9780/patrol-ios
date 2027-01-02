@@ -1631,18 +1631,6 @@ struct LoginView: View {
                 .padding(.trailing, 12)
             }
         }
-        .overlay(alignment: .bottom) {
-            if !isLandscapeCompact {
-                Text("本平台为互联网非涉密平台，严禁处理、传输国家秘密")
-                    .font(.footnote)
-                    .foregroundColor(Color(hex: 0xFFE5D5))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 16)
-                    .allowsHitTesting(false)
-                    .ignoresSafeArea(.keyboard)
-            }
-        }
         .background {
             ZStack {
                 LinearGradient(colors: [Color(hex: 0x114EA8), Color(hex: 0x1F6FD3), Color(hex: 0x2748F1)],
@@ -1651,6 +1639,18 @@ struct LoginView: View {
                                center: .top, startRadius: 12, endRadius: 340)
             }
             .ignoresSafeArea()
+            .overlay(alignment: .bottom) {
+                if !isLandscapeCompact {
+                    Text("本平台为互联网非涉密平台，严禁处理、传输国家秘密")
+                        .font(.footnote)
+                        .foregroundColor(Color(hex: 0xFFE5D5))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 16)
+                        .allowsHitTesting(false)
+                }
+            }
+            .ignoresSafeArea(.keyboard)
         }
         .environment(\.colorScheme, .dark)
         .task {
