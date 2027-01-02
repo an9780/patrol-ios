@@ -1353,7 +1353,7 @@ struct ProductionMonitoringScreen: View {
                         }
                     }
                 ) {
-                    LazyVStack(spacing: 12) {
+                    VStack(spacing: 12) {
                         Color.clear.frame(height: 0).id("fuzzy-scroll-top")
                         if isWaitingInitialFuzzy {
                             HStack {
@@ -3344,15 +3344,23 @@ struct LiveBlowerStatus: Identifiable, Equatable, Sendable {
     let frequencyText: String?
 
     nonisolated static func extractUnitNumber(_ name: String) -> String? {
-        var digits = ""
-        for ch in name {
-            if ch.isASCII && ch.isNumber {
-                digits.append(ch)
-            } else if !digits.isEmpty {
-                break
+        func firstDigits(in s: Substring) -> String? {
+            var digits = ""
+            for ch in s {
+                if ch.isASCII && ch.isNumber {
+                    digits.append(ch)
+                } else if !digits.isEmpty {
+                    break
+                }
+            }
+            return digits.isEmpty ? nil : digits
+        }
+        if let range = name.range(of: "风机") {
+            if let after = firstDigits(in: name[range.upperBound...]) {
+                return after
             }
         }
-        return digits.isEmpty ? nil : digits
+        return firstDigits(in: name[...])
     }
 
     nonisolated static func match(

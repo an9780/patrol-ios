@@ -551,6 +551,7 @@ private struct AboutChangelogScreen: View {
             ReleaseNote(
                 version: currentVersion == "—" ? "1.61" : currentVersion,
                 items: [
+                    "修复了 iOS 15 模糊控制/集控监视滑动卡顿回弹及带 PLC 前缀鼓风机频率未匹配问题",
                     "修复了视频监控切换厂区后未跟随首页所选厂区的问题",
                     "将水泵/风机等 0/1 开关量测点历史改为清晰「启停记录」列表（含筛选与运行时长）",
                     "新增设备/水泵「故障报警」开关，开启后设备跳故障或停机将在首页顶部醒目报警",

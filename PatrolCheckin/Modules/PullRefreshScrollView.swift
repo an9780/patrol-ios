@@ -199,6 +199,7 @@ private struct RefreshControlHost: UIViewRepresentable {
                 control.addTarget(self, action: #selector(pulled), for: .valueChanged)
                 offsetObservation = view.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
                     guard let self, !self.isClampingHorizontal else { return }
+                    guard !sv.isTracking && !sv.isDragging && !sv.isDecelerating else { return }
                     let pt = sv.contentOffset
                     guard abs(pt.x) > 0.5 else { return }
                     self.isClampingHorizontal = true
