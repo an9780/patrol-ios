@@ -69,7 +69,7 @@ struct SCADALimitRange: Equatable, Codable, Sendable {
     }
 
     var isDigitalAlarmWatch: Bool {
-        label == Self.digitalFaultWatchLabel || label == Self.digitalStopFaultWatchLabel
+        label == Self.digitalFaultWatchLabel
     }
 }
 
@@ -644,12 +644,15 @@ final class SCADALimitStore: ObservableObject {
 
     func evaluate(valueText: String, digital: Bool = false, pointID: String, name: String) -> SCADALimitViolation? {
         guard let range = limit(forPointID: pointID, name: name) else { return nil }
+        if range.label == SCADALimitRange.digitalStopFaultWatchLabel {
+            return nil
+        }
         if range.isDigitalAlarmWatch {
             let numeric: Double? = {
                 if let parsed = Self.parseNumericValue(valueText) { return parsed }
                 let st = PlantReadingValue.digitalStatus(name: name, value: valueText)
-                if st.label == "故障报警" || st.label == "预警" || st.label == "运行" { return 1.0 }
-                if st.label == "停止" || st.label == "正常" { return 0.0 }
+                if st.label == "故障报警" || st.label == "预警" { return 1.0 }
+                if st.label == "正常" { return 0.0 }
                 return nil
             }()
             guard let numeric else { return nil }
@@ -735,7 +738,7 @@ final class SCADALimitStore: ObservableObject {
     private func loadFromDisk() {
         if let data = defaults.data(forKey: storageKey),
            let decoded = try? JSONDecoder().decode([String: SCADALimitRange].self, from: data) {
-            limits = decoded.filter { Self.isValidRange($0.value) }
+            limits = decoded.filter { Self.isValidRange($0.value) && $0.value.label != SCADALimitRange.digitalStopFaultWatchLabel }
         } else {
             limits = [:]
         }
@@ -1650,7 +1653,7 @@ struct PointHistoryScreen: View {
     }
 
     private var showsFaultAlarmSwitch: Bool {
-        isControlOrDigital || isBinaryDigitalHistory || PlantReadingIcon.isFaultChannel(pointName)
+        PlantReadingIcon.isFaultChannel(pointName)
     }
 
     private var isFaultAlarmWatchEnabled: Bool {
@@ -1664,8 +1667,7 @@ struct PointHistoryScreen: View {
             activeLimit = nil
             app.show("已关闭「\(pointName)」故障报警")
         } else {
-            let isFaultCh = PlantReadingIcon.isFaultChannel(pointName)
-            let watchRange = isFaultCh ? SCADALimitRange.digitalFaultWatch : SCADALimitRange.digitalStopFaultWatch
+            let watchRange = SCADALimitRange.digitalFaultWatch
             let plant = resolvedCurvePlant
             limitStore.setLimit(
                 watchRange,
@@ -1676,7 +1678,7 @@ struct PointHistoryScreen: View {
                 unit: unit
             )
             activeLimit = watchRange
-            app.show(isFaultCh ? "已开启首页故障报警，触发故障时将立即报警" : "已开启首页故障报警，设备停机/跳故障时将在首页报警", style: .success)
+            app.show("已开启首页故障报警，仅设备真正触发故障时在首页报警", style: .success)
         }
     }
 
@@ -3728,6 +3730,7 @@ private struct DigitalStartStopLogView: View {
             }
         }
         .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private func filterPill(_ title: String, tag: Int, tint: Color) -> some View {
